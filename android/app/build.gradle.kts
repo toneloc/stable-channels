@@ -44,7 +44,16 @@ android {
         }
     }
 
+    // Stablecoin onboarding swap API (#391), exposed as BuildConfig.ONBOARDING_SWAP_BASE_URL.
+    val onboardingSwapProductionUrl = "https://stablechannels.com/api/onboarding-swap"
+
     buildTypes {
+        debug {
+            // Debug only: point at a local LSP, e.g. from an emulator
+            //   ./gradlew installDebug -PonboardingSwapUrl=http://10.0.2.2:3002/api/onboarding-swap
+            val url = (findProperty("onboardingSwapUrl") as String?) ?: onboardingSwapProductionUrl
+            buildConfigField("String", "ONBOARDING_SWAP_BASE_URL", "\"$url\"")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -53,6 +62,8 @@ android {
                 "proguard-rules.pro",
             )
             signingConfig = signingConfigs.findByName("upload")
+            // Release never takes an override.
+            buildConfigField("String", "ONBOARDING_SWAP_BASE_URL", "\"$onboardingSwapProductionUrl\"")
         }
     }
 
