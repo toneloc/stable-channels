@@ -26,6 +26,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.stablechannels.app.AppState
 import com.stablechannels.app.services.ChannelOpenMessages
+import com.stablechannels.app.services.OnboardingSwapError
+import com.stablechannels.app.services.SwapOptions
 import com.stablechannels.app.services.WalletErrorMessages
 import com.stablechannels.app.ui.components.DoneToolbarButton
 import com.stablechannels.app.ui.components.InkButton
@@ -41,6 +43,7 @@ import com.stablechannels.app.util.usdFormatted
 import kotlin.math.floor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.lightningdevkit.ldknode.ChannelDetails
 import org.lightningdevkit.ldknode.ChannelShutdownState
 
@@ -141,8 +144,64 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
     // A fresh price clears the out-of-date message, so the user can just tap again.
     LaunchedEffect(priceUpdatedAt) { if (error == RECEIVE_PRICE_OUT_OF_DATE) error = null }
 
+    // Stablecoin onboarding (#391): offered only to wallets without a channel, when the LSP has it.
+    val swapSession by appState.onboardingSwap.collectAsState()
+    var swapOptions by remember { mutableStateOf<SwapOptions?>(null) }
+    var showStablecoin by remember { mutableStateOf(false) }
+    var swapStarting by remember { mutableStateOf(false) }
+    var swapError by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(hasChannel) {
+        if (!hasChannel) {
+            swapOptions = withContext(Dispatchers.IO) { appState.loadOnboardingSwapOptions() }
+        }
+    }
+
     if (showOnChain) {
         FundWalletScreen(appState, onBack = { showOnChain = false })
+        return
+    }
+
+    if (swapSession != null) {
+        StablecoinSwapScreen(
+            appState,
+            onClose = onDismiss,
+            onStartAgain = { showStablecoin = true },
+        )
+        return
+    }
+
+    val swapRails = swapOptions?.rails
+    if (showStablecoin && !hasChannel && swapRails != null) {
+        StablecoinPickerScreen(
+            rails = swapRails,
+            btcPrice = btcPrice,
+            isStarting = swapStarting,
+            error = swapError,
+            initialAmountUsd = amountUSD,
+            onBack = {
+                showStablecoin = false
+                swapError = null
+            },
+            onContinue = { rail, sats ->
+                swapStarting = true
+                swapError = null
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        appState.startOnboardingSwap(sats, rail)
+                        showStablecoin = false
+                    } catch (e: OnboardingSwapError) {
+                        swapError = e.message
+                    } catch (e: Exception) {
+                        swapError =
+                            WalletErrorMessages.operation(
+                                e,
+                                "The stablecoin payment could not be started. Try again later.",
+                            )
+                    }
+                    swapStarting = false
+                }
+            },
+        )
         return
     }
 
@@ -452,6 +511,17 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
             ) {
                 if (isGenerating) CircularProgressIndicator(Modifier.size(20.dp))
                 else Text("Generate Invoice")
+            }
+
+            if (!hasChannel && swapOptions != null) {
+                Spacer(Modifier.height(8.dp))
+                NeutralOutlinedButton(
+                    onClick = { showStablecoin = true },
+                    enabled = !isGenerating,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Pay with USDT / USDC")
+                }
             }
 
             if (hasChannel) {

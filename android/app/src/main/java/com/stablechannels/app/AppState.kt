@@ -5848,8 +5848,15 @@ class AppState(private val context: Context) : ViewModel() {
 
     private fun recordOnboardingSwap(pending: PendingOnboardingSwap, attempt: SwapAttempt) {
         databaseService?.updatePendingOnboardingSwapState(pending.paymentHash, attempt.state.wire)
+        // Only create returns the fee; keep it across status refreshes of the same swap.
+        val previousFee =
+            _onboardingSwap.value?.attempt?.takeIf { it.paymentHash == attempt.paymentHash }?.fee
         _onboardingSwap.value =
-            OnboardingSwapSession(pending.copy(lastState = attempt.state.wire), attempt)
+            OnboardingSwapSession(
+                pending.copy(lastState = attempt.state.wire),
+                if (attempt.fee == null && previousFee != null) attempt.copy(fee = previousFee)
+                else attempt,
+            )
     }
 
     /** After node start: reopen an unfinished swap, or clean it up (see OnboardingSwapResume). */
