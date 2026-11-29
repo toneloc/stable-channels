@@ -163,4 +163,6 @@ struct ChannelSnapshot: Equatable {
     let outboundCapacityMsat: UInt64
     let unspendablePunishmentReserve: UInt64?
     let channelValueSats: UInt64
+    var confirmations: UInt32?
+    var inboundCapacityMsat: UInt64 = 0
 }
