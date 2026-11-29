@@ -15,10 +15,6 @@ struct ReceiveView: View {
     @State private var showFullscreenQR = false
     @State private var copyResetTask: Task<Void, Never>?
 
-    private var hasChannel: Bool {
-        appState.nodeService.channels.contains { $0.isChannelReady }
-    }
-
     private var enteredUSDValue: Double {
         Double(amountUSD) ?? 0
     }
@@ -114,7 +110,8 @@ struct ReceiveView: View {
     // MARK: - Amount Input
 
     private var amountInput: some View {
-        VStack(spacing: 16) {
+        let hasReadyChannel = appState.channelPresence.hasReadyChannel
+        return VStack(spacing: 16) {
             Text(String(localized: "placeholder_amount", defaultValue: "Amount (USD)"))
                 .font(.headline)
 
@@ -153,7 +150,7 @@ struct ReceiveView: View {
                     .padding(.horizontal)
             }
 
-            if !hasChannel {
+            if !hasReadyChannel {
                 Text(String(
                     localized: "info_first_payment",
                     defaultValue: "Get your first payment over Lightning to activate your account"
@@ -171,7 +168,7 @@ struct ReceiveView: View {
                 .foregroundStyle(.secondary)
             }
 
-            if !hasChannel && enteredUSDValue > Constants.maxChannelUSD {
+            if !hasReadyChannel && enteredUSDValue > Constants.maxChannelUSD {
                 let maxAmount = Int(Constants.maxChannelUSD)
                 let limitStr = String(
                     localized: "error_exceeds_limit",
@@ -187,9 +184,10 @@ struct ReceiveView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .disabled(enteredSats == 0 || (!hasChannel && enteredUSDValue > Constants.maxChannelUSD))
+            .disabled(enteredSats == 0 ||
+                (!hasReadyChannel && enteredUSDValue > Constants.maxChannelUSD))
 
-            if hasChannel {
+            if hasReadyChannel {
                 Button(String(localized: "button_any_amount", defaultValue: "Any Amount")) {
                     createVariableInvoice()
                 }
@@ -367,12 +365,13 @@ struct ReceiveView: View {
         errorMessage = nil
         do {
             let inv: Bolt11Invoice
-            if hasChannel {
+            switch ReceiveRoutePolicy.route(presence: appState.channelPresence) {
+            case .existingChannel:
                 inv = try appState.nodeService.receivePayment(
                     amountMsat: sats * 1000,
                     description: "Stable Channels payment"
                 )
-            } else {
+            case .jitChannel:
                 inv = try appState.nodeService.receiveViaJitChannel(
                     amountMsat: sats * 1000,
                     description: "Stable Channels payment"
