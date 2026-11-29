@@ -142,6 +142,23 @@ pub(crate) struct EventBuffer {
     /// After a failed read, the next wait and when the next read may run; kept here because `serve` drops a waiting `recv` at each heartbeat.
     read_retry: Duration,
     read_again_at: Option<tokio::time::Instant>,
+    /// A read waiting for the inbox, kept here so a `recv` dropped at a heartbeat picks it up instead of starting another.
+    reading: Option<tokio::task::JoinHandle<rusqlite::Result<Option<Row>>>>,
+}
+
+/// Run an inbox call on the blocking pool, so a save holding the inbox doesn't hold up a runtime worker and the subscription reader with it.
+async fn off_worker<T: Send + 'static>(inbox: &Arc<Inbox>, call: impl FnOnce(&Inbox) -> T + Send + 'static) -> T {
+    let inbox = Arc::clone(inbox);
+    joined(tokio::task::spawn_blocking(move || call(&inbox))).await
+}
+
+/// An inbox call's result from the blocking pool; a panic in it is raised here, as if it had run inline, and one dropped by a runtime shutting down never returns.
+async fn joined<T>(task: impl std::future::Future<Output = Result<T, tokio::task::JoinError>>) -> T {
+    match task.await {
+        Ok(value) => value,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => std::future::pending().await,
+    }
 }
 
 impl EventBuffer {
@@ -154,7 +171,14 @@ impl EventBuffer {
             if let Some(at) = self.read_again_at {
                 tokio::time::sleep_until(at).await;
             }
-            match self.inbox.oldest() {
+            let inbox = &self.inbox;
+            let reading = self.reading.get_or_insert_with(|| {
+                let inbox = Arc::clone(inbox);
+                tokio::task::spawn_blocking(move || inbox.oldest())
+            });
+            let read = joined(reading).await;
+            self.reading = None;
+            match read {
                 Ok(row) => {
                     self.read_retry = Duration::from_secs(1);
                     self.read_again_at = None;
@@ -177,7 +201,7 @@ impl EventBuffer {
     pub(crate) async fn finish(&self, id: i64) {
         let mut backoff = Duration::from_secs(1);
         loop {
-            match self.inbox.finish(id) {
+            match off_worker(&self.inbox, move |inbox| inbox.finish(id)).await {
                 Ok((events, bytes)) => {
                     self.shared.held.sub(events, bytes);
                     self.shared.freed.notify_one();
@@ -191,12 +215,12 @@ impl EventBuffer {
     }
 
     /// No row saved or waiting to be saved, and no hole being dropped; a failed read counts as not empty.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(crate) async fn is_empty(&self) -> bool {
         // Rows are counted as saved only once committed, so reading the count first can't miss one.
-        self.shared.unsaved.load(Ordering::SeqCst) == 0 && self.inbox.is_empty().unwrap_or(false)
+        self.shared.unsaved.load(Ordering::SeqCst) == 0 && off_worker(&self.inbox, |inbox| inbox.is_empty()).await.unwrap_or(false)
     }
 
-    pub(crate) fn inbox(&self) -> &Inbox {
+    pub(crate) fn inbox(&self) -> &Arc<Inbox> {
         &self.inbox
     }
 
@@ -213,7 +237,7 @@ impl EventBuffer {
     /// A second handle on the same rows, for a test to watch while serve holds this one.
     #[cfg(test)]
     pub(crate) fn watcher(&self) -> EventBuffer {
-        EventBuffer { inbox: Arc::clone(&self.inbox), shared: Arc::clone(&self.shared), read_retry: Duration::from_secs(1), read_again_at: None }
+        EventBuffer { inbox: Arc::clone(&self.inbox), shared: Arc::clone(&self.shared), read_retry: Duration::from_secs(1), read_again_at: None, reading: None }
     }
 
     #[cfg(test)]
@@ -456,7 +480,7 @@ fn start_reader(
             }
         }
     });
-    (reader, EventBuffer { inbox, shared, read_retry: Duration::from_secs(1), read_again_at: None }, active)
+    (reader, EventBuffer { inbox, shared, read_retry: Duration::from_secs(1), read_again_at: None, reading: None }, active)
 }
 
 fn now_millis() -> u128 {
@@ -547,7 +571,7 @@ async fn begin_gap_with_retry(db: &stable_channels::db::Database) -> (i64, Strin
     }
 }
 
-fn checkpoint_if_ready(
+async fn checkpoint_if_ready(
     health: &mut StreamHealth,
     db: &stable_channels::db::Database,
     active: &AtomicBool,
@@ -555,7 +579,9 @@ fn checkpoint_if_ready(
 ) {
     // Sample BEFORE checking liveness/drainage, so racing new arrivals are after this boundary.
     let now_ms = now_millis() as i64;
-    if let Err(error) = health.checkpoint(db, now_ms, active.load(Ordering::Acquire), events.is_empty()) {
+    let reader_active = active.load(Ordering::Acquire);
+    let queue_empty = events.is_empty().await;
+    if let Err(error) = health.checkpoint(db, now_ms, reader_active, queue_empty) {
         checkpoint_failed("checkpoint_event_stream_health", &error);
     }
 }
@@ -901,10 +927,18 @@ async fn serve(
     health: &mut StreamHealth,
 ) {
     let mut heartbeat = health_interval(STREAM_HEALTH_INTERVAL);
+    let mut connect_reconciled = false;
     loop {
         tokio::select! {
             row = events.recv() => {
-                let Some(row) = row else { return };
+                let Some(row) = row else {
+                    // A subscription that ended before a connected row was reached still reconciles its gap now, as on main. One pass, so resubscribing isn't held up; the row stays saved, and the next subscription reconciles until safe. `run` replaces this health next.
+                    if !connect_reconciled && health.gap.is_some() {
+                        let mut ended = StreamHealth { gap: health.gap.clone(), reconciled: None };
+                        reconcile(manager, db, ldk, &mut ended, "stream_connected").await;
+                    }
+                    return;
+                };
                 // Within one run only a delete that didn't take effect leaves a row marked, and its handler already ran.
                 if row.started {
                     record_interrupted(&row, false, false).await;
@@ -914,9 +948,14 @@ async fn serve(
                 let connected = row.entry == Entry::Connected;
                 match row.entry {
                     Entry::Event(envelope) => handle(row.id, envelope, events.inbox(), manager, db, ldk, health).await,
-                    // Rows saved before this subscription started are handled first, then its gap is reconciled; a start right behind it reconciles the same open gap later.
-                    Entry::Connected if events.inbox().next_is_connected(row.id).unwrap_or(false) => {},
-                    Entry::Connected => reconcile_until_safe(manager, db, ldk, health, "stream_connected").await,
+                    Entry::Connected => {
+                        // Rows saved before this subscription started are handled first, then its gap is reconciled; a start right behind it reconciles the same open gap later.
+                        let id = row.id;
+                        if !off_worker(events.inbox(), move |inbox| inbox.next_is_connected(id)).await.unwrap_or(false) {
+                            reconcile_until_safe(manager, db, ldk, health, "stream_connected").await;
+                            connect_reconciled = true;
+                        }
+                    },
                     Entry::Dropped(_) => reconcile_in_place(manager, db, ldk, health, "events_dropped").await,
                     Entry::Unreadable => {
                         warn!("[event_loop] saved event {} can't be read; skipping it", row.id);
@@ -932,11 +971,11 @@ async fn serve(
                 }
                 events.finish(row.id).await;
                 if connected {
-                    checkpoint_if_ready(health, db, active, events);
+                    checkpoint_if_ready(health, db, active, events).await;
                 }
             },
             _ = heartbeat.tick() => {
-                checkpoint_if_ready(health, db, active, events);
+                checkpoint_if_ready(health, db, active, events).await;
             },
         }
     }
@@ -949,7 +988,7 @@ const MAX_EVENT_RETRY: Duration = Duration::from_secs(stable_channels::constants
 async fn handle(
     id: i64,
     envelope: EventEnvelope,
-    inbox: &Inbox,
+    inbox: &Arc<Inbox>,
     manager: &tokio::sync::Mutex<StableChannelManager>,
     db: &stable_channels::db::Database,
     ldk: &dyn LdkServerCalls,
@@ -959,7 +998,7 @@ async fn handle(
     let mut retry = Duration::from_secs(1);
     let mut unmarked = Duration::from_secs(1);
     loop {
-        match dispatch(envelope.clone(), manager, db, ldk, || inbox.set_started(id, true)).await {
+        match dispatch(envelope.clone(), manager, db, ldk, || off_worker(inbox, move |inbox| inbox.set_started(id, true))).await {
             DispatchOutcome::Continue => return,
             DispatchOutcome::NotMarked => {
                 warn!("[event_loop] couldn't mark saved event {} started; trying again in {:?}", id, unmarked);
@@ -972,7 +1011,7 @@ async fn handle(
             },
             DispatchOutcome::Retry if started.elapsed() < MAX_EVENT_RETRY => {
                 // Nothing of it was applied, so a crash while it waits replays it.
-                if let Err(error) = inbox.set_started(id, false) {
+                if let Err(error) = off_worker(inbox, move |inbox| inbox.set_started(id, false)).await {
                     inbox_write_failed("clear_event_started", Some(id), &error);
                 }
                 warn!("[event_loop] LDK Server didn't answer for an event; trying it again in {:?}", retry);
@@ -1095,17 +1134,20 @@ async fn reconcile(
 }
 
 /// Run one event's handler under the manager lock, recording that it started only once the lock is held.
-async fn dispatch(
+async fn dispatch<Marked>(
     envelope: EventEnvelope,
     manager: &tokio::sync::Mutex<StableChannelManager>,
     db: &stable_channels::db::Database,
     ldk: &dyn LdkServerCalls,
-    mark_started: impl FnOnce() -> rusqlite::Result<()>,
-) -> DispatchOutcome {
+    mark_started: impl FnOnce() -> Marked,
+) -> DispatchOutcome
+where
+    Marked: std::future::Future<Output = rusqlite::Result<()>>,
+{
     // Waiting here applies nothing, so the row isn't marked yet and a crash meanwhile replays it.
     let mut mgr = StableChannelManager::lock_for_event_with_top_ups_resolved(manager, ldk).await;
     // A handler run on an unmarked row would be replayed after a crash, and forwards deduct each time they're handled.
-    if let Err(error) = mark_started() {
+    if let Err(error) = mark_started().await {
         inbox_write_failed("mark_event_started", None, &error);
         drop(mgr);
         return DispatchOutcome::NotMarked;
@@ -1498,12 +1540,12 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), async {
             while !active.load(Ordering::Acquire) { tokio::task::yield_now().await; }
         }).await.unwrap();
-        assert!(!events.is_empty(), "the subscription's connected row comes first");
+        assert!(!events.is_empty().await, "the subscription's connected row comes first");
         assert_eq!(events.take().await, Some(Entry::Connected));
-        assert!(events.is_empty());
-        assert!(health.checkpoint(&db, 2_000, active.load(Ordering::Acquire), events.is_empty()).unwrap());
+        assert!(events.is_empty().await);
+        assert!(health.checkpoint(&db, 2_000, active.load(Ordering::Acquire), events.is_empty().await).unwrap());
         // Many hours of idle service advance coverage without manufacturing payment/audit activity.
-        assert!(health.checkpoint(&db, 90_000_000, active.load(Ordering::Acquire), events.is_empty()).unwrap());
+        assert!(health.checkpoint(&db, 90_000_000, active.load(Ordering::Acquire), events.is_empty().await).unwrap());
         let gap = db.begin_event_stream_gap(90_005_000).unwrap();
         assert_eq!(gap.0, 90_000_000);
         health = StreamHealth::new(gap.clone());
@@ -1511,7 +1553,7 @@ mod tests {
         drop(sender);
         reader.join_next().await.unwrap().unwrap();
         assert!(!active.load(Ordering::Acquire));
-        assert!(!health.checkpoint(&db, 90_006_000, active.load(Ordering::Acquire), events.is_empty()).unwrap());
+        assert!(!health.checkpoint(&db, 90_006_000, active.load(Ordering::Acquire), events.is_empty().await).unwrap());
         assert_eq!(db.begin_event_stream_gap(90_007_000).unwrap(), gap);
     }
 
@@ -1574,7 +1616,7 @@ mod tests {
     async fn a_subscription_is_saved_in_order_after_its_connected_row() {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let (_reader, mut events) = buffer_events(TestSource(receiver));
-        assert!(!events.is_empty(), "the connected row counts from the start, before the reader first runs");
+        assert!(!events.is_empty().await, "the connected row counts from the start, before the reader first runs");
         for n in 0..3 {
             sender.send(Ok(claimable(&format!("pay-{n}")))).unwrap();
         }
@@ -1583,7 +1625,7 @@ mod tests {
             assert_eq!(payment_id_of(events.take().await), format!("pay-{n}"));
         }
         assert_eq!(events.inbox().held().unwrap(), (0, 0));
-        assert!(events.is_empty());
+        assert!(events.is_empty().await);
     }
 
     #[tokio::test]
@@ -1751,7 +1793,7 @@ mod tests {
             matches!(hole, Ok(Some(Entry::Dropped(3)))),
             "pay-4, pay-5 and pay-6 were dropped, and the hole is queued once half is free with no event after it: {hole:?}"
         );
-        assert!(events.is_empty());
+        assert!(events.is_empty().await);
         sender.send(Ok(claimable("pay-7"))).unwrap();
         dealt_with(&asks, 8).await;
         let rows = stable_channels::audit::drain_test_capture();
@@ -1794,7 +1836,7 @@ mod tests {
             left.push(row.entry);
         }
         assert_eq!(left, [Entry::Connected, Entry::Event(claimable("pay-0")), Entry::Event(claimable("pay-1"))], "a stream that fails while dropping leaves the hole to the reconnect");
-        assert!(!events.is_empty(), "the hole still holds its place, so no checkpoint passes it");
+        assert!(!events.is_empty().await, "the hole still holds its place, so no checkpoint passes it");
         // One event larger than the whole limit still goes through when nothing else waits.
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         sender.send(Ok(claimable("pay-big"))).unwrap();
@@ -1806,7 +1848,7 @@ mod tests {
         drop(sender);
         reader_ended(&mut reader).await;
         assert_eq!(events.inbox().oldest().unwrap(), None, "nothing was dropped");
-        assert!(events.is_empty());
+        assert!(events.is_empty().await);
     }
 
     #[tokio::test]
@@ -2079,7 +2121,7 @@ mod tests {
     ) -> tokio::time::Instant {
         let watch = events.watcher();
         let end = async move {
-            while asks.load(Ordering::SeqCst) <= count || !watch.is_empty() {
+            while asks.load(Ordering::SeqCst) <= count || !watch.is_empty().await {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             drop(sender);
@@ -2217,6 +2259,146 @@ mod tests {
         assert!(connects[0] < old && old < connects[1], "{names:?}");
     }
 
+    #[tokio::test]
+    async fn a_subscription_that_ends_before_its_connected_row_still_reconciles_its_gap() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let ldk = complete_history();
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(now_millis() as i64 - 2_000).unwrap());
+        let gap = health.gap.clone();
+        let inbox = Arc::new(Inbox::in_memory());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (mut reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        // It ends at once, as while LDK Server shuts down, before serve reads the row its start saved.
+        drop(sender);
+        reader_ended(&mut reader).await;
+        stable_channels::audit::enable_test_capture();
+        tokio::time::timeout(Duration::from_secs(60), serve(&mut events, &active, &manager, &db, &ldk, &mut health))
+            .await
+            .expect("serve returns once the subscription has ended");
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        let connects = rows.iter().filter(|(name, data)| name == "RECONCILIATION_STARTED" && data["trigger"] == "stream_connected").count();
+        assert_eq!(connects, 1, "its gap is reconciled now, not at the next subscription: {names:?}");
+        assert_eq!(inbox.oldest().unwrap().map(|row| row.entry), Some(Entry::Connected), "the row stays saved for the next subscription");
+        assert_eq!(health.gap, gap, "the gap stays open");
+        assert!(health.reconciled.is_none(), "nothing can checkpoint the ended subscription's health");
+    }
+
+    #[tokio::test]
+    async fn a_subscription_that_reconciled_its_gap_does_not_reconcile_again_when_it_ends() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        // An LSP keeping only forwarding stats reconciles partially, so the gap stays open after its connect reconcile.
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![])
+            .with_tracking_mode(ldk_server_client::ldk_server_grpc::types::ForwardedPaymentTrackingMode::Stats);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let asks = Arc::new(AtomicUsize::new(0));
+        let (_reader, mut events, active) = buffer_events_with_health(CountingSource(receiver, Arc::clone(&asks)), Arc::new(Inbox::in_memory()), LIMITS);
+        stable_channels::audit::enable_test_capture();
+        serve_until_handled(&mut events, &active, &asks, 0, sender, &manager, &db, &ldk, &mut health).await;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        let connects = rows.iter().filter(|(name, data)| name == "RECONCILIATION_STARTED" && data["trigger"] == "stream_connected").count();
+        assert!(health.gap.is_some(), "the partial reconcile leaves the gap open: {names:?}");
+        assert_eq!(connects, 1, "its connected row's reconcile already covered it: {names:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_reconcile_after_an_early_end_is_one_pass_so_resubscribing_is_not_held_up() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        db.record_settlement("sync-1", "sync").unwrap();
+        let ldk = complete_history();
+        // LDK Server doesn't answer for the pending settlement, so no pass can apply its outcome.
+        ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(now_millis() as i64 - 2_000).unwrap());
+        let inbox = Arc::new(Inbox::in_memory());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (mut reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        drop(sender);
+        reader_ended(&mut reader).await;
+        stable_channels::audit::enable_test_capture();
+        let served = tokio::time::timeout(Duration::from_secs(600), serve(&mut events, &active, &manager, &db, &ldk, &mut health)).await;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        served.unwrap_or_else(|_| panic!("serve returns after one pass: {names:?}"));
+        let connects = rows.iter().filter(|(name, data)| name == "RECONCILIATION_STARTED" && data["trigger"] == "stream_connected").count();
+        assert_eq!(connects, 1, "{names:?}");
+        assert_eq!(inbox.oldest().unwrap().map(|row| row.entry), Some(Entry::Connected), "the next subscription reconciles until safe from it");
+    }
+
+    /// Hold the inbox from another thread, as a save waiting on the disk does, until released or 2 s pass.
+    fn hold_inbox(inbox: &Arc<Inbox>) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (held, holding) = std::sync::mpsc::channel();
+        let inbox = Arc::clone(inbox);
+        let holder = std::thread::spawn(move || {
+            let _held = inbox.lock_for_test();
+            held.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(2));
+        });
+        holding.recv().unwrap();
+        (release, holder)
+    }
+
+    /// Still waiting after 100 ms, with the test's only worker free meanwhile; a call that blocks the worker returns only once the inbox is let go.
+    async fn waits_off_the_worker<T>(call: impl std::future::Future<Output = T>) -> bool {
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_millis(100), call).await.is_err() && started.elapsed() < Duration::from_secs(1)
+    }
+
+    #[tokio::test]
+    async fn reads_and_deletes_wait_for_a_held_inbox_off_the_worker() {
+        let inbox = Arc::new(Inbox::in_memory());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_reader, mut events, _active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while inbox.oldest().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the subscription's start is saved");
+        let (release, holder) = hold_inbox(&inbox);
+        assert!(waits_off_the_worker(events.recv()).await, "the next row's read");
+        assert!(waits_off_the_worker(events.is_empty()).await, "the checkpoint's emptiness check");
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        let row = events.recv().await.expect("the read left waiting is picked up");
+        assert_eq!(row.entry, Entry::Connected);
+        let (release, holder) = hold_inbox(&inbox);
+        assert!(waits_off_the_worker(events.finish(row.id)).await, "the handled row's delete");
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while inbox.oldest().unwrap().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the delete still lands");
+        drop(sender);
+    }
+
+    #[tokio::test]
+    async fn marking_an_event_started_waits_for_a_held_inbox_off_the_worker() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let inbox = Arc::new(Inbox::in_memory());
+        let id = save_only(&inbox, &claimable("pay-0"));
+        let (release, holder) = hold_inbox(&inbox);
+        assert!(waits_off_the_worker(handle(id, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health)).await);
+        release.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
     #[test]
     fn a_subscription_that_ends_at_once_without_an_event_backs_off() {
         let at_once = Duration::from_millis(5);
@@ -2236,7 +2418,7 @@ mod tests {
         let (manager, db) = serving_fixture();
         let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
         let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
-        let inbox = Inbox::in_memory();
+        let inbox = Arc::new(Inbox::in_memory());
         let id = save_only(&inbox, &claimable("pay-0"));
         stable_channels::audit::enable_test_capture();
         let held = manager.lock().await;
@@ -2261,7 +2443,7 @@ mod tests {
         ldk.list_channels_fails.store(true, Ordering::SeqCst);
         let payment_id = "c".repeat(64);
         let envelope = paid_request(&payment_id, &request, fee);
-        let inbox = Inbox::in_memory();
+        let inbox = Arc::new(Inbox::in_memory());
         let id = save_only(&inbox, &envelope);
         let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
         let check = async {
@@ -2445,13 +2627,13 @@ mod tests {
         let (_reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
         assert_eq!(events.take().await, Some(Entry::Connected));
         let id = save_only(&inbox, &claimable("pay-0"));
-        checkpoint_if_ready(&mut health, &db, &active, &events);
+        checkpoint_if_ready(&mut health, &db, &active, &events).await;
         assert_eq!(db.begin_event_stream_gap(2_000).unwrap(), gap, "a saved row holds the gap open");
         inbox.set_started(id, true).unwrap();
-        checkpoint_if_ready(&mut health, &db, &active, &events);
+        checkpoint_if_ready(&mut health, &db, &active, &events).await;
         assert_eq!(db.begin_event_stream_gap(3_000).unwrap(), gap, "so does one being handled");
         events.finish(id).await;
-        checkpoint_if_ready(&mut health, &db, &active, &events);
+        checkpoint_if_ready(&mut health, &db, &active, &events).await;
         assert!(health.gap.is_none(), "it closes once every row is handled");
         drop(sender);
     }
@@ -2655,7 +2837,7 @@ mod tests {
         let payment_id = "c".repeat(64);
         let envelope = paid_request(&payment_id, &request, fee);
         let dir = tempfile::tempdir().unwrap();
-        let inbox = Inbox::open(dir.path()).unwrap();
+        let inbox = Arc::new(Inbox::open(dir.path()).unwrap());
         let id = save_only(&inbox, &envelope);
         let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
         handle(id, envelope, &inbox, &manager, &db, &ldk, &mut health).await;
@@ -2689,7 +2871,7 @@ mod tests {
         let payment_id = "c".repeat(64);
         let envelope = paid_request(&payment_id, &request, fee);
         let dir = tempfile::tempdir().unwrap();
-        let inbox = Inbox::open(dir.path()).unwrap();
+        let inbox = Arc::new(Inbox::open(dir.path()).unwrap());
         let id = save_only(&inbox, &envelope);
         let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
         // The daemon stops 2 s in, while the request waits to be tried again.
@@ -2818,7 +3000,7 @@ mod tests {
             ldk.list_channels_fails.store(false, Ordering::SeqCst);
         };
         let envelope = paid_request(&payment_id, &request, fee);
-        let inbox = Inbox::in_memory();
+        let inbox = Arc::new(Inbox::in_memory());
         let id = save_only(&inbox, &envelope);
         tokio::join!(handle(id, envelope, &inbox, &manager, &db, &ldk, &mut health), recover);
         let waited = tokio::time::Instant::now() - started;
@@ -2841,7 +3023,7 @@ mod tests {
         let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
         stable_channels::audit::enable_test_capture();
         let envelope = paid_request(&payment_id, &request, fee);
-        let inbox = Inbox::in_memory();
+        let inbox = Arc::new(Inbox::in_memory());
         let id = save_only(&inbox, &envelope);
         let started = tokio::time::Instant::now();
         tokio::time::timeout(Duration::from_secs(3_600), handle(id, envelope, &inbox, &manager, &db, &ldk, &mut health))
@@ -2952,7 +3134,7 @@ mod tests {
         assert!(!active.load(Ordering::Acquire));
         assert_eq!(events.inbox().held().unwrap(), (1, 0), "the event read before the error is saved");
         assert!(events.recv().await.is_none(), "the error itself isn't saved, and the ended reader hands out nothing");
-        assert!(!events.is_empty());
+        assert!(!events.is_empty().await);
     }
 
     #[tokio::test]
