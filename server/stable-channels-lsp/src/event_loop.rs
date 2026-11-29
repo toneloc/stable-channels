@@ -1000,7 +1000,8 @@ async fn handle(
     let mut unmarked = Duration::from_secs(1);
     loop {
         let attempt = tokio::time::Instant::now();
-        match dispatch(envelope.clone(), received_ms, manager, db, ldk, || off_worker(inbox, move |inbox| inbox.set_started(id, true))).await {
+        let (outcome, marking) = dispatch(envelope.clone(), received_ms, manager, db, ldk, || off_worker(inbox, move |inbox| inbox.set_started(id, true))).await;
+        match outcome {
             DispatchOutcome::Continue => return,
             DispatchOutcome::NotMarked => {
                 warn!("[event_loop] couldn't mark saved event {} started; trying again in {:?}", id, unmarked);
@@ -1013,22 +1014,26 @@ async fn handle(
                 reconcile_in_place(manager, db, ldk, health, "dispatch_write_failed").await;
                 return;
             },
-            DispatchOutcome::Retry if started.elapsed() < MAX_EVENT_RETRY => {
+            DispatchOutcome::Retry => {
+                // Writes to the inbox, however slow, aren't waits for LDK Server, so they don't count toward giving up on it either.
+                started += marking;
+                if started.elapsed() >= MAX_EVENT_RETRY {
+                    warn!("[event_loop] LDK Server didn't answer for an event within {:?}; moving on", MAX_EVENT_RETRY);
+                    stable_channels::audit::audit_event(
+                        "EVENT_RETRY_ABANDONED",
+                        serde_json::json!({ "payment_id": payment_of(&envelope), "waited_secs": started.elapsed().as_secs() }),
+                    );
+                    return;
+                }
+                let clearing = tokio::time::Instant::now();
                 // Nothing of it was applied, so a crash while it waits replays it.
                 if let Err(error) = off_worker(inbox, move |inbox| inbox.set_started(id, false)).await {
                     inbox_write_failed("clear_event_started", Some(id), &error);
                 }
+                started += clearing.elapsed();
                 warn!("[event_loop] LDK Server didn't answer for an event; trying it again in {:?}", retry);
                 tokio::time::sleep(retry).await;
                 retry = std::cmp::min(retry * 2, MAX_RETRY_WAIT);
-            },
-            DispatchOutcome::Retry => {
-                warn!("[event_loop] LDK Server didn't answer for an event within {:?}; moving on", MAX_EVENT_RETRY);
-                stable_channels::audit::audit_event(
-                    "EVENT_RETRY_ABANDONED",
-                    serde_json::json!({ "payment_id": payment_of(&envelope), "waited_secs": started.elapsed().as_secs() }),
-                );
-                return;
             },
         }
     }
@@ -1137,7 +1142,7 @@ async fn reconcile(
     counts.settlement_outcomes_safe
 }
 
-/// Run one event's handler under the manager lock, recording that it started only once the lock is held.
+/// Run one event's handler under the manager lock, recording that it started only once the lock is held; also returns how long that record took.
 async fn dispatch<Marked>(
     envelope: EventEnvelope,
     received_ms: Option<i64>,
@@ -1145,17 +1150,20 @@ async fn dispatch<Marked>(
     db: &stable_channels::db::Database,
     ldk: &dyn LdkServerCalls,
     mark_started: impl FnOnce() -> Marked,
-) -> DispatchOutcome
+) -> (DispatchOutcome, Duration)
 where
     Marked: std::future::Future<Output = rusqlite::Result<()>>,
 {
     // Waiting here applies nothing, so the row isn't marked yet and a crash meanwhile replays it.
     let mut mgr = StableChannelManager::lock_for_event_with_top_ups_resolved(manager, ldk).await;
+    let marking = tokio::time::Instant::now();
+    let marked = mark_started().await;
+    let marking = marking.elapsed();
     // A handler run on an unmarked row would be replayed after a crash, and forwards deduct each time they're handled.
-    if let Err(error) = mark_started().await {
+    if let Err(error) = marked {
         inbox_write_failed("mark_event_started", None, &error);
         drop(mgr);
-        return DispatchOutcome::NotMarked;
+        return (DispatchOutcome::NotMarked, marking);
     }
     let btc_price = stable_channels::price_feeds::get_fresh_cached_price_no_fetch();
     let outcome = dispatch_event(envelope.event, &mut mgr, db, ldk, btc_price, received_ms).await;
@@ -1165,7 +1173,7 @@ where
         // existing retry barrier before idle health can pass it, even if no next event arrives.
         drop(StableChannelManager::lock_for_event(manager, ldk).await);
     }
-    outcome
+    (outcome, marking)
 }
 
 /// Whether a record of a channel that hasn't become usable may be written for its peer today.
@@ -2558,6 +2566,91 @@ mod tests {
     async fn nor_is_time_it_waits_to_be_marked_again_after_ldk_server_did_not_answer() {
         let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (rows, decided) = trade_after_its_start_could_not_be_recorded(true).await;
+        assert!(!rows.iter().any(|(name, _)| name == "EVENT_RETRY_ABANDONED"), "{rows:?}");
+        assert!(decided, "the paid trade is decided once LDK Server answers");
+    }
+
+    #[derive(Clone, Copy)]
+    enum SlowWrite {
+        FirstMark,
+        LaterMark,
+        Clear,
+    }
+
+    /// A paid trade whose inbox is held for longer than LDK Server is waited for while its start is marked on the first try or a later one, or while that mark is cleared after LDK Server didn't answer; each write then succeeds and one more read goes unanswered. Returns the records and whether the trade was decided.
+    async fn trade_after_a_slow_inbox_write(slow: SlowWrite) -> (Vec<(String, serde_json::Value)>, bool) {
+        let (manager, db) = serving_fixture();
+        let (ldk, request, fee) = crate::stable_manager::tests::trade_request(&mut *manager.lock().await);
+        let payment_id = "c".repeat(64);
+        let envelope = paid_request(&payment_id, &request, fee);
+        let inbox = Arc::new(Inbox::in_memory());
+        let id = save_only(&inbox, &envelope);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let held = Arc::new(std::sync::Mutex::new(None));
+        match slow {
+            SlowWrite::FirstMark => *held.lock().unwrap() = Some(hold_inbox(&inbox)),
+            SlowWrite::LaterMark => ldk.payment_lookup_failures.store(1, Ordering::SeqCst),
+            SlowWrite::Clear => {
+                ldk.payment_lookup_failures.store(1, Ordering::SeqCst);
+                let (inbox, held) = (Arc::clone(&inbox), Arc::clone(&held));
+                *ldk.failed_lookup_hook.lock().unwrap() = Some(Box::new(move || *held.lock().unwrap() = Some(hold_inbox(&inbox))));
+            },
+        }
+        stable_channels::audit::enable_test_capture();
+        let stall = async {
+            if let SlowWrite::LaterMark = slow {
+                // After the first try's mark is cleared, hold the inbox while it waits to try again.
+                while ldk.payment_lookup_failures.load(Ordering::SeqCst) > 0 || manager.try_lock().is_err() || inbox.oldest().unwrap().unwrap().started {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                *held.lock().unwrap() = Some(hold_inbox(&inbox));
+            }
+            match slow {
+                // A mark is written under the manager lock.
+                SlowWrite::FirstMark | SlowWrite::LaterMark => {
+                    while manager.try_lock().is_ok() {
+                        tokio::time::advance(Duration::from_millis(100)).await;
+                    }
+                },
+                // A clear is written once the try has let the manager go.
+                SlowWrite::Clear => {
+                    while held.lock().unwrap().is_none() || manager.try_lock().is_err() {
+                        tokio::task::yield_now().await;
+                    }
+                },
+            }
+            tokio::time::advance(MAX_EVENT_RETRY + MAX_RETRY_WAIT).await;
+            ldk.payment_lookup_failures.store(1, Ordering::SeqCst);
+            let (release, holder) = held.lock().unwrap().take().expect("the inbox is held");
+            release.send(()).unwrap();
+            holder.join().unwrap();
+        };
+        tokio::join!(handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health), stall);
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        (rows, db.trade_decision_by_payment(&payment_id).unwrap().is_some())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_write_of_a_trades_start_is_not_spent_waiting_for_ldk_server() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (rows, decided) = trade_after_a_slow_inbox_write(SlowWrite::FirstMark).await;
+        assert!(!rows.iter().any(|(name, _)| name == "EVENT_RETRY_ABANDONED"), "{rows:?}");
+        assert!(decided, "the paid trade is decided once LDK Server answers");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nor_is_a_slow_write_of_its_start_on_a_later_try() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (rows, decided) = trade_after_a_slow_inbox_write(SlowWrite::LaterMark).await;
+        assert!(!rows.iter().any(|(name, _)| name == "EVENT_RETRY_ABANDONED"), "{rows:?}");
+        assert!(decided, "the paid trade is decided once LDK Server answers");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nor_is_a_slow_clear_of_its_start_between_tries() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (rows, decided) = trade_after_a_slow_inbox_write(SlowWrite::Clear).await;
         assert!(!rows.iter().any(|(name, _)| name == "EVENT_RETRY_ABANDONED"), "{rows:?}");
         assert!(decided, "the paid trade is decided once LDK Server answers");
     }

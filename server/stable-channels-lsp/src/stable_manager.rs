@@ -4853,6 +4853,8 @@ pub(crate) mod tests {
         pub tracking_mode_fails: bool,
         /// How many more payment lookups fail before they work again.
         pub payment_lookup_failures: AtomicUsize,
+        /// Runs once inside the next payment lookup that fails: something that happens before its caller hears of the failure.
+        pub failed_lookup_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Whether listing channels fails, as it does when the node is down.
         pub list_channels_fails: std::sync::atomic::AtomicBool,
         pub payments_page_size: StdMutex<Option<usize>>,
@@ -4912,6 +4914,7 @@ pub(crate) mod tests {
                 tracking_mode: StdMutex::new(0),
                 tracking_mode_fails: false,
                 payment_lookup_failures: AtomicUsize::new(0),
+                failed_lookup_hook: StdMutex::new(None),
                 list_channels_fails: std::sync::atomic::AtomicBool::new(false),
                 payments_page_size: StdMutex::new(None),
                 lightning_balances: StdMutex::new(Vec::new()),
@@ -5110,6 +5113,10 @@ pub(crate) mod tests {
             -> Result<GetPaymentDetailsResponse, LdkServerError> {
             if self.payment_lookup_failures.load(Ordering::SeqCst) > 0 {
                 self.payment_lookup_failures.fetch_sub(1, Ordering::SeqCst);
+                let hook = self.failed_lookup_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
                 return Err(LdkServerError::new(self.failure_code.lock().unwrap().clone(), "payment lookup unavailable"));
             }
             Ok(GetPaymentDetailsResponse {
