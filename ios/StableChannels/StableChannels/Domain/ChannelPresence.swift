@@ -1,0 +1,30 @@
+import Foundation
+
+enum ChannelPresence: Equatable {
+    case none, opening, readyUnconfirmed, readyConfirmed
+
+    static func of(_ channels: [ChannelSnapshot]) -> ChannelPresence {
+        if channels
+            .contains(where: { isMoveTarget(isChannelReady: $0.isChannelReady, confirmations: $0.confirmations) }) {
+            return .readyConfirmed
+        } else if channels.contains(where: \.isChannelReady) {
+            return .readyUnconfirmed
+        } else if !channels.isEmpty {
+            return .opening
+        } else {
+            return .none
+        }
+    }
+
+    static func isMoveTarget(isChannelReady: Bool, confirmations: UInt32?) -> Bool {
+        isChannelReady && (confirmations ?? 0) > 0
+    }
+
+    var hasReadyChannel: Bool {
+        self == .readyUnconfirmed || self == .readyConfirmed
+    }
+
+    var canMove: Bool {
+        self == .readyConfirmed
+    }
+}
