@@ -947,7 +947,7 @@ async fn serve(
                 }
                 let connected = row.entry == Entry::Connected;
                 match row.entry {
-                    Entry::Event(envelope) => handle(row.id, envelope, events.inbox(), manager, db, ldk, health).await,
+                    Entry::Event(envelope) => handle(row.id, (row.received_ms > 0).then_some(row.received_ms), envelope, events.inbox(), manager, db, ldk, health).await,
                     Entry::Connected => {
                         // Rows saved before this subscription started are handled first, then its gap is reconciled; a start right behind it reconciles the same open gap later.
                         let id = row.id;
@@ -984,9 +984,10 @@ async fn serve(
 /// Longest an event waits for LDK Server: as long as a wallet waits for a trade's result.
 const MAX_EVENT_RETRY: Duration = Duration::from_secs(stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS);
 
-/// Handle one saved event, trying again while LDK Server doesn't answer for it; its row is marked started only while its handler can change something.
+/// Handle one saved event, received at `received_ms`, trying again while LDK Server doesn't answer for it; its row is marked started only while its handler can change something.
 async fn handle(
     id: i64,
+    received_ms: Option<i64>,
     envelope: EventEnvelope,
     inbox: &Arc<Inbox>,
     manager: &tokio::sync::Mutex<StableChannelManager>,
@@ -994,16 +995,19 @@ async fn handle(
     ldk: &dyn LdkServerCalls,
     health: &mut StreamHealth,
 ) {
-    let started = tokio::time::Instant::now();
+    let mut started = tokio::time::Instant::now();
     let mut retry = Duration::from_secs(1);
     let mut unmarked = Duration::from_secs(1);
     loop {
-        match dispatch(envelope.clone(), manager, db, ldk, || off_worker(inbox, move |inbox| inbox.set_started(id, true))).await {
+        let attempt = tokio::time::Instant::now();
+        match dispatch(envelope.clone(), received_ms, manager, db, ldk, || off_worker(inbox, move |inbox| inbox.set_started(id, true))).await {
             DispatchOutcome::Continue => return,
             DispatchOutcome::NotMarked => {
                 warn!("[event_loop] couldn't mark saved event {} started; trying again in {:?}", id, unmarked);
                 tokio::time::sleep(unmarked).await;
                 unmarked = std::cmp::min(unmarked * 2, MAX_RETRY_WAIT);
+                // A try that couldn't be marked never reached LDK Server, so its time doesn't count toward giving up on it.
+                started += attempt.elapsed();
             },
             DispatchOutcome::Reconcile => {
                 reconcile_in_place(manager, db, ldk, health, "dispatch_write_failed").await;
@@ -1136,6 +1140,7 @@ async fn reconcile(
 /// Run one event's handler under the manager lock, recording that it started only once the lock is held.
 async fn dispatch<Marked>(
     envelope: EventEnvelope,
+    received_ms: Option<i64>,
     manager: &tokio::sync::Mutex<StableChannelManager>,
     db: &stable_channels::db::Database,
     ldk: &dyn LdkServerCalls,
@@ -1153,7 +1158,7 @@ where
         return DispatchOutcome::NotMarked;
     }
     let btc_price = stable_channels::price_feeds::get_fresh_cached_price_no_fetch();
-    let outcome = dispatch_event(envelope.event, &mut mgr, db, ldk, btc_price).await;
+    let outcome = dispatch_event(envelope.event, &mut mgr, db, ldk, btc_price, received_ms).await;
     drop(mgr);
     if outcome == DispatchOutcome::Continue {
         // The last event may itself have queued a failed accounting correction. Finish that
@@ -1168,12 +1173,14 @@ fn allow_channel_record(mgr: &mut StableChannelManager, peer: Option<&str>) -> b
     mgr.record_limits.allow(peer.unwrap_or_default(), crate::record_limits::RecordKind::NeverUsable, crate::revenue::now_secs())
 }
 
+/// Run one event's handler; `received_ms`, when known, is when the inbox received it, and dates a forward so it pairs with LDK Server's record of it.
 pub(crate) async fn dispatch_event(
     event: Option<EventVariant>,
     mgr: &mut crate::stable_manager::StableChannelManager,
     db: &stable_channels::db::Database,
     ldk: &dyn LdkServerCalls,
     btc_price: f64,
+    received_ms: Option<i64>,
 ) -> DispatchOutcome {
     match event {
         Some(EventVariant::ChannelStateChanged(e)) => {
@@ -1251,7 +1258,7 @@ pub(crate) async fn dispatch_event(
             let next = e.next_htlcs.first();
             let prev_channel_id = prev.map(|h| h.channel_id.clone()).unwrap_or_default();
             let next_channel_id = next.map(|h| h.channel_id.clone()).unwrap_or_default();
-            mgr.handle_payment_forwarded(
+            mgr.handle_payment_forwarded_at(
                 prev.and_then(|h| h.user_channel_id.clone()).unwrap_or_default(),
                 next.and_then(|h| h.user_channel_id.clone()),
                 prev_channel_id,
@@ -1261,6 +1268,7 @@ pub(crate) async fn dispatch_event(
                 e.outbound_amount_forwarded_msat,
                 e.total_fee_earned_msat.unwrap_or(0),
                 e.skimmed_fee_msat,
+                received_ms,
                 ldk,
                 btc_price,
             )
@@ -2353,6 +2361,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_cut_off_by_a_heartbeat_is_kept_for_the_next_recv() {
+        let inbox = Arc::new(Inbox::in_memory());
+        let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_reader, mut events, _active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while inbox.oldest().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the subscription's start is saved");
+        let (release, holder) = hold_inbox(&inbox);
+        assert!(tokio::time::timeout(Duration::from_millis(100), events.recv()).await.is_err());
+        let kept = events.reading.as_ref().map(|read| read.id()).expect("the waiting read is kept");
+        assert!(tokio::time::timeout(Duration::from_millis(100), events.recv()).await.is_err());
+        assert_eq!(events.reading.as_ref().map(|read| read.id()), Some(kept), "the next recv waits on it instead of starting another");
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(events.recv().await.map(|row| row.entry), Some(Entry::Connected));
+        assert!(events.reading.is_none(), "and lets it go once it returns");
+    }
+
+    #[tokio::test]
     async fn reads_and_deletes_wait_for_a_held_inbox_off_the_worker() {
         let inbox = Arc::new(Inbox::in_memory());
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -2394,7 +2425,7 @@ mod tests {
         let inbox = Arc::new(Inbox::in_memory());
         let id = save_only(&inbox, &claimable("pay-0"));
         let (release, holder) = hold_inbox(&inbox);
-        assert!(waits_off_the_worker(handle(id, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health)).await);
+        assert!(waits_off_the_worker(handle(id, None, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health)).await);
         release.send(()).unwrap();
         holder.join().unwrap();
     }
@@ -2422,7 +2453,7 @@ mod tests {
         let id = save_only(&inbox, &claimable("pay-0"));
         stable_channels::audit::enable_test_capture();
         let held = manager.lock().await;
-        let handling = handle(id, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health);
+        let handling = handle(id, None, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health);
         tokio::pin!(handling);
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut handling).await.is_err(), "it waits for the manager");
         assert!(!inbox.oldest().unwrap().unwrap().started, "not marked while it waits");
@@ -2451,7 +2482,7 @@ mod tests {
             assert!(!inbox.oldest().unwrap().unwrap().started, "not marked while it waits to try again");
             ldk.list_channels_fails.store(false, Ordering::SeqCst);
         };
-        tokio::join!(handle(id, envelope.clone(), &inbox, &manager, &db, &ldk, &mut health), check);
+        tokio::join!(handle(id, None, envelope.clone(), &inbox, &manager, &db, &ldk, &mut health), check);
         assert!(db.trade_decision_by_payment(&payment_id).unwrap().is_some(), "decided once LDK Server answered");
         StableChannelManager::retry_pending_trade_responses(&db, &ldk).await;
         assert_eq!(trade_responses(&ldk), 1, "and answered once");
@@ -2474,10 +2505,61 @@ mod tests {
             assert!(rows.iter().any(|(name, data)| name == "DB_WRITE_FAILED" && data["op"] == "mark_event_started"), "{rows:?}");
             conn.execute_batch("DROP TRIGGER fail_start").unwrap();
         };
-        tokio::join!(handle(id, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health), fix);
+        tokio::join!(handle(id, None, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health), fix);
         let rows = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
         assert_eq!(claimed(&rows), ["pay-0"], "handled once, after its start was recorded");
+    }
+
+    /// A paid trade whose start can't be recorded for longer than LDK Server is waited for, from its first try or after one LDK Server didn't answer; once it can be, one more read goes unanswered. Returns the records and whether the trade was decided.
+    async fn trade_after_its_start_could_not_be_recorded(after_a_try: bool) -> (Vec<(String, serde_json::Value)>, bool) {
+        let (manager, db) = serving_fixture();
+        let (ldk, request, fee) = crate::stable_manager::tests::trade_request(&mut *manager.lock().await);
+        let payment_id = "c".repeat(64);
+        let envelope = paid_request(&payment_id, &request, fee);
+        let (_dir, inbox, conn) = inbox_on_disk();
+        let id = save_only(&inbox, &envelope);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let refuse_marks = || {
+            conn.execute_batch("CREATE TRIGGER fail_start BEFORE UPDATE OF started ON events BEGIN SELECT RAISE(FAIL, 'disk full'); END;").unwrap()
+        };
+        if after_a_try {
+            ldk.payment_lookup_failures.store(1, Ordering::SeqCst);
+        } else {
+            refuse_marks();
+        }
+        stable_channels::audit::enable_test_capture();
+        let outage = async {
+            if after_a_try {
+                while ldk.payment_lookup_failures.load(Ordering::SeqCst) > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                refuse_marks();
+            }
+            tokio::time::sleep(MAX_EVENT_RETRY + MAX_RETRY_WAIT).await;
+            ldk.payment_lookup_failures.store(1, Ordering::SeqCst);
+            conn.execute_batch("DROP TRIGGER fail_start").unwrap();
+        };
+        tokio::join!(handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health), outage);
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        (rows, db.trade_decision_by_payment(&payment_id).unwrap().is_some())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn time_a_trade_waits_to_be_marked_started_is_not_spent_waiting_for_ldk_server() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (rows, decided) = trade_after_its_start_could_not_be_recorded(false).await;
+        assert!(!rows.iter().any(|(name, _)| name == "EVENT_RETRY_ABANDONED"), "{rows:?}");
+        assert!(decided, "the paid trade is decided once LDK Server answers");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nor_is_time_it_waits_to_be_marked_again_after_ldk_server_did_not_answer() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (rows, decided) = trade_after_its_start_could_not_be_recorded(true).await;
+        assert!(!rows.iter().any(|(name, _)| name == "EVENT_RETRY_ABANDONED"), "{rows:?}");
+        assert!(decided, "the paid trade is decided once LDK Server answers");
     }
 
     #[tokio::test]
@@ -2741,6 +2823,73 @@ mod tests {
         assert!(saved_during_burst.load(Ordering::SeqCst), "the retry ran when due, not after the burst");
     }
 
+    #[tokio::test]
+    async fn a_forward_handled_after_a_long_stop_keeps_its_arrival_time_so_its_fee_counts_once() {
+        use ldk_server_client::ldk_server_grpc::events::PaymentForwarded;
+        use ldk_server_client::ldk_server_grpc::types::{ForwardedPayment, HtlcLocator};
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        // Saved a day and an hour before the restart that handles it; LDK Server's record of it is a few seconds older.
+        let arrived_ms = now_millis() as i64 - 25 * 3_600_000;
+        let locator = |channel: &str, uid: &str, node: &str| HtlcLocator {
+            channel_id: channel.into(),
+            user_channel_id: Some(uid.into()),
+            node_id: Some(node.into()),
+            ..Default::default()
+        };
+        let event = PaymentForwarded {
+            prev_htlcs: vec![locator("late-prev", "10", "02aa")],
+            next_htlcs: vec![locator("late-next", "20", "02bb")],
+            outbound_amount_forwarded_msat: 1_000,
+            total_fee_earned_msat: Some(7),
+            ..Default::default()
+        };
+        let history = ForwardedPayment {
+            id: "late-history".into(),
+            prev_channel_id: "late-prev".into(),
+            next_channel_id: "late-next".into(),
+            prev_user_channel_id: Some("10".into()),
+            next_user_channel_id: Some("20".into()),
+            prev_node_id: Some("02aa".into()),
+            next_node_id: Some("02bb".into()),
+            total_fee_earned_msat: Some(7),
+            outbound_amount_forwarded_msat: Some(1_000),
+            forwarded_at_timestamp: (arrived_ms / 1_000 - 5) as u64,
+            ..Default::default()
+        };
+        let ldk = complete_history().with_forwarded(vec![history]);
+        let inbox = Arc::new(Inbox::in_memory());
+        inbox.save(&[(Entry::Event(EventEnvelope { event: Some(EventVariant::PaymentForwarded(event)) }), arrived_ms)]).unwrap();
+        let forward = inbox.oldest().unwrap().unwrap().id;
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(arrived_ms - 60_000).unwrap());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (mut reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        // The restart's start is saved behind the forward, so the forward is handled first and the connect reconcile then reads LDK Server's history.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !inbox.next_is_connected(forward).unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the subscription's start is saved");
+        let restart = async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while inbox.oldest().unwrap().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("both rows are handled");
+            drop(sender);
+        };
+        tokio::join!(serve(&mut events, &active, &manager, &db, &ldk, &mut health), restart);
+        reader_ended(&mut reader).await;
+        let store = crate::revenue::RevenueStore::default();
+        crate::revenue::rebuild(&store, &ldk, &Arc::new(db.clone()), crate::revenue::now_secs()).await.unwrap();
+        let fees: Vec<_> = store.snapshot().unwrap().items.iter().map(|item| (item.amount_msat, item.occurred_at)).collect();
+        assert_eq!(fees, [(7, arrived_ms / 1_000)], "one fee, dated when the forward arrived");
+    }
+
     fn forwarded() -> EventEnvelope {
         use ldk_server_client::ldk_server_grpc::events::PaymentForwarded;
         EventEnvelope { event: Some(EventVariant::PaymentForwarded(PaymentForwarded { outbound_amount_forwarded_msat: 5_000, ..Default::default() })) }
@@ -2840,7 +2989,7 @@ mod tests {
         let inbox = Arc::new(Inbox::open(dir.path()).unwrap());
         let id = save_only(&inbox, &envelope);
         let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
-        handle(id, envelope, &inbox, &manager, &db, &ldk, &mut health).await;
+        handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health).await;
         let decided = db.trade_decision_summary(&payment_id).unwrap().expect("decided");
         // Its answer is sent and reaches the wallet, so only the replay can send it again.
         StableChannelManager::retry_pending_trade_responses(&db, &ldk).await;
@@ -2875,7 +3024,7 @@ mod tests {
         let id = save_only(&inbox, &envelope);
         let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
         // The daemon stops 2 s in, while the request waits to be tried again.
-        let crashed = tokio::time::timeout(Duration::from_secs(2), handle(id, envelope, &inbox, &manager, &db, &ldk, &mut health)).await;
+        let crashed = tokio::time::timeout(Duration::from_secs(2), handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health)).await;
         assert!(crashed.is_err(), "still waiting for LDK Server");
         drop(inbox);
         stable_channels::audit::enable_test_capture();
@@ -3002,7 +3151,7 @@ mod tests {
         let envelope = paid_request(&payment_id, &request, fee);
         let inbox = Arc::new(Inbox::in_memory());
         let id = save_only(&inbox, &envelope);
-        tokio::join!(handle(id, envelope, &inbox, &manager, &db, &ldk, &mut health), recover);
+        tokio::join!(handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health), recover);
         let waited = tokio::time::Instant::now() - started;
         let rows = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
@@ -3026,7 +3175,7 @@ mod tests {
         let inbox = Arc::new(Inbox::in_memory());
         let id = save_only(&inbox, &envelope);
         let started = tokio::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(3_600), handle(id, envelope, &inbox, &manager, &db, &ldk, &mut health))
+        tokio::time::timeout(Duration::from_secs(3_600), handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health))
             .await
             .expect("handling gives up");
         let waited = tokio::time::Instant::now() - started;
@@ -3100,7 +3249,7 @@ mod tests {
                 funding_txo: Some(format!("{}:0", "ab".repeat(32))),
                 ..Default::default()
             };
-            dispatch_event(Some(EventVariant::ChannelStateChanged(event)), &mut mgr, &db, &ldk, 100_000.0).await;
+            dispatch_event(Some(EventVariant::ChannelStateChanged(event)), &mut mgr, &db, &ldk, 100_000.0, None).await;
         }
         let events = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();

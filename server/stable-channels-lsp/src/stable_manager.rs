@@ -3612,7 +3612,8 @@ impl StableChannelManager {
         }
     }
 
-    /// On a forward out of a stable channel, reconcile the spend: native BTC first, overflow reduces `expected_usd`.
+    /// As `handle_payment_forwarded_at`, for a forward dated when it's handled.
+    #[cfg(test)]
     pub async fn handle_payment_forwarded(
         &mut self,
         prev_user_channel_id: String,
@@ -3627,11 +3628,34 @@ impl StableChannelManager {
         ldk: &dyn LdkServerCalls,
         btc_price: f64,
     ) {
+        self.handle_payment_forwarded_at(
+            prev_user_channel_id, next_user_channel_id, prev_channel_id, next_channel_id, prev_node_id, next_node_id,
+            outbound_amount_forwarded_msat, fee_msat, skimmed_fee_msat, None, ldk, btc_price,
+        )
+        .await
+    }
+
+    /// On a forward out of a stable channel, reconcile the spend: native BTC first, overflow reduces `expected_usd`. `received_ms`, when known, is when the daemon received it, and dates its ledger row.
+    pub async fn handle_payment_forwarded_at(
+        &mut self,
+        prev_user_channel_id: String,
+        next_user_channel_id: Option<String>,
+        prev_channel_id: String,
+        next_channel_id: String,
+        prev_node_id: String,
+        next_node_id: String,
+        outbound_amount_forwarded_msat: u64,
+        fee_msat: u64,
+        skimmed_fee_msat: Option<u64>,
+        received_ms: Option<i64>,
+        ldk: &dyn LdkServerCalls,
+        btc_price: f64,
+    ) {
         let total_msat = outbound_amount_forwarded_msat.saturating_add(fee_msat);
         let total_sats = total_msat / 1000;
         // A fractional sat still comes off the floored live balance, so the books charge it. The charge never exceeds what that balance shows.
         let spend_sats = total_msat.div_ceil(1000);
-        let forward_detail = serde_json::json!({
+        let mut forward_detail = serde_json::json!({
             "prev_user_channel_id": prev_user_channel_id,
             "next_user_channel_id": next_user_channel_id,
             "prev_channel_id": prev_channel_id,
@@ -3643,6 +3667,10 @@ impl StableChannelManager {
             "skimmed_fee_msat": skimmed_fee_msat,
             "total_sats": total_sats,
         });
+        if let Some(at) = received_ms {
+            // A saved forward handled after a restart keeps the time it arrived, so it pairs with LDK Server's record of it.
+            forward_detail["occurred_at_ms"] = at.into();
+        }
         let draft = stable_channels::ledger::LedgerEventDraft::from_audit_event(
             "PAYMENT_FORWARDED",
             forward_detail,
@@ -5950,7 +5978,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
         let db = mgr.db.clone();
-        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 100_000.0).await;
+        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 100_000.0, None).await;
         assert_eq!(mgr.stable_channels[0].expected_usd.0, 0.0, "a stale request read from the stream isn't run");
     }
 
@@ -10098,7 +10126,7 @@ pub(crate) mod tests {
             Event::PaymentFailed(PaymentFailed { payment_id: payment_id.into(), payment, reason: None })
         };
         let db = mgr.db.clone();
-        crate::event_loop::dispatch_event(Some(event), mgr, &db, fake, 80_000.0).await
+        crate::event_loop::dispatch_event(Some(event), mgr, &db, fake, 80_000.0, None).await
     }
 
     fn sent_sync_payload(fake: &FakeLdkServer, index: usize) -> serde_json::Value {
@@ -13194,7 +13222,7 @@ pub(crate) mod tests {
             counterparty_node_id: COUNTERPARTY_HEX.into(),
         });
         for event in [negotiated.clone(), negotiated, failed] {
-            let outcome = crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0).await;
+            let outcome = crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;
             assert_eq!(outcome, crate::event_loop::DispatchOutcome::Continue);
         }
         let events = ledger_for(&db, USER_CHANNEL_ID_DECIMAL);
@@ -13232,7 +13260,7 @@ pub(crate) mod tests {
                 }),
                 reason,
             });
-            crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0).await;
+            crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;
         }
         let row = |id: &str| ledger_for(&db, id).into_iter().find(|e| e.event_type == "PAYMENT_FAILED").unwrap();
         assert_eq!(row("route-miss").detail["reason"], "ROUTE_NOT_FOUND");
@@ -13258,7 +13286,7 @@ pub(crate) mod tests {
             former_temporary_channel_id: Some("7e3a8b".into()),
             ..Default::default()
         });
-        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0).await;
+        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;
         let row = ledger_for(&db, USER_CHANNEL_ID_DECIMAL)
             .into_iter()
             .find(|e| e.event_type == "CHANNEL_PENDING")
@@ -13388,7 +13416,7 @@ pub(crate) mod tests {
             outbound_amount_forwarded_msat: 90_000,
             ..Default::default()
         });
-        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0).await;
+        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;
         crate::backfill::backfill_forwards(&fake, &db, None).await;
         let live_row = ledger_for(&db, "live-prev").into_iter().find(|e| e.event_type == "PAYMENT_FORWARDED").unwrap();
         assert_eq!(live_row.detail["skimmed_fee_msat"], 2_500u64);
