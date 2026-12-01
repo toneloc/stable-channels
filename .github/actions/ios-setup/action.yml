@@ -11,7 +11,7 @@ runs:
         xcodebuild -version
         xcrun simctl list devices available
 
-    # The framework only changes with its Rust sources, the lockfile or the ldk-node version in project.yml.
+    # Rebuilt only when its Rust code, Cargo.lock or the ldk-node version in project.yml changes.
     - name: Restore sc-force-close
       id: force-close
       uses: actions/cache@v6
