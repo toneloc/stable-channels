@@ -1,96 +1,6 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
-    "a11y_collapse" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Collapse" } }
-      }
-    },
-    "a11y_expand" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Expand" } }
-      }
-    },
-    "caption_confirmations_progress" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "%lld/%lld confirmations" } }
-      }
-    },
-    "caption_pending_confirmation" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "pending confirmation" } }
-      }
-    },
-    "move_amount_to_lightning" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Move %@ to Lightning" } }
-      }
-    },
-    "status_channel_is_ready" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Channel is ready" } }
-      }
-    },
-    "status_move_pending_confirmation" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Move pending confirmation" } }
-      }
-    },
-    "status_onchain_sending" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Sending onchain..." } }
-      }
-    },
-    "summary_deposits_count" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "%lld deposits" } }
-      }
-    },
-    "summary_move_pending" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Move pending" } }
-      }
-    },
-    "summary_ready_to_move" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Ready to move" } }
-      }
-    },
-    "summary_receiving_onchain" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Receiving onchain" } }
-      }
-    },
-    "summary_send_pending" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Send pending" } }
-      }
-    },
-    "maximum_additional_trade" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Maximum additional trade: $%.2f" } }
-      }
-    },
-    "stabilization_reserve_explanation" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Keeps a small BTC reserve in the channel." } }
-      }
-    },
     "" : {
       "localizations" : {
         "ar" : {
@@ -219,7 +129,11 @@
         }
       }
     },
+    "·" : {
+
+    },
     "%@" : {
+      "extractionState" : "stale",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
@@ -421,7 +335,14 @@
         }
       }
     },
+    "%lld%% BTC" : {
+
+    },
+    "%lld%% USD" : {
+
+    },
     "%lld%% USD  %lld%% BTC" : {
+      "extractionState" : "stale",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
@@ -491,10 +412,39 @@
         }
       }
     },
+    "≈ %@" : {
+
+    },
+    "₿" : {
+
+    },
     "A fresh BTC/USD consensus is required before trading" : {
 
     },
+    "a11y_collapse" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Collapse"
+          }
+        }
+      }
+    },
+    "a11y_expand" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expand"
+          }
+        }
+      }
+    },
     "Active" : {
+      "extractionState" : "stale",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
@@ -1057,6 +1007,50 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "Reset LSP"
+          }
+        }
+      }
+    },
+    "alert_speed_up_cancel" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Not now"
+          }
+        }
+      }
+    },
+    "alert_speed_up_message" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "mempool.space can get your close confirmed sooner for an extra fee. On the page that opens, tap Accelerate and follow the steps."
+          }
+        }
+      }
+    },
+    "alert_speed_up_open" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Open mempool.space"
+          }
+        }
+      }
+    },
+    "alert_speed_up_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Speed up the close"
           }
         }
       }
@@ -3425,6 +3419,28 @@
         }
       }
     },
+    "button_force_close" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Emergency force close"
+          }
+        }
+      }
+    },
+    "button_force_close_confirm" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Force close"
+          }
+        }
+      }
+    },
     "button_generate_invoice" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3638,6 +3654,17 @@
         }
       }
     },
+    "button_max" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Max"
+          }
+        }
+      }
+    },
     "button_not_now" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3847,6 +3874,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "打开设置"
+          }
+        }
+      }
+    },
+    "button_paste" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Paste"
           }
         }
       }
@@ -4441,6 +4479,17 @@
         }
       }
     },
+    "button_review_transfer" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Review Transfer"
+          }
+        }
+      }
+    },
     "button_save_email" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4938,6 +4987,17 @@
         }
       }
     },
+    "button_slide_to_send" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Slide to Send"
+          }
+        }
+      }
+    },
     "button_swap" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -5016,6 +5076,17 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "Try again"
+          }
+        }
+      }
+    },
+    "button_view_on_explorer" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "View on Block Explorer"
           }
         }
       }
@@ -5151,6 +5222,39 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "取消"
+          }
+        }
+      }
+    },
+    "caption_confirmations_progress" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld/%lld confirmations"
+          }
+        }
+      }
+    },
+    "caption_pending_confirmation" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "pending confirmation"
+          }
+        }
+      }
+    },
+    "channel_status_offline" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Offline"
           }
         }
       }
@@ -5296,6 +5400,9 @@
           }
         }
       }
+    },
+    "Complete Sync" : {
+
     },
     "confirm_passphrase" : {
       "extractionState" : "extracted_with_value",
@@ -5716,6 +5823,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "删除备份"
+          }
+        }
+      }
+    },
+    "deposit_to_balance_prompt" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Deposit to balance channel"
           }
         }
       }
@@ -7591,6 +7709,17 @@
         }
       }
     },
+    "error_amount_exceeds_balance" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Amount exceeds your balance"
+          }
+        }
+      }
+    },
     "error_biometric_cancelled" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -8443,6 +8572,39 @@
         }
       }
     },
+    "error_insufficient_balance_total" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Insufficient balance. Total debit exceeds available funds."
+          }
+        }
+      }
+    },
+    "error_insufficient_funds" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Insufficient funds"
+          }
+        }
+      }
+    },
+    "error_insufficient_funds_incl_fee" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Insufficient funds incl. fee"
+          }
+        }
+      }
+    },
     "error_invalid_backup" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -8510,6 +8672,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "无效的备份文件"
+          }
+        }
+      }
+    },
+    "error_lnurl_invoice_refreshed" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "The invoice expired. Review the new invoice and slide again."
           }
         }
       }
@@ -9033,6 +9206,28 @@
         }
       }
     },
+    "error_offline_send" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "You’re offline. Payments cannot be sent until network connectivity is restored."
+          }
+        }
+      }
+    },
+    "error_offline_trade" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "You’re offline. Trades cannot be executed until network connectivity is restored."
+          }
+        }
+      }
+    },
     "error_old_backup" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -9242,17 +9437,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "密码验证失败"
-          }
-        }
-      }
-    },
-    "error_price_unavailable" : {
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "The BTC price is unavailable or stale. Refresh and try again."
           }
         }
       }
@@ -9971,6 +10155,17 @@
         }
       }
     },
+    "error_trade_service_unavailable" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Trade service unavailable"
+          }
+        }
+      }
+    },
     "error_unrecognized_format" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -10680,6 +10875,17 @@
         }
       }
     },
+    "go_to_home" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Go to Home"
+          }
+        }
+      }
+    },
     "guideline_impersonators_desc" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -10790,6 +10996,28 @@
         }
       }
     },
+    "header_account_asset" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Asset & Network"
+          }
+        }
+      }
+    },
+    "header_address" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Recipient Address"
+          }
+        }
+      }
+    },
     "header_amount" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -10857,6 +11085,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "金额"
+          }
+        }
+      }
+    },
+    "header_available_balance" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Available Balance"
+          }
+        }
+      }
+    },
+    "header_comment" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Note"
           }
         }
       }
@@ -10932,6 +11182,17 @@
         }
       }
     },
+    "header_invoice" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Lightning (BOLT11) Invoice"
+          }
+        }
+      }
+    },
     "header_invoice_address" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -11003,6 +11264,17 @@
         }
       }
     },
+    "header_offer" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Lightning (BOLT12) Offer"
+          }
+        }
+      }
+    },
     "header_onchain_subtitle" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -11070,6 +11342,50 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "将资金移动到任何比特币地址"
+          }
+        }
+      }
+    },
+    "header_payee" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Payee"
+          }
+        }
+      }
+    },
+    "header_recipient" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Recipient"
+          }
+        }
+      }
+    },
+    "header_recipient_receives" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Recipient Receives"
+          }
+        }
+      }
+    },
+    "header_speed_fee" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Confirmation Speed"
           }
         }
       }
@@ -11354,6 +11670,61 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "扫描发票 (lnbc1...)，报价 (lno...) 或比特币地址。"
+          }
+        }
+      }
+    },
+    "history_refresh_chain_unavailable" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Couldn't reach the block explorer. Pull to try again."
+          }
+        }
+      }
+    },
+    "history_refresh_db_unavailable" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Payment history is unavailable right now."
+          }
+        }
+      }
+    },
+    "history_refresh_failed_many" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Couldn't check %lld transactions. Pull to try again."
+          }
+        }
+      }
+    },
+    "history_refresh_failed_one" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Couldn't check 1 transaction. Pull to try again."
+          }
+        }
+      }
+    },
+    "history_refresh_timed_out" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Checking confirmations took too long. Pull to try again."
           }
         }
       }
@@ -12133,6 +12504,7 @@
       }
     },
     "Inactive" : {
+      "extractionState" : "stale",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
@@ -12192,6 +12564,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "非活跃"
+          }
+        }
+      }
+    },
+    "info_active_lsp_offline" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Connect to the internet to check your connection to this Lightning Service Provider."
           }
         }
       }
@@ -12267,6 +12650,28 @@
         }
       }
     },
+    "info_channel_offline_note" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Channel metrics cached. Reconnect to the internet for live balance synchronization."
+          }
+        }
+      }
+    },
+    "info_close_channel_offline" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Internet connection required to close channel."
+          }
+        }
+      }
+    },
     "info_close_pending_confirmation" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -12338,6 +12743,17 @@
         }
       }
     },
+    "info_close_slow" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "The app keeps sending it. Tap to pay a higher fee and confirm it sooner."
+          }
+        }
+      }
+    },
     "info_closed_channel_keep_app" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -12389,6 +12805,17 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "Enter the details of a compatible Lightning Service Provider. Your node will restart to apply the new configuration."
+          }
+        }
+      }
+    },
+    "info_custom_lsp_offline" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Internet connection required to connect to a new LSP."
           }
         }
       }
@@ -12464,17 +12891,6 @@
         }
       }
     },
-    "info_fee_estimating" : {
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Estimating network fee..."
-          }
-        }
-      }
-    },
     "info_first_payment" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -12546,6 +12962,83 @@
         }
       }
     },
+    "info_force_close_about_a_day" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "This can take about a day."
+          }
+        }
+      }
+    },
+    "info_force_close_channel_data" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "The app needs its channel data to claim them."
+          }
+        }
+      }
+    },
+    "info_force_close_funds" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "After a force close, your funds move to your onchain wallet."
+          }
+        }
+      }
+    },
+    "info_force_close_keep_app" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Do not uninstall the app or clear its data until the funds arrive."
+          }
+        }
+      }
+    },
+    "info_force_close_move_pending" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Not available until the provider finishes your move."
+          }
+        }
+      }
+    },
+    "info_force_close_normal_first" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "The app first tries a normal close."
+          }
+        }
+      }
+    },
+    "info_force_close_when" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "If the provider is offline or the close is stuck, it force closes."
+          }
+        }
+      }
+    },
     "info_funds_arrive_onchain" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -12613,39 +13106,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "资金将在 1 个链上确认后到达"
-          }
-        }
-      }
-    },
-    "info_lightning_lsp_fee_estimate" : {
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "~%@ BTC"
-          }
-        }
-      }
-    },
-    "info_lightning_lsp_fee_estimate_with_usd" : {
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "~%1$@ (%2$@ BTC)"
-          }
-        }
-      }
-    },
-    "info_lightning_lsp_fee_none" : {
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "No fee expected"
           }
         }
       }
@@ -12863,28 +13323,6 @@
         }
       }
     },
-    "info_onchain_fee_estimate_sentence" : {
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Expected network fee: ~%1$@ BTC (%2$llu sat/vB)"
-          }
-        }
-      }
-    },
-    "info_onchain_fee_estimate_value" : {
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "~%1$@ BTC (%2$llu sat/vB)"
-          }
-        }
-      }
-    },
     "info_pending_trade" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -13094,6 +13532,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "您的设备保持持久连接，以接收付款。"
+          }
+        }
+      }
+    },
+    "info_push_connectivity_offline" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Background connection paused until an internet connection is restored."
           }
         }
       }
@@ -15086,6 +15535,17 @@
         }
       }
     },
+    "label_bitcoin" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Bitcoin"
+          }
+        }
+      }
+    },
     "label_bolt11" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -15654,6 +16114,17 @@
         }
       }
     },
+    "label_channel_closed" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Channel closed"
+          }
+        }
+      }
+    },
     "label_channel_info" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -15721,6 +16192,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "通道信息"
+          }
+        }
+      }
+    },
+    "label_close_slow" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Close is slow to confirm"
           }
         }
       }
@@ -15934,6 +16416,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "连接"
+          }
+        }
+      }
+    },
+    "label_copied" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Copied"
           }
         }
       }
@@ -16517,6 +17010,28 @@
         }
       }
     },
+    "label_estimated_network_fee" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Estimated Network Fee"
+          }
+        }
+      }
+    },
+    "label_estimated_splice_fee" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Estimated Splice Fee"
+          }
+        }
+      }
+    },
     "label_expected_usd" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -16943,6 +17458,17 @@
         }
       }
     },
+    "label_fetching_invoice" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Fetching invoice..."
+          }
+        }
+      }
+    },
     "label_funding_tx" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -17096,6 +17622,17 @@
         }
       }
     },
+    "label_loading_network_fee" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Loading network fee..."
+          }
+        }
+      }
+    },
     "label_lsps2_token" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -17103,6 +17640,17 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "LSPS2 Token (optional)"
+          }
+        }
+      }
+    },
+    "label_max_network_fee" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Max Network Fee"
           }
         }
       }
@@ -18112,6 +18660,17 @@
         }
       }
     },
+    "label_payment_id_caps" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "PAYMENT ID"
+          }
+        }
+      }
+    },
     "label_pubkey" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -18119,6 +18678,17 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "Pubkey"
+          }
+        }
+      }
+    },
+    "label_recipient_caps" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "RECIPIENT"
           }
         }
       }
@@ -18190,6 +18760,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "sats / BTC"
+          }
+        }
+      }
+    },
+    "label_sending" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Sending..."
+          }
+        }
+      }
+    },
+    "label_service_fee" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Service Fee"
           }
         }
       }
@@ -18407,6 +18999,28 @@
         }
       }
     },
+    "label_total_fees" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Network Fee"
+          }
+        }
+      }
+    },
+    "label_total_spent" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Total Debit"
+          }
+        }
+      }
+    },
     "label_txid" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -18474,6 +19088,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "TXID"
+          }
+        }
+      }
+    },
+    "label_txid_caps" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "TRANSACTION ID"
           }
         }
       }
@@ -20076,6 +20701,17 @@
         }
       }
     },
+    "lsp_locked_footer_offline" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Connect to the internet to verify your Lightning Service Provider connection. Configuration remains locked while a channel is open."
+          }
+        }
+      }
+    },
     "lsp_locked_title" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -20165,6 +20801,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "最大额度：$%lld"
+          }
+        }
+      }
+    },
+    "maximum_additional_trade" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximum additional trade: $%.2f"
           }
         }
       }
@@ -20326,6 +20973,17 @@
         }
       }
     },
+    "move_amount_to_lightning" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Move %@ to Lightning"
+          }
+        }
+      }
+    },
     "move_to_trading" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -20393,6 +21051,39 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "移动到闪电网络账户"
+          }
+        }
+      }
+    },
+    "note_bolt12_asynchronous" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Offer payment dispatched. Your node is requesting an invoice over Lightning onion messaging."
+          }
+        }
+      }
+    },
+    "note_onchain_awaiting_confirmation" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Transaction broadcast. It will be final once it confirms on-chain."
+          }
+        }
+      }
+    },
+    "note_payment_pending" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Payment dispatched. Settlement is pending in the background. Check History for final status."
           }
         }
       }
@@ -20677,6 +21368,39 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "通知已启用"
+          }
+        }
+      }
+    },
+    "offline_body" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Cannot connect to the server without an internet connection. Your wallet and keys remain safe on this device."
+          }
+        }
+      }
+    },
+    "offline_check_network" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Please check your network connection"
+          }
+        }
+      }
+    },
+    "offline_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "No Internet Connection"
           }
         }
       }
@@ -22911,6 +23635,17 @@
         }
       }
     },
+    "placeholder_force_close" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Type %@ to confirm"
+          }
+        }
+      }
+    },
     "placeholder_invoice" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -23053,6 +23788,17 @@
         }
       }
     },
+    "placeholder_optional_comment" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Optional note for payee"
+          }
+        }
+      }
+    },
     "placeholder_pubkey" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -23131,6 +23877,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "word1 word2 word3..."
+          }
+        }
+      }
+    },
+    "placeholder_send_destination" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Address, invoice, or name@domain.com"
           }
         }
       }
@@ -23271,6 +24028,39 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "请在继续之前提取所有 BTC。现有的钱包数据将被完全覆盖。"
+          }
+        }
+      }
+    },
+    "preview_complete_sync" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Complete Sync"
+          }
+        }
+      }
+    },
+    "preview_replay" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Replay Flow"
+          }
+        }
+      }
+    },
+    "preview_reset_sync" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Reset Sync"
           }
         }
       }
@@ -23776,6 +24566,9 @@
           }
         }
       }
+    },
+    "Restart Flow" : {
+
     },
     "restore_action" : {
       "extractionState" : "extracted_with_value",
@@ -26206,6 +26999,28 @@
     "Share the logs" : {
 
     },
+    "stabilization_reserve_explanation" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keeps a small BTC reserve in the channel."
+          }
+        }
+      }
+    },
+    "status_active" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Active"
+          }
+        }
+      }
+    },
     "status_channel_closed" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -26344,6 +27159,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "通道关闭中..."
+          }
+        }
+      }
+    },
+    "status_channel_is_ready" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Channel is ready"
           }
         }
       }
@@ -26490,6 +27316,17 @@
         }
       }
     },
+    "status_closing_channel" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Closing channel..."
+          }
+        }
+      }
+    },
     "status_collecting_data" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -26583,6 +27420,39 @@
         }
       }
     },
+    "status_disconnected" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Disconnected"
+          }
+        }
+      }
+    },
+    "status_inactive" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Inactive"
+          }
+        }
+      }
+    },
+    "status_move_pending_confirmation" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Move pending confirmation"
+          }
+        }
+      }
+    },
     "status_network_retrying" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -26665,6 +27535,28 @@
         }
       }
     },
+    "status_offline_paused" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Offline (Paused)"
+          }
+        }
+      }
+    },
+    "status_offline_unknown" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Offline — waiting for node start"
+          }
+        }
+      }
+    },
     "status_onchain_receiving" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -26736,6 +27628,17 @@
         }
       }
     },
+    "status_onchain_sending" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sending onchain..."
+          }
+        }
+      }
+    },
     "status_opening_channel" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -26803,6 +27706,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "通道开启中"
+          }
+        }
+      }
+    },
+    "status_order_pending" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Order Pending"
           }
         }
       }
@@ -27730,6 +28644,17 @@
         }
       }
     },
+    "status_trade_rejected" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Order Rejected"
+          }
+        }
+      }
+    },
     "status_waiting_lsp" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -28014,6 +28939,17 @@
         }
       }
     },
+    "subtitle_resolving_lnurl" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Fetching invoice parameters from payee server..."
+          }
+        }
+      }
+    },
     "success_sent" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -28152,6 +29088,61 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Splice-out 已启动！"
+          }
+        }
+      }
+    },
+    "summary_deposits_count" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld deposits"
+          }
+        }
+      }
+    },
+    "summary_move_pending" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Move pending"
+          }
+        }
+      }
+    },
+    "summary_ready_to_move" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ready to move"
+          }
+        }
+      }
+    },
+    "summary_receiving_onchain" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Receiving onchain"
+          }
+        }
+      }
+    },
+    "summary_send_pending" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send pending"
           }
         }
       }
@@ -28998,6 +29989,39 @@
         }
       }
     },
+    "tier_economy" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Economy"
+          }
+        }
+      }
+    },
+    "tier_priority" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Priority"
+          }
+        }
+      }
+    },
+    "tier_standard" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Standard"
+          }
+        }
+      }
+    },
     "Time" : {
       "localizations" : {
         "ar" : {
@@ -29783,6 +30807,17 @@
         }
       }
     },
+    "title_confirm_transaction" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Confirm transaction"
+          }
+        }
+      }
+    },
     "title_email" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -30302,6 +31337,39 @@
         }
       }
     },
+    "title_payment_initiated" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Payment Initiated"
+          }
+        }
+      }
+    },
+    "title_payment_pending" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Payment Pending"
+          }
+        }
+      }
+    },
+    "title_payment_sent" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Payment Sent"
+          }
+        }
+      }
+    },
     "title_push_connectivity" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -30440,6 +31508,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "接收"
+          }
+        }
+      }
+    },
+    "title_resolving_lnurl" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Resolving Lightning Address"
           }
         }
       }
@@ -30657,6 +31736,39 @@
         }
       }
     },
+    "title_send" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Send"
+          }
+        }
+      }
+    },
+    "title_send_amount" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Amount"
+          }
+        }
+      }
+    },
+    "title_send_confirm" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Review"
+          }
+        }
+      }
+    },
     "title_send_on_chain" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -30724,6 +31836,39 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "链上发送"
+          }
+        }
+      }
+    },
+    "title_send_pending" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Payment Pending"
+          }
+        }
+      }
+    },
+    "title_send_success" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Payment Sent"
+          }
+        }
+      }
+    },
+    "title_sent_awaiting_confirmation" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Sent - Awaiting Confirmation"
           }
         }
       }

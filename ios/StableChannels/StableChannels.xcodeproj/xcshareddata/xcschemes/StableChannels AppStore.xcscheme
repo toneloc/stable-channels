@@ -17,6 +17,7 @@
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "E7DC40ED895FAA11FDDD5D6C"
                BuildableName = "StableChannels.app"
+               BlueprintName = "StableChannels"
                ReferencedContainer = "container:StableChannels.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
@@ -35,6 +36,7 @@
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "88691214FB599F9C44C4FDC3"
                BuildableName = "StableChannelsTests.xctest"
+               BlueprintName = "StableChannelsTests"
                ReferencedContainer = "container:StableChannels.xcodeproj">
             </BuildableReference>
          </TestableReference>
@@ -57,6 +59,7 @@
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "E7DC40ED895FAA11FDDD5D6C"
             BuildableName = "StableChannels.app"
+            BlueprintName = "StableChannels"
             ReferencedContainer = "container:StableChannels.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
@@ -73,6 +76,7 @@
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "E7DC40ED895FAA11FDDD5D6C"
             BuildableName = "StableChannels.app"
+            BlueprintName = "StableChannels"
             ReferencedContainer = "container:StableChannels.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
