@@ -381,7 +381,7 @@ struct ReceiveView: View {
             invoice = inv.description
             invoicePaymentHash = "\(inv.paymentHash())"
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = WalletErrorMessages.operation(error, fallback: error.localizedDescription)
         }
     }
 
