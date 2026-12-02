@@ -31,6 +31,19 @@ final class ChannelPresenceTests: XCTestCase {
         XCTAssertEqual(ChannelPresence.of([snapshot(isReady: true, confirmations: 3)]), .readyConfirmed)
     }
 
+    func testEachStateSaysWhetherAChannelIsReadyAndCanMove() {
+        let cases: [(ChannelPresence, ready: Bool, canMove: Bool)] = [
+            (.none, false, false),
+            (.opening, false, false),
+            (.readyUnconfirmed, true, false),
+            (.readyConfirmed, true, true)
+        ]
+        for (presence, ready, canMove) in cases {
+            XCTAssertEqual(presence.hasReadyChannel, ready, "hasReadyChannel for \(presence)")
+            XCTAssertEqual(presence.canMove, canMove, "canMove for \(presence)")
+        }
+    }
+
     func testAReadyConfirmedChannelWinsOverAnOpeningOne() {
         let opening = snapshot(isReady: false, confirmations: nil)
         let confirmed = snapshot(isReady: true, confirmations: 1)
