@@ -365,7 +365,11 @@ struct ReceiveView: View {
         errorMessage = nil
         do {
             let inv: Bolt11Invoice
-            switch ReceiveRoutePolicy.route(presence: appState.channelPresence) {
+            switch ReceiveRoutePolicy.route(
+                presence: appState.channelPresence,
+                amountSats: sats,
+                lspSpendableSats: appState.lspSpendableSats
+            ) {
             case .existingChannel:
                 inv = try appState.nodeService.receivePayment(
                     amountMsat: sats * 1000,
@@ -376,6 +380,9 @@ struct ReceiveView: View {
                     amountMsat: sats * 1000,
                     description: "Stable Channels payment"
                 )
+            case .unavailable(let reason):
+                errorMessage = ReceiveRoutePolicy.message(reason)
+                return
             }
             invoiceAmountSats = sats
             invoice = inv.description
@@ -398,6 +405,19 @@ struct ReceiveView: View {
 
     private func createVariableInvoice() {
         errorMessage = nil
+        switch ReceiveRoutePolicy.route(
+            presence: appState.channelPresence,
+            amountSats: nil,
+            lspSpendableSats: appState.lspSpendableSats
+        ) {
+        case .existingChannel:
+            break
+        case .unavailable(let reason):
+            errorMessage = ReceiveRoutePolicy.message(reason)
+            return
+        case .jitChannel:
+            return
+        }
         do {
             let inv = try appState.nodeService.receiveVariablePayment(
                 description: "Stable Channels payment"
