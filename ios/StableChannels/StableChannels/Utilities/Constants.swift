@@ -61,6 +61,7 @@ enum Constants {
     static let lspPushRegisterURL = "https://stablechannels.com/api/register-push"
     static let lspChannelExistsURL = "https://stablechannels.com/api/channel-exists"
     static let privacyPolicyURL = "https://stablechannels.com/privacy.html"
+    static let supportEmail = "support@stablechannels.com"
     /// Optional email the user chooses to share; each request is signed with the node key.
     static let emailSubmitURL = "https://stablechannels.com/api/register-email"
     static let emailSubmitTimeoutSeconds: TimeInterval = 15

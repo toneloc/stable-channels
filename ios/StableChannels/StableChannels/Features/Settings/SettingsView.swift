@@ -165,6 +165,19 @@ struct SettingsView: View {
                             text: String(localized: "link_email", defaultValue: "Email")
                         )
                     }
+                    Button {
+                        let subject = "Stable Channels support"
+                            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+                        if let url = URL(string: "mailto:\(Constants.supportEmail)?subject=\(subject)") {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        rowLabel(
+                            icon: "bubble.left.and.bubble.right.fill",
+                            color: .green,
+                            text: "Talk to us"
+                        )
+                    }
                     NavigationLink(destination: DiagnosticsSettingsView()) {
                         rowLabel(
                             icon: "stethoscope",
