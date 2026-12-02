@@ -806,14 +806,23 @@ mod tests {
 
     #[test]
     fn consensus_needs_three_feeds_near_the_final_price() {
-        // A stale quote and an outlier leave only two feeds near the recomputed median.
+        // Three feeds agree with the first median, but dropping the outlier moves it so only two are near it.
         let prices = vec![
-            ("Gemini".to_string(), 55_000.0),
-            ("Coinbase".to_string(), 60_000.0),
-            ("Bitstamp".to_string(), 64_000.0),
-            ("Kraken".to_string(), 65_000.0),
+            ("Gemini".to_string(), 50_000.0),
+            ("Coinbase".to_string(), 59_500.0),
+            ("Bitstamp".to_string(), 60_600.0),
+            ("Kraken".to_string(), 60_640.0),
         ];
-        assert!(validate_price_consensus(&prices).is_err());
+        let err = validate_price_consensus(&prices).unwrap_err();
+        assert!(err.message.contains("near the median; got 2"), "{err}");
+    }
+
+    #[test]
+    fn prices_outside_the_plausible_range_are_refused() {
+        for price in [999.0, 10_000_001.0] {
+            let prices: Vec<(String, f64)> = (0..3).map(|i| (format!("f{i}"), price)).collect();
+            assert!(validate_price_consensus(&prices).is_err(), "{price}");
+        }
     }
 
     #[test]
@@ -847,7 +856,7 @@ mod tests {
 
     #[test]
     fn half_of_the_answers_cannot_pull_the_price_past_the_band() {
-        for wrong in [59_500.0, 59_000.0, 58_000.0, 57_000.0, 54_000.0] {
+        for wrong in [59_500.0, 59_000.0, 58_700.0, 58_500.0, 58_000.0, 57_000.0, 54_000.0] {
             let prices = vec![
                 ("h1".to_string(), 60_000.0),
                 ("h2".to_string(), 60_000.0),
@@ -987,7 +996,7 @@ mod tests {
         assert!(!cache.updating);
         assert!(!cache.is_paused());
         assert_eq!(cache.accounting_price(at(t0, 5)), Some(65_000.0));
-        assert_eq!(cache.accounting_price(at(t0, MAX_TRUSTED_PRICE_AGE_SECS + 1)), None);
+        assert_eq!(cache.accounting_price(at(t0, 61)), None);
     }
 
     #[test]
@@ -1081,23 +1090,23 @@ mod tests {
         let t0 = Instant::now();
         let mut cache = PriceCache::empty(t0);
         cache.seed(60_000.0, t0);
-        // 0.7% away: not a big move, but the market may have moved, so the seeded price is not used.
-        assert_eq!(cache.admit(Ok(60_420.0), at(t0, 15)).unwrap_err().kind, PriceRefreshErrorKind::Unconfirmed);
+        // 0.55% away: too far to confirm, and the market may have moved, so the seeded price is not used.
+        assert_eq!(cache.admit(Ok(60_330.0), at(t0, 15)).unwrap_err().kind, PriceRefreshErrorKind::Unconfirmed);
         assert_eq!(cache.accounting_price(at(t0, 15)), None);
     }
 
     #[test]
-    fn a_twelve_percent_move_pauses() {
+    fn a_move_just_over_ten_percent_pauses() {
         let t0 = Instant::now();
         let mut cache = PriceCache::empty(t0);
         cache.seed(60_000.0, t0);
-        assert_eq!(cache.admit(Ok(67_200.0), at(t0, 15)).unwrap_err().kind, PriceRefreshErrorKind::LargeMove);
+        assert_eq!(cache.admit(Ok(66_300.0), at(t0, 15)).unwrap_err().kind, PriceRefreshErrorKind::LargeMove);
     }
 
     #[test]
     fn the_move_window_is_ten_minutes() {
         let t0 = Instant::now();
-        for (secs, kind) in [(540, PriceRefreshErrorKind::LargeMove), (615, PriceRefreshErrorKind::Unconfirmed)] {
+        for (secs, kind) in [(599, PriceRefreshErrorKind::LargeMove), (601, PriceRefreshErrorKind::Unconfirmed)] {
             let mut cache = PriceCache::empty(t0);
             cache.seed(60_000.0, t0);
             assert!(cache.admit(Ok(65_000.0), at(t0, 240)).is_err());
@@ -1146,6 +1155,7 @@ mod tests {
                 "at {secs}s"
             );
         }
+        assert!(cache.admit(Ok(66_000.0), at(t0, 314)).is_err(), "299 s into the run");
         assert_eq!(cache.admit(Ok(66_100.0), at(t0, 315)), Ok(66_100.0));
         assert!(!cache.is_paused());
         assert_eq!(cache.accounting_price(at(t0, 315)), Some(66_100.0));
@@ -1161,11 +1171,11 @@ mod tests {
         for secs in (15..=150).step_by(15) {
             assert!(jump.admit(Ok(66_000.0), at(t0, secs)).is_err());
         }
-        // 1.5% off the run's first answer starts a new run at 165 s.
+        // 1.2% off the run's first answer starts a new run at 165 s.
         for secs in (165..465).step_by(15) {
-            assert!(jump.admit(Ok(67_000.0), at(t0, secs)).is_err(), "at {secs}s");
+            assert!(jump.admit(Ok(66_800.0), at(t0, secs)).is_err(), "at {secs}s");
         }
-        assert_eq!(jump.admit(Ok(67_000.0), at(t0, 465)), Ok(67_000.0));
+        assert_eq!(jump.admit(Ok(66_800.0), at(t0, 465)), Ok(66_800.0));
 
         let mut gap = PriceCache::empty(t0);
         gap.seed(50_000.0, t0);
