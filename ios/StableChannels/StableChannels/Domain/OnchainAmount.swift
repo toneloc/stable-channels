@@ -19,6 +19,12 @@ enum OnchainAmount {
         return total
     }
 
+    /// Whether an output value can be real: no more than ``maxSats``. Bounding each value keeps any
+    /// realistic sum of them far below `UInt64.max`.
+    static func isPossibleOutput(sats: UInt64) -> Bool {
+        sats <= UInt64(maxSats)
+    }
+
     /// `sats` in millisatoshis, or nil when `sats` is negative or above ``maxSats``.
     static func msats(fromSats sats: Int64) -> UInt64? {
         guard (0...maxSats).contains(sats) else { return nil }

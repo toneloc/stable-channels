@@ -83,6 +83,8 @@ actor ToRemoteRecovery {
         self.log = log
         state = defaults.data(forKey: Self.stateKey)
             .flatMap { try? JSONDecoder().decode(State.self, from: $0) } ?? State()
+        // A value an older build saved from a hostile explorer would overflow every sum below.
+        state.found.removeAll { !OnchainAmount.isPossibleOutput(sats: $0.valueSats) }
     }
 
     /// Sats found on chain and not swept yet: the wallet counts a sweep from its next sync.
@@ -222,7 +224,8 @@ actor ToRemoteRecovery {
             let matched = outputs.enumerated().compactMap { n, out -> Output? in
                 guard let script = (out["scriptpubkey"] as? String).flatMap({ Data(hex: $0) }),
                       let key = keys.match(script),
-                      let value = (out["value"] as? NSNumber)?.uint64Value else { return nil }
+                      let value = (out["value"] as? NSNumber)?.uint64Value,
+                      OnchainAmount.isPossibleOutput(sats: value) else { return nil }
                 return Output(txid: closeTxid, vout: UInt32(n), valueSats: value, keyIndex: key.index)
             }
             if matched.isEmpty { continue }

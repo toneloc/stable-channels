@@ -317,10 +317,15 @@ enum TradeProtocol {
         let targetDelta = abs(newExpectedUSD - oldExpectedUSD)
         let grossUSD = newExpectedUSD > oldExpectedUSD ? targetDelta / (1 - feeRate) : targetDelta
         let feeSats = BitcoinUnits.sats(usd: grossUSD * feeRate, price: quotePrice)
-        // Swift traps on invalid floating-point to UInt64 conversions. Match Rust's valid-input
-        // truncation only after proving the value can be represented and multiplied by 1,000.
-        guard feeSats.isFinite, feeSats >= 0, feeSats <= Double(UInt64.max / 1000) else { return nil }
-        return max(UInt64(feeSats.rounded(.towardZero)) * 1000, 1)
+        return feeMsat(fromSats: feeSats)
+    }
+
+    /// `feeSats` truncated like Rust and converted to msat (at least 1), or nil when it does not fit a UInt64.
+    /// Checked conversion and multiply, because Swift traps where Rust would wrap.
+    static func feeMsat(fromSats feeSats: Double) -> UInt64? {
+        guard feeSats.isFinite, let sats = UInt64(exactly: feeSats.rounded(.towardZero)) else { return nil }
+        let (msat, overflow) = sats.multipliedReportingOverflow(by: 1000)
+        return overflow ? nil : max(msat, 1)
     }
 
     /// Nullable form, kept for callers that only care whether a trade could be built.

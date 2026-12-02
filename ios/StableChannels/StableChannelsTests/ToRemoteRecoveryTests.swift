@@ -201,6 +201,36 @@ final class ToRemoteRecoveryTests: XCTestCase {
         ))
     }
 
+    /// A hostile explorer value above the 21M BTC supply is ignored, so summing outputs cannot overflow.
+    func testAnExplorerValueAboveTheSupplyIsIgnored() async {
+        let huge = "{\"scriptpubkey\":\"\(ours)\",\"value\":\(UInt64.max)}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(funding)/outspends"] =
+            "[{\"spent\":true,\"txid\":\"\(close)\",\"vin\":0}]"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] = "{\(fundingInput),\"vout\":[\(huge),\(huge)]}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)/outspends"] = "[{\"spent\":false},{\"spent\":false}]"
+        let recovery = recovery()
+        await recovery.start(fundingTxid: funding, fundingVout: nil)
+        await runNow(recovery)
+        let found = await recovery.state.found
+        let pending = await recovery.pendingSats
+        XCTAssertEqual(found, [])
+        XCTAssertEqual(pending, 0)
+    }
+
+    /// A bad value saved by an older build is dropped on load instead of crashing every launch.
+    func testASavedValueAboveTheSupplyIsDroppedOnLoad() async throws {
+        var saved = ToRemoteRecovery.State()
+        let bad = ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: UInt64.max, keyIndex: 45)
+        let good = ToRemoteRecovery.Output(txid: close, vout: 4, valueSats: 94467, keyIndex: 45)
+        saved.found = [bad, bad, good]
+        defaults.set(try JSONEncoder().encode(saved), forKey: "to_remote_recovery")
+        let recovery = recovery()
+        let found = await recovery.state.found
+        let pending = await recovery.pendingSats
+        XCTAssertEqual(found, [good])
+        XCTAssertEqual(pending, 94467)
+    }
+
     func testFindsTheCloseFromTheFundingTxidAndSweepsItOnceConfirmed() async {
         closePaysUs()
         var recovery = recovery()
