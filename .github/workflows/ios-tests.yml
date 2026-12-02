@@ -7,6 +7,7 @@ on:
       - "mobile/force-close/**"
       - "Cargo.lock"
       - ".github/workflows/ios-tests.yml"
+      - ".github/actions/ios-setup/**"
   push:
     branches: [main]
     paths:
@@ -14,6 +15,8 @@ on:
       - "mobile/force-close/**"
       - "Cargo.lock"
       - ".github/workflows/ios-tests.yml"
+      - ".github/actions/ios-setup/**"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,47 +26,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # SwiftFormat runs first and the build jobs wait for it, so a format slip fails in about a minute.
+  lint:
+    name: SwiftFormat Check
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install SwiftFormat
+        # Pinned: the runner image ships a pre-installed older brew version, so
+        # `brew install` is a no-op and the effective linter version drifts with
+        # the image. The config uses 0.62-only rule names.
+        run: |
+          curl -sL -o /tmp/swiftformat.zip https://github.com/nicklockwood/SwiftFormat/releases/download/0.62.1/swiftformat.zip
+          unzip -o /tmp/swiftformat.zip -d /tmp/swiftformat-bin
+          echo "/tmp/swiftformat-bin" >> "$GITHUB_PATH"
+
+      - name: Run SwiftFormat
+        working-directory: ios
+        run: swiftformat --lint . --strict --parallel
+
   test:
     name: iOS Unit Tests
+    needs: lint
     runs-on: macos-15
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - name: Select Xcode 26.3
-        run: |
-          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
-          xcodebuild -version
-          xcrun simctl list devices available
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build sc-force-close (framework and Swift bindings)
-        run: mobile/force-close/build-ios.sh
-
-      - name: Resolve Swift packages
-        shell: bash
-        run: |
-          set -u
-
-          last_status=1
-          for attempt in 1 2 3 4; do
-            echo "Resolving Swift packages (attempt ${attempt}/4)"
-
-            if xcodebuild \
-              -resolvePackageDependencies \
-              -project ios/StableChannels/StableChannels.xcodeproj \
-              -scheme StableChannels; then
-              exit 0
-            else
-              last_status=$?
-            fi
-            if [ "$attempt" -lt 4 ]; then
-              sleep $((attempt * 15))
-            fi
-          done
-
-          exit "$last_status"
+      - uses: ./.github/actions/ios-setup
 
       - name: Run iOS unit tests
         shell: bash
@@ -80,6 +72,16 @@ jobs:
             -destination-timeout 180 \
             -retry-tests-on-failure \
             -parallel-testing-enabled NO
+
+  appstore:
+    name: iOS App Store Build
+    needs: lint
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/ios-setup
 
       - name: Check the STABILITY flag per configuration
         shell: bash
