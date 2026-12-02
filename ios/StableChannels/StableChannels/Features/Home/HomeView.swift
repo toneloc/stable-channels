@@ -226,6 +226,12 @@ struct HomeView: View {
                     showBTC.toggle()
                 }
             }
+
+            if appState.isStabilityIncreaseBlocked {
+                Text(TradeValidationError.lspSideUnfunded.errorDescription ?? "")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 

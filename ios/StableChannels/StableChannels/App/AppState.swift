@@ -279,6 +279,7 @@ class AppState {
         static let onchainTxids = "cached_onchain_wallet_txids"
         static let spendable = "cached_spendable_onchain_sats"
         static let hasReadyChannel = "cached_has_ready_channel"
+        static let lspSpendable = "cached_lsp_spendable_sats"
         static let btcPrice = "cached_btc_price"
         static let pendingAmount = "pending_outbound_onchain_sats"
         static let pendingIsSendAll = "pending_outbound_is_send_all"
@@ -342,6 +343,15 @@ class AppState {
 
     var channelPresence: ChannelPresence {
         .of(nodeService.channels.map(ChannelSnapshot.init))
+    }
+
+    var lspSpendableSats: UInt64 {
+        LspBackingPolicy.lspSpendableSats(channels: nodeService.channels.map(ChannelSnapshot.init))
+    }
+
+    var isStabilityIncreaseBlocked: Bool {
+        channelPresence.hasReadyChannel
+            && !LspBackingPolicy.allowsStabilityIncrease(lspSpendableSats: lspSpendableSats)
     }
 
     var hasActiveChannel: Bool {
@@ -990,6 +1000,7 @@ class AppState {
         cachedOnchainTxids = nil
         shared?.set(Int64(0), forKey: BalanceCacheKey.spendable)
         shared?.set(false, forKey: BalanceCacheKey.hasReadyChannel)
+        shared?.set(Int64(0), forKey: BalanceCacheKey.lspSpendable)
         clearPendingOutboundSendCache(from: shared)
         shared?.set(false, forKey: "pending_push_payment")
         EmailPromptStore.shared.reset()
@@ -4668,6 +4679,7 @@ class AppState {
         }
         ud?.set(Int64(bitPattern: spendable), forKey: BalanceCacheKey.spendable)
         ud?.set(hasReadyChannel, forKey: BalanceCacheKey.hasReadyChannel)
+        ud?.set(Int64(bitPattern: lspSpendableSats), forKey: BalanceCacheKey.lspSpendable)
         if btcPrice > 0 {
             ud?.set(btcPrice, forKey: BalanceCacheKey.btcPrice)
         }

@@ -144,6 +144,7 @@ enum TradeValidationError: LocalizedError, Equatable {
     /// row stays recoverable and blocks the next order until the outcome is known.
     case sendOutcomeUnknown
     case unavailableInThisBuild
+    case lspSideUnfunded
 
     /// Fixed local copy. Says what happened and, where the user can act, what to do about it.
     var errorDescription: String? {
@@ -160,6 +161,8 @@ enum TradeValidationError: LocalizedError, Equatable {
             return "The trade may have been sent, but its status could not be saved. "
                 + "Keep the wallet connected and check History. Do not place the order again."
         case .unavailableInThisBuild: return "Not available in this version."
+        case .lspSideUnfunded:
+            return "Stability turns on once Stable Channels adds its side of your account."
         }
     }
 }

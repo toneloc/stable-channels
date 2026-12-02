@@ -29,26 +29,39 @@ final class TradeService {
         self.stabilityEnabled = stabilityEnabled
     }
 
-    private func liveSnapshot(sc: StableChannel, price: Double) -> StabilizationSnapshot? {
-        if let channel = nodeService.node?.listChannels()
+    private func liveSnapshot(sc: StableChannel, price: Double,
+                              refresh: Bool) -> (snapshot: StabilizationSnapshot, lspSpendableSats: UInt64)? {
+        if refresh {
+            nodeService.refreshChannels()
+        }
+        if let channel = nodeService.channels
             .first(where: { $0.userChannelId == sc.userChannelId && $0.isChannelReady }) {
             let capacity = channel.outboundCapacityMsat / 1000
-            return StabilizationSnapshot(receiverSats: capacity + (channel.unspendablePunishmentReserve ?? 0),
-                                         spendableSats: capacity, backingSats: sc.backingSats,
-                                         expectedUSD: sc.expectedUSD.amount, price: price)
+            let lspSpendable = LspBackingPolicy.lspSpendableSats(inboundCapacityMsat: channel.inboundCapacityMsat)
+            let snapshot = StabilizationSnapshot(receiverSats: capacity + (channel.unspendablePunishmentReserve ?? 0),
+                                                 spendableSats: capacity, backingSats: sc.backingSats,
+                                                 expectedUSD: sc.expectedUSD.amount, price: price)
+            return (snapshot: snapshot, lspSpendableSats: lspSpendable)
         }
         let ud = balanceCache
         let cachedSats = UInt64(bitPattern: Int64(ud?.integer(forKey: AppState.BalanceCacheKey.lightning) ?? 0))
         let hasReady = ud?.bool(forKey: AppState.BalanceCacheKey.hasReadyChannel) ?? false
         guard hasReady, cachedSats > 0 else { return nil }
-        return StabilizationSnapshot(receiverSats: cachedSats,
-                                     spendableSats: cachedSats, backingSats: sc.backingSats,
-                                     expectedUSD: sc.expectedUSD.amount, price: price)
+        let snapshot = StabilizationSnapshot(receiverSats: cachedSats,
+                                             spendableSats: cachedSats, backingSats: sc.backingSats,
+                                             expectedUSD: sc.expectedUSD.amount, price: price)
+        // A cache written before the LSP side was recorded counts it as unfunded.
+        let lspSpendable = UInt64(bitPattern: Int64(ud?.integer(forKey: AppState.BalanceCacheKey.lspSpendable) ?? 0))
+        return (snapshot: snapshot, lspSpendableSats: lspSpendable)
     }
 
     func maxSellCents(sc: StableChannel, price: Double) -> UInt64 {
         guard stabilityEnabled else { return 0 }
-        return liveSnapshot(sc: sc, price: price)?.maxOrderCents() ?? 0
+        guard let live = liveSnapshot(sc: sc, price: price, refresh: false),
+              LspBackingPolicy.allowsStabilityIncrease(lspSpendableSats: live.lspSpendableSats) else {
+            return 0
+        }
+        return live.snapshot.maxOrderCents()
     }
 
     func executeBuy(
@@ -105,10 +118,14 @@ final class TradeService {
         newExpectedUSD: Double,
         price: Double
     ) throws -> TradeExecutionResult {
-        guard let snapshot = liveSnapshot(sc: sc, price: price) else {
+        guard let live = liveSnapshot(sc: sc, price: price, refresh: true) else {
             throw TradeValidationError.channelNotReady
         }
+        let snapshot = live.snapshot
         if newExpectedUSD > sc.expectedUSD.amount {
+            guard LspBackingPolicy.allowsStabilityIncrease(lspSpendableSats: live.lspSpendableSats) else {
+                throw TradeValidationError.lspSideUnfunded
+            }
             guard amountUSD * 100 < Double(Int64.max),
                   snapshot.accepts(UInt64((amountUSD * 100 + 1e-7).rounded(.down))) else {
                 throw TradeValidationError.stabilizationLimit(snapshot.maxOrderCents())

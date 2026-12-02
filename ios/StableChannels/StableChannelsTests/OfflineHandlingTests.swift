@@ -140,6 +140,7 @@ final class OfflineHandlingTests: XCTestCase {
         let ud = UserDefaults(suiteName: suite)
         ud?.set(Int64(50_000), forKey: "cached_lightning_sats")
         ud?.set(true, forKey: "cached_has_ready_channel")
+        ud?.set(Int64(50_000), forKey: AppState.BalanceCacheKey.lspSpendable)
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
