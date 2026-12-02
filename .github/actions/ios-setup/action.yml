@@ -11,7 +11,12 @@ runs:
         xcodebuild -version
         xcrun simctl list devices available
 
-    # Rebuilt only when its Rust code, Cargo.lock or the ldk-node version in project.yml changes.
+    - name: Read the toolchain versions
+      id: toolchain
+      shell: bash
+      run: echo "id=$( { xcodebuild -version; rustc --version; } | shasum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+    # Rebuilt when its Rust code, Cargo.lock, the ldk-node version in project.yml, Xcode or Rust changes.
     - name: Restore sc-force-close
       id: force-close
       uses: actions/cache@v6
@@ -19,7 +24,7 @@ runs:
         path: |
           mobile/force-close/swift/sc_force_closeFFI.xcframework
           mobile/force-close/swift/Sources/SCForceClose
-        key: sc-force-close-${{ runner.os }}-${{ hashFiles('mobile/force-close/**', 'Cargo.lock', 'ios/StableChannels/project.yml') }}
+        key: sc-force-close-${{ runner.os }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('mobile/force-close/**', 'Cargo.lock', 'ios/StableChannels/project.yml') }}
 
     - if: steps.force-close.outputs.cache-hit != 'true'
       uses: Swatinem/rust-cache@v2
@@ -28,6 +33,12 @@ runs:
       if: steps.force-close.outputs.cache-hit != 'true'
       shell: bash
       run: mobile/force-close/build-ios.sh
+
+    # The cached framework skips the build, so check on its own that it still uses the app's LDK.
+    - name: Check sc-force-close uses the app's LDK
+      if: steps.force-close.outputs.cache-hit == 'true'
+      shell: bash
+      run: mobile/force-close/build-ios.sh --check-ldk
 
     - name: Resolve Swift packages
       shell: bash
