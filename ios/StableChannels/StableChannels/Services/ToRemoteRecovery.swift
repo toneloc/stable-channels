@@ -83,8 +83,10 @@ actor ToRemoteRecovery {
         self.log = log
         state = defaults.data(forKey: Self.stateKey)
             .flatMap { try? JSONDecoder().decode(State.self, from: $0) } ?? State()
-        // A value an older build saved from a hostile explorer would overflow every sum below.
+        // Values an older build saved from a hostile explorer would overflow the sums below; found outputs
+        // never total more than the supply.
         state.found.removeAll { !OnchainAmount.isPossibleOutput(sats: $0.valueSats) }
+        if OnchainAmount.total(ofOutputSats: state.found.map(\.valueSats)) == nil { state.found = [] }
     }
 
     /// Sats found on chain and not swept yet: the wallet counts a sweep from its next sync.
@@ -177,9 +179,11 @@ actor ToRemoteRecovery {
         // one-time check ends, and a repeating search goes on once a day, as the LSP may close later still.
         let ends = result.map { $0.spent || s.oneTime == true && time >= s.until } ?? false
         let daily = s.oneTime != true && time >= s.until
-        let added = (result?.outputs ?? []).filter { output in
+        let newOutputs = (result?.outputs ?? []).filter { output in
             !s.found.contains { $0.txid == output.txid && $0.vout == output.vout }
         }
+        // A hostile explorer could list enough outputs to overflow a sum; real ones never pass the supply.
+        let added = OnchainAmount.total(ofOutputSats: (s.found + newOutputs).map(\.valueSats)) == nil ? [] : newOutputs
         update { current in
             guard current.generation == generation else { return }
             current.found += added

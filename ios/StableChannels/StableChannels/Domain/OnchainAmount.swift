@@ -19,10 +19,19 @@ enum OnchainAmount {
         return total
     }
 
-    /// Whether an output value can be real: no more than ``maxSats``. Bounding each value keeps any
-    /// realistic sum of them far below `UInt64.max`.
+    /// Whether an output value can be real: no more than ``maxSats``.
     static func isPossibleOutput(sats: UInt64) -> Bool {
         sats <= UInt64(maxSats)
+    }
+
+    /// The sum of output values, or nil when it would pass ``maxSats``: no real set of outputs can.
+    static func total(ofOutputSats values: some Sequence<UInt64>) -> UInt64? {
+        var signed: [Int64] = []
+        for value in values {
+            guard let sats = Int64(exactly: value) else { return nil }
+            signed.append(sats)
+        }
+        return total(of: signed).map(UInt64.init)
     }
 
     /// `sats` in millisatoshis, or nil when `sats` is negative or above ``maxSats``.

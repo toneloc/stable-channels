@@ -204,10 +204,12 @@ final class ToRemoteRecoveryTests: XCTestCase {
     /// A hostile explorer value above the 21M BTC supply is ignored, so summing outputs cannot overflow.
     func testAnExplorerValueAboveTheSupplyIsIgnored() async {
         let huge = "{\"scriptpubkey\":\"\(ours)\",\"value\":\(UInt64.max)}"
+        // Each one possible on its own, but together above the supply.
+        let supply = "{\"scriptpubkey\":\"\(ours)\",\"value\":\(OnchainAmount.maxSats)}"
         ToRemoteMockURLProtocol.routes["/api/tx/\(funding)/outspends"] =
             "[{\"spent\":true,\"txid\":\"\(close)\",\"vin\":0}]"
-        ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] = "{\(fundingInput),\"vout\":[\(huge),\(huge)]}"
-        ToRemoteMockURLProtocol.routes["/api/tx/\(close)/outspends"] = "[{\"spent\":false},{\"spent\":false}]"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] = "{\(fundingInput),\"vout\":[\(huge),\(huge),\(supply),\(supply)]}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)/outspends"] = "[{\"spent\":false},{\"spent\":false},{\"spent\":false},{\"spent\":false}]"
         let recovery = recovery()
         await recovery.start(fundingTxid: funding, fundingVout: nil)
         await runNow(recovery)
@@ -229,6 +231,16 @@ final class ToRemoteRecoveryTests: XCTestCase {
         let pending = await recovery.pendingSats
         XCTAssertEqual(found, [good])
         XCTAssertEqual(pending, 94467)
+    }
+
+    func testSavedOutputsThatTogetherPassTheSupplyAreDroppedOnLoad() async throws {
+        var saved = ToRemoteRecovery.State()
+        let full = UInt64(OnchainAmount.maxSats)
+        saved.found = [3, 4].map { ToRemoteRecovery.Output(txid: close, vout: $0, valueSats: full, keyIndex: 45) }
+        defaults.set(try JSONEncoder().encode(saved), forKey: "to_remote_recovery")
+        let recovery = recovery()
+        let found = await recovery.state.found
+        XCTAssertEqual(found, [])
     }
 
     func testFindsTheCloseFromTheFundingTxidAndSweepsItOnceConfirmed() async {
