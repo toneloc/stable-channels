@@ -10,6 +10,42 @@ class PaymentFeeEstimatorTest {
     private val floor = Constants.MIN_FEE_RATE_SAT_VB
     private val ceiling = Constants.MAX_FEE_RATE_SAT_VB
 
+    // Stable Channels payment fee (0.3% + 3 sats)
+
+    @Test
+    fun `service fee is three tenths of a percent plus three sats`() {
+        // 100,000 sats: 300 + 3 = 303 sats.
+        assertEquals(303_000L, PaymentFeeEstimator.lightningServiceFeeMsat(100_000_000))
+        assertEquals(303L, PaymentFeeEstimator.lightningServiceFeeSats(100_000))
+    }
+
+    @Test
+    fun `service fee rounds up to whole sats`() {
+        // 1,001 sats: 3,003 msat proportional + 3,000 base = 6,003 msat, shown as 7 sats.
+        assertEquals(7L, PaymentFeeEstimator.lightningServiceFeeSats(1_001))
+    }
+
+    @Test
+    fun `service fee of zero amount is zero`() {
+        assertEquals(0L, PaymentFeeEstimator.lightningServiceFeeSats(0))
+        assertEquals(0L, PaymentFeeEstimator.lightningServiceFeeMsat(0))
+    }
+
+    @Test
+    fun `service fee fits inside the routing fee ceiling`() {
+        for (sats in listOf(1L, 10L, 1_000L, 100_000L, 10_000_000L, 2_100_000_000_000_000L)) {
+            assertTrue(
+                PaymentFeeEstimator.lightningServiceFeeSats(sats) <=
+                    PaymentFeeEstimator.maxLightningRoutingFeeSats(sats),
+            )
+        }
+    }
+
+    @Test
+    fun `service fee rate text matches the constants`() {
+        assertEquals("0.3% + 3 sats", PaymentFeeEstimator.lightningServiceFeeRateText)
+    }
+
     // Lightning routing fee ceiling
 
     @Test

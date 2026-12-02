@@ -121,6 +121,12 @@ enum Constants {
     static let maxChannelUSD: Double = 100.0
     /// Stable-channel trade fee paid to the LSP as the TRADE_V1 keysend amount.
     static let stableChannelTradeFeeRate: Double = 0.01
+    /// Stable Channels payment fee (0.3% + 3 sats) on outbound Lightning sends. The LSP charges it as
+    /// the forwarding fee on its public channels, so it is enforced in the payment route itself and
+    /// paid out of the routing-fee ceiling. Display only here; keep in sync with the LSP's config and
+    /// PAYMENT_SERVICE_FEE_* in android Constants.kt.
+    static let paymentServiceFeeBaseMsat: UInt64 = 3_000
+    static let paymentServiceFeeProportionalMillionths: UInt64 = 3_000
     static let estimatedOnchainSendVBytes: UInt64 = 140
     static let estimatedOnchainSendAllVBytes: UInt64 = 250
     static let estimatedSpliceOutVBytes: UInt64 = 180

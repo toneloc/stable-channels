@@ -4,6 +4,37 @@ import XCTest
 final class PaymentFeeEstimatorTests: XCTestCase {
     // MARK: - Lightning Routing Fee Ceiling Tests
 
+    // MARK: - Stable Channels payment fee (0.3% + 3 sats)
+
+    func testServiceFee_threeTenthsPercentPlusThreeSats() {
+        // 100,000 sats: 300 + 3 = 303 sats.
+        XCTAssertEqual(PaymentFeeEstimator.lightningServiceFeeMsat(amountMsat: 100_000_000), 303_000)
+        XCTAssertEqual(PaymentFeeEstimator.lightningServiceFeeSats(sats: 100_000), 303)
+    }
+
+    func testServiceFee_roundsUpToWholeSats() {
+        // 1,001 sats: 3,003 msat proportional + 3,000 base = 6,003 msat, shown as 7 sats.
+        XCTAssertEqual(PaymentFeeEstimator.lightningServiceFeeSats(sats: 1_001), 7)
+    }
+
+    func testServiceFee_zeroAmountIsZero() {
+        XCTAssertEqual(PaymentFeeEstimator.lightningServiceFeeSats(sats: 0), 0)
+        XCTAssertEqual(PaymentFeeEstimator.lightningServiceFeeMsat(amountMsat: 0), 0)
+    }
+
+    func testServiceFee_fitsInsideRoutingFeeCeiling() {
+        for sats: UInt64 in [1, 10, 1_000, 100_000, 10_000_000, 2_100_000_000_000_000, .max] {
+            XCTAssertLessThanOrEqual(
+                PaymentFeeEstimator.lightningServiceFeeSats(sats: sats),
+                PaymentFeeEstimator.maxLightningRoutingFeeSats(sats: sats)
+            )
+        }
+    }
+
+    func testServiceFee_rateTextMatchesConstants() {
+        XCTAssertEqual(PaymentFeeEstimator.lightningServiceFeeRateText, "0.3% + 3 sats")
+    }
+
     func testMaxLightningRoutingFeeMsat_onePercentPlusFiftySats() {
         XCTAssertEqual(PaymentFeeEstimator.maxLightningRoutingFeeMsat(amountMsat: 100_000_000), 1_050_000)
     }

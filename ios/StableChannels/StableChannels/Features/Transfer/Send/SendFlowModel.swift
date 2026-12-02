@@ -257,6 +257,18 @@ final class SendFlowModel {
         return estimatedFeeSatsForAmount(sats: sendAmountSats(appState: appState), appState: appState)
     }
 
+    /// The Stable Channels payment fee within `estimatedFeeSats`; zero for on-chain sends.
+    func serviceFeeSats(appState: AppState) -> UInt64 {
+        switch destination {
+        case .bolt11(_, _, let msat?) where msat > 0:
+            return PaymentFeeEstimator.lightningServiceFeeSats(amountMsat: msat)
+        case .bolt11, .bolt12, .lightningAddress, .lnurlPay:
+            return PaymentFeeEstimator.lightningServiceFeeSats(sats: sendAmountSats(appState: appState))
+        case .onchain, .none:
+            return 0
+        }
+    }
+
     func estimatedFeeSatsForAmount(sats: UInt64, appState: AppState) -> UInt64 {
         switch destination {
         case .bolt11, .bolt12, .lightningAddress, .lnurlPay:

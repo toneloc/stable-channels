@@ -51,6 +51,40 @@ object PaymentFeeEstimator {
         return if (raw >= Long.MAX_VALUE.toDouble()) Long.MAX_VALUE else ceil(raw).toLong()
     }
 
+    /** The Stable Channels payment fee (base + proportional) for an exact msat amount. */
+    fun lightningServiceFeeMsat(amountMsat: Long): Long {
+        if (amountMsat <= 0) return 0
+        val proportional =
+            saturatingMultiply(amountMsat, Constants.PAYMENT_SERVICE_FEE_PROPORTIONAL_MILLIONTHS) /
+                1_000_000
+        return saturatingAdd(Constants.PAYMENT_SERVICE_FEE_BASE_MSAT, proportional)
+    }
+
+    /**
+     * The payment fee in whole sats, rounded up. It is paid out of the routing-fee ceiling, so it
+     * is capped there and the ceiling (what is reserved and enforced) is unchanged.
+     */
+    fun lightningServiceFeeSatsForMsat(amountMsat: Long): Long {
+        if (amountMsat <= 0) return 0
+        return minOf(
+            roundUpToSats(lightningServiceFeeMsat(amountMsat)),
+            maxLightningRoutingFeeSatsForMsat(amountMsat),
+        )
+    }
+
+    fun lightningServiceFeeSats(sats: Long): Long =
+        lightningServiceFeeSatsForMsat(saturatingMultiply(sats, 1_000))
+
+    /** "0.3% + 3 sats", built from the constants so the label cannot drift from the math. */
+    val lightningServiceFeeRateText: String
+        get() {
+            val percent = Constants.PAYMENT_SERVICE_FEE_PROPORTIONAL_MILLIONTHS / 10_000.0
+            val percentText =
+                if (percent % 1.0 == 0.0) percent.toLong().toString()
+                else java.math.BigDecimal.valueOf(percent).stripTrailingZeros().toPlainString()
+            return "$percentText% + ${Constants.PAYMENT_SERVICE_FEE_BASE_MSAT / 1_000} sats"
+        }
+
     private fun roundUpToSats(msat: Long): Long = msat / 1_000 + if (msat % 1_000 == 0L) 0 else 1
 
     fun saturatingAdd(a: Long, b: Long): Long {

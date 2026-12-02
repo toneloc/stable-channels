@@ -174,13 +174,32 @@ struct SendConfirmLNURLInvoiceCard: View {
 /// Displays the fee breakdown and total debit from user's balance.
 struct SendConfirmFeeTotalCard: View {
     var feeLabel: String = .init(localized: "label_total_fees", defaultValue: "Network Fee")
+    /// Every fee in this send, including `serviceFeeSats`.
     let estimatedFeeSats: UInt64
+    /// The Stable Channels payment fee within `estimatedFeeSats`, shown on its own row when non-zero.
+    var serviceFeeSats: UInt64 = 0
     var rateSatVb: Double?
     let totalDebitSats: UInt64
     let btcPrice: Double
 
     var body: some View {
         VStack(spacing: 8) {
+            if serviceFeeSats > 0 {
+                HStack {
+                    HStack(spacing: 4) {
+                        Text(String(localized: "label_service_fee", defaultValue: "Service Fee"))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: "(\(PaymentFeeEstimator.lightningServiceFeeRateText))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    feeAmount(serviceFeeSats)
+                }
+                .padding(.horizontal, 4)
+            }
+
             HStack {
                 HStack(spacing: 4) {
                     Text(feeLabel)
@@ -198,20 +217,7 @@ struct SendConfirmFeeTotalCard: View {
                     }
                 }
                 Spacer()
-                let feeUSD = BitcoinUnits.usd(sats: estimatedFeeSats, price: btcPrice)
-                VStack(alignment: .trailing, spacing: 1) {
-                    let feeSatsText = "\(estimatedFeeSats.formatted()) sats"
-                    if hasPrice {
-                        Text(feeUSD.usdFormatted)
-                            .font(.subheadline.weight(.medium))
-                        Text(verbatim: feeSatsText)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(verbatim: feeSatsText)
-                            .font(.subheadline.weight(.medium))
-                    }
-                }
+                feeAmount(networkFeeSats)
             }
             .padding(.horizontal, 4)
 
@@ -239,6 +245,27 @@ struct SendConfirmFeeTotalCard: View {
             .padding(.horizontal, 4)
         }
         .sendCard()
+    }
+
+    /// The rest of the fee once the service fee has its own row.
+    private var networkFeeSats: UInt64 {
+        estimatedFeeSats > serviceFeeSats ? estimatedFeeSats - serviceFeeSats : 0
+    }
+
+    private func feeAmount(_ sats: UInt64) -> some View {
+        VStack(alignment: .trailing, spacing: 1) {
+            let feeSatsText = "\(sats.formatted()) sats"
+            if hasPrice {
+                Text(BitcoinUnits.usd(sats: sats, price: btcPrice).usdFormatted)
+                    .font(.subheadline.weight(.medium))
+                Text(verbatim: feeSatsText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(verbatim: feeSatsText)
+                    .font(.subheadline.weight(.medium))
+            }
+        }
     }
 
     /// USD amounts are hidden without a price so the card never shows "$0.00".

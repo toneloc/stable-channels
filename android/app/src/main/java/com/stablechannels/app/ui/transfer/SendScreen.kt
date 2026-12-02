@@ -43,6 +43,7 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import com.stablechannels.app.AppState
+import com.stablechannels.app.domain.send.PaymentFeeEstimator
 import com.stablechannels.app.services.AppAccessPreferencesManager
 import com.stablechannels.app.services.BiometricService
 import com.stablechannels.app.services.WalletErrorMessages
@@ -258,36 +259,24 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
         if (btcPrice > 0 && displaySats > 0)
             (displaySats.toDouble() / Constants.SATS_IN_BTC) * btcPrice
         else null
-    val forwardingChannel = appState.nodeService.channels.firstOrNull { it.isChannelReady }
-    val forwardingFeeBaseMsat =
-        forwardingChannel?.counterpartyForwardingInfoFeeBaseMsat?.toLong()
-            ?: Constants.LIGHTNING_DEFAULT_FORWARDING_FEE_BASE_MSAT
-    val forwardingFeeProportionalMillionths =
-        forwardingChannel?.counterpartyForwardingInfoFeeProportionalMillionths?.toLong()
-            ?: Constants.LIGHTNING_DEFAULT_FORWARDING_FEE_PROPORTIONAL_MILLIONTHS
-    val lightningFeeSats =
-        if (displaySats > 0) {
-            val amountMsat = saturatingMultiply(displaySats, 1_000L)
-            val proportionalMsat =
-                saturatingMultiply(amountMsat, forwardingFeeProportionalMillionths) / 1_000_000L
-            val feeMsat = saturatingAdd(forwardingFeeBaseMsat, proportionalMsat)
-            saturatingAdd(feeMsat, 999L) / 1_000L
-        } else {
-            0L
-        }
+    // The Stable Channels payment fee, which the LSP charges as its forwarding fee on the way out.
+    // Other routing fees come on top; the send reserves the full routing-fee ceiling for both.
+    val displayAmountMsat =
+        if (inputType == InputType.BOLT11 && (parsedBolt11Msat ?: 0) > 0) parsedBolt11Msat ?: 0
+        else saturatingMultiply(displaySats, 1_000L)
+    val serviceFeeSats = PaymentFeeEstimator.lightningServiceFeeSatsForMsat(displayAmountMsat)
+    val serviceFeeRate = PaymentFeeEstimator.lightningServiceFeeRateText
     val lightningFeeText =
-        if (lightningFeeSats == 0L) {
-            "Expected fee: none"
-        } else if (lightningFeeSats > 0) {
+        if (serviceFeeSats > 0) {
             val feeUsd =
                 if (btcPrice > 0) {
-                    " (${((lightningFeeSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice).usdFormatted()})"
+                    " (${((serviceFeeSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice).usdFormatted()})"
                 } else {
                     ""
                 }
-            "Expected fee: ~${lightningFeeSats.btcSpacedFormatted()} BTC$feeUsd"
+            "Service fee ($serviceFeeRate): $serviceFeeSats sats$feeUsd + network fee"
         } else {
-            "Expected fee: depends on amount"
+            "Service fee: $serviceFeeRate + network fee"
         }
     val onchainVbytes =
         if (isSendMax) Constants.ESTIMATED_ONCHAIN_SEND_ALL_VBYTES

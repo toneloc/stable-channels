@@ -49,6 +49,7 @@ struct SendConfirmStepView: View {
                     SendConfirmFeeTotalCard(
                         feeLabel: feeCardLabel,
                         estimatedFeeSats: model.estimatedFeeSats(appState: appState),
+                        serviceFeeSats: model.serviceFeeSats(appState: appState),
                         rateSatVb: isLightning ? nil : model.effectiveFeeRateSatVb,
                         totalDebitSats: PaymentFeeEstimator.saturatingAdd(
                             sats,
@@ -140,7 +141,7 @@ struct SendConfirmStepView: View {
             return String(localized: "label_estimated_splice_fee", defaultValue: "Estimated Splice Fee")
         }
         if isLightning {
-            return String(localized: "label_max_routing_fee", defaultValue: "Max Routing Fee")
+            return String(localized: "label_max_network_fee", defaultValue: "Max Network Fee")
         }
         // Sending everything: the node sets the exact fee when it builds the transaction.
         return model.sendsEntireOnchainBalance(appState: appState)

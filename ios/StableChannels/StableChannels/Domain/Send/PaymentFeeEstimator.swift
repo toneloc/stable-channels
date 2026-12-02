@@ -24,6 +24,36 @@ enum PaymentFeeEstimator {
         return roundUpToSats(saturatingAdd(amountMsat, maxLightningRoutingFeeMsat(amountMsat: amountMsat)))
     }
 
+    /// The Stable Channels payment fee (base + proportional) for an exact msat amount.
+    static func lightningServiceFeeMsat(amountMsat: UInt64) -> UInt64 {
+        guard amountMsat > 0 else { return 0 }
+        let proportional = saturatingMultiply(amountMsat, Constants.paymentServiceFeeProportionalMillionths) / 1_000_000
+        return saturatingAdd(Constants.paymentServiceFeeBaseMsat, proportional)
+    }
+
+    /// The payment fee in whole sats, rounded up. It is paid out of the routing-fee ceiling, so it is
+    /// capped there and the ceiling (what is reserved and enforced) is unchanged.
+    static func lightningServiceFeeSats(amountMsat: UInt64) -> UInt64 {
+        guard amountMsat > 0 else { return 0 }
+        return min(
+            roundUpToSats(lightningServiceFeeMsat(amountMsat: amountMsat)),
+            maxLightningRoutingFeeSats(amountMsat: amountMsat)
+        )
+    }
+
+    static func lightningServiceFeeSats(sats: UInt64) -> UInt64 {
+        lightningServiceFeeSats(amountMsat: saturatingMultiply(sats, 1_000))
+    }
+
+    /// "0.3% + 3 sats", built from the constants so the label cannot drift from the math.
+    static var lightningServiceFeeRateText: String {
+        let percent = Double(Constants.paymentServiceFeeProportionalMillionths) / 10_000
+        let percentText = percent.truncatingRemainder(dividingBy: 1) == 0
+            ? String(format: "%.0f", percent) : String(format: "%g", percent)
+        let baseSats = Constants.paymentServiceFeeBaseMsat / 1_000
+        return "\(percentText)% + \(baseSats) sats"
+    }
+
     private static func roundUpToSats(_ msat: UInt64) -> UInt64 {
         msat / 1_000 + (msat % 1_000 == 0 ? 0 : 1)
     }
