@@ -1077,6 +1077,52 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_answer_over_half_a_percent_away_withholds_the_price() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(60_000.0, t0);
+        // 0.7% away: not a big move, but the market may have moved, so the seeded price is not used.
+        assert_eq!(cache.admit(Ok(60_420.0), at(t0, 15)).unwrap_err().kind, PriceRefreshErrorKind::Unconfirmed);
+        assert_eq!(cache.accounting_price(at(t0, 15)), None);
+    }
+
+    #[test]
+    fn a_twelve_percent_move_pauses() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(60_000.0, t0);
+        assert_eq!(cache.admit(Ok(67_200.0), at(t0, 15)).unwrap_err().kind, PriceRefreshErrorKind::LargeMove);
+    }
+
+    #[test]
+    fn the_move_window_is_ten_minutes() {
+        let t0 = Instant::now();
+        for (secs, kind) in [(540, PriceRefreshErrorKind::LargeMove), (615, PriceRefreshErrorKind::Unconfirmed)] {
+            let mut cache = PriceCache::empty(t0);
+            cache.seed(60_000.0, t0);
+            assert!(cache.admit(Ok(65_000.0), at(t0, 240)).is_err());
+            assert_eq!(cache.admit(Ok(65_000.0), at(t0, 255)), Ok(65_000.0));
+            // 16.7% from 60,000 but 7.7% from 65,000: a pause only while 60,000 is in the window.
+            assert_eq!(cache.admit(Ok(70_000.0), at(t0, secs)).unwrap_err().kind, kind, "at {secs}s");
+        }
+    }
+
+    #[test]
+    fn a_near_answer_during_a_pause_restarts_the_steady_run() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(50_000.0, t0);
+        for secs in (15..=150).step_by(15) {
+            assert!(cache.admit(Ok(66_000.0), at(t0, secs)).is_err());
+        }
+        assert!(cache.admit(Ok(50_100.0), at(t0, 165)).is_err());
+        for secs in (180..480).step_by(15) {
+            assert!(cache.admit(Ok(66_000.0), at(t0, secs)).is_err(), "at {secs}s");
+        }
+        assert_eq!(cache.admit(Ok(66_000.0), at(t0, 480)), Ok(66_000.0));
+    }
+
+    #[test]
     fn the_pause_does_not_expire_with_the_price_age() {
         let t0 = Instant::now();
         let mut cache = PriceCache::empty(t0);
