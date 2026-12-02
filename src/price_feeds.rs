@@ -1060,6 +1060,23 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_withholds_the_old_price_while_it_is_still_fresh() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(60_000.0, t0);
+        assert_eq!(cache.admit(Ok(70_000.0), at(t0, 15)).unwrap_err().kind, PriceRefreshErrorKind::LargeMove);
+        assert!(cache.is_paused());
+        // The old price is 15 s old and nothing newer was kept, so only the pause holds it back.
+        assert_eq!(cache.accounting_price(at(t0, 15)), None);
+    }
+
+    #[test]
+    fn an_empty_cache_gives_no_price() {
+        let t0 = Instant::now();
+        assert_eq!(PriceCache::empty(t0).accounting_price(t0), None);
+    }
+
+    #[test]
     fn the_pause_does_not_expire_with_the_price_age() {
         let t0 = Instant::now();
         let mut cache = PriceCache::empty(t0);
