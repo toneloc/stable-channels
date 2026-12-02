@@ -166,7 +166,8 @@ struct SettingsView: View {
                         )
                     }
                     Button {
-                        let subject = "Stable Channels support".addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+                        let subject = "Stable Channels support"
+                            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
                         if let url = URL(string: "mailto:\(Constants.supportEmail)?subject=\(subject)") {
                             UIApplication.shared.open(url)
                         }

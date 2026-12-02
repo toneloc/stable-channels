@@ -9,8 +9,8 @@ import android.net.Uri
 import android.widget.Toast
 
 /**
- * Opens the user's email app addressed to support. Without an email app, copies the address
- * and says so, so the tap is never a dead end.
+ * Opens the user's email app addressed to support. Without an email app, copies the address and
+ * says so, so the tap is never a dead end.
  */
 fun Context.emailSupport() {
     val intent =
@@ -25,9 +25,10 @@ fun Context.emailSupport() {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipboard?.setPrimaryClip(ClipData.newPlainText("Support email", Constants.SUPPORT_EMAIL))
         Toast.makeText(
-            this,
-            "No email app found. Copied ${Constants.SUPPORT_EMAIL}.",
-            Toast.LENGTH_LONG,
-        ).show()
+                this,
+                "No email app found. Copied ${Constants.SUPPORT_EMAIL}.",
+                Toast.LENGTH_LONG,
+            )
+            .show()
     }
 }
