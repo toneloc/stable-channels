@@ -959,7 +959,9 @@ extension ChannelSnapshot {
             isChannelReady: details.isChannelReady,
             outboundCapacityMsat: details.outboundCapacityMsat,
             unspendablePunishmentReserve: details.unspendablePunishmentReserve,
-            channelValueSats: details.channelValueSats
+            channelValueSats: details.channelValueSats,
+            confirmations: details.confirmations,
+            inboundCapacityMsat: details.inboundCapacityMsat
         )
     }
 }

@@ -340,6 +340,10 @@ class AppState {
     /// The active LSP configuration managed by `LSPService`.
     var activeLSP: LSPConfig { lspService.activeLSP }
 
+    var channelPresence: ChannelPresence {
+        .of(nodeService.channels.map(ChannelSnapshot.init))
+    }
+
     var hasActiveChannel: Bool {
         !nodeService.channels.isEmpty
             || hasReadyChannel
@@ -4287,7 +4291,8 @@ class AppState {
     /// The channel Move splices into: ready, with its funding confirmed. A zero-conf channel is ready
     /// before its funding reaches the chain, and a splice of it could then never be broadcast (#467).
     nonisolated static func moveChannel(in channels: [ChannelDetails]) -> ChannelDetails? {
-        channels.first { $0.isChannelReady && ($0.confirmations ?? 0) > 0 }
+        channels
+            .first { ChannelPresence.isMoveTarget(isChannelReady: $0.isChannelReady, confirmations: $0.confirmations) }
     }
 
     func sweepToChannel() {
@@ -4300,7 +4305,7 @@ class AppState {
 
         // No suspension before the row is saved: the stale-lock release frees a lock without one.
         guard let channel = Self.moveChannel(in: nodeService.channels) else {
-            statusMessage = nodeService.channels.contains { $0.isChannelReady }
+            statusMessage = channelPresence.hasReadyChannel
                 ? "Move is available once the channel confirms"
                 : "No ready channel"
             isSweeping = false
@@ -4628,8 +4633,9 @@ class AppState {
 
         lightningBalanceSats = lightning
         onchainBalanceSats = onchain
-        hasReadyChannel = nodeService.channels.contains { $0.isChannelReady }
-        canMoveToChannel = Self.moveChannel(in: nodeService.channels) != nil
+        let presence = channelPresence
+        hasReadyChannel = presence.hasReadyChannel
+        canMoveToChannel = presence.canMove
         spendableOnchainSats = spendable
         ldkClosedChannelFunds = ClosedChannelFunds.from(
             lightningBalances: balances.lightningBalances,

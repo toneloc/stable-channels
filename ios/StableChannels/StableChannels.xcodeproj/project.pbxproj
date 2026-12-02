@@ -113,6 +113,11 @@
 		498CE38130B6F9E7009D89F5 /* BuildFeatures.swift in Sources */ = {isa = PBXBuildFile; fileRef = 498CE37E30B6F9E6009D89F5 /* BuildFeatures.swift */; };
 		498CE38430B6F9F7009D89F5 /* TradeServiceAvailabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 498CE38330B6F9F7009D89F5 /* TradeServiceAvailabilityTests.swift */; };
 		498CE38530B6F9F7009D89F5 /* StabilitySurfaceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 498CE38230B6F9F7009D89F5 /* StabilitySurfaceTests.swift */; };
+		498CE36E30B5DC1E009D89F5 /* ChannelPresence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 498CE36D30B5DC1E009D89F5 /* ChannelPresence.swift */; };
+		498CE37130B5DC3B009D89F5 /* ChannelPresenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 498CE36F30B5DC3B009D89F5 /* ChannelPresenceTests.swift */; };
+		498CE37230B5DC3B009D89F5 /* ReceiveRoutePolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 498CE37030B5DC3B009D89F5 /* ReceiveRoutePolicyTests.swift */; };
+		498CE37430B5DC6E009D89F5 /* ReceiveRoutePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 498CE37330B5DC6E009D89F5 /* ReceiveRoutePolicy.swift */; };
+		498CE37730B5DD0B009D89F5 /* ChannelDetailsFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 498CE37530B5DD0B009D89F5 /* ChannelDetailsFixture.swift */; };
 		499127782FFEB4FB00D9C81F /* PaymentDirection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499127772FFEB4FB00D9C81F /* PaymentDirection.swift */; };
 		499127802FFEB50B00D9C81F /* IncomingPaymentHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499127792FFEB50B00D9C81F /* IncomingPaymentHandler.swift */; };
 		499127812FFEB50B00D9C81F /* Logger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4991277A2FFEB50B00D9C81F /* Logger.swift */; };
@@ -483,6 +488,11 @@
 		498CE37F30B6F9E6009D89F5 /* StabilitySurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilitySurface.swift; sourceTree = "<group>"; };
 		498CE38230B6F9F7009D89F5 /* StabilitySurfaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilitySurfaceTests.swift; sourceTree = "<group>"; };
 		498CE38330B6F9F7009D89F5 /* TradeServiceAvailabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TradeServiceAvailabilityTests.swift; sourceTree = "<group>"; };
+		498CE36D30B5DC1E009D89F5 /* ChannelPresence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelPresence.swift; sourceTree = "<group>"; };
+		498CE36F30B5DC3B009D89F5 /* ChannelPresenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelPresenceTests.swift; sourceTree = "<group>"; };
+		498CE37030B5DC3B009D89F5 /* ReceiveRoutePolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiveRoutePolicyTests.swift; sourceTree = "<group>"; };
+		498CE37330B5DC6E009D89F5 /* ReceiveRoutePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiveRoutePolicy.swift; sourceTree = "<group>"; };
+		498CE37530B5DD0B009D89F5 /* ChannelDetailsFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelDetailsFixture.swift; sourceTree = "<group>"; };
 		499127772FFEB4FB00D9C81F /* PaymentDirection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaymentDirection.swift; sourceTree = "<group>"; };
 		499127792FFEB50B00D9C81F /* IncomingPaymentHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncomingPaymentHandler.swift; sourceTree = "<group>"; };
 		4991277A2FFEB50B00D9C81F /* Logger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Logger.swift; sourceTree = "<group>"; };
@@ -763,6 +773,7 @@
 				49DDD00F3054000100B5A146 /* BookRepairPolicy.swift */,
 				498CE37E30B6F9E6009D89F5 /* BuildFeatures.swift */,
 				49DDD0013054000100B5A146 /* ChannelAllocation.swift */,
+				498CE36D30B5DC1E009D89F5 /* ChannelPresence.swift */,
 				49F363000000000000000A /* ClosedChannelFunds.swift */,
 				49D8450F308D013600882583 /* DepositAttribution.swift */,
 				494A93573095F83500CC0FF5 /* EmailAddress.swift */,
@@ -775,6 +786,7 @@
 				F147B3819ACA1C8E11C59C72 /* PaymentResultControls.swift */,
 				4991305C30B75CBF0092EEA7 /* PaymentTypeLabel.swift */,
 				49DDD0033054000100B5A146 /* PriceHistoryProviding.swift */,
+				498CE37330B5DC6E009D89F5 /* ReceiveRoutePolicy.swift */,
 				49B22AA83098837C00447D17 /* SeedAccessPolicy.swift */,
 				8CB09BEF8197120AA1080190 /* SpliceCompletionPolicy.swift */,
 				49DDD0113054000100B5A146 /* StabilityRepairProtocols.swift */,
@@ -897,6 +909,14 @@
 				498244A93022712F0086BDB6 /* BiometricToggleCoordinator.swift */,
 			);
 			path = Biometric;
+			sourceTree = "<group>";
+		};
+		498CE37630B5DD0B009D89F5 /* Support */ = {
+			isa = PBXGroup;
+			children = (
+				498CE37530B5DD0B009D89F5 /* ChannelDetailsFixture.swift */,
+			);
+			path = Support;
 			sourceTree = "<group>";
 		};
 		499127742FFEB4BF00D9C81F /* Services */ = {
@@ -1323,6 +1343,7 @@
 				4944458130540C3500B5A146 /* BinarySearchTests.swift */,
 				49DDD0173054000100B5A146 /* BookRepairPolicyTests.swift */,
 				49DDD00D3054000100B5A146 /* ChannelAllocationTests.swift */,
+				498CE36F30B5DC3B009D89F5 /* ChannelPresenceTests.swift */,
 				DF83E9374F720B69A8635A4F /* ChannelSweepTests.swift */,
 				49F363020000000000000A /* ClosedChannelFundsTests.swift */,
 				49D4DB072FD02F4E0074ACD2 /* CloseTxidResolverTests.swift */,
@@ -1355,6 +1376,7 @@
 				4944457F3053DB5000B5A146 /* PriceChartAlgorithmsTests.swift */,
 				490224CB302F90A500DF84AA /* PriceServiceTests.swift */,
 				495895DC3051824D002CF62A /* QRCodeExtractorTests.swift */,
+				498CE37030B5DC3B009D89F5 /* ReceiveRoutePolicyTests.swift */,
 				49DDD0193054000100B5A146 /* RepairBooksUseCaseTests.swift */,
 				499DBE742FD2DADF003E89F9 /* ResilientEsploraClientTests.swift */,
 				49AD1B552FEE82000015A7D0 /* RevealRecoveryQuizViewModelTests.swift */,
@@ -1383,6 +1405,7 @@
 				498CE38330B6F9F7009D89F5 /* TradeServiceAvailabilityTests.swift */,
 				490A1338304F147D005CDA39 /* TradeSyncParityTests.swift */,
 				49A3297C300CC81D003EC383 /* WalletErrorMessagesTests.swift */,
+				498CE37630B5DD0B009D89F5 /* Support */,
 			);
 			path = StableChannelsTests;
 			sourceTree = "<group>";
@@ -1542,6 +1565,9 @@
 				49305EA330AACDE100537257 /* LdkDbMaintenanceTests.swift in Sources */,
 				490A133B304F147D005CDA39 /* TradeSyncParityTests.swift in Sources */,
 				494A935C3095F87700CC0FF5 /* EmailSettingsTests.swift in Sources */,
+				498CE37130B5DC3B009D89F5 /* ChannelPresenceTests.swift in Sources */,
+				498CE37230B5DC3B009D89F5 /* ReceiveRoutePolicyTests.swift in Sources */,
+				498CE37730B5DD0B009D89F5 /* ChannelDetailsFixture.swift in Sources */,
 				499DBE762FD2DADF003E89F9 /* OnchainTxidResolverTests.swift in Sources */,
 				4993591B30712D1500D6B50E /* PaymentDestinationClassifierTests.swift in Sources */,
 				499DBE772FD2DADF003E89F9 /* ResilientEsploraClientTests.swift in Sources */,
@@ -1695,6 +1721,7 @@
 				2770708ED911F0D15D5C3670 /* Extensions.swift in Sources */,
 				96B467E3F04FC01EB23B8413 /* FundWalletView.swift in Sources */,
 				E7E816D3AF095B47E1F58407 /* HistoricalPrices.swift in Sources */,
+				498CE37430B5DC6E009D89F5 /* ReceiveRoutePolicy.swift in Sources */,
 				4983BC9B2FCCA2B800E3B378 /* ShareableQRGenerator.swift in Sources */,
 				494445793053DB2400B5A146 /* PriceChartFetching.swift in Sources */,
 				88769D82377C43BCF549A52C /* HistoryView.swift in Sources */,
@@ -1828,6 +1855,7 @@
 				601FC48F15980088B6C1648F /* TradeView.swift in Sources */,
 				003DB32AA4BB4C337DC6A72A /* SpliceEventRecorder.swift in Sources */,
 				3269B8F86D7495F1B4D81F17 /* PaymentResultControls.swift in Sources */,
+				498CE36E30B5DC1E009D89F5 /* ChannelPresence.swift in Sources */,
 				30FE086D2BC7B1506EB3CA86 /* SpliceCompletionPolicy.swift in Sources */,
 				9583688C42B4507A1E13FF68 /* TradeOutcome.swift in Sources */,
 				D96D09A856926C1E94D9AF62 /* MissedReceiveRecovery.swift in Sources */,
