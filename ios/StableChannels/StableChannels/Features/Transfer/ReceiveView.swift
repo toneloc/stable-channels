@@ -54,6 +54,11 @@ struct ReceiveView: View {
         defaultValue: "The BTC price is out of date. Try again in a moment."
     )
 
+    static let anyAmountNeedsAccountMessage = String(
+        localized: "error_receive_any_amount_needs_account",
+        defaultValue: "Any Amount needs an open account. Enter an amount instead."
+    )
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 24) {
@@ -368,7 +373,7 @@ struct ReceiveView: View {
             switch ReceiveRoutePolicy.route(
                 presence: appState.channelPresence,
                 amountSats: sats,
-                lspSpendableSats: appState.lspSpendableSats
+                lspSpendableSats: appState.lspReceivableSats
             ) {
             case .existingChannel:
                 inv = try appState.nodeService.receivePayment(
@@ -408,7 +413,7 @@ struct ReceiveView: View {
         switch ReceiveRoutePolicy.route(
             presence: appState.channelPresence,
             amountSats: nil,
-            lspSpendableSats: appState.lspSpendableSats
+            lspSpendableSats: appState.lspReceivableSats
         ) {
         case .existingChannel:
             break
@@ -416,6 +421,8 @@ struct ReceiveView: View {
             errorMessage = ReceiveRoutePolicy.message(reason)
             return
         case .jitChannel:
+            // The account closed or stopped between drawing the button and the tap.
+            errorMessage = Self.anyAmountNeedsAccountMessage
             return
         }
         do {

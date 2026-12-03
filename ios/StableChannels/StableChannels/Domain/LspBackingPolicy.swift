@@ -9,11 +9,19 @@ enum LspBackingPolicy {
         inboundCapacityMsat / 1_000
     }
 
-    static func lspSpendableSats(channels: [ChannelSnapshot]) -> UInt64 {
-        guard let readyChannel = channels.first(where: \.isChannelReady) else {
+    /// The largest payment that can arrive: one payment has to fit in one ready channel, so the max, not the sum.
+    static func receivableSats(channels: [ChannelSnapshot]) -> UInt64 {
+        channels.filter(\.isChannelReady)
+            .map { lspSpendableSats(inboundCapacityMsat: $0.inboundCapacityMsat) }
+            .max() ?? 0
+    }
+
+    /// The LSP side that backs the stable position: the stable channel's only, 0 until it is ready.
+    static func backingSats(channels: [ChannelSnapshot], stableChannelId: String) -> UInt64 {
+        guard let channel = channels.first(where: { $0.userChannelId == stableChannelId && $0.isChannelReady }) else {
             return 0
         }
-        return lspSpendableSats(inboundCapacityMsat: readyChannel.inboundCapacityMsat)
+        return lspSpendableSats(inboundCapacityMsat: channel.inboundCapacityMsat)
     }
 
     /// The largest stable amount the LSP side can back: the one it holds `minLspShareOfStable` of.
@@ -25,8 +33,9 @@ enum LspBackingPolicy {
     /// How many more cents can be stabilized on top of `expectedUSD`; 0 once the position uses all the backing.
     static func headroomCents(expectedUSD: Double, lspSpendableSats: UInt64, price: Double) -> UInt64 {
         let headroom = maxBackedUSD(lspSpendableSats: lspSpendableSats, price: price) - expectedUSD
-        guard headroom.isFinite, headroom > 0 else { return 0 }
-        return UInt64((headroom * 100).rounded(.down))
+        let cents = (headroom * 100).rounded(.down)
+        guard cents.isFinite, cents > 0, cents < Double(Int64.max) else { return 0 }
+        return UInt64(cents)
     }
 
     static func allowsReceive(amountSats: UInt64, lspSpendableSats: UInt64) -> Bool {

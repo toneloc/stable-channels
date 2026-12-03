@@ -37,9 +37,15 @@ enum ReceiveRoutePolicy {
     static func message(_ reason: ReceiveUnavailable) -> String {
         switch reason {
         case .aboveLspBalance(let maxSats):
-            return "You can receive up to \(maxSats.satsFormatted) right now."
+            return String(
+                localized: "error_receive_above_lsp_balance",
+                defaultValue: "You can receive up to \(maxSats.satsFormatted) right now."
+            )
         case .lspSideUnfunded:
-            return "Receiving over Lightning turns on once Stable Channels adds its side of your account."
+            return String(
+                localized: "error_receive_lsp_side_unfunded",
+                defaultValue: "Receiving over Lightning turns on once Stable Channels adds its side of your account."
+            )
         }
     }
 }

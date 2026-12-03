@@ -26,10 +26,35 @@ final class LspBackingPolicyTests: XCTestCase {
         XCTAssertEqual(LspBackingPolicy.lspSpendableSats(inboundCapacityMsat: 1_999), 1)
     }
 
-    func testSpendableReadsTheFirstReadyChannel() {
-        let opening = ChannelSnapshot(ChannelDetailsFixture.channel(id: "c1", isReady: false, inboundSats: 9))
-        let ready = ChannelSnapshot(ChannelDetailsFixture.channel(id: "c2", isReady: true, inboundSats: 7_000))
-        XCTAssertEqual(LspBackingPolicy.lspSpendableSats(channels: [opening, ready]), 7_000)
-        XCTAssertEqual(LspBackingPolicy.lspSpendableSats(channels: []), 0)
+    func testReceiveCapacityIsTheLargestReadyChannelNotTheFirst() {
+        let empty = ChannelSnapshot(ChannelDetailsFixture.channel(id: "c1", inboundSats: 0))
+        let funded = ChannelSnapshot(ChannelDetailsFixture.channel(id: "c2", inboundSats: 7_000))
+        let smaller = ChannelSnapshot(ChannelDetailsFixture.channel(id: "c3", inboundSats: 3_000))
+        let opening = ChannelSnapshot(ChannelDetailsFixture.channel(id: "c4", isReady: false, inboundSats: 9_000))
+        XCTAssertEqual(LspBackingPolicy.receivableSats(channels: [empty, funded, smaller, opening]), 7_000)
+        XCTAssertEqual(LspBackingPolicy.receivableSats(channels: [opening]), 0)
+        XCTAssertEqual(LspBackingPolicy.receivableSats(channels: []), 0)
+    }
+
+    func testBackingReadsOnlyTheStableChannel() {
+        let stable = ChannelSnapshot(ChannelDetailsFixture.channel(id: "stable", inboundSats: 0))
+        let other = ChannelSnapshot(ChannelDetailsFixture.channel(id: "other", inboundSats: 7_000))
+        XCTAssertEqual(LspBackingPolicy.backingSats(channels: [other, stable], stableChannelId: "stable"), 0)
+
+        let funded = ChannelSnapshot(ChannelDetailsFixture.channel(id: "stable", inboundSats: 2_000))
+        XCTAssertEqual(LspBackingPolicy.backingSats(channels: [other, funded], stableChannelId: "stable"), 2_000)
+    }
+
+    func testBackingIsZeroUntilTheStableChannelIsReady() {
+        let opening = ChannelSnapshot(ChannelDetailsFixture.channel(id: "stable", isReady: false, inboundSats: 2_000))
+        XCTAssertEqual(LspBackingPolicy.backingSats(channels: [opening], stableChannelId: "stable"), 0)
+        XCTAssertEqual(LspBackingPolicy.backingSats(channels: [], stableChannelId: ""), 0)
+    }
+
+    func testHeadroomTooLargeForCentsFailsClosed() {
+        XCTAssertEqual(
+            LspBackingPolicy.headroomCents(expectedUSD: 0, lspSpendableSats: .max, price: 100_000),
+            0
+        )
     }
 }

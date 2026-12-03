@@ -345,13 +345,22 @@ class AppState {
         .of(nodeService.channels.map(ChannelSnapshot.init))
     }
 
-    var lspSpendableSats: UInt64 {
-        LspBackingPolicy.lspSpendableSats(channels: nodeService.channels.map(ChannelSnapshot.init))
+    /// The largest Lightning payment any ready channel can take right now.
+    var lspReceivableSats: UInt64 {
+        LspBackingPolicy.receivableSats(channels: nodeService.channels.map(ChannelSnapshot.init))
+    }
+
+    /// The LSP side of the stable channel, which backs the stable position.
+    var lspBackingSats: UInt64 {
+        LspBackingPolicy.backingSats(
+            channels: nodeService.channels.map(ChannelSnapshot.init),
+            stableChannelId: stableChannel.userChannelId
+        )
     }
 
     /// A ready channel whose LSP side holds nothing yet, as after opening one from on-chain funds.
     var isLspSideUnfunded: Bool {
-        channelPresence.hasReadyChannel && lspSpendableSats == 0
+        channelPresence.hasReadyChannel && lspBackingSats == 0
     }
 
     var hasActiveChannel: Bool {
@@ -4679,7 +4688,7 @@ class AppState {
         }
         ud?.set(Int64(bitPattern: spendable), forKey: BalanceCacheKey.spendable)
         ud?.set(hasReadyChannel, forKey: BalanceCacheKey.hasReadyChannel)
-        ud?.set(Int64(bitPattern: lspSpendableSats), forKey: BalanceCacheKey.lspSpendable)
+        ud?.set(Int64(bitPattern: lspBackingSats), forKey: BalanceCacheKey.lspSpendable)
         if btcPrice > 0 {
             ud?.set(btcPrice, forKey: BalanceCacheKey.btcPrice)
         }
