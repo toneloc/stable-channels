@@ -1,0 +1,171 @@
+package com.stablechannels.app.services
+
+import com.stablechannels.app.util.Constants
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ChannelOpenPolicyTest {
+    private val ready =
+        ChannelOpenInputs(
+            nodeRunning = true,
+            channelCount = 0,
+            openInProgress = false,
+            totalOnchainSats = 100_000,
+            spendableOnchainSats = 100_000,
+            pendingOnchainSends = 0,
+            isChannelClosing = false,
+            hasClosedChannelFunds = false,
+            isSpliceInFlight = false,
+            openInvoiceSecsLeft = 0,
+        )
+
+    private fun blocked(reason: ChannelOpenOffer.Reason) = ChannelOpenOffer.Blocked(reason)
+
+    @Test
+    fun `a confirmed balance and no channel can open one with all of it`() {
+        assertEquals(ChannelOpenOffer.Available(100_000), ChannelOpenPolicy.offer(ready))
+    }
+
+    @Test
+    fun `any channel, ready or still opening, means no offer`() {
+        assertEquals(ChannelOpenOffer.None, ChannelOpenPolicy.offer(ready.copy(channelCount = 1)))
+        assertEquals(
+            ChannelOpenOffer.None,
+            ChannelOpenPolicy.offer(ready.copy(openInProgress = true)),
+        )
+    }
+
+    @Test
+    fun `nothing on-chain means no offer`() {
+        assertEquals(
+            ChannelOpenOffer.None,
+            ChannelOpenPolicy.offer(ready.copy(totalOnchainSats = 0, spendableOnchainSats = 0)),
+        )
+    }
+
+    @Test
+    fun `an unconfirmed deposit blocks the open, since the funding would spend it`() {
+        assertEquals(
+            blocked(ChannelOpenOffer.Reason.DEPOSIT_CONFIRMING),
+            ChannelOpenPolicy.offer(ready.copy(totalOnchainSats = 150_000)),
+        )
+    }
+
+    @Test
+    fun `a balance under the minimum is blocked, the minimum itself is not`() {
+        val min = Constants.MIN_CHANNEL_OPEN_SATS
+        assertEquals(
+            blocked(ChannelOpenOffer.Reason.BELOW_MINIMUM),
+            ChannelOpenPolicy.offer(
+                ready.copy(totalOnchainSats = min - 1, spendableOnchainSats = min - 1)
+            ),
+        )
+        assertEquals(
+            ChannelOpenOffer.Available(min),
+            ChannelOpenPolicy.offer(ready.copy(totalOnchainSats = min, spendableOnchainSats = min)),
+        )
+    }
+
+    @Test
+    fun `a close, a move, an on-chain send or a stopped node blocks the open`() {
+        val busy = blocked(ChannelOpenOffer.Reason.BUSY)
+        assertEquals(busy, ChannelOpenPolicy.offer(ready.copy(nodeRunning = false)))
+        assertEquals(busy, ChannelOpenPolicy.offer(ready.copy(isChannelClosing = true)))
+        assertEquals(busy, ChannelOpenPolicy.offer(ready.copy(hasClosedChannelFunds = true)))
+        assertEquals(busy, ChannelOpenPolicy.offer(ready.copy(isSpliceInFlight = true)))
+        assertEquals(busy, ChannelOpenPolicy.offer(ready.copy(pendingOnchainSends = 1)))
+    }
+
+    @Test
+    fun `an unexpired first-payment invoice blocks the open`() {
+        assertEquals(
+            blocked(ChannelOpenOffer.Reason.INVOICE_OPEN),
+            ChannelOpenPolicy.offer(ready.copy(openInvoiceSecsLeft = 1)),
+        )
+    }
+
+    @Test
+    fun `a first-payment invoice counts until it expires`() {
+        val created = 1_000_000L
+        val expiryMs = Constants.INVOICE_EXPIRY_SECS * 1000L
+        assertEquals(0L, ChannelOpenPolicy.openInvoiceSecsLeft(0L, created))
+        assertEquals(
+            Constants.INVOICE_EXPIRY_SECS.toLong(),
+            ChannelOpenPolicy.openInvoiceSecsLeft(created, created),
+        )
+        assertEquals(1L, ChannelOpenPolicy.openInvoiceSecsLeft(created, created + expiryMs - 1))
+        assertEquals(0L, ChannelOpenPolicy.openInvoiceSecsLeft(created, created + expiryMs))
+        // A clock set back must not block forever.
+        assertEquals(0L, ChannelOpenPolicy.openInvoiceSecsLeft(created, created - 1))
+    }
+
+    @Test
+    fun `the wallet's record of the funding, or a confirmation, ends the wait at once`() {
+        val sent = 1_000_000L
+        assertEquals(
+            FundingSight.SEEN,
+            ChannelOpenPolicy.fundingSight(true, 0, sent, lastWalletSyncAtMs = null),
+        )
+        assertEquals(
+            FundingSight.SEEN,
+            ChannelOpenPolicy.fundingSight(false, 1, sent, lastWalletSyncAtMs = null),
+        )
+    }
+
+    @Test
+    fun `a funding the wallet does not list is given up only after a late enough sync`() {
+        val sent = 1_000_000L
+        val grace = ChannelOpenPolicy.FUNDING_SIGHT_GRACE_MS
+        fun sight(lastSync: Long?) = ChannelOpenPolicy.fundingSight(false, 0, sent, lastSync)
+        assertEquals(FundingSight.WAIT, sight(null))
+        // A sync from before the funding, or right after it, proves nothing.
+        assertEquals(FundingSight.WAIT, sight(sent - 1))
+        assertEquals(FundingSight.WAIT, sight(sent + grace - 1))
+        assertEquals(FundingSight.UNSEEN, sight(sent + grace))
+    }
+
+    @Test
+    fun `the funding rate is the estimate for the largest target of at most 12 blocks`() {
+        val estimates = mapOf(1 to 20.0, 6 to 8.0, 12 to 3.5, 25 to 2.0, 144 to 1.2)
+        assertEquals(3.5, ChannelOpenFee.fundingRateSatVb(estimates)!!, 0.0)
+        assertEquals(8.0, ChannelOpenFee.fundingRateSatVb(estimates - 12)!!, 0.0)
+        assertNull(ChannelOpenFee.fundingRateSatVb(mapOf(25 to 2.0, 144 to 1.2)))
+        assertNull(ChannelOpenFee.fundingRateSatVb(emptyMap()))
+    }
+
+    @Test
+    fun `the funding rate is never under one sat per vbyte`() {
+        assertEquals(1.0, ChannelOpenFee.fundingRateSatVb(mapOf(12 to 0.4))!!, 0.0)
+        assertNull(ChannelOpenFee.fundingRateSatVb(mapOf(12 to Double.NaN)))
+    }
+
+    @Test
+    fun `the fee grows by one input's size for each coin`() {
+        assertEquals(122L, ChannelOpenFee.fundingVbytes(1))
+        assertEquals(190L, ChannelOpenFee.fundingVbytes(2))
+        assertEquals(122L, ChannelOpenFee.estimateSats(1.0, 1))
+        assertEquals(427L, ChannelOpenFee.estimateSats(3.5, 1))
+        assertEquals(475L, ChannelOpenFee.estimateSats(2.5, 2))
+    }
+
+    @Test
+    fun `the newest deposits are counted until they cover the balance`() {
+        assertEquals(1, ChannelOpenFee.estimateInputs(100_000, listOf(100_000)))
+        assertEquals(2, ChannelOpenFee.estimateInputs(100_000, listOf(60_000, 40_000, 500_000)))
+        // Older deposits that were spent long ago do not count.
+        assertEquals(1, ChannelOpenFee.estimateInputs(50_000, listOf(50_000, 70_000, 90_000)))
+        assertEquals(1, ChannelOpenFee.estimateInputs(100_000, emptyList()))
+    }
+
+    @Test
+    fun `a fee above the allowed share of the amount is too high`() {
+        assertFalse(ChannelOpenFee.isTooHigh(feeSats = 1_000, amountSats = 50_000))
+        assertTrue(ChannelOpenFee.isTooHigh(feeSats = 1_001, amountSats = 50_000))
+        assertTrue(ChannelOpenFee.isTooHigh(feeSats = 1, amountSats = 0))
+        assertTrue(ChannelOpenQuote(amountSats = 50_000, feeSats = 2_000).feeTooHigh)
+        assertFalse(ChannelOpenQuote(amountSats = 100_000, feeSats = 427).feeTooHigh)
+    }
+}

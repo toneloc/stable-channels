@@ -1012,13 +1012,47 @@ class AppState(private val context: Context) : ViewModel() {
     }
 
     @Volatile var pendingSplice: PendingSplice? = null
-    private val _isOpeningChannel = MutableStateFlow(false)
+
+    // An open of a channel from the wallet's own on-chain funds (#283), from the tap until the
+    // channel is ready. Saved, so a restart neither forgets it nor starts a second one.
+    private val channelOpenStore =
+        PendingChannelOpenStore(
+            context.getSharedPreferences(BalanceCacheKey.PREFS_NAME, Context.MODE_PRIVATE)
+        )
+    private val channelOpenLock = Any()
+    private val _pendingChannelOpen = MutableStateFlow(channelOpenStore.load())
+    private val _isOpeningChannel = MutableStateFlow(_pendingChannelOpen.value != null)
     val isOpeningChannelFlow: StateFlow<Boolean> = _isOpeningChannel
-    var isOpeningChannel: Boolean
+    val isOpeningChannel: Boolean
         get() = _isOpeningChannel.value
-        set(value) {
-            _isOpeningChannel.value = value
-        }
+
+    private val _channelOpenProgress = MutableStateFlow<ChannelOpenProgress?>(null)
+    val channelOpenProgress: StateFlow<ChannelOpenProgress?> = _channelOpenProgress
+    // When the wallet last showed a first-payment invoice; a payment to it opens a channel.
+    private val _firstPaymentInvoiceAtMs =
+        MutableStateFlow(channelOpenStore.firstPaymentInvoiceAtMs)
+    val firstPaymentInvoiceAtMs: StateFlow<Long> = _firstPaymentInvoiceAtMs
+    // The node that was asked to open. An open with no funding yet dies with its node, so it
+    // counts as starting only while that node still runs.
+    @Volatile private var channelOpenStartNode: Node? = null
+    private val isStartingChannelOpen: Boolean
+        get() = channelOpenStartNode.let { it != null && it === nodeService.node }
+
+    private var channelOpenSyncJob: Job? = null
+
+    /**
+     * The funding transaction is sent and the wallet has not synced past it, so the wallet still
+     * lists coins that are now in the channel.
+     */
+    private val channelOpenHoldsOnchain: Boolean
+        get() = _pendingChannelOpen.value.let { it?.fundingTxid != null && !it.walletSynced }
+
+    /**
+     * The wallet has no record of the funding yet. Until it has, the Lightning figure and the
+     * on-chain figure can both hold the same coins, so the total counts one of them.
+     */
+    private val channelOpenCountsOneSide: Boolean
+        get() = _pendingChannelOpen.value.let { it?.fundingTxid != null && !it.fundingSeen }
 
     private val _isChannelClosing = MutableStateFlow(false)
     val isChannelClosingFlow: StateFlow<Boolean> = _isChannelClosing
@@ -1245,6 +1279,7 @@ class AppState(private val context: Context) : ViewModel() {
         )
 
     fun start() {
+        nodeService.onchainSpendLocked = _pendingChannelOpen.value?.walletSynced == false
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val db = DatabaseService(context)
@@ -1504,6 +1539,7 @@ class AppState(private val context: Context) : ViewModel() {
                 isPickingMedia = isPickingMedia,
                 negotiatingSplice = isNegotiatingSplice,
                 holdingForLspSplice = isHoldingForLspSplice,
+                startingChannelOpen = isStartingChannelOpen,
             )
         val reason = plan.foregroundServiceReason
         if (reason == null) {
@@ -2255,6 +2291,7 @@ class AppState(private val context: Context) : ViewModel() {
                 _stableChannel.update { it.copy(userChannelId = event.userChannelId) }
                 fundingTxid = event.fundingTxo.txid
                 fundingVout = event.fundingTxo.vout.toInt()
+                onChannelOpenFunded(event.userChannelId, event.fundingTxo.txid)
                 refreshBalances()
                 AuditService.log(
                     "CHANNEL_PENDING",
@@ -2470,12 +2507,15 @@ class AppState(private val context: Context) : ViewModel() {
                 }
             }
             is Event.ChannelClosed -> {
-                handleChannelClosed(
-                    event.channelId,
-                    event.userChannelId,
-                    event.counterpartyNodeId,
-                    event.reason,
-                )
+                // An open the LSP did not take never held funds: there is no close to record.
+                if (!onChannelOpenClosed(event.userChannelId, event.reason)) {
+                    handleChannelClosed(
+                        event.channelId,
+                        event.userChannelId,
+                        event.counterpartyNodeId,
+                        event.reason,
+                    )
+                }
             }
             else -> {}
         }
@@ -4679,6 +4719,398 @@ class AppState(private val context: Context) : ViewModel() {
             }
     }
 
+    // region Opening a channel from on-chain funds (#283)
+
+    /** Callers hold [channelOpenLock]. */
+    private fun setPendingChannelOpen(open: PendingChannelOpen?) {
+        if (open == null) channelOpenStore.clear() else channelOpenStore.save(open)
+        _pendingChannelOpen.value = open
+        _isOpeningChannel.value = open != null
+        nodeService.onchainSpendLocked = open != null && !open.walletSynced
+        if (open == null) {
+            channelOpenStartNode = null
+            _channelOpenProgress.value = null
+        }
+    }
+
+    /** What Home offers for the on-chain balance while the wallet has no channel. */
+    fun channelOpenOffer(pendingOnchainSends: Int): ChannelOpenOffer =
+        ChannelOpenPolicy.offer(
+            ChannelOpenInputs(
+                nodeRunning = nodeService.isRunning,
+                channelCount = nodeService.channels.size,
+                openInProgress = _pendingChannelOpen.value != null,
+                totalOnchainSats = _onchainBalanceSats.value,
+                spendableOnchainSats = _spendableOnchainSats.value,
+                pendingOnchainSends = pendingOnchainSends,
+                isChannelClosing = isChannelClosing,
+                hasClosedChannelFunds = _closedChannelFunds.value != null,
+                isSpliceInFlight = isSweeping || pendingSplice != null,
+                openInvoiceSecsLeft = firstPaymentInvoiceSecsLeft(),
+            )
+        )
+
+    /** A history that cannot be read counts as a send under way, which blocks the open. */
+    private fun pendingOnchainSendCount(): Int =
+        try {
+            databaseService?.getPendingOnchainSends()?.size ?: 0
+        } catch (e: Exception) {
+            Log.w("AppState", "Pending on-chain sends unreadable: ${e.message}")
+            1
+        }
+
+    /** A first-payment invoice was shown: until it expires, a payment to it opens a channel. */
+    fun noteFirstPaymentInvoice() {
+        val now = System.currentTimeMillis()
+        channelOpenStore.firstPaymentInvoiceAtMs = now
+        _firstPaymentInvoiceAtMs.value = now
+    }
+
+    fun firstPaymentInvoiceSecsLeft(): Long =
+        ChannelOpenPolicy.openInvoiceSecsLeft(
+            _firstPaymentInvoiceAtMs.value,
+            System.currentTimeMillis(),
+        )
+
+    /** Why [channelOpenQuote] gave nothing: the open is no longer on offer, or no fee is known. */
+    fun channelOpenQuoteFailure(): String =
+        if (channelOpenOffer(pendingOnchainSendCount()) is ChannelOpenOffer.Available) {
+            ChannelOpenMessages.NO_FEE_ESTIMATE
+        } else {
+            ChannelOpenMessages.NOT_AVAILABLE
+        }
+
+    /**
+     * Amount and estimated network fee of an open now, or null when none can be given. Blocking;
+     * call from Dispatchers.IO.
+     */
+    fun channelOpenQuote(): ChannelOpenQuote? {
+        val amount =
+            (channelOpenOffer(pendingOnchainSendCount()) as? ChannelOpenOffer.Available)?.amountSats
+                ?: return null
+        val rate = fetchFundingFeeRate() ?: return null
+        val deposits =
+            try {
+                nodeService.node
+                    ?.listPayments()
+                    .orEmpty()
+                    .filter {
+                        it.kind is PaymentKind.Onchain &&
+                            it.direction == PaymentDirection.INBOUND &&
+                            it.status != PaymentStatus.FAILED
+                    }
+                    .sortedByDescending { it.latestUpdateTimestamp }
+                    .mapNotNull { it.amountMsat?.toLong()?.div(1000) }
+            } catch (e: Exception) {
+                Log.w("AppState", "listPayments failed estimating the open fee: ${e.message}")
+                emptyList()
+            }
+        val inputs = ChannelOpenFee.estimateInputs(amount, deposits)
+        return ChannelOpenQuote(amount, ChannelOpenFee.estimateSats(rate, inputs))
+    }
+
+    /** The esplora estimate ldk-node funds a channel at. */
+    private fun fetchFundingFeeRate(): Double? {
+        val urls = listOf(chainUrl, Constants.PRIMARY_CHAIN_URL, Constants.FALLBACK_CHAIN_URL)
+        for (baseUrl in urls.distinct()) {
+            try {
+                val request = Request.Builder().url("$baseUrl/fee-estimates").build()
+                httpClient.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) {
+                        val json = JSONObject(response.body?.string().orEmpty())
+                        val estimates =
+                            json
+                                .keys()
+                                .asSequence()
+                                .mapNotNull { key ->
+                                    key.toIntOrNull()?.let { it to json.optDouble(key, Double.NaN) }
+                                }
+                                .toMap()
+                        ChannelOpenFee.fundingRateSatVb(estimates)?.let {
+                            return it
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                /* try next */
+            }
+        }
+        return null
+    }
+
+    /**
+     * Opens a channel to the LSP with the whole on-chain balance, which must still be [quotedSats].
+     * Returns null once the open is sent, or the message to show when nothing was started.
+     * Blocking; call from Dispatchers.IO.
+     */
+    fun startChannelOpen(quotedSats: Long): String? {
+        val pendingSends = pendingOnchainSendCount()
+        val open =
+            synchronized(channelOpenLock) {
+                if (_pendingChannelOpen.value != null) return ChannelOpenMessages.ALREADY_OPENING
+                val amount =
+                    (channelOpenOffer(pendingSends) as? ChannelOpenOffer.Available)?.amountSats
+                        ?: return ChannelOpenMessages.NOT_AVAILABLE
+                if (amount != quotedSats) return ChannelOpenMessages.BALANCE_CHANGED
+                // Saved before the node is asked: a second open inside the wallet's sync window
+                // would spend the same coins and leave a dead channel behind.
+                val open = PendingChannelOpen(System.currentTimeMillis(), amount)
+                if (!channelOpenStore.save(open)) return ChannelOpenMessages.NOT_AVAILABLE
+                // The node first: a balance refresh must never find the open without it.
+                channelOpenStartNode = nodeService.node
+                setPendingChannelOpen(open)
+                open
+            }
+        // An earlier attempt's result no longer describes the wallet.
+        if (_statusMessage.value in ChannelOpenMessages.FAILURES) _statusMessage.value = ""
+        val userChannelId =
+            try {
+                // The wallet learns of its own spends only when it syncs, and the open is built
+                // from what the wallet lists.
+                nodeService.syncWallets()
+                nodeService.refreshChannels()
+                val balances = nodeService.balances() ?: throw NodeService.NodeServiceError()
+                val spendable = balances.spendableOnchainBalanceSats.toLong()
+                if (
+                    nodeService.channels.isNotEmpty() ||
+                        balances.totalOnchainBalanceSats.toLong() != spendable ||
+                        spendable != open.amountSats
+                ) {
+                    abandonChannelOpen("balance_changed")
+                    return ChannelOpenMessages.BALANCE_CHANGED
+                }
+                nodeService.openChannelWithAllFunds(
+                    LspPreferencesManager.getLspPubkey(context),
+                    LspPreferencesManager.getLspAddress(context),
+                )
+            } catch (e: Exception) {
+                // The node can fail after it has made the channel, so its list decides.
+                if (!nodeListsAChannel()) {
+                    abandonChannelOpen(e.message ?: e.javaClass.simpleName)
+                    return if (e is NodeException.ConnectionFailed) ChannelOpenMessages.UNREACHABLE
+                    else WalletErrorMessages.operation(e, ChannelOpenMessages.NOT_AVAILABLE)
+                }
+                null
+            }
+        val stillOpening =
+            synchronized(channelOpenLock) {
+                // Null when the LSP's answer already ended it.
+                val current = _pendingChannelOpen.value
+                if (current != null && current.userChannelId == null && userChannelId != null) {
+                    setPendingChannelOpen(current.copy(userChannelId = userChannelId))
+                }
+                current != null
+            }
+        AuditService.log(
+            "CHANNEL_OPEN_STARTED",
+            mapOf(
+                "user_channel_id" to (userChannelId ?: ""),
+                "amount_sats" to open.amountSats,
+                "still_opening" to stillOpening,
+            ),
+        )
+        refreshAfterChannelOpenStep()
+        return null
+    }
+
+    private fun nodeListsAChannel(): Boolean =
+        try {
+            nodeService.refreshChannels()
+            nodeService.channels.isNotEmpty()
+        } catch (e: Exception) {
+            false
+        }
+
+    /** The open's own state is saved by now; a refresh that fails must not undo or repeat it. */
+    private fun refreshAfterChannelOpenStep() {
+        try {
+            refreshBalances()
+        } catch (e: Exception) {
+            Log.w("AppState", "Balance refresh after a channel open step failed: ${e.message}")
+        }
+    }
+
+    /** The open was not sent, so the coins are untouched. */
+    private fun abandonChannelOpen(reason: String) {
+        synchronized(channelOpenLock) { setPendingChannelOpen(null) }
+        AuditService.log("CHANNEL_OPEN_NOT_STARTED", mapOf("reason" to reason))
+        refreshAfterChannelOpenStep()
+    }
+
+    /** The funding transaction is signed and sent. */
+    private fun onChannelOpenFunded(userChannelId: String, fundingTxid: String) {
+        synchronized(channelOpenLock) {
+            val open = _pendingChannelOpen.value ?: return
+            if (!open.matches(userChannelId) || open.fundingTxid != null) return
+            setPendingChannelOpen(
+                open.copy(
+                    userChannelId = userChannelId,
+                    fundingTxid = fundingTxid,
+                    fundedAtMs = System.currentTimeMillis(),
+                )
+            )
+            channelOpenStartNode = null
+        }
+        syncWalletAfterChannelOpen()
+    }
+
+    private fun onChannelOpenReady(userChannelId: String) {
+        synchronized(channelOpenLock) {
+            val open = _pendingChannelOpen.value ?: return
+            if (!open.matches(userChannelId)) return
+            setPendingChannelOpen(null)
+        }
+        AuditService.log("CHANNEL_OPEN_READY", mapOf("user_channel_id" to userChannelId))
+        _statusMessage.value = ChannelOpenMessages.READY
+    }
+
+    /**
+     * True when the closed channel is an open that was never funded. Nothing moved, so it must not
+     * reach the close handling, which records a channel close and looks for its funds on chain.
+     */
+    private fun onChannelOpenClosed(userChannelId: String, reason: ClosureReason?): Boolean {
+        val open =
+            synchronized(channelOpenLock) {
+                val open = _pendingChannelOpen.value ?: return false
+                if (!open.matches(userChannelId)) return false
+                // Without an id, only the open this node is starting can be meant.
+                if (open.userChannelId == null && !isStartingChannelOpen) return false
+                setPendingChannelOpen(null)
+                open
+            }
+        if (open.fundingTxid != null) return false
+        AuditService.log(
+            "CHANNEL_OPEN_REFUSED",
+            mapOf("user_channel_id" to userChannelId, "reason" to closureReasonData(reason)),
+        )
+        // A throw here would have the event delivered again, with no saved open left to match.
+        refreshAfterChannelOpenStep()
+        _statusMessage.value =
+            when (reason) {
+                is ClosureReason.CounterpartyForceClosed -> ChannelOpenMessages.REFUSED
+                is ClosureReason.DisconnectedPeer -> ChannelOpenMessages.UNREACHABLE
+                else -> ChannelOpenMessages.NOT_CREATED
+            }
+        return true
+    }
+
+    /** Replaces the saved open unless it changed since [expected] was read. */
+    private fun updatePendingChannelOpen(
+        expected: PendingChannelOpen,
+        change: (PendingChannelOpen) -> PendingChannelOpen,
+    ) {
+        synchronized(channelOpenLock) {
+            if (_pendingChannelOpen.value == expected) setPendingChannelOpen(change(expected))
+        }
+    }
+
+    /** Whether the on-chain wallet has a record of [txid], which it makes when a sync finds it. */
+    private fun walletListsOnchainTx(txid: String): Boolean =
+        try {
+            nodeService.node?.listPayments().orEmpty().any {
+                (it.kind as? PaymentKind.Onchain)?.txid == txid
+            }
+        } catch (e: Exception) {
+            Log.w("AppState", "listPayments failed looking for the funding: ${e.message}")
+            false
+        }
+
+    /**
+     * Brings the saved open in line with the node on every balance refresh. That is how the open
+     * ends once the channel is ready, and it also covers a restart: a channel that got funded is
+     * listed again, one that did not is gone.
+     */
+    private fun reconcileChannelOpen() {
+        var open = _pendingChannelOpen.value ?: return
+        val channel = nodeService.channels.firstOrNull { open.matches(it.userChannelId) }
+        if (channel?.isChannelReady == true) {
+            onChannelOpenReady(channel.userChannelId)
+            return
+        }
+        if (channel == null) {
+            if (isStartingChannelOpen) return
+            // Never funded, or closed while the app was away; a close is handled by its event.
+            val cleared =
+                synchronized(channelOpenLock) {
+                    val unchanged = _pendingChannelOpen.value == open && !isStartingChannelOpen
+                    if (unchanged) setPendingChannelOpen(null)
+                    unchanged
+                }
+            if (cleared) {
+                AuditService.log(
+                    "CHANNEL_OPEN_ENDED",
+                    mapOf("funded" to (open.fundingTxid != null), "reason" to "not_listed"),
+                )
+                if (open.fundingTxid == null) {
+                    _statusMessage.value = ChannelOpenMessages.NOT_CREATED
+                }
+            }
+            return
+        }
+        // The funding was sent while the app was not handling the node's events.
+        val listedFunding = channel.fundingTxo?.txid
+        if (open.fundingTxid == null && listedFunding != null) {
+            onChannelOpenFunded(channel.userChannelId, listedFunding)
+            open = _pendingChannelOpen.value ?: return
+        }
+        val fundingTxid = open.fundingTxid
+        if (fundingTxid != null && !open.fundingSeen) {
+            val sight =
+                ChannelOpenPolicy.fundingSight(
+                    walletListsFunding = walletListsOnchainTx(fundingTxid),
+                    confirmations = channel.confirmations?.toInt() ?: 0,
+                    fundedAtMs = open.fundedAtMs,
+                    lastWalletSyncAtMs =
+                        nodeService.node
+                            ?.status()
+                            ?.latestOnchainWalletSyncTimestamp
+                            ?.toLong()
+                            ?.times(1000L),
+                )
+            when (sight) {
+                FundingSight.SEEN ->
+                    updatePendingChannelOpen(open) {
+                        it.copy(walletSynced = true, fundingSeen = true)
+                    }
+                FundingSight.WAIT -> syncWalletAfterChannelOpen()
+                FundingSight.UNSEEN ->
+                    if (!open.walletSynced) {
+                        // The coins are still the wallet's: stop hiding and locking them.
+                        updatePendingChannelOpen(open) { it.copy(walletSynced = true) }
+                        AuditService.log(
+                            "CHANNEL_OPEN_FUNDING_UNSEEN",
+                            mapOf("funding_txid" to fundingTxid),
+                        )
+                        _statusMessage.value = ChannelOpenMessages.FUNDING_UNSEEN
+                    }
+            }
+        }
+        _channelOpenProgress.value =
+            ChannelOpenProgress(
+                amountSats = open.amountSats,
+                fundingTxid = open.fundingTxid,
+                confirmations = channel.confirmations?.toInt(),
+                requiredConfirmations = channel.confirmationsRequired?.toInt(),
+            )
+    }
+
+    /** One wallet sync, then a refresh that checks whether the wallet lists the funding. */
+    private fun syncWalletAfterChannelOpen() {
+        if (channelOpenSyncJob?.isActive == true) return
+        channelOpenSyncJob =
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    nodeService.syncWallets()
+                } catch (e: Exception) {
+                    Log.w("AppState", "Wallet sync after channel open failed: ${e.message}")
+                    return@launch
+                }
+                refreshAfterChannelOpenStep()
+            }
+    }
+
+    // endregion
+
     fun sweepToChannel() {
         releaseStaleSpliceLock()
         if (isSweeping) {
@@ -4813,6 +5245,10 @@ class AppState(private val context: Context) : ViewModel() {
     suspend fun startRestoredNode(mnemonic: String, channelMayExist: Boolean) {
         ownForceClose.clear()
         nodeService.stop()
+        // A restored seed is a different node: the old wallet's open and invoice are not its own.
+        synchronized(channelOpenLock) { setPendingChannelOpen(null) }
+        channelOpenStore.firstPaymentInvoiceAtMs = 0L
+        _firstPaymentInvoiceAtMs.value = 0L
         // A restored seed is a different node: forget the old wallet's email and prompt answers.
         // Before the start, which wipes the old wallet even when it then fails.
         EmailPromptStore.get(context).reset()
@@ -5129,8 +5565,11 @@ class AppState(private val context: Context) : ViewModel() {
                     )
                 pendingOutboundSend
             }
+        reconcileChannelOpen()
+        // The coins went into the channel; until the wallet syncs it would show them twice.
         val (onchain, spendable) =
-            calculateEffectiveBalances(rawOnchain, rawSpendable, effectivePending)
+            if (channelOpenHoldsOnchain) 0L to 0L
+            else calculateEffectiveBalances(rawOnchain, rawSpendable, effectivePending)
 
         // Sync fundingTxid directly from the LDK node's channel details
         // to gracefully handle out-of-band splices (e.g. LSP-initiated)
@@ -5237,7 +5676,7 @@ class AppState(private val context: Context) : ViewModel() {
                 hasReady = hasReady,
                 hasAnyChannel = nodeService.channels.isNotEmpty(),
                 isChannelClosing = isChannelClosing,
-                isOpeningChannel = isOpeningChannel,
+                isOpeningChannel = channelOpenCountsOneSide,
                 isSweeping = isSweeping,
             )
         _totalBalanceSats.value =
@@ -5313,7 +5752,7 @@ class AppState(private val context: Context) : ViewModel() {
                 isChannelClosing = isChannelClosing,
                 isSweeping = isSweeping,
                 pendingSweep = _pendingSweepBalanceSats.value,
-                isOpeningChannel = isOpeningChannel,
+                isOpeningChannel = channelOpenCountsOneSide,
                 hasAnyChannel = hasAnyChannel,
             )
 

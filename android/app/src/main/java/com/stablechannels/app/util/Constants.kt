@@ -79,6 +79,10 @@ object Constants {
     const val STABILITY_MAX_LIGHTNING_SYNC_AGE_SECS: Long = 120
     const val MIN_DISPLAY_USD: Double = 2.0
     const val MAX_CHANNEL_USD: Double = 100.0
+    /** Smallest on-chain balance the app opens a channel with (#283). */
+    const val MIN_CHANNEL_OPEN_SATS: Long = 50_000L
+    /** An open is not offered while its estimated network fee is above this share of the amount. */
+    const val MAX_CHANNEL_OPEN_FEE_PERCENT: Long = 2L
     /** Stable-channel trade fee paid to the LSP as the TRADE_V1 keysend amount. */
     const val STABLE_CHANNEL_TRADE_FEE_RATE: Double = 0.01
     const val LIGHTNING_DEFAULT_FORWARDING_FEE_BASE_MSAT: Long = 1_000L

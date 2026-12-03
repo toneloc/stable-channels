@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.stablechannels.app.AppState
+import com.stablechannels.app.services.ChannelOpenMessages
 import com.stablechannels.app.services.WalletErrorMessages
 import com.stablechannels.app.ui.components.DoneToolbarButton
 import com.stablechannels.app.ui.components.InkButton
@@ -73,6 +74,11 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
     val isOnline by appState.isOnline.collectAsState()
 
     val hasChannel = appState.nodeService.channels.any { it.isChannelReady }
+    // A channel that is still opening cannot receive yet, and a first-payment invoice paid
+    // meanwhile would have the LSP open a second one (#283).
+    val isOpeningChannel by appState.isOpeningChannelFlow.collectAsState()
+    val channelOpening =
+        !hasChannel && (isOpeningChannel || appState.nodeService.channels.isNotEmpty())
 
     val enteredUSD = amountUSD.toDoubleOrNull() ?: 0.0
     val enteredSats = receiveInvoiceSats(enteredUSD, trustedPrice) ?: 0L
@@ -184,7 +190,22 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                 }
             }
         } else {
-            if (!hasChannel) {
+            if (channelOpening) {
+                Card(
+                    colors =
+                        CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer
+                        ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        ChannelOpenMessages.RECEIVE_WHILE_OPENING,
+                        modifier = Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+            } else if (!hasChannel) {
                 Card(
                     colors =
                         CardDefaults.cardColors(
@@ -277,7 +298,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                 )
             }
 
-            if (!hasChannel && enteredUSD > Constants.MAX_CHANNEL_USD) {
+            if (!hasChannel && !channelOpening && enteredUSD > Constants.MAX_CHANNEL_USD) {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     "Amount exceeds $${Constants.MAX_CHANNEL_USD.toInt()} channel limit",
@@ -315,10 +336,9 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                         try {
                             val inv =
                                 if (!hasChannel) {
-                                    appState.nodeService.receiveViaJitChannel(
-                                        sats * 1000,
-                                        "Stable Channels",
-                                    )
+                                    appState.nodeService
+                                        .receiveViaJitChannel(sats * 1000, "Stable Channels")
+                                        .also { appState.noteFirstPaymentInvoice() }
                                 } else {
                                     appState.nodeService.receivePayment(
                                         sats * 1000,
@@ -340,6 +360,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                 },
                 enabled =
                     !isGenerating &&
+                        !channelOpening &&
                         enteredSats > 0 &&
                         (hasChannel || enteredUSD <= Constants.MAX_CHANNEL_USD),
                 modifier = Modifier.fillMaxWidth(),

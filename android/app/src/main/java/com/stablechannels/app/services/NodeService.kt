@@ -43,6 +43,17 @@ class NodeService(private val context: Context) {
     var channels: List<ChannelDetails> = emptyList()
         private set
 
+    /**
+     * Set from the moment a channel open may have spent the on-chain coins until the wallet has
+     * synced past it. Until then the wallet still lists those coins, and a send or another open
+     * would spend them a second time (#283).
+     */
+    @Volatile var onchainSpendLocked = false
+
+    private fun requireOnchainSpendAllowed() {
+        if (onchainSpendLocked) throw OnchainSpendLockedException()
+    }
+
     private val _savedMnemonic =
         MutableStateFlow(
             // Pre-load saved mnemonic from disk so it's available immediately
@@ -252,6 +263,17 @@ class NodeService(private val context: Context) {
         channels = node?.listChannels() ?: emptyList()
     }
 
+    /**
+     * Opens a channel to the LSP with the whole on-chain balance and returns its user channel id.
+     * The LSP is asked to keep no reserve in it: LDK allows that on anchor channels only, so a
+     * refused open ends as a closed channel instead of being retried as a non-anchor one, which the
+     * app's recovery and own force close do not handle (#283).
+     */
+    fun openChannelWithAllFunds(lspPubkey: String, lspAddress: String): String {
+        val n = node ?: throw NodeServiceError()
+        return n.open0reserveChannelWithAll(lspPubkey, lspAddress, null, null)
+    }
+
     fun closeChannel(userChannelId: String, counterpartyNodeId: String) {
         val n = node ?: throw NodeServiceError()
         n.closeChannel(userChannelId, counterpartyNodeId)
@@ -268,11 +290,13 @@ class NodeService(private val context: Context) {
 
     fun spliceIn(userChannelId: String, counterpartyNodeId: String, amountSats: Long) {
         val n = node ?: throw NodeServiceError()
+        requireOnchainSpendAllowed()
         n.spliceIn(userChannelId, counterpartyNodeId, amountSats.toULong())
     }
 
     fun spliceInWithAll(userChannelId: String, counterpartyNodeId: String) {
         val n = node ?: throw NodeServiceError()
+        requireOnchainSpendAllowed()
         n.spliceInWithAll(userChannelId, counterpartyNodeId)
     }
 
@@ -393,6 +417,7 @@ class NodeService(private val context: Context) {
     /** A null [feeRateSatVb] lets the node pick the rate. */
     fun sendOnchain(address: String, amountSats: Long, feeRateSatVb: Double? = null): String {
         val n = node ?: throw NodeServiceError()
+        requireOnchainSpendAllowed()
         return n.onchainPayment()
             .sendToAddress(
                 QRCodeUtils.normalizeAddress(address),
@@ -404,6 +429,7 @@ class NodeService(private val context: Context) {
     /** Sends the whole on-chain balance; the fee at [feeRateSatVb] comes out of it. */
     fun sendAllOnchain(address: String, feeRateSatVb: Double? = null): String {
         val n = node ?: throw NodeServiceError()
+        requireOnchainSpendAllowed()
         return n.onchainPayment()
             .sendAllToAddress(
                 QRCodeUtils.normalizeAddress(address),
@@ -528,6 +554,9 @@ class NodeService(private val context: Context) {
     class NodeServiceError : Exception("Node not running")
 
     class AlreadyRunningException : IllegalStateException("LDK node already running")
+
+    /** The on-chain coins are being moved into a new channel; see [onchainSpendLocked]. */
+    class OnchainSpendLockedException : IllegalStateException(ChannelOpenMessages.SPEND_LOCKED)
 
     /**
      * Thrown by [sendStabilityPayment] when the Lightning wallet's chain sync is too old to safely
