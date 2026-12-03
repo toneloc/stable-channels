@@ -35,6 +35,8 @@ import com.stablechannels.app.domain.EmailPromptPolicy
 import com.stablechannels.app.domain.EmailPromptStoring
 import com.stablechannels.app.models.PaymentRecord
 import com.stablechannels.app.models.TradeRecord
+import com.stablechannels.app.services.ChannelOpenMessages
+import com.stablechannels.app.services.ChannelOpenOffer
 import com.stablechannels.app.services.EmailPromptStore
 import com.stablechannels.app.ui.components.StatusCapsule
 import com.stablechannels.app.ui.email.rememberEmailSettingsModel
@@ -79,6 +81,8 @@ fun HomeScreen(
     val isChannelClosing by appState.isChannelClosingFlow.collectAsState()
     val isOnline by appState.isOnline.collectAsState()
     val isOpeningChannel by appState.isOpeningChannelFlow.collectAsState()
+    val channelOpenProgress by appState.channelOpenProgress.collectAsState()
+    val isNodeRunning by appState.nodeService.isRunningFlow.collectAsState()
     val closedChannelFunds by appState.closedChannelFunds.collectAsState()
     val ownForceClose by appState.ownForceCloseState.collectAsState()
 
@@ -88,12 +92,41 @@ fun HomeScreen(
     var showReceive by remember { mutableStateOf(false) }
     var showBuy by remember { mutableStateOf(false) }
     var showSell by remember { mutableStateOf(false) }
+    var showChannelOpen by remember { mutableStateOf(false) }
     var showEmailPrompt by remember { mutableStateOf(false) }
     var prefillTradeAmount by remember { mutableDoubleStateOf(0.0) }
     var showBTC by remember { mutableStateOf(false) }
     var pendingOnchainReceives by remember { mutableStateOf<List<PaymentRecord>>(emptyList()) }
     var pendingOnchainSends by remember { mutableStateOf<List<PaymentRecord>>(emptyList()) }
     val isSweeping by appState.isSpliceInFlightFlow.collectAsState()
+    // A live first-payment invoice holds the open back; read again as it runs out.
+    val firstPaymentInvoiceAt by appState.firstPaymentInvoiceAtMs.collectAsState()
+    val invoiceSecsLeft by
+        produceState(appState.firstPaymentInvoiceSecsLeft(), firstPaymentInvoiceAt) {
+            while (true) {
+                value = appState.firstPaymentInvoiceSecsLeft()
+                if (value <= 0L) break
+                kotlinx.coroutines.delay(minOf(value, 30L) * 1000L)
+            }
+        }
+    // Whether the on-chain balance can open a channel (#283); the keys are what the rule reads.
+    val channelOpenOffer =
+        remember(
+            invoiceSecsLeft,
+            onchainSats,
+            spendableOnchainSats,
+            lightningSats,
+            pendingOnchainSends,
+            isChannelClosing,
+            closedChannelFunds,
+            isSweeping,
+            hasReadyChannel,
+            isOpeningChannel,
+            isNodeRunning,
+            confirmationUpdateEpoch,
+        ) {
+            appState.channelOpenOffer(pendingOnchainSends.size)
+        }
 
     LaunchedEffect(Unit) {
         emailPromptStore.recordLaunchOnce()
@@ -287,8 +320,14 @@ fun HomeScreen(
                 }
 
             // On-chain section
-            // Stays visible after the balance hits zero while a send or splice is still confirming
-            if (onchainSats > 0 || pendingOnchainSends.isNotEmpty() || isSweeping) {
+            // Stays visible after the balance hits zero while a send, a splice or a channel open is
+            // still confirming
+            if (
+                onchainSats > 0 ||
+                    pendingOnchainSends.isNotEmpty() ||
+                    isSweeping ||
+                    isOpeningChannel
+            ) {
                 val onchainUSD = (onchainSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice
                 val pendingSends = pendingOnchainSends
                 val hasPendingOnchainSend = pendingSends.isNotEmpty()
@@ -370,7 +409,21 @@ fun HomeScreen(
                                 }
                             }
                         }
-                        if (isSweeping && hasPendingOnchainReceive) {
+                        if (isOpeningChannel) {
+                            // The on-chain balance is on its way into a new channel (#283). A
+                            // deposit that arrives meanwhile keeps its own row.
+                            Spacer(Modifier.height(10.dp))
+                            PendingRow(
+                                ChannelOpenMessages.OPENING,
+                                channelOpenProgress?.fundingTxid,
+                                context,
+                                amountSats = channelOpenProgress?.amountSats,
+                                confirmations = channelOpenProgress?.confirmations,
+                                requiredConfirmations = channelOpenProgress?.requiredConfirmations,
+                                btcPrice = btcPrice,
+                            )
+                            PendingReceiveRows(pendingReceives, context, btcPrice)
+                        } else if (isSweeping && hasPendingOnchainReceive) {
                             // Move (splice-in) and a new deposit both in flight — show both
                             // instead of swallowing the deposit under the "Move pending" row.
                             if (!onchainExpanded) {
@@ -630,13 +683,30 @@ fun HomeScreen(
                             // one whose funding is still confirming (#467). A newer deposit can
                             // still be confirming alongside it.
                             PendingReceiveRows(pendingReceives, context, btcPrice)
-                            if (!hasReadyChannel) {
+                            if (channelOpenOffer is ChannelOpenOffer.Available) {
+                                // No channel: the balance can open one itself (#283).
+                                Spacer(Modifier.height(10.dp))
+                                OnchainActionRow(
+                                    label = ChannelOpenMessages.ROW_LABEL,
+                                    button = ChannelOpenMessages.BUTTON,
+                                    onClick = { showChannelOpen = true },
+                                )
+                            } else if (!hasReadyChannel) {
                                 Spacer(Modifier.height(8.dp))
                                 Text(
                                     "Receive a payment over Lightning to activate your account.",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                channelOpenBlockedNote(channelOpenOffer, invoiceSecsLeft)?.let {
+                                    note ->
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        note,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                         pendingSends.forEach { send ->
@@ -786,6 +856,10 @@ fun HomeScreen(
         }
     }
 
+    if (showChannelOpen) {
+        ChannelOpenSheet(appState, btcPrice) { showChannelOpen = false }
+    }
+
     if (showEmailPrompt) {
         EmailPromptSheet(
             model = rememberEmailSettingsModel(appState.nodeService),
@@ -802,6 +876,43 @@ fun HomeScreen(
             currentPrice = btcPrice,
             onDismiss = { selectedPayment = null },
         )
+    }
+}
+
+/** Why the on-chain balance cannot open a channel yet, when the user can do something about it. */
+private fun channelOpenBlockedNote(offer: ChannelOpenOffer, invoiceSecsLeft: Long): String? =
+    when ((offer as? ChannelOpenOffer.Blocked)?.reason) {
+        ChannelOpenOffer.Reason.BELOW_MINIMUM -> ChannelOpenMessages.belowMinimum()
+        ChannelOpenOffer.Reason.INVOICE_OPEN -> ChannelOpenMessages.invoiceOpen(invoiceSecsLeft)
+        else -> null
+    }
+
+/** A label with a small tonal button, like the Move row of the Onchain Account card. */
+@Composable
+private fun OnchainActionRow(label: String, button: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FilledTonalButton(
+            onClick = onClick,
+            shape = RoundedCornerShape(12.dp),
+            colors =
+                ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.15f),
+                    contentColor = MaterialTheme.colorScheme.secondary,
+                ),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+            modifier = Modifier.height(32.dp),
+        ) {
+            Text(button, fontSize = 13.sp)
+        }
     }
 }
 

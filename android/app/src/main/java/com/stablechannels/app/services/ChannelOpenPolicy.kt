@@ -1,6 +1,7 @@
 package com.stablechannels.app.services
 
 import com.stablechannels.app.util.Constants
+import java.util.Locale
 import kotlin.math.ceil
 
 /** What Home offers for on-chain funds while the wallet has no channel (#283). */
@@ -149,6 +150,18 @@ data class ChannelOpenProgress(
 )
 
 object ChannelOpenMessages {
+    const val ROW_LABEL = "No Lightning channel yet"
+    const val BUTTON = "Create channel"
+    const val SHEET_TITLE = "Create channel"
+    const val OPENING = "Creating channel..."
+    val SHEET_NOTES =
+        listOf(
+            "This uses all of your on-chain bitcoin. It can't be cancelled or sped up once sent.",
+            "You can close the app. Your channel is ready the next time you open it after the " +
+                "confirmations.",
+            "At first you can send over Lightning but not receive. Receiving and BTC \u2192 USD " +
+                "start once the provider adds funds to your channel.",
+        )
     const val READY = "Your channel is ready"
     const val ALREADY_OPENING = "A channel is already being created."
     const val BALANCE_CHANGED = "Your on-chain balance changed. Check the amount and try again."
@@ -166,4 +179,18 @@ object ChannelOpenMessages {
     const val RECEIVE_WHILE_OPENING =
         "Your channel is being created. Receiving over Lightning starts once the provider " +
             "adds funds to it."
+
+    fun belowMinimum(): String =
+        "Creating a channel from on-chain funds needs at least ${sats(Constants.MIN_CHANNEL_OPEN_SATS)}."
+
+    fun invoiceOpen(secsLeft: Long): String {
+        val minutes = ((secsLeft + 59L) / 60L).coerceAtLeast(1L)
+        return "Creating a channel from on-chain funds is available in about $minutes min, " +
+            "once your open Lightning invoice has expired."
+    }
+
+    fun feeTooHigh(feeSats: Long): String =
+        "Network fees are high right now (about ${sats(feeSats)}). Try again later."
+
+    private fun sats(amount: Long): String = String.format(Locale.US, "%,d sats", amount)
 }
