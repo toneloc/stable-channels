@@ -1094,7 +1094,7 @@ class AppState {
         // Pick best esplora endpoint BEFORE taking the lock — pure network,
         // no DB access, and it can stall; no reason to hold the dir for it.
         let chainStart = Date()
-        chainURL = await chainSourceProbe.resolve()
+        chainURL = await chainSourceProbe.resolveForLaunch()
         let chainMs = elapsedMs(chainStart)
 
         // Take the wallet-dir lock before any DB access (network-graph purge,
@@ -1127,7 +1127,7 @@ class AppState {
 
         // Load saved channel state from DB
         let dbReadStart = Date()
-        loadChannelFromDB()
+        let hasCachedChannel = loadChannelFromDB()
 
         // Refresh payment status from DB (NSE may have recorded payments while app was closed)
         refreshLatestPaymentStatus()
@@ -1177,7 +1177,10 @@ class AppState {
             }
 
             await MainActor.run {
-                phase = .syncing
+                // A wallet with a saved channel shows its cached balances right away, with the
+                // home syncing indicator, instead of waiting behind the launch animation for the
+                // node to start (as Android does). Failures still move to offline/syncing/error.
+                phase = hasCachedChannel ? .wallet : .syncing
                 isSyncing = true
             }
 
@@ -1706,6 +1709,13 @@ class AppState {
             return
         }
         guard case .wallet = phase else { return }
+        // A launch start can still be running with the wallet already on screen. Never begin a
+        // second node flow alongside it (it would touch the LDK DB while LDK opens it); recheck
+        // once that flow finishes.
+        guard !nodeFlowInProgress, !nodeService.isStarting else {
+            pendingOnlineRetry = true
+            return
+        }
         // buildOwnForceClose has the node stopped and starts it again itself.
         if ownForceCloseBuilding {
             cancelBackgroundStop()
@@ -4371,8 +4381,8 @@ class AppState {
     /// failure or timeout, walks `NodeStartupPolicy.attempts`: every other provider once, then
     /// the preferred provider again after a short delay.
     ///
-    /// Two failover layers exist by design: `ChainSourceProbe` probes connectivity once
-    /// at launch and picks the starting provider; this helper covers failures that only
+    /// Two failover layers exist by design: `ChainSourceProbe` picks the starting provider
+    /// (the last one that worked, or a connectivity probe when there is none); this helper covers failures that only
     /// surface inside `node.start()` itself (fee-rate estimation against the chosen host).
     /// The coordinator records the working URL in the app group so the NSE starts from it too.
     ///

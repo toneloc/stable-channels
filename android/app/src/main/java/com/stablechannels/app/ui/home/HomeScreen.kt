@@ -74,6 +74,7 @@ fun HomeScreen(
     val canMoveToChannel by appState.canMoveToChannel.collectAsState()
     val spendableOnchainSats by appState.spendableOnchainSats.collectAsState()
     val isSyncing by appState.isSyncing.collectAsState()
+    val isNodeRunning by appState.nodeService.isRunningFlow.collectAsState()
     val isFlashing by appState.paymentFlash.collectAsState()
     val confirmationUpdateEpoch by appState.confirmationUpdateEpoch.collectAsState()
     val isChannelClosing by appState.isChannelClosingFlow.collectAsState()
@@ -216,6 +217,8 @@ fun HomeScreen(
                 btcPrice = btcPrice,
                 showBTC = showBTC,
                 isFlashing = isFlashing,
+                // The saved balance shown while the node is still starting.
+                isStale = isSyncing && !isNodeRunning && (totalSats > 0 || totalUSD > 0),
                 onToggleShowBTC = { showBTC = !showBTC },
             )
 

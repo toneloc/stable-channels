@@ -28,7 +28,7 @@ public struct BalanceScaleKinematics: Sendable {
         shimmerDuration: Double = 0.90,
         oscillationPeriod: Double = 2.0,
         maxAngleDegrees: Double = 4.8,
-        settleDuration: Double = 1.2
+        settleDuration: Double = 0.6
     ) {
         self.shimmerDelay = shimmerDelay
         self.shimmerDuration = shimmerDuration
@@ -49,7 +49,7 @@ public struct BalanceScaleKinematics: Sendable {
             }
             let progress = max(0.0, min(1.0, settleElapsed / settleDuration))
             let envelope = exp(-3.2 * progress)
-            let oscillation = cos(3.5 * 2.0 * .pi * progress)
+            let oscillation = cos(2.0 * 2.0 * .pi * progress)
             let linearFade = 1.0 - progress
             let angle = maxAngleDegrees * envelope * oscillation * linearFade
             return .settling(angle: angle)

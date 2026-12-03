@@ -243,6 +243,51 @@ final class NodeStartupCoordinatorTests: XCTestCase {
         XCTAssertEqual(logged.withLock { $0 }.first?.using, fallback)
     }
 
+    /// A launch with a provider that worked before starts on it without a probe round trip.
+    func testLaunch_rememberedProvider_skipsProbe() async {
+        let probed = OSAllocatedUnfairLock(initialState: 0)
+        let logged = OSAllocatedUnfairLock(initialState: [String]())
+        let fallback = fallback
+        let probe = ChainSourceProbe(
+            isReachable: { _ in
+                probed.withLock { $0 += 1 }
+                return true
+            },
+            primary: primary,
+            fallback: fallback,
+            log: { name, _ in logged.withLock { $0.append(name) } },
+            remembered: { fallback }
+        )
+
+        let url = await probe.resolveForLaunch()
+
+        XCTAssertEqual(url, fallback)
+        XCTAssertEqual(probed.withLock { $0 }, 0)
+        XCTAssertEqual(logged.withLock { $0 }, ["CHAIN_SOURCE_REMEMBERED"])
+    }
+
+    /// No remembered provider (first launch), or one that is no longer a known provider: probe as before.
+    func testLaunch_noOrUnknownRememberedProvider_probes() async {
+        for remembered in [nil, "https://retired.example/api"] as [String?] {
+            let probed = OSAllocatedUnfairLock(initialState: 0)
+            let probe = ChainSourceProbe(
+                isReachable: { _ in
+                    probed.withLock { $0 += 1 }
+                    return true
+                },
+                primary: primary,
+                fallback: fallback,
+                log: { _, _ in },
+                remembered: { remembered }
+            )
+
+            let url = await probe.resolveForLaunch()
+
+            XCTAssertEqual(url, primary)
+            XCTAssertEqual(probed.withLock { $0 }, 1)
+        }
+    }
+
     /// Every live probe shares one session capped at the launch budget, so no probe leaves a session behind.
     func testLiveProbe_sharesOneSessionWithTheLaunchBudget() {
         let config = ChainSourceProbe.liveSession.configuration

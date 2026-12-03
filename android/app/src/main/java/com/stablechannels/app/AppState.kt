@@ -1299,7 +1299,8 @@ class AppState(private val context: Context) : ViewModel() {
                         deferNodeStartUntilOnline()
                         return@launch
                     }
-                    chainUrl = resolveChainUrl()
+                    // Show the cached wallet before the chain-source probe: the probe is a
+                    // network round trip (up to its 6s call timeout) the screen need not wait on.
                     val hasCachedChannel = _stableChannel.value.userChannelId.isNotEmpty()
                     if (hasCachedChannel) {
                         _phase.value = Phase.WALLET
@@ -1307,6 +1308,7 @@ class AppState(private val context: Context) : ViewModel() {
                     } else {
                         _phase.value = Phase.SYNCING
                     }
+                    chainUrl = resolveChainUrl()
                     if (!waitForBackgroundService()) {
                         _isSyncing.value = false
                         scheduleNodeStartRetry()
@@ -1721,7 +1723,10 @@ class AppState(private val context: Context) : ViewModel() {
             }
             try {
                 loadChannelFromDB()
-                if (keepWalletVisible) {
+                // Returning to a wallet that was already on screen keeps it there with the home
+                // syncing indicator, as iOS does, instead of covering it with the full-screen
+                // syncing view for the whole node restart.
+                if (keepWalletVisible || _phase.value == Phase.WALLET) {
                     _isSyncing.value = true
                 } else {
                     _phase.value = Phase.SYNCING

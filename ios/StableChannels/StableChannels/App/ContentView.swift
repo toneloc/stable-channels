@@ -26,15 +26,17 @@ struct ContentView: View {
         ZStack {
             switch appState.phase {
             case .loading, .onboarding, .syncing:
-                SyncingView(
-                    isSyncComplete: appState.hasCompletedInitialSync,
-                    isRetrying: appState.isRetryingNodeStart,
-                    onBalanced: {
-                        withAnimation(.easeInOut(duration: 0.35)) {
-                            appState.phase = .wallet
+                LaunchHold(isDeciding: appState.phase == .loading) {
+                    SyncingView(
+                        isSyncComplete: appState.hasCompletedInitialSync,
+                        isRetrying: appState.isRetryingNodeStart,
+                        onBalanced: {
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                appState.phase = .wallet
+                            }
                         }
-                    }
-                )
+                    )
+                }
                 .transition(.opacity)
             case .wallet:
                 MainTabView()
@@ -183,6 +185,34 @@ struct ContentView: View {
 }
 
 // MARK: - Views
+
+/// Holds a plain background (matching the system launch screen) while launch is still deciding
+/// where to go. A wallet with a saved channel goes straight to the wallet within a few frames,
+/// and flashing the launch animation for those frames looks like a glitch. Once launch has
+/// decided on the syncing screen, or is taking longer than `delay`, the content shows and stays.
+struct LaunchHold<Content: View>: View {
+    let isDeciding: Bool
+    var delay: Duration = .milliseconds(400)
+    @ViewBuilder let content: () -> Content
+
+    @State private var delayElapsed = false
+
+    var body: some View {
+        ZStack {
+            if !isDeciding || delayElapsed {
+                content()
+                    .transition(.opacity)
+            } else {
+                Color.clear
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: !isDeciding || delayElapsed)
+        .task {
+            try? await Task.sleep(for: delay)
+            delayElapsed = true
+        }
+    }
+}
 
 struct SyncingView: View {
     var isSyncComplete: Bool = false

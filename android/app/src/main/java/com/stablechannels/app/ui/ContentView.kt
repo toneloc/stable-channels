@@ -14,8 +14,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -34,6 +36,7 @@ import com.stablechannels.app.ui.components.BalanceScaleKinematics.Stage
 import com.stablechannels.app.ui.components.InkButton
 import com.stablechannels.app.ui.components.OfflinePageView
 import com.stablechannels.app.ui.components.UnifiedBalanceLaunchView
+import kotlinx.coroutines.delay
 
 @Composable
 fun ContentView(appState: AppState) {
@@ -45,7 +48,7 @@ fun ContentView(appState: AppState) {
         when (phase) {
             Phase.LOADING,
             Phase.ONBOARDING,
-            Phase.SYNCING -> SyncingView()
+            Phase.SYNCING -> LaunchHold(isDeciding = phase == Phase.LOADING) { SyncingView() }
             Phase.WALLET -> MainTabView(appState)
             Phase.OFFLINE ->
                 OfflinePageView(
@@ -59,6 +62,22 @@ fun ContentView(appState: AppState) {
             Phase.ERROR -> ErrorView(errorMessage) { appState.start() }
         }
     }
+}
+
+/**
+ * Holds the plain background while launch is still deciding where to go. A wallet with a saved
+ * channel reaches the wallet within a few frames, and flashing the launch animation for those
+ * frames looks like a glitch. Once launch has decided on the syncing screen, or is taking longer
+ * than [delayMs], the content shows and stays.
+ */
+@Composable
+private fun LaunchHold(isDeciding: Boolean, delayMs: Long = 400L, content: @Composable () -> Unit) {
+    var delayElapsed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(delayMs)
+        delayElapsed = true
+    }
+    if (!isDeciding || delayElapsed) content()
 }
 
 @Composable

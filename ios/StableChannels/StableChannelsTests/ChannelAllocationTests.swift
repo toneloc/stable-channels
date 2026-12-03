@@ -250,14 +250,14 @@ final class ChannelAllocationTests: XCTestCase {
     func testSettlingStageAndBalanced() {
         let kinematics = BalanceScaleKinematics()
 
-        let settlingStage = kinematics.evaluate(elapsedSinceStart: 2.0, isSyncComplete: true, settleElapsed: 0.6)
+        let settlingStage = kinematics.evaluate(elapsedSinceStart: 2.0, isSyncComplete: true, settleElapsed: 0.3)
         if case .settling(let angle) = settlingStage {
             XCTAssertLessThan(abs(angle), 4.8)
         } else {
             XCTFail("Expected settling stage, got \(settlingStage)")
         }
 
-        let balancedStage = kinematics.evaluate(elapsedSinceStart: 2.0, isSyncComplete: true, settleElapsed: 1.2)
+        let balancedStage = kinematics.evaluate(elapsedSinceStart: 2.0, isSyncComplete: true, settleElapsed: 0.6)
         XCTAssertEqual(balancedStage, .balanced)
     }
 
