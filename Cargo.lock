@@ -8036,7 +8036,7 @@ dependencies = [
 
 [[package]]
 name = "stable-channels"
-version = "0.9.9"
+version = "0.10.0"
 dependencies = [
  "a2",
  "anyhow",
