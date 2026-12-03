@@ -14544,4 +14544,73 @@ pub(crate) mod tests {
         mgr.retry_startup_sync(&fake as &dyn LdkServerCalls).await;
         assert_settled(&mgr, &fake, 100.0 - 98_039.0 * 51_000.0 / 1e8, 68_628);
     }
+
+    #[tokio::test]
+    async fn repricing_waits_for_a_book_update_still_to_save() {
+        let (mut mgr, fake) = pause_fixture(Some(SpendPriceSnapshot { answer: Some(70_000.0), before: Some(60_000.0), provisional: 70_000.0 }));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        let mut proposed = mgr.stable_channels[0].clone();
+        proposed.note = Some("pending".into());
+        mgr.pending_book_updates.insert(
+            pause_uid(),
+            PendingBookUpdate { channel_id: CHANNEL_ID_HEX.into(), proposed, context: "test", audits: Vec::new(), needs_sync: false },
+        );
+        let conn = save_test_connection(&mgr);
+        conn.execute_batch("CREATE TRIGGER p BEFORE UPDATE ON channels WHEN NEW.note = 'pending' BEGIN SELECT RAISE(ABORT,'x'); END;").unwrap();
+        assert!(!mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 60_100.0).await);
+        assert_eq!(mgr.db.load_spend_repricings().unwrap().len(), 1, "the correction waits for the book update before it");
+        // Saved later, the book update would otherwise put back the provisional target.
+        conn.execute_batch("DROP TRIGGER p").unwrap();
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 60_100.0).await);
+        assert_settled(&mgr, &fake, 100.0 - 98_039.0 * 60_100.0 / 1e8, 68_628);
+    }
+
+    #[tokio::test]
+    async fn repricing_releases_a_hold_with_nothing_left_to_reprice() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        mgr.spend_repricing_pending.insert(pause_uid());
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert!(mgr.spend_repricing_pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repricing_sync_waits_for_books_that_match_the_balance() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        // Another 10,000 sats have left; their event is still to come.
+        set_peer_sats(&fake, 58_628);
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert!(mgr.db.load_spend_repricings().unwrap().is_empty());
+        assert!(fake.sends.lock().unwrap().is_empty(), "books that still hold the other spend are not published");
+        assert!(mgr.startup_sync_pending.contains(&pause_uid()));
+    }
+
+    #[tokio::test]
+    async fn repricing_forward_during_a_pause_ends_the_spend_check_it_explains() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        mgr.spend_debounce.insert(pause_uid(), SpendCheck { sightings: 1, seen_sats: 98_039, received_msat: 0 });
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        assert!(mgr.spend_debounce.is_empty(), "the forward explains what the tick saw");
+    }
+
+    #[tokio::test]
+    async fn repricing_splice_during_a_pause_ends_the_spend_check() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        mgr.spend_debounce.insert(pause_uid(), SpendCheck { sightings: 1, seen_sats: 98_039, received_msat: 0 });
+        set_peer_sats(&fake, 68_628);
+        mgr.handle_channel_ready_splice(pause_uid(), Some("txo:0"), &fake as &dyn LdkServerCalls, 0.0).await;
+        assert!(mgr.spend_debounce.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repricing_splice_without_stable_value_waits_as_on_main() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        // A splice in: the peer's side grows.
+        set_peer_sats(&fake, 186_667);
+        mgr.handle_channel_ready_splice(pause_uid(), Some("txo:0"), &fake as &dyn LdkServerCalls, 0.0).await;
+        assert!(mgr.pending_splices.contains_key(&pause_uid()), "it waits for a price, as on main");
+        assert!(mgr.db.load_spend_repricings().unwrap().is_empty());
+        assert!(mgr.spend_repricing_pending.is_empty());
+        assert_saved_books(&mgr, 100.0, 166_667, 0);
+    }
 }
