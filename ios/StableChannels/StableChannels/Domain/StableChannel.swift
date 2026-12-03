@@ -132,8 +132,7 @@ enum StabilitySpendError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .surplusSettling(let owedUSD):
-            let formatted = owedUSD.formatted(.currency(code: "USD"))
-            return "A stability payment of \(formatted) to the LSP is still settling -- retry this payment shortly."
+            return StabilitySurface.current.surplusSettlingMessage(owedUSD: owedUSD)
         }
     }
 }
@@ -164,4 +163,6 @@ struct ChannelSnapshot: Equatable {
     let outboundCapacityMsat: UInt64
     let unspendablePunishmentReserve: UInt64?
     let channelValueSats: UInt64
+    var confirmations: UInt32?
+    var inboundCapacityMsat: UInt64 = 0
 }

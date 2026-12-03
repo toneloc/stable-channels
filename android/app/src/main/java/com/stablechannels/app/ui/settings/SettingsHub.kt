@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.stablechannels.app.AppState
 import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.emailSupport
 import com.stablechannels.app.util.openInAppBrowser
 
 @Composable
@@ -118,6 +119,18 @@ fun SettingsHub(appState: AppState, navController: NavController) {
 
         // Support section
         SettingsSectionHeader(title = "Support", color = Color(0xFF10B981))
+        SettingsNavLink(
+            icon = Icons.Default.MailOutline,
+            iconBackground = Color(0xFF10B981),
+            label = "Talk to us",
+            onClick = { context.emailSupport() },
+        )
+        SettingsNavLink(
+            icon = Icons.Default.Email,
+            iconBackground = Color(0xFF3B82F6),
+            label = "Email",
+            onClick = { navController.navigate(SettingsRoute.Email.route) },
+        )
         SettingsNavLink(
             icon = Icons.Default.MedicalServices,
             iconBackground = Color(0xFF10B981),

@@ -361,6 +361,21 @@ fn user_sats_without_received(channel: &Channel, held_msat: u64, received_msat: 
         .saturating_add(channel.counterparty_unspendable_punishment_reserve)
 }
 
+/// Whether `handle_payment_received` would take these records to the correlated trade path: no signed stability record, and a trade request with a trade id within the handler's size limit.
+pub(crate) fn carries_correlated_trade_request(custom_records: &[CustomTlvRecord]) -> bool {
+    if custom_records.iter().any(|record| record.type_num == SIGNED_STABILITY_TLV_TYPE) {
+        return false;
+    }
+    custom_records
+        .iter()
+        .find(|record| record.type_num == stable_channels::constants::STABLE_CHANNEL_TLV_TYPE)
+        .filter(|record| record.value.len() <= crate::messages::MAX_TLV_VALUE_BYTES)
+        .and_then(|record| std::str::from_utf8(record.value.as_ref()).ok())
+        .and_then(crate::messages::parse_envelope)
+        .and_then(|envelope| crate::messages::parse_trade_payload(&envelope.payload))
+        .is_some_and(|payload| payload.kind == stable_channels::constants::TRADE_MESSAGE_TYPE && payload.trade_id.is_some())
+}
+
 /// Ends the spend check on a channel whose balance, without what the user received during it, covers the backing again.
 fn close_spend_check_if_covered(
     checks: &mut std::collections::HashMap<u128, SpendCheck>,
@@ -2183,6 +2198,19 @@ impl StableChannelManager {
         ldk: &dyn LdkServerCalls,
         btc_price: f64,
     ) -> Handled {
+        self.handle_payment_received_at(custom_records, payment_id, amount_msat, None, ldk, btc_price).await
+    }
+
+    /// As `handle_payment_received`, for a payment LDK recorded at `paid_at` (unix seconds), so a request it carries can be judged by its age.
+    pub async fn handle_payment_received_at(
+        &mut self,
+        custom_records: Vec<CustomTlvRecord>,
+        payment_id: Option<String>,
+        amount_msat: Option<u64>,
+        paid_at: Option<u64>,
+        ldk: &dyn LdkServerCalls,
+        btc_price: f64,
+    ) -> Handled {
         if let Some(record) = custom_records
             .iter()
             .find(|record| record.type_num == SIGNED_STABILITY_TLV_TYPE)
@@ -2230,7 +2258,7 @@ impl StableChannelManager {
                 // after the signature verifies — a forged or unsigned envelope from any peer no
                 // longer writes a settlement row before it is authenticated.
                 return self
-                    .handle_trade_payment(&raw, payment_id.as_deref(), amount_msat, ldk, btc_price)
+                    .handle_trade_payment_at(&raw, payment_id.as_deref(), amount_msat, paid_at, ldk, btc_price)
                     .await;
             } else if rec.value.as_ref() == [1u8] {
                 if let Some(pid) = payment_id.as_deref() {
@@ -3584,7 +3612,8 @@ impl StableChannelManager {
         }
     }
 
-    /// On a forward out of a stable channel, reconcile the spend: native BTC first, overflow reduces `expected_usd`.
+    /// As `handle_payment_forwarded_at`, for a forward dated when it's handled.
+    #[cfg(test)]
     pub async fn handle_payment_forwarded(
         &mut self,
         prev_user_channel_id: String,
@@ -3599,11 +3628,34 @@ impl StableChannelManager {
         ldk: &dyn LdkServerCalls,
         btc_price: f64,
     ) {
+        self.handle_payment_forwarded_at(
+            prev_user_channel_id, next_user_channel_id, prev_channel_id, next_channel_id, prev_node_id, next_node_id,
+            outbound_amount_forwarded_msat, fee_msat, skimmed_fee_msat, None, ldk, btc_price,
+        )
+        .await
+    }
+
+    /// On a forward out of a stable channel, reconcile the spend: native BTC first, overflow reduces `expected_usd`. `received_ms`, when known, is when the daemon received it, and dates its ledger row.
+    pub async fn handle_payment_forwarded_at(
+        &mut self,
+        prev_user_channel_id: String,
+        next_user_channel_id: Option<String>,
+        prev_channel_id: String,
+        next_channel_id: String,
+        prev_node_id: String,
+        next_node_id: String,
+        outbound_amount_forwarded_msat: u64,
+        fee_msat: u64,
+        skimmed_fee_msat: Option<u64>,
+        received_ms: Option<i64>,
+        ldk: &dyn LdkServerCalls,
+        btc_price: f64,
+    ) {
         let total_msat = outbound_amount_forwarded_msat.saturating_add(fee_msat);
         let total_sats = total_msat / 1000;
         // A fractional sat still comes off the floored live balance, so the books charge it. The charge never exceeds what that balance shows.
         let spend_sats = total_msat.div_ceil(1000);
-        let forward_detail = serde_json::json!({
+        let mut forward_detail = serde_json::json!({
             "prev_user_channel_id": prev_user_channel_id,
             "next_user_channel_id": next_user_channel_id,
             "prev_channel_id": prev_channel_id,
@@ -3615,6 +3667,10 @@ impl StableChannelManager {
             "skimmed_fee_msat": skimmed_fee_msat,
             "total_sats": total_sats,
         });
+        if let Some(at) = received_ms {
+            // A saved forward handled after a restart keeps the time it arrived, so it pairs with LDK Server's record of it.
+            forward_detail["occurred_at_ms"] = at.into();
+        }
         let draft = stable_channels::ledger::LedgerEventDraft::from_audit_event(
             "PAYMENT_FORWARDED",
             forward_detail,
@@ -3901,17 +3957,32 @@ impl StableChannelManager {
         ldk: &dyn LdkServerCalls,
         btc_price: f64,
     ) -> Handled {
+        self.handle_trade_payment_at(raw, inbound_payment_id, amount_msat, None, ldk, btc_price).await
+    }
+
+    /// As `handle_trade_payment`, for a request whose payment LDK recorded at `paid_at` (unix seconds).
+    pub async fn handle_trade_payment_at(
+        &mut self,
+        raw: &str,
+        inbound_payment_id: Option<&str>,
+        amount_msat: Option<u64>,
+        paid_at: Option<u64>,
+        ldk: &dyn LdkServerCalls,
+        btc_price: f64,
+    ) -> Handled {
         let mut handled = Handled::Done;
-        self.decide_trade(raw, inbound_payment_id, amount_msat, ldk, btc_price, &mut handled).await;
+        self.decide_trade(raw, inbound_payment_id, amount_msat, paid_at, ldk, btc_price, &mut handled).await;
         handled
     }
 
     /// Sets `handled` to Retry, deciding nothing, when LDK Server didn't answer a read the decision needs.
+    #[allow(clippy::too_many_arguments)]
     async fn decide_trade(
         &mut self,
         raw: &str,
         inbound_payment_id: Option<&str>,
         amount_msat: Option<u64>,
+        paid_at: Option<u64>,
         ldk: &dyn LdkServerCalls,
         btc_price: f64,
         handled: &mut Handled,
@@ -4339,15 +4410,24 @@ impl StableChannelManager {
 
         // Replay protection: reject a signed trade with a stale `ts`; ts==0 means an un-upgraded wallet (no timestamp yet) — accepted until all wallets sign one.
         const TRADE_SIG_WINDOW_SECS: u64 = 300;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         if payload.ts != 0 {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
             if now.abs_diff(payload.ts) > TRADE_SIG_WINDOW_SECS {
                 stable_channels::audit::audit_event(
                     "TRADE_STALE",
                     serde_json::json!({ "ts": payload.ts, "now": now, "channel_id": chan.channel_id, "user_channel_id": chan.user_channel_id.clone() }),
+                );
+                return;
+            }
+        } else if let Some(paid_at) = paid_at.filter(|paid_at| *paid_at > 0) {
+            // Without a timestamp a request is as old as its payment: one held longer than the wallet waits for an answer, as across a long stop, isn't run at today's price.
+            if now.saturating_sub(paid_at) > stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS {
+                stable_channels::audit::audit_event(
+                    "TRADE_STALE",
+                    serde_json::json!({ "paid_at": paid_at, "now": now, "channel_id": chan.channel_id, "user_channel_id": chan.user_channel_id.clone() }),
                 );
                 return;
             }
@@ -4773,6 +4853,8 @@ pub(crate) mod tests {
         pub tracking_mode_fails: bool,
         /// How many more payment lookups fail before they work again.
         pub payment_lookup_failures: AtomicUsize,
+        /// Runs once inside the next payment lookup that fails: something that happens before its caller hears of the failure.
+        pub failed_lookup_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Whether listing channels fails, as it does when the node is down.
         pub list_channels_fails: std::sync::atomic::AtomicBool,
         pub payments_page_size: StdMutex<Option<usize>>,
@@ -4802,6 +4884,10 @@ pub(crate) mod tests {
         pub spendable_onchain_sats: std::sync::atomic::AtomicU64,
         /// Runs once inside the next balance read: something that happens while a caller is away from its tables.
         pub balances_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// When the node last synced its on-chain wallet; by default later than any test's clock.
+        pub onchain_synced_at: StdMutex<Option<u64>>,
+        /// Whether reading the node's info fails.
+        pub node_info_fails: std::sync::atomic::AtomicBool,
     }
 
     /// Use up one of a counter's remaining failures; false once none are left.
@@ -4832,6 +4918,7 @@ pub(crate) mod tests {
                 tracking_mode: StdMutex::new(0),
                 tracking_mode_fails: false,
                 payment_lookup_failures: AtomicUsize::new(0),
+                failed_lookup_hook: StdMutex::new(None),
                 list_channels_fails: std::sync::atomic::AtomicBool::new(false),
                 payments_page_size: StdMutex::new(None),
                 lightning_balances: StdMutex::new(Vec::new()),
@@ -4847,6 +4934,8 @@ pub(crate) mod tests {
                 splice_in_error: StdMutex::new(None),
                 spendable_onchain_sats: std::sync::atomic::AtomicU64::new(0),
                 balances_hook: StdMutex::new(None),
+                onchain_synced_at: StdMutex::new(Some(i64::MAX as u64)),
+                node_info_fails: std::sync::atomic::AtomicBool::new(false),
             }
         }
         pub fn like_ldk_node(mut self) -> Self {
@@ -4897,6 +4986,15 @@ pub(crate) mod tests {
             }
             self.splice_ins.lock().unwrap().push(req);
             Ok(SpliceInResponse {})
+        }
+        async fn get_node_info(&self, _req: GetNodeInfoRequest) -> Result<GetNodeInfoResponse, LdkServerError> {
+            if self.node_info_fails.load(Ordering::SeqCst) {
+                return Err(LdkServerError::new(LdkServerErrorCode::InternalServerError, "node unavailable"));
+            }
+            Ok(GetNodeInfoResponse {
+                latest_onchain_wallet_sync_timestamp: *self.onchain_synced_at.lock().unwrap(),
+                ..Default::default()
+            })
         }
         async fn spontaneous_send(
             &self,
@@ -5030,6 +5128,10 @@ pub(crate) mod tests {
             -> Result<GetPaymentDetailsResponse, LdkServerError> {
             if self.payment_lookup_failures.load(Ordering::SeqCst) > 0 {
                 self.payment_lookup_failures.fetch_sub(1, Ordering::SeqCst);
+                let hook = self.failed_lookup_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
                 return Err(LdkServerError::new(self.failure_code.lock().unwrap().clone(), "payment lookup unavailable"));
             }
             Ok(GetPaymentDetailsResponse {
@@ -5826,6 +5928,80 @@ pub(crate) mod tests {
             100_000.0,
         ).await;
         assert_eq!(mgr.stable_channels.len(), 1);
+    }
+
+    /// A ts-less request on a seeded channel, paid `age_secs` ago (0 = time unknown); returns the expected USD after it is handled and whether it was called stale.
+    async fn ts_less_request_paid(age_secs: Option<u64>) -> (f64, bool) {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let fake = FakeLdkServer::new(vec![make_channel(
+            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
+        )]);
+        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 0.0, 0, 50_000, 50_000, 100_000.0);
+        let records = vec![CustomTlvRecord {
+            type_num: stable_channels::constants::STABLE_CHANNEL_TLV_TYPE,
+            value: trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 8.0).into_bytes().into(),
+        }];
+        let fee_msat = expected_trade_fee_msat(0.0, 8.0, 100_000.0).unwrap();
+        let paid_at = age_secs.map(|age| if age == 0 { 0 } else { test_unix_now() - age });
+        stable_channels::audit::enable_test_capture();
+        mgr.handle_payment_received_at(records, Some("pay_test_1".to_string()), Some(fee_msat), paid_at, &fake, 100_000.0).await;
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let stale = events.iter().any(|(name, data)| name == "TRADE_STALE" && data.get("paid_at").is_some());
+        (mgr.stable_channels[0].expected_usd.0, stale)
+    }
+
+    #[test]
+    fn only_a_request_with_a_trade_id_counts_as_correlated() {
+        let tlv = |type_num: u64, value: String| CustomTlvRecord { type_num, value: value.into_bytes().into() };
+        let stable = stable_channels::constants::STABLE_CHANNEL_TLV_TYPE;
+        let correlated = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &"b".repeat(64), 60.0, 100_000.0);
+        assert!(carries_correlated_trade_request(&[tlv(stable, correlated.clone())]));
+        assert!(!carries_correlated_trade_request(&[tlv(stable, trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0))]), "a legacy request");
+        assert!(!carries_correlated_trade_request(&[tlv(SIGNED_STABILITY_TLV_TYPE, "{}".into()), tlv(stable, correlated.clone())]), "a signed stability record is handled first");
+        assert!(!carries_correlated_trade_request(&[]));
+        // Still valid JSON, but past the size the handler accepts, so the handler would refuse it.
+        let oversize = format!("{correlated}{}", " ".repeat(crate::messages::MAX_TLV_VALUE_BYTES));
+        assert!(!carries_correlated_trade_request(&[tlv(stable, oversize)]), "an oversize request");
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_timestamp_is_not_run_once_its_payment_is_older_than_a_wallet_waits() {
+        let timeout = stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS;
+        assert_eq!(ts_less_request_paid(Some(timeout + 60)).await, (0.0, true), "held past the wallet's wait, as across a long stop");
+        assert_eq!(ts_less_request_paid(Some(60)).await, (8.0, false), "paid a minute ago");
+        assert_eq!(ts_less_request_paid(Some(0)).await, (8.0, false), "an unknown payment time stops nothing");
+        assert_eq!(ts_less_request_paid(None).await, (8.0, false));
+    }
+
+    #[tokio::test]
+    async fn the_event_loop_passes_the_payment_time_to_the_trade_handler() {
+        use ldk_server_client::ldk_server_grpc::events::event_envelope::Event as EventVariant;
+        use ldk_server_client::ldk_server_grpc::events::PaymentReceived;
+        use ldk_server_client::ldk_server_grpc::types::Payment;
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let fake = FakeLdkServer::new(vec![make_channel(
+            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
+        )]);
+        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 0.0, 0, 50_000, 50_000, 100_000.0);
+        let event = EventVariant::PaymentReceived(PaymentReceived {
+            payment: Some(Payment {
+                payment_id: "pay_test_1".to_string(),
+                amount_msat: Some(expected_trade_fee_msat(0.0, 8.0, 100_000.0).unwrap()),
+                latest_update_timestamp: test_unix_now() - stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS - 60,
+                ..Default::default()
+            }),
+            custom_records: vec![CustomTlvRecord {
+                type_num: stable_channels::constants::STABLE_CHANNEL_TLV_TYPE,
+                value: trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 8.0).into_bytes().into(),
+            }],
+            ..Default::default()
+        });
+        let db = mgr.db.clone();
+        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 100_000.0, None).await;
+        assert_eq!(mgr.stable_channels[0].expected_usd.0, 0.0, "a stale request read from the stream isn't run");
     }
 
     #[tokio::test]
@@ -9972,7 +10148,7 @@ pub(crate) mod tests {
             Event::PaymentFailed(PaymentFailed { payment_id: payment_id.into(), payment, reason: None })
         };
         let db = mgr.db.clone();
-        crate::event_loop::dispatch_event(Some(event), mgr, &db, fake, 80_000.0).await
+        crate::event_loop::dispatch_event(Some(event), mgr, &db, fake, 80_000.0, None).await
     }
 
     fn sent_sync_payload(fake: &FakeLdkServer, index: usize) -> serde_json::Value {
@@ -13068,7 +13244,7 @@ pub(crate) mod tests {
             counterparty_node_id: COUNTERPARTY_HEX.into(),
         });
         for event in [negotiated.clone(), negotiated, failed] {
-            let outcome = crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0).await;
+            let outcome = crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;
             assert_eq!(outcome, crate::event_loop::DispatchOutcome::Continue);
         }
         let events = ledger_for(&db, USER_CHANNEL_ID_DECIMAL);
@@ -13106,7 +13282,7 @@ pub(crate) mod tests {
                 }),
                 reason,
             });
-            crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0).await;
+            crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;
         }
         let row = |id: &str| ledger_for(&db, id).into_iter().find(|e| e.event_type == "PAYMENT_FAILED").unwrap();
         assert_eq!(row("route-miss").detail["reason"], "ROUTE_NOT_FOUND");
@@ -13132,7 +13308,7 @@ pub(crate) mod tests {
             former_temporary_channel_id: Some("7e3a8b".into()),
             ..Default::default()
         });
-        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0).await;
+        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;
         let row = ledger_for(&db, USER_CHANNEL_ID_DECIMAL)
             .into_iter()
             .find(|e| e.event_type == "CHANNEL_PENDING")
@@ -13262,7 +13438,7 @@ pub(crate) mod tests {
             outbound_amount_forwarded_msat: 90_000,
             ..Default::default()
         });
-        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0).await;
+        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;
         crate::backfill::backfill_forwards(&fake, &db, None).await;
         let live_row = ledger_for(&db, "live-prev").into_iter().find(|e| e.event_type == "PAYMENT_FORWARDED").unwrap();
         assert_eq!(live_row.detail["skimmed_fee_msat"], 2_500u64);
