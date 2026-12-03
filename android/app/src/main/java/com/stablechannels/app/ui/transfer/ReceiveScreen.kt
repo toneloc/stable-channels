@@ -57,8 +57,7 @@ internal fun receiveInvoiceSats(usd: Double, accountingPrice: Double): Long? =
     accountingSatsFromUSD(usd, accountingPrice)?.takeIf { it <= Long.MAX_VALUE / 1000 }
 
 internal const val RECEIVE_WAITING_FOR_LSP_FUNDING =
-    "Waiting for the provider to add funds to your channel. Receiving over Lightning is " +
-        "available after that."
+    "Receiving over Lightning turns on once Stable Channels adds its side of your account."
 
 /**
  * The most a Lightning receive can be: the LSP pays it out of its side of the ready channels, and a

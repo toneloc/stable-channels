@@ -177,8 +177,8 @@ object ChannelOpenMessages {
         "The channel's transaction has not reached the network. Your bitcoin is still on-chain."
     const val SPEND_LOCKED = "Your channel is being created. Try again in a few minutes."
     const val RECEIVE_WHILE_OPENING =
-        "Your channel is being created. Receiving over Lightning starts once the provider " +
-            "adds funds to it."
+        "Your channel is being created. Receiving over Lightning turns on once Stable " +
+            "Channels adds its side of your account."
 
     fun belowMinimum(): String =
         "Creating a channel from on-chain funds needs at least ${sats(Constants.MIN_CHANNEL_OPEN_SATS)}."
