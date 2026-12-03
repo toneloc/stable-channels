@@ -67,6 +67,18 @@ final class TradeServiceGateTests: XCTestCase {
         XCTAssertFalse(try databaseService.channelRepo.hasUnattachedPreparedTrade())
     }
 
+    func testCapCountsTheWholePositionNotJustTheOrder() throws {
+        nodeService.channelsOverride = [
+            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 10_000)
+        ]
+        sc.expectedUSD = USD(amount: 95)
+        XCTAssertThrowsError(
+            try tradeService.executeSell(sc: sc, amountUSD: 10, feeUSD: 0, price: price)
+        ) { error in
+            XCTAssertEqual(error as? TradeValidationError, .exceedsLspBacking(500))
+        }
+    }
+
     func testIncreaseWithinTheBackingPassesTheLspCheck() {
         nodeService.channelsOverride = [
             ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 1_000)
@@ -116,8 +128,8 @@ final class TradeServiceGateTests: XCTestCase {
 
     func testExceedsLspBackingCopy() {
         XCTAssertEqual(
-            TradeValidationError.exceedsLspBacking(2_333).errorDescription,
-            "Maximum additional trade: $23.33\nThat is what Stable Channels can back right now."
+            TradeValidationError.exceedsLspBacking(500).errorDescription,
+            "Maximum additional trade: $5.00\nThat is what Stable Channels can back right now."
         )
     }
 
@@ -135,5 +147,24 @@ final class TradeServiceGateTests: XCTestCase {
         )
         XCTAssertEqual(cachedOnly.maxSellCents(sc: sc, price: price), 0)
         XCTAssertThrowsError(try cachedOnly.executeSell(sc: sc, amountUSD: 10, feeUSD: 0, price: price))
+    }
+
+    func testOfflineUsesTheCachedLspSideEvenWhenStale() throws {
+        let suite = "TradeServiceGateTests-\(UUID().uuidString)"
+        let cache = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { cache.removePersistentDomain(forName: suite) }
+        cache.set(Int64(100_000), forKey: AppState.BalanceCacheKey.lightning)
+        cache.set(true, forKey: AppState.BalanceCacheKey.hasReadyChannel)
+        cache.set(Int64(1_000), forKey: AppState.BalanceCacheKey.lspSpendable)
+        nodeService.channelsOverride = []
+        let cachedOnly = TradeService(
+            nodeService: nodeService,
+            databaseService: databaseService,
+            balanceCache: cache
+        )
+        XCTAssertEqual(cachedOnly.maxSellCents(sc: sc, price: price), 1_000)
+        XCTAssertThrowsError(try cachedOnly.executeSell(sc: sc, amountUSD: 30, feeUSD: 0, price: price)) { error in
+            XCTAssertEqual(error as? TradeValidationError, .exceedsLspBacking(1_000))
+        }
     }
 }
