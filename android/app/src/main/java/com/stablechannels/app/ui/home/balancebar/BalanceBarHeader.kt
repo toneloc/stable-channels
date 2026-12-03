@@ -41,6 +41,7 @@ fun BalanceBarHeader(
     nativeColor: Color,
     modifier: Modifier = Modifier,
     isOnline: Boolean = true,
+    sellLimitNote: String = StabilizationPolicy.RESERVE_NOTE,
     onEmptyInteraction: (() -> Unit)? = null,
 ) {
     val density = LocalDensity.current
@@ -142,7 +143,7 @@ fun BalanceBarHeader(
                             maxLines = 1,
                         )
                         Text(
-                            text = "Keeps a small BTC reserve in the channel.",
+                            text = sellLimitNote,
                             style =
                                 pillTextStyle.copy(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,

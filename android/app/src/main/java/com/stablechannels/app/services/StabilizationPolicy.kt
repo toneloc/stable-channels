@@ -21,11 +21,36 @@ object StabilizationPolicy {
             ?.let { it - Constants.CLIENT_SAFETY_MARGIN_SATS }
             ?.takeIf { it > 0L }
 
+    /**
+     * Whether the LSP's side of the channel, [lspSats], is enough for a USD balance of [targetUsd].
+     * A channel the user funded starts with nothing on the LSP's side, and the LSP pays the user
+     * from that side when the price falls.
+     */
+    fun lspBacks(lspSats: Long, targetUsd: Double, price: Double): Boolean =
+        // Multiplied out, so a side of exactly the required share is not lost to a division.
+        lspSats.toDouble() * price * 100.0 >=
+            targetUsd * Constants.MIN_LSP_FUNDING_PERCENT * Constants.SATS_IN_BTC
+
+    const val RESERVE_NOTE = "Keeps a small BTC reserve in the channel."
+    const val LSP_FUNDING_NOTE = "Limited by the funds on the provider's side of your channel."
+    const val WAITING_FOR_LSP_FUNDING =
+        "Waiting for the provider to add funds to your channel. BTC \u2192 USD is available " +
+            "after that."
+
+    fun limitNote(lspLimited: Boolean) = if (lspLimited) LSP_FUNDING_NOTE else RESERVE_NOTE
+
     fun maximumMessage(cents: Long) =
         String.format(Locale.US, "Maximum additional trade: $%.2f", cents / 100.0)
 
-    fun limitExceededMessage(cents: Long) =
-        maximumMessage(cents) + "\nKeeps a small BTC reserve in the channel."
+    fun limitExceededMessage(cents: Long, lspLimited: Boolean = false) =
+        maximumMessage(cents) + "\n" + limitNote(lspLimited)
+}
+
+/** The most that can be moved from BTC to USD now, and whether the LSP's side is what limits it. */
+data class SellLimit(val maxCents: Long, val lspLimited: Boolean) {
+    /** Nothing can be stabilized until the LSP has added funds to the channel. */
+    val waitingForLsp: Boolean
+        get() = lspLimited && maxCents == 0L
 }
 
 class TradeValidationException(message: String) : IllegalArgumentException(message)
@@ -36,9 +61,16 @@ data class StabilizationSnapshot(
     val backingSats: Long,
     val expectedUsd: Double,
     val price: Double,
+    /** The LSP's side of the channel as the wallet can receive it; null leaves it unchecked. */
+    val lspSats: Long? = null,
 ) {
     fun accepts(orderCents: Long): Boolean {
         return fits(orderCents, false)
+    }
+
+    fun sellLimit(): SellLimit {
+        val max = maxOrderCents()
+        return SellLimit(max, lspSats != null && copy(lspSats = null).maxOrderCents() > max)
     }
 
     private fun fits(orderCents: Long, searching: Boolean): Boolean {
@@ -65,6 +97,7 @@ data class StabilizationSnapshot(
                 expectedUsd + (amount - amount * Constants.STABLE_CHANNEL_TRADE_FEE_RATE)
             )
         if (target < expectedUsd || (!searching && target == expectedUsd)) return false
+        if (lspSats != null && !StabilizationPolicy.lspBacks(lspSats, target, price)) return false
         val fee =
             (TradeProtocol.expectedTradeFeeMsat(expectedUsd, target, price) ?: return false) / 1000
         if (fee > receiverSats || fee > spendableSats) return false

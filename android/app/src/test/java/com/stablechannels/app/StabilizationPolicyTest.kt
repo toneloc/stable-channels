@@ -89,6 +89,59 @@ class StabilizationPolicyTest {
     }
 
     @Test
+    fun lspSideMustBeTenPercentOfTheUsdBalance() {
+        // $10.00 on the LSP's side at $100,000 backs a USD balance of $100.00 and no more.
+        assertTrue(StabilizationPolicy.lspBacks(10_000, 100.0, 100_000.0))
+        assertFalse(StabilizationPolicy.lspBacks(9_999, 100.0, 100_000.0))
+        assertFalse(StabilizationPolicy.lspBacks(10_000, 100.01, 100_000.0))
+        assertFalse(StabilizationPolicy.lspBacks(0, 0.01, 100_000.0))
+    }
+
+    @Test
+    fun emptyLspSideAllowsNoStabilization() {
+        // A channel the user funded: all 100,000 sats on the user's side, none on the LSP's.
+        val snapshot = StabilizationSnapshot(100_000, 100_000, 0, 0.0, 100_000.0, lspSats = 0)
+        val limit = snapshot.sellLimit()
+        assertEquals(SellLimit(0, lspLimited = true), limit)
+        assertTrue(limit.waitingForLsp)
+        assertFalse(snapshot.accepts(100))
+    }
+
+    @Test
+    fun lspSideCapsTheUsdBalanceTheTradeGives() {
+        // $2.00 on the LSP's side allows a USD balance of $20.00.
+        val snapshot = StabilizationSnapshot(100_000, 100_000, 0, 0.0, 100_000.0, lspSats = 2_000)
+        val limit = snapshot.sellLimit()
+        assertTrue(limit.lspLimited)
+        assertFalse(limit.waitingForLsp)
+        assertTrue("max ${limit.maxCents}", limit.maxCents in 2_000..2_030)
+        assertTrue(snapshot.accepts(limit.maxCents))
+        assertFalse(snapshot.accepts(limit.maxCents + 10))
+
+        // USD already held counts toward the balance the LSP's side has to cover.
+        val holding = snapshot.copy(backingSats = 15_000, expectedUsd = 15.0)
+        assertTrue("max ${holding.maxOrderCents()}", holding.maxOrderCents() in 495..510)
+    }
+
+    @Test
+    fun fundedLspSideLeavesTheUsualLimit() {
+        val unchecked = StabilizationSnapshot(100_000, 100_000, 0, 0.0, 100_000.0)
+        val funded = unchecked.copy(lspSats = 100_000)
+        assertEquals(unchecked.maxOrderCents(), funded.maxOrderCents())
+        assertEquals(SellLimit(unchecked.maxOrderCents(), lspLimited = false), funded.sellLimit())
+        assertFalse(unchecked.sellLimit().lspLimited)
+    }
+
+    @Test
+    fun overLimitFeedbackNamesWhatLimitsTheTrade() {
+        assertEquals(
+            "Maximum additional trade: $0.00\nLimited by the funds on the provider's side of your channel.",
+            StabilizationPolicy.limitExceededMessage(0, lspLimited = true),
+        )
+        assertEquals(StabilizationPolicy.RESERVE_NOTE, StabilizationPolicy.limitNote(false))
+    }
+
+    @Test
     fun changedSnapshotRejectsOldMaximum() {
         val initial = StabilizationSnapshot(200_000, 195_000, 50_000, 50.0, 100_000.0)
         assertFalse(initial.copy(spendableSats = 180_000).accepts(initial.maxOrderCents()))
