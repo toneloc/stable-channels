@@ -655,22 +655,24 @@ impl StableChannelManager {
         ldk: &dyn LdkServerCalls,
         price: f64,
     ) -> bool {
-        if !self.pending_book_updates.is_empty() || !self.pending_splices.is_empty() {
-            let updates: Vec<_> = self.pending_book_updates.keys().copied().collect();
-            for uid in updates {
-                self.persist_pending_book_update(uid);
-            }
+        let pending = !self.pending_book_updates.is_empty() || !self.pending_splices.is_empty();
+        let updates: Vec<_> = self.pending_book_updates.keys().copied().collect();
+        for uid in updates {
+            self.persist_pending_book_update(uid);
+        }
+        // A spend booked without a price is repriced once one returns, before anything acts on its books, a splice still to book included.
+        let repriced = price <= 0.0 || self.settle_spend_repricings(ldk, price).await;
+        if pending {
             let splices = self.pending_splices.clone();
             for (uid, funding_txo) in splices {
-                if !self.pending_book_updates.contains_key(&uid) {
+                let target_to_reprice = price > 0.0 && self.spend_repricing_pending.contains(&uid);
+                if !self.pending_book_updates.contains_key(&uid) && !target_to_reprice {
                     self.handle_channel_ready_splice(uid, funding_txo.as_deref(), ldk, price)
                         .await;
                 }
             }
             self.retry_startup_sync(ldk).await;
         }
-        // A spend booked without a price is repriced once one returns, before anything acts on its books.
-        let repriced = price <= 0.0 || self.settle_spend_repricings(ldk, price).await;
         // Only a calculated correction is an ordering barrier. A splice with no snapshot
         // must not hold the event stream: a later ChannelClosed may be what removes it.
         repriced && self.pending_book_updates.is_empty()
@@ -754,13 +756,15 @@ impl StableChannelManager {
                         "repricing_id": row.id,
                         "booked_channel_id": row.channel_id,
                         "kind": row.kind,
-                        "stable_sats": row.stable_sats,
+                        "stable_sats_spent": row.stable_sats,
                         "usd_charged": row.usd_charged,
                         "expected_usd_before": row.expected_usd_before,
                         "answer": row.answer,
                         "before": row.before,
                         "provisional": row.provisional,
                         "booked_at_ms": row.created_at_ms,
+                        "backing_sats": backing_sats,
+                        "btc_price": repriced.final_price,
                         "after": price,
                         "final_price": repriced.final_price,
                         "cap_usd": repriced.cap_usd,
@@ -769,6 +773,11 @@ impl StableChannelManager {
                         "new_expected_usd": new_expected,
                     }),
                 );
+            }
+            // A splice still to book may have moved the channel to a new id; the SYNC waits for it.
+            if self.pending_splices.contains_key(&uid) {
+                self.startup_sync_pending.insert(uid);
+                continue;
             }
             if listed.is_none() {
                 listed = Some(match ldk.list_channels(ListChannelsRequest {}).await {
@@ -1823,7 +1832,7 @@ impl StableChannelManager {
                             "repricing_id": row.id,
                             "booked_channel_id": row.channel_id,
                             "kind": row.kind,
-                            "stable_sats": row.stable_sats,
+                            "stable_sats_spent": row.stable_sats,
                             "usd_charged": row.usd_charged,
                             "expected_usd_before": row.expected_usd_before,
                             "answer": row.answer,
@@ -14457,7 +14466,9 @@ pub(crate) mod tests {
         assert!(mgr.spend_repricing_pending.is_empty());
         let dropped: Vec<_> = events.iter().filter(|(name, _)| name == "STABLE_SPEND_REPRICING_DROPPED").collect();
         assert_eq!(dropped.len(), 1);
-        assert_eq!(dropped[0].1["stable_sats"], 98_039);
+        assert_eq!(dropped[0].1["stable_sats_spent"], 98_039);
+        let draft = stable_channels::ledger::LedgerEventDraft::from_audit_event("STABLE_SPEND_REPRICING_DROPPED", dropped[0].1.clone());
+        assert_eq!(draft.after.and_then(|after| after.backing_sats), None, "the spent sats are not recorded as backing");
     }
 
     #[tokio::test]
@@ -14612,5 +14623,79 @@ pub(crate) mod tests {
         assert!(mgr.db.load_spend_repricings().unwrap().is_empty());
         assert!(mgr.spend_repricing_pending.is_empty());
         assert_saved_books(&mgr, 100.0, 166_667, 0);
+    }
+
+    #[tokio::test]
+    async fn repricing_ledger_records_the_real_backing() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        stable_channels::audit::enable_test_capture();
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let (_, detail) = events.iter().find(|(name, _)| name == "STABLE_SPEND_REPRICED").expect("the repricing is recorded");
+        let after = stable_channels::ledger::LedgerEventDraft::from_audit_event("STABLE_SPEND_REPRICED", detail.clone())
+            .after
+            .expect("the books after it");
+        assert_eq!((after.backing_sats, after.expected_usd), (Some(68_628), Some(mgr.stable_channels[0].expected_usd.0)));
+    }
+
+    #[tokio::test]
+    async fn repricing_sync_waits_for_a_splice_still_to_book() {
+        const SPLICED_CHANNEL_ID: &str = "0a634c603646c60b0df9f07c3011708652125915c80300a9bb8fb37c9c0de05b";
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        // A splice in confirms during the pause under a new channel id; it took no stable value, so it waits for a price.
+        set_peer_sats(&fake, 118_628);
+        fake.channels.lock().unwrap()[0].channel_id = SPLICED_CHANNEL_ID.into();
+        mgr.handle_channel_ready_splice(pause_uid(), Some("txo:1"), &fake as &dyn LdkServerCalls, 0.0).await;
+        assert!(mgr.pending_splices.contains_key(&pause_uid()));
+        // The price returns between the event lock and the handler.
+        assert_eq!(mgr.settle_for_event(&fake as &dyn LdkServerCalls, 48_000.0).await, 48_000.0);
+        assert!(mgr.db.load_spend_repricings().unwrap().is_empty());
+        assert!(fake.sends.lock().unwrap().is_empty(), "a SYNC under the old channel id would be dropped by the wallet");
+        assert!(mgr.startup_sync_pending.contains(&pause_uid()));
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        let sends = fake.sends.lock().unwrap();
+        assert_eq!(sends.len(), 1, "one SYNC once the splice is booked");
+        let envelope: serde_json::Value = serde_json::from_slice(&sends[0].custom_tlvs[0].value).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(envelope["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["channel_id"], SPLICED_CHANNEL_ID);
+    }
+
+    /// $100 at $60k, 160,000 of its 166,667 sats forwarded during a pause at a 70,000 answer (floored at $0), then a splice out to 3,000 sats left waiting because the node could not list channels.
+    async fn floored_spend_then_pending_splice() -> (StableChannelManager, FakeLdkServer) {
+        let (mut mgr, fake) = pause_fixture(Some(SpendPriceSnapshot { answer: Some(70_000.0), before: Some(60_000.0), provisional: 70_000.0 }));
+        forward_in_pause(&mut mgr, &fake, 160_000).await;
+        assert_eq!(mgr.stable_channels[0].expected_usd.0, 0.0, "the provisional charge is floored at $0");
+        set_peer_sats(&fake, 3_000);
+        fake.list_channels_fails.store(true, Ordering::SeqCst);
+        mgr.handle_channel_ready_splice(pause_uid(), Some("txo:1"), &fake as &dyn LdkServerCalls, 0.0).await;
+        fake.list_channels_fails.store(false, Ordering::SeqCst);
+        assert!(mgr.pending_splices.contains_key(&pause_uid()));
+        (mgr, fake)
+    }
+
+    #[tokio::test]
+    async fn repricing_settles_before_a_splice_still_to_book() {
+        let (mut mgr, fake) = floored_spend_then_pending_splice().await;
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        // 160,000 sats at 60,000 is $96, so $4 comes back; then the splice's 3,667 stable sats are charged at 48,000.
+        assert_target_near(&mgr, 4.0 - 3_667.0 * 48_000.0 / 1e8);
+        assert_eq!(mgr.stable_channels[0].backing_sats, 3_000);
+    }
+
+    #[tokio::test]
+    async fn repricing_splice_waits_for_a_failed_settlement() {
+        let (mut mgr, fake) = floored_spend_then_pending_splice().await;
+        let conn = save_test_connection(&mgr);
+        conn.execute_batch("CREATE TRIGGER d BEFORE DELETE ON spend_repricings BEGIN SELECT RAISE(ABORT,'x'); END;").unwrap();
+        assert!(!mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert!(mgr.pending_splices.contains_key(&pause_uid()), "a splice is not charged against a target still to reprice");
+        assert_eq!(mgr.stable_channels[0].backing_sats, 6_667);
+        conn.execute_batch("DROP TRIGGER d").unwrap();
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert_target_near(&mgr, 4.0 - 3_667.0 * 48_000.0 / 1e8);
     }
 }
