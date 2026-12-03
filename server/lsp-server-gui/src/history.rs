@@ -416,14 +416,12 @@ fn describe(events: &[ChannelLedgerEvent], channel: &str, amount: Option<u64>, t
 		| "BACKSTOP_STABLE_DEDUCTED"
 		| "OUTGOING_STABLE_DEDUCTED"
 		| "STABLE_SPEND_DEDUCTED"
-		| "STABLE_SPEND_REPRICED"
 		| "SPLICE_OUT_STABLE_DEDUCTED" => {
 			let text = match (only.event_type.as_str(), target.map(usd)) {
 				("CHANNEL_ACCOUNTING_STATE_COMMITTED", Some(t)) => format!("Stable target set to {t}"),
 				("STABLE_EDITED", Some(t)) => format!("Operator set the stable target to {t}"),
 				("BACKSTOP_STABLE_DEDUCTED", Some(t)) => format!("Balance fell below the stable target: target lowered to {t}"),
 				("SPLICE_OUT_STABLE_DEDUCTED", Some(t)) => format!("Splice out lowered the stable target to {t}"),
-				("STABLE_SPEND_REPRICED", Some(t)) => format!("Spend repriced: stable target set to {t}"),
 				(_, Some(t)) => format!("Outgoing payment lowered the stable target to {t}"),
 				(_, None) => human_summary(only),
 			};
@@ -520,13 +518,6 @@ mod tests {
 		], "uid");
 		let summaries: Vec<_> = entries.iter().map(|e| e.summary.as_str()).collect();
 		assert_eq!(summaries, ["Wallet online", "Wallet offline", "Wallet online"]);
-	}
-
-	#[test]
-	fn spend_repricing_shows_the_new_target() {
-		let entries = build_entries(&[ev(1, "STABLE_SPEND_REPRICED", serde_json::json!({"new_expected_usd": 50.0}), &[])], "uid");
-		assert_eq!(entries[0].kind, EntryKind::Target);
-		assert_eq!(entries[0].summary, "Spend repriced: stable target set to $50.00");
 	}
 
 	#[test]

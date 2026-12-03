@@ -1075,23 +1075,6 @@ impl Database {
             );",
         )?;
 
-        // A stable spend booked at a provisional price while money had no price; deleted with the save that reprices it, or when its channel closes.
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS spend_repricings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_channel_id TEXT NOT NULL,
-                channel_id TEXT NOT NULL,
-                kind TEXT NOT NULL CHECK (kind IN ('forward', 'splice')),
-                stable_sats INTEGER NOT NULL,
-                usd_charged REAL NOT NULL,
-                expected_usd_before REAL NOT NULL,
-                answer REAL,
-                before_price REAL,
-                provisional REAL NOT NULL,
-                created_at_ms INTEGER NOT NULL
-            );",
-        )?;
-
         // Append-only operator history. There is intentionally no pruning path.
         ledger::init_schema(&conn)?;
 
@@ -1819,13 +1802,13 @@ impl Database {
         native_sats: u64,
         note: Option<&str>,
     ) -> SqliteResult<()> {
-        self.save_channel_inner(channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, false, false, SpendRepricingChange::None)
+        self.save_channel_inner(channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, false, false)
             .map(|_| ())
     }
 
     /// Record a newly seen channel at a $0 target with all its sats native, unless it already has a row, open or closed, under either notation of its id or under its channel id. True if it was recorded.
     pub fn insert_channel_if_absent(&self, channel_id: &str, user_channel_id: &str, native_sats: u64) -> SqliteResult<bool> {
-        self.save_channel_inner(channel_id, user_channel_id, 0.0, 0, native_sats, None, false, true, SpendRepricingChange::None)
+        self.save_channel_inner(channel_id, user_channel_id, 0.0, 0, native_sats, None, false, true)
     }
 
     /// A channel's row, open or closed, keyed under either notation of its id; None when it has none or more than one.
@@ -1852,70 +1835,8 @@ impl Database {
         native_sats: u64,
         note: Option<&str>,
     ) -> SqliteResult<()> {
-        self.save_channel_inner(channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, true, false, SpendRepricingChange::None)
+        self.save_channel_inner(channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, true, false)
             .map(|_| ())
-    }
-
-    /// Save a channel booked for a spend made while money had no price, with the row that reprices it later: both or neither.
-    #[allow(clippy::too_many_arguments)]
-    pub fn save_channel_with_spend_repricing(
-        &self,
-        channel_id: &str,
-        user_channel_id: &str,
-        expected_usd: f64,
-        backing_sats: u64,
-        native_sats: u64,
-        note: Option<&str>,
-        keep_pending_rollback: bool,
-        row: &NewSpendRepricing,
-    ) -> SqliteResult<()> {
-        self.save_channel_inner(
-            channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, keep_pending_rollback, false,
-            SpendRepricingChange::Insert(row),
-        )
-        .map(|_| ())
-    }
-
-    /// Save a channel's repriced target and delete the rows it settles, keeping a pending top-up undoable as a spend's save does: both or neither.
-    #[allow(clippy::too_many_arguments)]
-    pub fn save_channel_after_repricing(
-        &self,
-        channel_id: &str,
-        user_channel_id: &str,
-        expected_usd: f64,
-        backing_sats: u64,
-        native_sats: u64,
-        note: Option<&str>,
-        settled_ids: &[i64],
-    ) -> SqliteResult<()> {
-        self.save_channel_inner(
-            channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, true, false,
-            SpendRepricingChange::Settle(settled_ids),
-        )
-        .map(|_| ())
-    }
-
-    /// Every spend still waiting to be repriced, oldest first.
-    pub fn load_spend_repricings(&self) -> SqliteResult<Vec<SpendRepricingRecord>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!("SELECT {SPEND_REPRICING_COLUMNS} FROM spend_repricings ORDER BY id"))?;
-        let rows = stmt.query_map([], spend_repricing_record)?.collect();
-        rows
-    }
-
-    /// Delete a closed channel's spends waiting to be repriced, and return them.
-    pub fn delete_spend_repricings_for_channel(&self, user_channel_id: &str) -> SqliteResult<Vec<SpendRepricingRecord>> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {SPEND_REPRICING_COLUMNS} FROM spend_repricings WHERE user_channel_id = ?1 ORDER BY id"
-            ))?;
-            let rows = stmt.query_map(params![user_channel_id], spend_repricing_record)?.collect::<SqliteResult<Vec<_>>>()?;
-            conn.execute("DELETE FROM spend_repricings WHERE user_channel_id = ?1", params![user_channel_id])?;
-            Ok(rows)
-        })();
-        finish_transaction(&conn, result)
     }
 
     fn save_channel_inner(
@@ -1928,7 +1849,6 @@ impl Database {
         note: Option<&str>,
         keep_pending_rollback: bool,
         only_if_absent: bool,
-        repricing: SpendRepricingChange<'_>,
     ) -> SqliteResult<bool> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -1977,34 +1897,6 @@ impl Database {
                 || before
                     .as_ref()
                     .map_or(true, |previous| previous.5.as_deref() != note);
-            match repricing {
-                SpendRepricingChange::None => {},
-                SpendRepricingChange::Insert(row) => {
-                    conn.execute(
-                        "INSERT INTO spend_repricings
-                            (user_channel_id, channel_id, kind, stable_sats, usd_charged, expected_usd_before,
-                             answer, before_price, provisional, created_at_ms)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                        params![
-                            user_channel_id,
-                            channel_id,
-                            row.kind,
-                            row.stable_sats as i64,
-                            row.usd_charged,
-                            row.expected_usd_before,
-                            row.answer,
-                            row.before,
-                            row.provisional,
-                            Utc::now().timestamp_millis(),
-                        ],
-                    )?;
-                },
-                SpendRepricingChange::Settle(ids) => {
-                    for id in ids {
-                        conn.execute("DELETE FROM spend_repricings WHERE id = ?1", params![id])?;
-                    }
-                },
-            }
             if !row_changed {
                 return Ok(false);
             }
@@ -5874,65 +5766,6 @@ pub struct ChannelRecord {
     pub native_sats: u64,
 }
 
-/// A spend booked at a provisional price while money had no price, to be repriced once one returns.
-#[derive(Debug, Clone, PartialEq)]
-pub struct NewSpendRepricing {
-    /// "forward" or "splice".
-    pub kind: &'static str,
-    /// The backing sats the provisional charge was priced on.
-    pub stable_sats: u64,
-    /// The provisional deduction from the target, after the $0 floor.
-    pub usd_charged: f64,
-    pub expected_usd_before: f64,
-    pub answer: Option<f64>,
-    pub before: Option<f64>,
-    pub provisional: f64,
-}
-
-/// A saved `NewSpendRepricing`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SpendRepricingRecord {
-    pub id: i64,
-    pub user_channel_id: String,
-    /// The channel id when the spend was booked; a splice may have changed it since.
-    pub channel_id: String,
-    pub kind: String,
-    pub stable_sats: u64,
-    pub usd_charged: f64,
-    pub expected_usd_before: f64,
-    pub answer: Option<f64>,
-    pub before: Option<f64>,
-    pub provisional: f64,
-    pub created_at_ms: i64,
-}
-
-/// What a channel save also does to the spends waiting to be repriced, in the same transaction.
-#[derive(Clone, Copy)]
-enum SpendRepricingChange<'a> {
-    None,
-    Insert(&'a NewSpendRepricing),
-    Settle(&'a [i64]),
-}
-
-const SPEND_REPRICING_COLUMNS: &str =
-    "id, user_channel_id, channel_id, kind, stable_sats, usd_charged, expected_usd_before, answer, before_price, provisional, created_at_ms";
-
-fn spend_repricing_record(row: &rusqlite::Row<'_>) -> SqliteResult<SpendRepricingRecord> {
-    Ok(SpendRepricingRecord {
-        id: row.get(0)?,
-        user_channel_id: row.get(1)?,
-        channel_id: row.get(2)?,
-        kind: row.get(3)?,
-        stable_sats: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-        usd_charged: row.get(5)?,
-        expected_usd_before: row.get(6)?,
-        answer: row.get(7)?,
-        before: row.get(8)?,
-        provisional: row.get(9)?,
-        created_at_ms: row.get(10)?,
-    })
-}
-
 #[derive(Debug, Clone)]
 pub struct TradeRecord {
     pub id: i64,
@@ -9545,103 +9378,5 @@ mod tests {
         let QueueSpliceOutcome::Queued(row) = db.queue_splice_in("9", "peer", 1, 110, 0, "", None).unwrap() else { panic!("queued") };
         db.mark_queued_splice_locked("9", row.request_id, "bb:1", 111).unwrap();
         assert!(db.close_queued_splice_channel("9", "the channel closed", true, 112).unwrap().is_none());
-    }
-
-    fn spend_repricing(stable_sats: u64, usd_charged: f64, expected_usd_before: f64, answer: Option<f64>) -> NewSpendRepricing {
-        NewSpendRepricing {
-            kind: "forward",
-            stable_sats,
-            usd_charged,
-            expected_usd_before,
-            answer,
-            before: Some(60_000.0),
-            provisional: answer.unwrap_or(60_000.0),
-        }
-    }
-
-    fn assert_spend_repricing(record: &SpendRepricingRecord, row: &NewSpendRepricing, channel_id: &str, user_channel_id: &str) {
-        assert_eq!((record.user_channel_id.as_str(), record.channel_id.as_str(), record.kind.as_str()), (user_channel_id, channel_id, row.kind));
-        assert_eq!((record.stable_sats, record.usd_charged, record.expected_usd_before), (row.stable_sats, row.usd_charged, row.expected_usd_before));
-        assert_eq!((record.answer, record.before, record.provisional), (row.answer, row.before, row.provisional));
-        assert!(record.created_at_ms > 0);
-    }
-
-    #[test]
-    fn spend_repricing_is_saved_with_the_channel_books() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path()).unwrap();
-        db.save_channel("chan-1", "7", 100.0, 166_667, 0, None).unwrap();
-        let first = spend_repricing(98_039, 50.0, 100.0, Some(51_000.0));
-        let second = NewSpendRepricing { kind: "splice", ..spend_repricing(10_000, 5.1, 50.0, None) };
-        db.save_channel_with_spend_repricing("chan-1", "7", 50.0, 68_628, 0, Some("n"), true, &first).unwrap();
-        db.save_channel_with_spend_repricing("chan-2", "7", 44.9, 58_628, 0, Some("n"), false, &second).unwrap();
-        drop(db);
-        let reopened = Database::open(dir.path()).unwrap();
-        let books = reopened.load_channel("7").unwrap().unwrap();
-        assert_eq!((books.channel_id.as_str(), books.expected_usd, books.backing_sats, books.native_sats), ("chan-2", 44.9, 58_628, 0));
-        let rows = reopened.load_spend_repricings().unwrap();
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].id < rows[1].id);
-        assert_spend_repricing(&rows[0], &first, "chan-1", "7");
-        assert_spend_repricing(&rows[1], &second, "chan-2", "7");
-    }
-
-    #[test]
-    fn a_failed_spend_repricing_write_saves_no_books() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path()).unwrap();
-        db.save_channel("chan-1", "7", 100.0, 166_667, 0, None).unwrap();
-        rusqlite::Connection::open(dir.path().join(DB_FILENAME))
-            .unwrap()
-            .execute_batch("CREATE TRIGGER t BEFORE INSERT ON spend_repricings BEGIN SELECT RAISE(ABORT,'x'); END;")
-            .unwrap();
-        assert!(db.save_channel_with_spend_repricing("chan-1", "7", 50.0, 68_628, 0, None, true, &spend_repricing(98_039, 50.0, 100.0, Some(51_000.0))).is_err());
-        let books = db.load_channel("7").unwrap().unwrap();
-        assert_eq!((books.expected_usd, books.backing_sats), (100.0, 166_667));
-        assert!(db.load_spend_repricings().unwrap().is_empty());
-    }
-
-    #[test]
-    fn settling_spend_repricings_saves_the_books_and_deletes_the_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path()).unwrap();
-        db.save_channel("chan-1", "7", 100.0, 166_667, 0, None).unwrap();
-        db.save_channel_with_spend_repricing("chan-1", "7", 50.0, 68_628, 0, None, true, &spend_repricing(98_039, 50.0, 100.0, Some(51_000.0))).unwrap();
-        db.save_channel_with_spend_repricing("chan-1", "7", 45.0, 58_628, 0, None, true, &spend_repricing(10_000, 5.0, 50.0, Some(50_000.0))).unwrap();
-        let ids: Vec<i64> = db.load_spend_repricings().unwrap().iter().map(|row| row.id).collect();
-        let blocker = rusqlite::Connection::open(dir.path().join(DB_FILENAME)).unwrap();
-        blocker.execute_batch("CREATE TRIGGER d BEFORE DELETE ON spend_repricings BEGIN SELECT RAISE(ABORT,'x'); END;").unwrap();
-        assert!(db.save_channel_after_repricing("chan-1", "7", 46.0, 58_628, 0, None, &ids).is_err());
-        assert_eq!(db.load_channel("7").unwrap().unwrap().expected_usd, 45.0);
-        assert_eq!(db.load_spend_repricings().unwrap().len(), 2);
-        blocker.execute_batch("DROP TRIGGER d").unwrap();
-        db.save_channel_after_repricing("chan-1", "7", 46.0, 58_628, 0, None, &ids).unwrap();
-        let books = db.load_channel("7").unwrap().unwrap();
-        assert_eq!((books.expected_usd, books.backing_sats, books.native_sats), (46.0, 58_628, 0));
-        assert!(db.load_spend_repricings().unwrap().is_empty());
-    }
-
-    #[test]
-    fn settling_spend_repricings_deletes_the_rows_when_the_books_are_unchanged() {
-        let db = Database::open_in_memory().unwrap();
-        db.save_channel_with_spend_repricing("chan-1", "7", 50.0, 68_628, 0, None, true, &spend_repricing(98_039, 50.0, 100.0, Some(51_000.0))).unwrap();
-        let ids: Vec<i64> = db.load_spend_repricings().unwrap().iter().map(|row| row.id).collect();
-        db.save_channel_after_repricing("chan-1", "7", 50.0, 68_628, 0, None, &ids).unwrap();
-        assert!(db.load_spend_repricings().unwrap().is_empty());
-    }
-
-    #[test]
-    fn closing_a_channel_deletes_only_its_spend_repricings() {
-        let db = Database::open_in_memory().unwrap();
-        let mine = spend_repricing(98_039, 50.0, 100.0, Some(51_000.0));
-        let theirs = spend_repricing(10_000, 5.0, 50.0, None);
-        db.save_channel_with_spend_repricing("chan-1", "7", 50.0, 68_628, 0, None, true, &mine).unwrap();
-        db.save_channel_with_spend_repricing("chan-2", "8", 45.0, 58_628, 0, None, true, &theirs).unwrap();
-        let deleted = db.delete_spend_repricings_for_channel("7").unwrap();
-        assert_eq!(deleted.len(), 1);
-        assert_spend_repricing(&deleted[0], &mine, "chan-1", "7");
-        let left = db.load_spend_repricings().unwrap();
-        assert_eq!(left.len(), 1);
-        assert_spend_repricing(&left[0], &theirs, "chan-2", "8");
     }
 }

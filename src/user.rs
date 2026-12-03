@@ -1296,7 +1296,7 @@ impl UserApp {
                     }
                 }
 
-                std::thread::sleep(Duration::from_secs(BALANCE_UPDATE_INTERVAL_SECS));
+                std::thread::sleep(stable_channels::price_feeds::next_refresh_wait(BALANCE_UPDATE_INTERVAL_SECS));
             }
         });
 

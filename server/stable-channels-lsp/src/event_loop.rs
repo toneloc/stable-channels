@@ -1165,8 +1165,7 @@ where
         drop(mgr);
         return (DispatchOutcome::NotMarked, marking);
     }
-    // A price that returned since the lock first reprices the spends booked without one; until that is saved the event has no price.
-    let btc_price = mgr.settle_for_event(ldk, stable_channels::price_feeds::get_fresh_cached_price_no_fetch()).await;
+    let btc_price = stable_channels::price_feeds::get_fresh_cached_price_no_fetch();
     let outcome = dispatch_event(envelope.event, &mut mgr, db, ldk, btc_price, received_ms).await;
     drop(mgr);
     if outcome == DispatchOutcome::Continue {
