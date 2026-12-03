@@ -670,7 +670,7 @@ impl StableChannelManager {
             self.retry_startup_sync(ldk).await;
         }
         // A spend booked without a price is repriced once one returns, before anything acts on its books.
-        let repriced = !self.hydrated || price <= 0.0 || self.settle_spend_repricings(ldk, price).await;
+        let repriced = price <= 0.0 || self.settle_spend_repricings(ldk, price).await;
         // Only a calculated correction is an ordering barrier. A splice with no snapshot
         // must not hold the event stream: a later ChannelClosed may be what removes it.
         repriced && self.pending_book_updates.is_empty()
@@ -678,7 +678,7 @@ impl StableChannelManager {
 
     /// The price an event is handled at: none until every spend booked without a price is repriced at it.
     pub(crate) async fn settle_for_event(&mut self, ldk: &dyn LdkServerCalls, price: f64) -> f64 {
-        if price <= 0.0 || !self.hydrated || self.settle_spend_repricings(ldk, price).await {
+        if price <= 0.0 || self.settle_spend_repricings(ldk, price).await {
             price
         } else {
             0.0
@@ -2099,7 +2099,6 @@ impl StableChannelManager {
                 self.startup_sync_pending.contains(&sc.user_channel_id)
                     && !self.pending_splices.contains_key(&sc.user_channel_id)
                     && !self.pending_book_updates.contains_key(&sc.user_channel_id)
-                    && !self.spend_repricing_pending.contains(&sc.user_channel_id)
             })
             .map(|sc| {
                 (
