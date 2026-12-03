@@ -160,7 +160,7 @@ object ChannelOpenMessages {
             "You can close the app. Your channel is ready the next time you open it after the " +
                 "confirmations.",
             "At first you can send over Lightning but not receive. Receiving and BTC \u2192 USD " +
-                "start once the provider adds funds to your channel.",
+                "turn on once Stable Channels adds its side of your account.",
         )
     const val READY = "Your channel is ready"
     const val ALREADY_OPENING = "A channel is already being created."
