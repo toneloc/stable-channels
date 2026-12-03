@@ -665,8 +665,7 @@ impl StableChannelManager {
         if pending {
             let splices = self.pending_splices.clone();
             for (uid, funding_txo) in splices {
-                let target_to_reprice = price > 0.0 && self.spend_repricing_pending.contains(&uid);
-                if !self.pending_book_updates.contains_key(&uid) && !target_to_reprice {
+                if !self.pending_book_updates.contains_key(&uid) {
                     self.handle_channel_ready_splice(uid, funding_txo.as_deref(), ldk, price)
                         .await;
                 }
@@ -1442,10 +1441,12 @@ impl StableChannelManager {
                 status: format!("No channel matching: {}", channel_id),
             };
         };
-        if parse_user_channel_id(&channel.user_channel_id).is_some_and(|uid| self.spend_repricing_pending.contains(&uid)) {
+        if expected_usd_in.is_some()
+            && parse_user_channel_id(&channel.user_channel_id).is_some_and(|uid| self.spend_repricing_pending.contains(&uid))
+        {
             return EditOutcome {
                 ok: false,
-                status: "A spend's price correction is pending; retry the edit once a price returns".to_owned(),
+                status: "A spend's price correction is pending; retry the target edit once a price returns".to_owned(),
             };
         }
 
@@ -4169,6 +4170,10 @@ impl StableChannelManager {
         };
         self.pending_splices
             .insert(uid, funding_txo.map(str::to_owned));
+        // A splice is charged only after its channel's spends are repriced; the next priced retry does both in that order.
+        if btc_price > 0.0 && self.spend_repricing_pending.contains(&uid) {
+            return;
+        }
         let snapshot = if btc_price > 0.0 {
             None
         } else {
@@ -14275,8 +14280,8 @@ pub(crate) mod tests {
         let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
         forward_in_pause(&mut mgr, &fake, 98_039).await;
         let books = mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
-        let outcome = mgr.edit_stable_channel(CHANNEL_ID_HEX, None, Some("later".into()), &fake as &dyn LdkServerCalls, 0.0).await;
-        assert_eq!(outcome, EditOutcome { ok: false, status: "A spend's price correction is pending; retry the edit once a price returns".to_owned() });
+        let outcome = mgr.edit_stable_channel(CHANNEL_ID_HEX, Some(20.0), None, &fake as &dyn LdkServerCalls, 0.0).await;
+        assert_eq!(outcome, EditOutcome { ok: false, status: "A spend's price correction is pending; retry the target edit once a price returns".to_owned() });
         let after = mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
         assert_eq!((after.expected_usd, after.backing_sats, after.note), (books.expected_usd, books.backing_sats, books.note));
     }
@@ -14695,6 +14700,48 @@ pub(crate) mod tests {
         assert!(mgr.pending_splices.contains_key(&pause_uid()), "a splice is not charged against a target still to reprice");
         assert_eq!(mgr.stable_channels[0].backing_sats, 6_667);
         conn.execute_batch("DROP TRIGGER d").unwrap();
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert_target_near(&mgr, 4.0 - 3_667.0 * 48_000.0 / 1e8);
+    }
+
+    #[tokio::test]
+    async fn repricing_note_edit_is_allowed_while_a_correction_waits() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        let books = mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+        let outcome = mgr.edit_stable_channel(CHANNEL_ID_HEX, None, Some("later".into()), &fake as &dyn LdkServerCalls, 0.0).await;
+        assert!(outcome.ok, "{}", outcome.status);
+        let after = mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+        assert_eq!((after.expected_usd, after.backing_sats, after.native_sats), (books.expected_usd, books.backing_sats, books.native_sats));
+        assert_eq!(after.note.as_deref(), Some("later"));
+        assert_eq!(mgr.db.load_spend_repricings().unwrap().len(), 1, "a note leaves the correction waiting");
+        assert!(mgr.spend_repricing_pending.contains(&pause_uid()));
+        assert!(fake.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn repricing_clears_a_waiting_splice_of_a_channel_that_left() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        // A splice in during the pause took no stable value, so it waits for a price.
+        set_peer_sats(&fake, 118_628);
+        mgr.handle_channel_ready_splice(pause_uid(), Some("txo:1"), &fake as &dyn LdkServerCalls, 0.0).await;
+        assert!(mgr.pending_splices.contains_key(&pause_uid()));
+        // The channel closes while the event stream is down; a reload drops it, and its correction stays.
+        fake.channels.lock().unwrap().clear();
+        mgr.reconcile_from_grpc(&fake as &dyn LdkServerCalls, 0.0).await;
+        assert!(mgr.stable_channels.is_empty());
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert!(mgr.pending_splices.is_empty(), "a waiting splice of a channel that left would hold back every tick");
+    }
+
+    #[tokio::test]
+    async fn repricing_splice_event_waits_for_the_repricing() {
+        let (mut mgr, fake) = floored_spend_then_pending_splice().await;
+        // The splice's ChannelReady arrives with a price, as when it brings back a channel a reload dropped.
+        mgr.handle_channel_ready_splice(pause_uid(), Some("txo:1"), &fake as &dyn LdkServerCalls, 48_000.0).await;
+        assert!(mgr.pending_splices.contains_key(&pause_uid()), "a splice is not charged against a target still to reprice");
+        assert_eq!(mgr.stable_channels[0].backing_sats, 6_667);
         assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
         assert_target_near(&mgr, 4.0 - 3_667.0 * 48_000.0 / 1e8);
     }
