@@ -55,6 +55,32 @@ final class TradeServiceGateTests: XCTestCase {
         XCTAssertFalse(try databaseService.channelRepo.hasUnattachedPreparedTrade())
     }
 
+    func testIncreaseIsCappedAtWhatTheLspSideCanBack() throws {
+        nodeService.channelsOverride = [
+            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 10_000)
+        ]
+        XCTAssertThrowsError(
+            try tradeService.executeSell(sc: sc, amountUSD: 30, feeUSD: 0, price: price)
+        ) { error in
+            XCTAssertEqual(error as? TradeValidationError, .exceedsLspBacking(2_333))
+        }
+        XCTAssertFalse(try databaseService.channelRepo.hasUnattachedPreparedTrade())
+    }
+
+    func testIncreaseWithinTheBackingPassesTheLspCheck() {
+        nodeService.channelsOverride = [
+            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 10_000)
+        ]
+        do {
+            _ = try tradeService.executeSell(sc: sc, amountUSD: 20, feeUSD: 0, price: price)
+        } catch let error as TradeValidationError {
+            XCTAssertNotEqual(error, .lspSideUnfunded)
+            XCTAssertNotEqual(error, .exceedsLspBacking(2_333))
+        } catch {
+            // Later steps need a running node; only the LSP check matters here.
+        }
+    }
+
     func testDecreaseIsAllowedWithAnUnfundedLspSide() {
         nodeService.channelsOverride = [
             ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 0)
@@ -69,22 +95,29 @@ final class TradeServiceGateTests: XCTestCase {
         }
     }
 
-    func testMaxSellIsZeroWhileTheLspSideIsUnfunded() {
+    func testMaxSellIsZeroUnfundedAndCappedByTheLspSide() {
         nodeService.channelsOverride = [
             ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 0)
         ]
         XCTAssertEqual(tradeService.maxSellCents(sc: sc, price: price), 0)
 
         nodeService.channelsOverride = [
-            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 50_000)
+            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 10_000)
         ]
-        XCTAssertGreaterThan(tradeService.maxSellCents(sc: sc, price: price), 0)
+        XCTAssertEqual(tradeService.maxSellCents(sc: sc, price: price), 2_333)
     }
 
     func testLspSideUnfundedCopy() {
         XCTAssertEqual(
             TradeValidationError.lspSideUnfunded.errorDescription,
             "Stability turns on once Stable Channels adds its side of your account."
+        )
+    }
+
+    func testExceedsLspBackingCopy() {
+        XCTAssertEqual(
+            TradeValidationError.exceedsLspBacking(2_333).errorDescription,
+            "Maximum additional trade: $23.33\nThat is what Stable Channels can back right now."
         )
     }
 

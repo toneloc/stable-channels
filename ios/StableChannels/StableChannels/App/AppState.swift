@@ -349,9 +349,9 @@ class AppState {
         LspBackingPolicy.lspSpendableSats(channels: nodeService.channels.map(ChannelSnapshot.init))
     }
 
-    var isStabilityIncreaseBlocked: Bool {
-        channelPresence.hasReadyChannel
-            && !LspBackingPolicy.allowsStabilityIncrease(lspSpendableSats: lspSpendableSats)
+    /// A ready channel whose LSP side holds nothing yet, as after opening one from on-chain funds.
+    var isLspSideUnfunded: Bool {
+        channelPresence.hasReadyChannel && lspSpendableSats == 0
     }
 
     var hasActiveChannel: Bool {

@@ -57,11 +57,11 @@ final class TradeService {
 
     func maxSellCents(sc: StableChannel, price: Double) -> UInt64 {
         guard stabilityEnabled else { return 0 }
-        guard let live = liveSnapshot(sc: sc, price: price, refresh: false),
-              LspBackingPolicy.allowsStabilityIncrease(lspSpendableSats: live.lspSpendableSats) else {
-            return 0
-        }
-        return live.snapshot.maxOrderCents()
+        guard let live = liveSnapshot(sc: sc, price: price, refresh: false) else { return 0 }
+        let headroom = LspBackingPolicy.headroomCents(
+            expectedUSD: sc.expectedUSD.amount, lspSpendableSats: live.lspSpendableSats, price: price
+        )
+        return min(live.snapshot.maxOrderCents(), headroom)
     }
 
     func executeBuy(
@@ -123,8 +123,12 @@ final class TradeService {
         }
         let snapshot = live.snapshot
         if newExpectedUSD > sc.expectedUSD.amount {
-            guard LspBackingPolicy.allowsStabilityIncrease(lspSpendableSats: live.lspSpendableSats) else {
-                throw TradeValidationError.lspSideUnfunded
+            guard live.lspSpendableSats > 0 else { throw TradeValidationError.lspSideUnfunded }
+            let maxBackedUSD = LspBackingPolicy.maxBackedUSD(lspSpendableSats: live.lspSpendableSats, price: price)
+            guard newExpectedUSD <= maxBackedUSD else {
+                throw TradeValidationError.exceedsLspBacking(LspBackingPolicy.headroomCents(
+                    expectedUSD: sc.expectedUSD.amount, lspSpendableSats: live.lspSpendableSats, price: price
+                ))
             }
             guard amountUSD * 100 < Double(Int64.max),
                   snapshot.accepts(UInt64((amountUSD * 100 + 1e-7).rounded(.down))) else {
