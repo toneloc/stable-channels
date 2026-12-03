@@ -4168,10 +4168,14 @@ impl StableChannelManager {
             self.pending_splices.remove(&uid);
             return;
         };
-        self.pending_splices
-            .insert(uid, funding_txo.map(str::to_owned));
+        let funding_txo_owned = funding_txo.map(str::to_owned);
+        let already_waiting = self.pending_splices.insert(uid, funding_txo_owned.clone()) == Some(funding_txo_owned);
         // A splice is charged only after its channel's spends are repriced; the next priced retry does both in that order.
         if btc_price > 0.0 && self.spend_repricing_pending.contains(&uid) {
+            return;
+        }
+        // A waiting splice is read once without a price; a retry's lower balance may be a payment still in flight.
+        if btc_price <= 0.0 && already_waiting {
             return;
         }
         let snapshot = if btc_price > 0.0 {
@@ -14628,6 +14632,41 @@ pub(crate) mod tests {
         assert!(mgr.db.load_spend_repricings().unwrap().is_empty());
         assert!(mgr.spend_repricing_pending.is_empty());
         assert_saved_books(&mgr, 100.0, 166_667, 0);
+    }
+
+    #[tokio::test]
+    async fn repricing_waiting_splice_is_not_read_again_without_a_price() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        set_peer_sats(&fake, 186_667);
+        mgr.handle_channel_ready_splice(pause_uid(), Some("txo:0"), &fake as &dyn LdkServerCalls, 0.0).await;
+        // A 50,000-sat payment from the user is still in flight.
+        set_peer_sats(&fake, 136_667);
+        for _ in 0..3 {
+            mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 0.0).await;
+        }
+        assert!(mgr.pending_splices.contains_key(&pause_uid()), "it still waits for a price");
+        assert!(mgr.db.load_spend_repricings().unwrap().is_empty(), "a payment in flight is not booked as a spend");
+        assert!(mgr.spend_repricing_pending.is_empty());
+        assert_saved_books(&mgr, 100.0, 166_667, 0);
+        assert!(fake.sends.lock().unwrap().is_empty());
+        // The payment fails and the price returns: the splice is booked once, at that price.
+        set_peer_sats(&fake, 186_667);
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 60_000.0).await);
+        assert!(!mgr.pending_splices.contains_key(&pause_uid()));
+        assert_target_near(&mgr, 100.0);
+    }
+
+    #[tokio::test]
+    async fn repricing_second_splice_in_a_pause_is_booked_at_the_answer() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        set_peer_sats(&fake, 186_667);
+        mgr.handle_channel_ready_splice(pause_uid(), Some("txo:0"), &fake as &dyn LdkServerCalls, 0.0).await;
+        // A splice out with a new outpoint confirms in the same pause.
+        set_peer_sats(&fake, 68_628);
+        mgr.handle_channel_ready_splice(pause_uid(), Some("txo:1"), &fake as &dyn LdkServerCalls, 0.0).await;
+        assert!(!mgr.pending_splices.contains_key(&pause_uid()));
+        assert_eq!(mgr.db.load_spend_repricings().unwrap().len(), 1);
+        assert_target_near(&mgr, 100.0 - 98_039.0 * 51_000.0 / 1e8);
     }
 
     #[tokio::test]
