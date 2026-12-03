@@ -204,13 +204,6 @@ final class RawSQL {
         }
     }
 
-    var changes: Int32 {
-        synchronized {
-            guard let db = getDB() else { return 0 }
-            return sqlite3_changes(db)
-        }
-    }
-
     var lastInsertRowId: Int64 {
         synchronized {
             guard let db = getDB() else { return 0 }

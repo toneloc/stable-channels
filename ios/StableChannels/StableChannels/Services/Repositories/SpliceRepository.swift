@@ -360,7 +360,7 @@ final class SpliceRepository {
     @discardableResult
     func completeSplice(txid: String) -> Bool {
         do {
-            try rawSQL.execute(
+            return try rawSQL.executeReturningChanges(
                 """
                 UPDATE payments
                 SET status = 'completed', confirmations = 1
@@ -369,8 +369,7 @@ final class SpliceRepository {
                   AND status IN ('pending', 'failed')
                 """,
                 params: [.text(txid)]
-            )
-            return rawSQL.changes > 0
+            ) > 0
         } catch {
             return false
         }

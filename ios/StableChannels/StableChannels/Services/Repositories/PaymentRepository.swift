@@ -373,6 +373,7 @@ final class PaymentRepository {
         FROM payments
         WHERE direction = "received"
         AND is_placeholder = 0
+        AND status != 'failed'
         AND NOT (payment_type = 'lightning' AND amount_msat < 1000)
         ORDER BY id DESC LIMIT 1
         """
@@ -787,8 +788,10 @@ final class PaymentRepository {
                 "delta_sats": "\(delta)"
             ])
         }
-        try rawSQL.execute(SharedPaymentSQL.updateChannelBacking, params: [.integer(newBacking), .text(ucid)])
-        let changedRows = rawSQL.changes
+        let changedRows = try rawSQL.executeReturningChanges(
+            SharedPaymentSQL.updateChannelBacking,
+            params: [.integer(newBacking), .text(ucid)]
+        )
         if changedRows != 1 {
             throw DatabaseError.executeFailed(
                 "backing UPDATE affected \(changedRows) rows for user_channel_id=\(ucid)"

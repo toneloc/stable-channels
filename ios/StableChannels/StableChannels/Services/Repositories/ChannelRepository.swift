@@ -127,14 +127,14 @@ final class ChannelRepository {
                 native_sats = ?, note = ?, receiver_sats = ?, latest_price = ?, updated_at = strftime('%s', 'now')
             WHERE user_channel_id = ?
         """
-        try rawSQL.execute(updateSQL, params: [
+        let updated = try rawSQL.executeReturningChanges(updateSQL, params: [
             .text(channelId), .real(expectedUSD), .integer(Int64(backingSats)),
             .integer(Int64(nativeSats)),
             note.map { .text($0) } ?? .null, .integer(Int64(receiverSats)), .real(latestPrice),
             .text(userChannelId)
         ])
 
-        if rawSQL.changes == 0 {
+        if updated == 0 {
             let insertSQL = """
                 INSERT INTO channels (channel_id, user_channel_id, expected_usd, stable_sats, native_sats, note, receiver_sats, latest_price)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -172,12 +172,11 @@ final class ChannelRepository {
                 receiver_sats = ?, latest_price = ?, updated_at = strftime('%s', 'now')
             WHERE user_channel_id = ?
         """
-        try rawSQL.execute(sql, params: [
+        let changedRows = try rawSQL.executeReturningChanges(sql, params: [
             .text(channelId), .real(expectedUSD), .integer(Int64(nativeSats)),
             note.map { .text($0) } ?? .null, .integer(Int64(receiverSats)),
             .real(latestPrice), .text(userChannelId)
         ])
-        let changedRows = rawSQL.changes
         guard changedRows == 1 else {
             throw DatabaseError.executeFailed(
                 "channel metadata UPDATE affected \(changedRows) rows for user_channel_id=\(userChannelId)"

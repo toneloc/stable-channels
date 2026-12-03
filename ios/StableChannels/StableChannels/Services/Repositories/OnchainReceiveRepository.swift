@@ -404,7 +404,7 @@ final class OnchainReceiveRepository {
     @discardableResult
     func updateOnchainReceiveResolution(id: Int64, txid: String) -> Bool {
         do {
-            try rawSQL.execute(
+            return try rawSQL.executeReturningChanges(
                 """
                 UPDATE onchain_receive_txids
                 SET txid = ?, status = 'resolved', resolved_at = strftime('%s', 'now')
@@ -413,8 +413,7 @@ final class OnchainReceiveRepository {
                   AND NOT EXISTS (SELECT 1 FROM onchain_receive_txids WHERE txid = ?)
                 """,
                 params: [.text(txid), .integer(id), .text(txid), .text(txid)]
-            )
-            return rawSQL.changes > 0
+            ) > 0
         } catch {
             return false
         }

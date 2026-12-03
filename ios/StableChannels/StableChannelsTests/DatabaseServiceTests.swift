@@ -982,6 +982,20 @@ final class DatabaseServiceTests: XCTestCase {
         )
     }
 
+    // MARK: - Received-payment banner
+
+    func testTheReceivedBannerSkipsAFailedDeposit() throws {
+        func receive(_ id: String, status: String) throws {
+            _ = try service.paymentRepo.recordPayment(
+                paymentId: id, paymentType: "onchain", direction: "received", amountMsat: 5_000_000,
+                amountUSD: nil, btcPrice: nil, counterparty: nil, status: status
+            )
+        }
+        try receive("deposit-ok", status: "completed")
+        try receive("deposit-failed", status: "failed")
+        XCTAssertEqual(service.paymentRepo.latestReceivedPayment()?.paymentId, "deposit-ok")
+    }
+
     // MARK: - Mobile trade-result protocol
 
     func testTradeProtocolHashAndFeeVectorsMatchRust() {
