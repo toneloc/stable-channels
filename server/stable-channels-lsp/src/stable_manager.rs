@@ -21,7 +21,8 @@ use stable_channels::constants::{
     MAX_TRADE_QUOTE_DEVIATION_PERCENT, SIGNED_STABILITY_TLV_TYPE,
     STABILITY_PAYMENT_AUTH_TTL_SECS,
 };
-use stable_channels::db::{Database, InboundStabilityRegistration, PendingTradeResponse};
+use stable_channels::db::{Database, InboundStabilityRegistration, NewSpendRepricing, PendingTradeResponse};
+use stable_channels::price_feeds::SpendPriceSnapshot;
 use stable_channels::stable::StabilityPaymentDirection;
 use stable_channels::trade::TradeRejectionReason;
 use stable_channels::types::{Bitcoin, StableChannel, USD};
@@ -490,6 +491,19 @@ pub struct StableChannelManager {
     hydrated: bool,
     /// A ready channel could not be registered or its row could not be read, so the next tick loads the list again.
     reconcile_wanted: bool,
+    /// What the price feeds said, for a stable spend made while money has no price.
+    spend_price_source: Box<dyn Fn() -> Option<SpendPriceSnapshot> + Send + Sync>,
+    /// Channels with a spend booked at a provisional price: no SYNC or edit until it is repriced.
+    spend_repricing_pending: std::collections::HashSet<u128>,
+}
+
+/// The price cache's spend snapshot; none in unit tests, which set their own so the process-wide cache can't leak between them.
+fn default_spend_price_source() -> Box<dyn Fn() -> Option<SpendPriceSnapshot> + Send + Sync> {
+    if cfg!(test) {
+        Box::new(|| None)
+    } else {
+        Box::new(stable_channels::price_feeds::get_spend_price_snapshot_no_fetch)
+    }
 }
 
 /// Outcome of a `release_stability_payment` call. `needs_acknowledgement` means nothing was done yet: `status` holds the channel's figures and what the answer would do, for the operator to confirm.
@@ -1219,6 +1233,8 @@ impl StableChannelManager {
             sync_retry_blocked_reported: std::collections::HashSet::new(),
             hydrated: false,
             reconcile_wanted: false,
+            spend_price_source: default_spend_price_source(),
+            spend_repricing_pending: std::collections::HashSet::new(),
         }
     }
 
@@ -1274,6 +1290,12 @@ impl StableChannelManager {
                 status: format!("No channel matching: {}", channel_id),
             };
         };
+        if parse_user_channel_id(&channel.user_channel_id).is_some_and(|uid| self.spend_repricing_pending.contains(&uid)) {
+            return EditOutcome {
+                ok: false,
+                status: "A spend's price correction is pending; retry the edit once a price returns".to_owned(),
+            };
+        }
 
         // Snapshot of any existing record for patch fallback.
         let user_channel_id_str = channel.user_channel_id.clone();
@@ -1747,6 +1769,17 @@ impl StableChannelManager {
                 return;
             }
         };
+        // A spend booked at a provisional price holds its channel across a restart too.
+        let spend_repricing_pending = match self.db.load_spend_repricings() {
+            Ok(rows) => rows.iter().filter_map(|row| parse_user_channel_id(&row.user_channel_id)).collect(),
+            Err(e) => {
+                stable_channels::audit::audit_event(
+                    "DB_READ_FAILED",
+                    serde_json::json!({ "op": "load_spend_repricings", "context": "reconcile", "error": e.to_string() }),
+                );
+                return;
+            }
+        };
 
         // Rebuild the in-memory Vec from the persisted records joined with the live snapshot.
         let mut rebuilt: Vec<StableChannel> = Vec::new();
@@ -1842,6 +1875,7 @@ impl StableChannelManager {
         }
 
         self.stable_channels = rebuilt;
+        self.spend_repricing_pending = spend_repricing_pending;
         self.hydrated = true;
         self.reconcile_wanted = reconcile_wanted;
         info!(
@@ -1890,6 +1924,7 @@ impl StableChannelManager {
                 self.startup_sync_pending.contains(&sc.user_channel_id)
                     && !self.pending_splices.contains_key(&sc.user_channel_id)
                     && !self.pending_book_updates.contains_key(&sc.user_channel_id)
+                    && !self.spend_repricing_pending.contains(&sc.user_channel_id)
             })
             .map(|sc| {
                 (
@@ -3510,6 +3545,10 @@ impl StableChannelManager {
         backing_sats: u64,
         counterparty: &str,
     ) -> bool {
+        // Books with a spend still at a provisional price are never published; its repricing sends the SYNC.
+        if self.spend_repricing_pending.contains(&user_channel_id) {
+            return false;
+        }
         let sync_version = match self.db.next_sync_version(&format!("{}", user_channel_id)) {
             Ok(version) => version,
             Err(e) => {
@@ -3733,6 +3772,12 @@ impl StableChannelManager {
         };
         let (_, post_user_sats) = channel_peer_balances(&chan);
         let channel_id_hex = chan.channel_id.clone();
+        if btc_price <= 0.0 {
+            if let Some(snapshot) = (self.spend_price_source)() {
+                self.book_forward_without_price(target_uid, &chan, post_user_sats, spend_sats, snapshot);
+            }
+            return;
+        }
 
         let persisted = {
             let Some(sc) = self
@@ -3840,6 +3885,82 @@ impl StableChannelManager {
         }
     }
 
+    /// Book a forward that took stable value while money has no price at the feeds' latest answer, saved with the row that reprices it once a price returns. Nothing is booked when the write fails, or when native sats covered it.
+    fn book_forward_without_price(
+        &mut self,
+        uid: u128,
+        chan: &Channel,
+        post_user_sats: u64,
+        spend_sats: u64,
+        snapshot: SpendPriceSnapshot,
+    ) {
+        let Some(idx) = self.stable_channels.iter().position(|sc| sc.user_channel_id == uid) else {
+            return;
+        };
+        let mut proposed = self.stable_channels[idx].clone();
+        let price = snapshot.provisional;
+        let backing_before = proposed.backing_sats;
+        let old_expected = proposed.expected_usd.0;
+        let user_sats_before = post_user_sats.saturating_add(spend_sats);
+        proposed.stable_receiver_btc = Bitcoin::from_sats(post_user_sats);
+        proposed.stable_receiver_usd = USD::from_bitcoin(proposed.stable_receiver_btc, price);
+        let Some(usd_deducted) =
+            stable_channels::stable::reconcile_forwarded(&mut proposed, user_sats_before, spend_sats, price)
+        else {
+            return;
+        };
+        let row = NewSpendRepricing {
+            kind: "forward",
+            stable_sats: spend_sats.saturating_sub(user_sats_before.saturating_sub(backing_before)),
+            usd_charged: usd_deducted,
+            expected_usd_before: old_expected,
+            answer: snapshot.answer,
+            before: snapshot.before,
+            provisional: price,
+        };
+        let ucid_str = uid.to_string();
+        // A top-up still in flight must stay undoable after this spend.
+        if let Err(e) = self.db.save_channel_with_spend_repricing(
+            &chan.channel_id,
+            &ucid_str,
+            proposed.expected_usd.0,
+            proposed.backing_sats,
+            proposed.native_sats,
+            proposed.note.as_deref(),
+            true,
+            &row,
+        ) {
+            error!("[forwarded] db.save_channel_with_spend_repricing failed: {}", e);
+            stable_channels::audit::audit_event(
+                "DB_WRITE_FAILED",
+                serde_json::json!({ "op": "save_channel_with_spend_repricing", "channel_id": chan.channel_id, "context": "handle_payment_forwarded", "user_channel_id": ucid_str, "error": e.to_string() }),
+            );
+            return;
+        }
+        let stable_sats_spent = backing_before.saturating_sub(proposed.backing_sats).min(spend_sats);
+        stable_channels::audit::audit_event(
+            "STABLE_SPEND_DEDUCTED",
+            serde_json::json!({
+                "channel_id": chan.channel_id,
+                "user_channel_id": ucid_str,
+                "total_sats_spent": spend_sats,
+                "native_sats_spent": spend_sats - stable_sats_spent,
+                "stable_sats_spent": stable_sats_spent,
+                "usd_deducted": usd_deducted,
+                "old_expected_usd": old_expected,
+                "new_expected_usd": proposed.expected_usd.0,
+                "btc_price": price,
+                "price": "provisional",
+                "answer": snapshot.answer,
+                "before": snapshot.before,
+            }),
+        );
+        let backing_sats = proposed.backing_sats;
+        self.stable_channels[idx] = proposed;
+        self.spend_repricing_pending.insert(uid);
+        close_spend_check_if_covered(&mut self.spend_debounce, uid, chan, backing_sats);
+    }
+
     /// Post-confirmation splice reconcile: refresh the new balance, infer any stable-spend overflow
     /// via reconcile_outgoing, persist, and SYNC the wallet if stable value was deducted.
     async fn handle_channel_ready_splice(
@@ -3865,9 +3986,15 @@ impl StableChannelManager {
         };
         self.pending_splices
             .insert(uid, funding_txo.map(str::to_owned));
-        if btc_price <= 0.0 {
-            return;
-        }
+        let snapshot = if btc_price > 0.0 {
+            None
+        } else {
+            match (self.spend_price_source)() {
+                Some(snapshot) => Some(snapshot),
+                None => return,
+            }
+        };
+        let btc_price = snapshot.map_or(btc_price, |snapshot| snapshot.provisional);
         let channels = match ldk.list_channels(ListChannelsRequest {}).await {
             Ok(r) => r.channels,
             Err(e) => {
@@ -3902,19 +4029,24 @@ impl StableChannelManager {
         proposed.stable_receiver_usd = USD::from_bitcoin(proposed.stable_receiver_btc, btc_price);
         proposed.latest_price = btc_price;
         stable_channels::stable::recompute_native(&mut proposed);
+        let backing_before = proposed.backing_sats;
+        let old_expected = proposed.expected_usd.0;
         let usd_deducted = stable_channels::stable::reconcile_outgoing(&mut proposed, btc_price);
         let ucid_str = uid.to_string();
         let mut audits = Vec::new();
         if let Some(d) = usd_deducted {
-            audits.push((
-                "SPLICE_OUT_STABLE_DEDUCTED",
-                serde_json::json!({
-                    "channel_id": channel_id_hex,
-                    "user_channel_id": ucid_str,
-                    "usd_deducted": d,
-                    "new_expected_usd": proposed.expected_usd.0,
-                }),
-            ));
+            let mut detail = serde_json::json!({
+                "channel_id": channel_id_hex,
+                "user_channel_id": ucid_str,
+                "usd_deducted": d,
+                "new_expected_usd": proposed.expected_usd.0,
+            });
+            if let Some(snapshot) = snapshot {
+                detail["price"] = "provisional".into();
+                detail["answer"] = snapshot.answer.into();
+                detail["before"] = snapshot.before.into();
+            }
+            audits.push(("SPLICE_OUT_STABLE_DEDUCTED", detail));
         }
         audits.push((
             "CHANNEL_READY_SPLICE",
@@ -3932,6 +4064,46 @@ impl StableChannelManager {
                 "deducted": usd_deducted.is_some(),
             }),
         ));
+        if let Some(snapshot) = snapshot {
+            // A splice that took no stable value waits for a price, as before.
+            let Some(usd_charged) = usd_deducted else {
+                return;
+            };
+            let row = NewSpendRepricing {
+                kind: "splice",
+                stable_sats: backing_before.saturating_sub(their_sats),
+                usd_charged,
+                expected_usd_before: old_expected,
+                answer: snapshot.answer,
+                before: snapshot.before,
+                provisional: btc_price,
+            };
+            if let Err(e) = self.db.save_channel_with_spend_repricing(
+                &channel_id_hex,
+                &ucid_str,
+                proposed.expected_usd.0,
+                proposed.backing_sats,
+                proposed.native_sats,
+                proposed.note.as_deref(),
+                false,
+                &row,
+            ) {
+                error!("[splice] db.save_channel_with_spend_repricing failed: {}", e);
+                stable_channels::audit::audit_event(
+                    "DB_WRITE_FAILED",
+                    serde_json::json!({ "op": "save_channel_with_spend_repricing", "channel_id": channel_id_hex, "context": "handle_channel_ready_splice", "user_channel_id": ucid_str, "error": e.to_string() }),
+                );
+                return;
+            }
+            self.stable_channels[idx] = proposed;
+            self.pending_splices.remove(&uid);
+            self.spend_debounce.remove(&uid);
+            self.spend_repricing_pending.insert(uid);
+            for (event, data) in audits {
+                stable_channels::audit::audit_event(event, data);
+            }
+            return;
+        }
         self.pending_book_updates.insert(
             uid,
             PendingBookUpdate {
@@ -13790,5 +13962,150 @@ pub(crate) mod tests {
         statuses.sort();
         assert_eq!(statuses, vec!["completed", "pending"]);
         assert!(pending.is_empty());
+    }
+
+    /// What the price cache gives a spend during a pause: the feeds answer 51,000, the last confirmed price was 60,000.
+    const PAUSE_SNAPSHOT: SpendPriceSnapshot = SpendPriceSnapshot { answer: Some(51_000.0), before: Some(60_000.0), provisional: 51_000.0 };
+
+    fn pause_uid() -> u128 {
+        USER_CHANNEL_ID_DECIMAL.parse().unwrap()
+    }
+
+    /// The peer's side of the 200,000-sat channel.
+    fn set_peer_sats(fake: &FakeLdkServer, sats: u64) {
+        *fake.channels.lock().unwrap() = vec![make_channel(
+            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 200_000, (200_000 - sats) * 1000, true,
+        )];
+    }
+
+    /// $100 backed by 166,667 sats at $60k, all of the peer's side, saved; a spend with no money price sees `snapshot`.
+    fn pause_fixture(snapshot: Option<SpendPriceSnapshot>) -> (StableChannelManager, FakeLdkServer) {
+        let mut mgr = make_manager();
+        seed_channel(&mut mgr, pause_uid(), COUNTERPARTY_HEX, CHANNEL_ID_HEX, 100.0, 166_667, 0, 166_667, 60_000.0);
+        mgr.db.save_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 100.0, 166_667, 0, None).unwrap();
+        mgr.spend_price_source = Box::new(move || snapshot);
+        let fake = FakeLdkServer::new(vec![]);
+        set_peer_sats(&fake, 166_667);
+        (mgr, fake)
+    }
+
+    /// The peer forwards `sats` out while money has no price.
+    async fn forward_in_pause(mgr: &mut StableChannelManager, fake: &FakeLdkServer, sats: u64) {
+        let live = channel_peer_balances(&fake.channels.lock().unwrap()[0]).1;
+        set_peer_sats(fake, live - sats);
+        mgr.handle_payment_forwarded(
+            USER_CHANNEL_ID_DECIMAL.to_string(), Some("next-ucid".to_string()),
+            CHANNEL_ID_HEX.to_string(), "next-channel".to_string(),
+            COUNTERPARTY_HEX.to_string(), "next-node".to_string(),
+            sats * 1000, 0, None, fake as &dyn LdkServerCalls, 0.0,
+        ).await;
+    }
+
+    fn assert_target_near(mgr: &StableChannelManager, expected: f64) {
+        let sc = &mgr.stable_channels[0];
+        assert!((sc.expected_usd.0 - expected).abs() < 0.01, "expected_usd {}", sc.expected_usd.0);
+        let saved = Database::open(mgr.data_dir()).unwrap().load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+        assert_eq!(saved.expected_usd, sc.expected_usd.0, "the saved target matches the one in memory");
+    }
+
+    #[tokio::test]
+    async fn repricing_forward_during_a_pause_is_booked_at_the_answer() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        assert_target_near(&mgr, 50.0);
+        assert_eq!((mgr.stable_channels[0].backing_sats, mgr.stable_channels[0].native_sats), (68_628, 0));
+        let saved = mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+        assert_eq!((saved.backing_sats, saved.native_sats), (68_628, 0));
+        let rows = mgr.db.load_spend_repricings().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!((row.kind.as_str(), row.user_channel_id.as_str(), row.channel_id.as_str()), ("forward", USER_CHANNEL_ID_DECIMAL, CHANNEL_ID_HEX));
+        assert_eq!((row.stable_sats, row.expected_usd_before), (98_039, 100.0));
+        assert_eq!(row.usd_charged, 100.0 - mgr.stable_channels[0].expected_usd.0);
+        assert_eq!((row.answer, row.before, row.provisional), (Some(51_000.0), Some(60_000.0), 51_000.0));
+        assert!(mgr.spend_repricing_pending.contains(&pause_uid()));
+        assert!(fake.sends.lock().unwrap().is_empty(), "provisional books are never published");
+    }
+
+    #[tokio::test]
+    async fn repricing_forward_without_a_snapshot_is_left_as_on_main() {
+        let (mut mgr, fake) = pause_fixture(None);
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        assert_saved_books(&mgr, 100.0, 166_667, 0);
+        assert!(mgr.db.load_spend_repricings().unwrap().is_empty());
+        assert!(mgr.spend_repricing_pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repricing_failed_write_leaves_the_books_as_on_main() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        save_test_connection(&mgr)
+            .execute_batch("CREATE TRIGGER t BEFORE INSERT ON spend_repricings BEGIN SELECT RAISE(ABORT,'x'); END;")
+            .unwrap();
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        assert_saved_books(&mgr, 100.0, 166_667, 0);
+        assert!(mgr.db.load_spend_repricings().unwrap().is_empty());
+        assert!(mgr.spend_repricing_pending.is_empty());
+        assert!(fake.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn repricing_forward_covered_by_native_needs_no_row() {
+        let mut mgr = make_manager();
+        seed_channel(&mut mgr, pause_uid(), COUNTERPARTY_HEX, CHANNEL_ID_HEX, 100.0, 166_667, 30_000, 196_667, 60_000.0);
+        mgr.db.save_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 100.0, 166_667, 30_000, None).unwrap();
+        mgr.spend_price_source = Box::new(|| Some(PAUSE_SNAPSHOT));
+        let fake = FakeLdkServer::new(vec![]);
+        set_peer_sats(&fake, 196_667);
+        forward_in_pause(&mut mgr, &fake, 10_000).await;
+        assert_saved_books(&mgr, 100.0, 166_667, 30_000);
+        assert!(mgr.db.load_spend_repricings().unwrap().is_empty());
+        assert!(mgr.spend_repricing_pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repricing_splice_during_a_pause_is_booked_at_once() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        set_peer_sats(&fake, 68_628);
+        mgr.handle_channel_ready_splice(pause_uid(), Some("txo:0"), &fake as &dyn LdkServerCalls, 0.0).await;
+        assert_target_near(&mgr, 50.0);
+        assert_eq!(mgr.stable_channels[0].backing_sats, 68_628);
+        let rows = mgr.db.load_spend_repricings().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].kind.as_str(), rows[0].stable_sats, rows[0].expected_usd_before), ("splice", 98_039, 100.0));
+        assert_eq!((rows[0].answer, rows[0].before, rows[0].provisional), (Some(51_000.0), Some(60_000.0), 51_000.0));
+        assert!(mgr.pending_splices.is_empty(), "a booked splice is not retried");
+        assert!(mgr.spend_repricing_pending.contains(&pause_uid()));
+        assert!(fake.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn repricing_held_channel_sends_no_sync() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        mgr.spend_repricing_pending.insert(pause_uid());
+        assert!(!mgr.send_sync_message(&fake, pause_uid(), CHANNEL_ID_HEX, 100.0, 166_667, COUNTERPARTY_HEX).await);
+        assert!(fake.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn repricing_edit_waits_for_the_correction() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        let books = mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+        let outcome = mgr.edit_stable_channel(CHANNEL_ID_HEX, None, Some("later".into()), &fake as &dyn LdkServerCalls, 0.0).await;
+        assert_eq!(outcome, EditOutcome { ok: false, status: "A spend's price correction is pending; retry the edit once a price returns".to_owned() });
+        let after = mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+        assert_eq!((after.expected_usd, after.backing_sats, after.note), (books.expected_usd, books.backing_sats, books.note));
+    }
+
+    #[tokio::test]
+    async fn repricing_restart_during_a_pause_sends_no_provisional_sync() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        let mut after = restarted(&mgr);
+        after.reconcile_from_grpc(&fake as &dyn LdkServerCalls, 0.0).await;
+        assert!(after.is_hydrated());
+        assert!(after.spend_repricing_pending.contains(&pause_uid()));
+        assert!(fake.sends.lock().unwrap().is_empty(), "the startup SYNC waits for the correction");
     }
 }
