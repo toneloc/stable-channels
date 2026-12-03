@@ -52,6 +52,8 @@ class ReceiveScreenTrustedPriceTest {
         node = mock(NodeService::class.java)
         val channel = mock(ChannelDetails::class.java)
         `when`(channel.isChannelReady).thenReturn(true)
+        // 1 BTC on the LSP's side, so the amounts below fit.
+        `when`(channel.inboundCapacityMsat).thenReturn(100_000_000_000uL)
         `when`(node.channels).thenReturn(listOf(channel))
         // Stop at the node call; the test only checks what it was asked for.
         doAnswer { throw IllegalStateException("node not running") }

@@ -37,8 +37,10 @@ import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.InputSanitizer
 import com.stablechannels.app.util.btcSpacedFormatted
 import com.stablechannels.app.util.usdFormatted
+import kotlin.math.floor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import org.lightningdevkit.ldknode.ChannelDetails
 
 internal const val RECEIVE_WAITING_FOR_PRICE =
     "Waiting for a current BTC price. A USD invoice needs one so you receive the full amount."
@@ -53,6 +55,28 @@ internal const val RECEIVE_PRICE_OUT_OF_DATE =
  */
 internal fun receiveInvoiceSats(usd: Double, accountingPrice: Double): Long? =
     accountingSatsFromUSD(usd, accountingPrice)?.takeIf { it <= Long.MAX_VALUE / 1000 }
+
+internal const val RECEIVE_WAITING_FOR_LSP_FUNDING =
+    "Waiting for the provider to add funds to your channel. Receiving over Lightning is " +
+        "available after that."
+
+/**
+ * The most a Lightning receive can be: the LSP pays it out of its side of the ready channels, and a
+ * channel the user funded starts with nothing there. Null without a ready channel, where the first
+ * payment opens one.
+ */
+internal fun lightningReceiveLimitSats(channels: List<ChannelDetails>): Long? =
+    channels
+        .filter { it.isChannelReady }
+        .takeIf { it.isNotEmpty() }
+        ?.sumOf { (it.inboundCapacityMsat / 1000u).toLong() }
+
+internal fun receiveLimitMessage(limitSats: Long, accountingPrice: Double): String {
+    if (limitSats <= 0L) return RECEIVE_WAITING_FOR_LSP_FUNDING
+    // Rounded down, so the amount shown is one that fits.
+    val usd = floor(limitSats.toDouble() / Constants.SATS_IN_BTC * accountingPrice * 100.0) / 100.0
+    return "You can receive up to ${usd.usdFormatted()} over Lightning right now."
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,6 +106,10 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
 
     val enteredUSD = amountUSD.toDoubleOrNull() ?: 0.0
     val enteredSats = receiveInvoiceSats(enteredUSD, trustedPrice) ?: 0L
+    // What the LSP's side of the channel can pay in; null when the first payment opens a channel.
+    val receiveLimitSats = lightningReceiveLimitSats(appState.nodeService.channels)
+    val lspSideEmpty = receiveLimitSats == 0L
+    val fitsReceiveLimit = receiveLimitSats == null || enteredSats <= receiveLimitSats
 
     // A fresh price clears the out-of-date message, so the user can just tap again.
     LaunchedEffect(priceUpdatedAt) { if (error == RECEIVE_PRICE_OUT_OF_DATE) error = null }
@@ -228,6 +256,23 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                 Spacer(Modifier.height(16.dp))
             }
 
+            if (lspSideEmpty) {
+                Card(
+                    colors =
+                        CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer
+                        ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        RECEIVE_WAITING_FOR_LSP_FUNDING,
+                        modifier = Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+
             Text(
                 "Amount (USD)",
                 style = MaterialTheme.typography.titleSmall,
@@ -307,6 +352,15 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                 )
             }
 
+            if (receiveLimitSats != null && receiveLimitSats > 0L && !fitsReceiveLimit) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    receiveLimitMessage(receiveLimitSats, trustedPrice),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+
             error?.let {
                 Spacer(Modifier.height(8.dp))
                 Text(
@@ -362,7 +416,8 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                     !isGenerating &&
                         !channelOpening &&
                         enteredSats > 0 &&
-                        (hasChannel || enteredUSD <= Constants.MAX_CHANNEL_USD),
+                        (hasChannel || enteredUSD <= Constants.MAX_CHANNEL_USD) &&
+                        fitsReceiveLimit,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 if (isGenerating) CircularProgressIndicator(Modifier.size(20.dp))
@@ -392,7 +447,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                             isGenerating = false
                         }
                     },
-                    enabled = !isGenerating,
+                    enabled = !isGenerating && !lspSideEmpty,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text("Any Amount")
