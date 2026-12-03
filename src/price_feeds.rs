@@ -51,6 +51,19 @@ pub struct PriceCache {
     paused: bool,
     /// Far answers that agree with each other while paused.
     steady_run: Option<SteadyRun>,
+    /// The latest consensus of any kind, accepted, waiting or paused.
+    latest_answer: Option<(f64, Instant)>,
+}
+
+/// What the feeds said when a spend was made without a money price, for repricing it once one returns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpendPriceSnapshot {
+    /// The latest consensus, if at most `MAX_CANDIDATE_AGE_SECS` old.
+    pub answer: Option<f64>,
+    /// The last accepted price.
+    pub before: Option<f64>,
+    /// The price a spend is booked at until it is repriced: `answer`, else `before`.
+    pub provisional: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,12 +128,27 @@ impl PriceCache {
             accepted: VecDeque::new(),
             paused: false,
             steady_run: None,
+            latest_answer: None,
         }
     }
 
     fn seed(&mut self, price: f64, now: Instant) {
         *self = Self::empty(now);
+        self.latest_answer = Some((price, now));
         self.accept(price, now);
+    }
+
+    /// The feeds' latest answer and the last accepted price, for booking a spend made while money has no price.
+    fn spend_snapshot(&self, now: Instant) -> Option<SpendPriceSnapshot> {
+        let answer = self
+            .latest_answer
+            .filter(|(price, at)| {
+                now.saturating_duration_since(*at) <= Duration::from_secs(MAX_CANDIDATE_AGE_SECS) && is_plausible_price(*price)
+            })
+            .map(|(price, _)| price);
+        let before = Some(self.price).filter(|price| is_plausible_price(*price));
+        let provisional = answer.or(before)?;
+        Some(SpendPriceSnapshot { answer, before, provisional })
     }
 
     /// Admit one refresh's consensus; Ok only when the price is accepted for money.
@@ -132,6 +160,7 @@ impl PriceCache {
         self.updating = false;
         // A failed refresh says nothing new: a pause and its steady run stay as they are.
         let price = consensus?;
+        self.latest_answer = Some((price, now));
         let window = Duration::from_secs(MOVE_WINDOW_SECS);
         while self.accepted.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) > window) {
             self.accepted.pop_front();
@@ -244,6 +273,20 @@ pub fn get_cached_price_no_fetch() -> f64 {
 pub fn get_fresh_cached_price_no_fetch() -> f64 {
     let cache = PRICE_CACHE.lock().unwrap();
     cache.accounting_price(Instant::now()).unwrap_or(0.0)
+}
+
+/// The feeds' latest answer and the last accepted price. Never a money price by itself: only the LSP uses it, to book a spend made while money has no price and reprice it once one returns.
+pub fn get_spend_price_snapshot_no_fetch() -> Option<SpendPriceSnapshot> {
+    let cache = PRICE_CACHE.lock().unwrap();
+    cache.spend_snapshot(Instant::now())
+}
+
+/// The price a spend made while money had no price is charged at: the feeds' answer then, kept between the accepted prices before and after it; `after` when either is missing.
+pub fn spend_time_price(answer: Option<f64>, before: Option<f64>, after: f64) -> f64 {
+    match (answer, before) {
+        (Some(answer), Some(before)) => answer.clamp(before.min(after), before.max(after)),
+        _ => after,
+    }
 }
 
 /// Set the cached price directly — for regtest/integration testing.
@@ -1294,5 +1337,63 @@ mod tests {
         assert!(result.is_ok());
         let price = result.unwrap();
         assert!(price > 1000.0); // BTC should be > $1000
+    }
+
+    #[test]
+    fn spend_time_price_follows_the_rule() {
+        let cases = [
+            (51_000.0, 60_000.0, 48_000.0, 51_000.0),
+            (70_000.0, 60_000.0, 60_100.0, 60_100.0),
+            (40_000.0, 60_000.0, 52_000.0, 52_000.0),
+            (64_000.0, 60_000.0, 67_000.0, 64_000.0),
+            (60_330.0, 60_000.0, 60_350.0, 60_330.0),
+        ];
+        for (answer, before, after, expected) in cases {
+            assert_eq!(spend_time_price(Some(answer), Some(before), after), expected, "{answer} {before} {after}");
+        }
+        assert_eq!(spend_time_price(None, Some(60_000.0), 48_000.0), 48_000.0);
+        assert_eq!(spend_time_price(Some(51_000.0), None, 48_000.0), 48_000.0);
+    }
+
+    #[test]
+    fn every_consensus_answer_is_remembered_for_spends() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(60_000.0, t0);
+        assert_eq!(cache.spend_snapshot(t0).unwrap().answer, Some(60_000.0));
+        assert_eq!(cache.admit(Ok(61_000.0), at(t0, 15)).unwrap_err().kind, PriceRefreshErrorKind::Unconfirmed);
+        assert_eq!(cache.spend_snapshot(at(t0, 15)).unwrap().answer, Some(61_000.0));
+        assert_eq!(cache.admit(Ok(70_000.0), at(t0, 30)).unwrap_err().kind, PriceRefreshErrorKind::LargeMove);
+        let paused = cache.spend_snapshot(at(t0, 30)).unwrap();
+        assert_eq!((paused.answer, paused.before), (Some(70_000.0), Some(60_000.0)));
+        assert!(cache.admit(Err(PriceRefreshError::transient("feeds down")), at(t0, 45)).is_err());
+        assert_eq!(cache.spend_snapshot(at(t0, 45)).unwrap().answer, Some(70_000.0));
+        let mut accepted = PriceCache::empty(t0);
+        accepted.seed(60_000.0, t0);
+        assert_eq!(accepted.admit(Ok(60_150.0), at(t0, 15)), Ok(60_150.0));
+        assert_eq!(accepted.admit(Ok(60_200.0), at(t0, 30)), Ok(60_200.0));
+        assert_eq!(accepted.spend_snapshot(at(t0, 30)).unwrap().answer, Some(60_200.0));
+    }
+
+    #[test]
+    fn a_spend_snapshot_uses_an_answer_at_most_two_minutes_old() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(60_000.0, t0);
+        assert_eq!(cache.admit(Ok(51_000.0), at(t0, 10)).unwrap_err().kind, PriceRefreshErrorKind::LargeMove);
+        assert_eq!(
+            cache.spend_snapshot(at(t0, 130)),
+            Some(SpendPriceSnapshot { answer: Some(51_000.0), before: Some(60_000.0), provisional: 51_000.0 })
+        );
+        assert_eq!(
+            cache.spend_snapshot(at(t0, 131)),
+            Some(SpendPriceSnapshot { answer: None, before: Some(60_000.0), provisional: 60_000.0 })
+        );
+    }
+
+    #[test]
+    fn an_empty_cache_gives_no_spend_snapshot() {
+        let t0 = Instant::now();
+        assert_eq!(PriceCache::empty(t0).spend_snapshot(t0), None);
     }
 }
