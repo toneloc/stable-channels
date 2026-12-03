@@ -158,6 +158,7 @@ pub fn human_summary(event: &ChannelLedgerEvent) -> String {
         "PAYMENT_OUTGOING_RECONCILED" | "OUTGOING_STABLE_DEDUCTED" | "STABLE_SPEND_DEDUCTED" => {
             "Outgoing payment reduced stable backing".to_owned()
         }
+        "STABLE_SPEND_REPRICED" => "Spend repriced at the price from its time".to_owned(),
         "SPLICE_IN_RECONCILED" => "Splice in completed".to_owned(),
         "SPLICE_OUT_STABLE_RECONCILED" => "Splice out completed".to_owned(),
         "CHANNEL_READY_SPLICE" => match splice_direction(event).as_deref() {

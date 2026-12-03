@@ -21,7 +21,7 @@ use stable_channels::constants::{
     MAX_TRADE_QUOTE_DEVIATION_PERCENT, SIGNED_STABILITY_TLV_TYPE,
     STABILITY_PAYMENT_AUTH_TTL_SECS,
 };
-use stable_channels::db::{Database, InboundStabilityRegistration, NewSpendRepricing, PendingTradeResponse};
+use stable_channels::db::{Database, InboundStabilityRegistration, NewSpendRepricing, PendingTradeResponse, SpendRepricingRecord};
 use stable_channels::price_feeds::SpendPriceSnapshot;
 use stable_channels::stable::StabilityPaymentDirection;
 use stable_channels::trade::TradeRejectionReason;
@@ -390,6 +390,30 @@ fn close_spend_check_if_covered(
     }
 }
 
+/// One spend's repricing: the price it is charged at, the stable value it could take, and what it is charged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RepricedSpend {
+    final_price: f64,
+    cap_usd: f64,
+    true_usd: f64,
+}
+
+/// Reprice a channel's spends booked at a provisional price, oldest first, once a price of `after` returns. Each is charged at its spend-time price, at most the stable value it found plus the earlier spends' corrections. Returns the corrected target, never below $0.
+fn reprice_spends(expected_usd_now: f64, rows: &[SpendRepricingRecord], after: f64) -> (f64, Vec<RepricedSpend>) {
+    let mut carried = 0.0;
+    let repriced = rows
+        .iter()
+        .map(|row| {
+            let final_price = stable_channels::price_feeds::spend_time_price(row.answer, row.before, after);
+            let cap_usd = (row.expected_usd_before + carried).max(0.0);
+            let true_usd = cap_usd.min(row.stable_sats as f64 / stable_channels::constants::SATS_IN_BTC as f64 * final_price);
+            carried += row.usd_charged - true_usd;
+            RepricedSpend { final_price, cap_usd, true_usd }
+        })
+        .collect();
+    ((expected_usd_now + carried).max(0.0), repriced)
+}
+
 /// A top-up with no outcome for longer than this is reported; it still waits for its outcome.
 const STABILITY_TOP_UP_STALE_SECS: i64 = 3600;
 /// Fourteen days, well past a top-up's own expiry (about four days of blocks) even when blocks are slow: one sent longer ago can no longer be in flight, and only then may it be released as not arrived or despite a failing lookup.
@@ -631,24 +655,143 @@ impl StableChannelManager {
         ldk: &dyn LdkServerCalls,
         price: f64,
     ) -> bool {
-        if self.pending_book_updates.is_empty() && self.pending_splices.is_empty() {
-            return true;
-        }
-        let updates: Vec<_> = self.pending_book_updates.keys().copied().collect();
-        for uid in updates {
-            self.persist_pending_book_update(uid);
-        }
-        let splices = self.pending_splices.clone();
-        for (uid, funding_txo) in splices {
-            if !self.pending_book_updates.contains_key(&uid) {
-                self.handle_channel_ready_splice(uid, funding_txo.as_deref(), ldk, price)
-                    .await;
+        if !self.pending_book_updates.is_empty() || !self.pending_splices.is_empty() {
+            let updates: Vec<_> = self.pending_book_updates.keys().copied().collect();
+            for uid in updates {
+                self.persist_pending_book_update(uid);
             }
+            let splices = self.pending_splices.clone();
+            for (uid, funding_txo) in splices {
+                if !self.pending_book_updates.contains_key(&uid) {
+                    self.handle_channel_ready_splice(uid, funding_txo.as_deref(), ldk, price)
+                        .await;
+                }
+            }
+            self.retry_startup_sync(ldk).await;
         }
-        self.retry_startup_sync(ldk).await;
+        // A spend booked without a price is repriced once one returns, before anything acts on its books.
+        let repriced = !self.hydrated || price <= 0.0 || self.settle_spend_repricings(ldk, price).await;
         // Only a calculated correction is an ordering barrier. A splice with no snapshot
         // must not hold the event stream: a later ChannelClosed may be what removes it.
-        self.pending_book_updates.is_empty()
+        repriced && self.pending_book_updates.is_empty()
+    }
+
+    /// The price an event is handled at: none until every spend booked without a price is repriced at it.
+    pub(crate) async fn settle_for_event(&mut self, ldk: &dyn LdkServerCalls, price: f64) -> f64 {
+        if price <= 0.0 || !self.hydrated || self.settle_spend_repricings(ldk, price).await {
+            price
+        } else {
+            0.0
+        }
+    }
+
+    /// Reprice each held channel's spends at the price that returned, save the target with their rows deleted, and send one SYNC. A channel not tracked now, or with a correction still to save, waits. False if a save failed.
+    async fn settle_spend_repricings(&mut self, ldk: &dyn LdkServerCalls, price: f64) -> bool {
+        if self.spend_repricing_pending.is_empty() {
+            return true;
+        }
+        let rows = match self.db.load_spend_repricings() {
+            Ok(rows) => rows,
+            Err(e) => {
+                stable_channels::audit::audit_event(
+                    "DB_READ_FAILED",
+                    serde_json::json!({ "op": "load_spend_repricings", "context": "settle_spend_repricings", "error": e.to_string() }),
+                );
+                return false;
+            }
+        };
+        let mut by_channel: Vec<(u128, Vec<SpendRepricingRecord>)> = Vec::new();
+        for row in rows {
+            let Some(uid) = parse_user_channel_id(&row.user_channel_id) else { continue };
+            match by_channel.iter_mut().find(|(id, _)| *id == uid) {
+                Some((_, channel_rows)) => channel_rows.push(row),
+                None => by_channel.push((uid, vec![row])),
+            }
+        }
+        // A channel whose rows are gone has nothing left to reprice.
+        self.spend_repricing_pending.retain(|uid| by_channel.iter().any(|(id, _)| id == uid));
+        let mut saved = true;
+        let mut listed: Option<Option<Vec<Channel>>> = None;
+        for (uid, rows) in by_channel {
+            let Some(idx) = self.stable_channels.iter().position(|sc| sc.user_channel_id == uid) else { continue };
+            if self.pending_book_updates.contains_key(&uid) {
+                continue;
+            }
+            let sc = &self.stable_channels[idx];
+            let old_expected = sc.expected_usd.0;
+            let (new_expected, repriced) = reprice_spends(old_expected, &rows, price);
+            let channel_id = sc.channel_id.to_string();
+            let (backing_sats, native_sats, note, counterparty) =
+                (sc.backing_sats, sc.native_sats, sc.note.clone(), sc.counterparty.to_string());
+            let ucid_str = uid.to_string();
+            let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+            // A top-up still in flight must stay undoable after the correction.
+            if let Err(e) = self.db.save_channel_after_repricing(
+                &channel_id,
+                &ucid_str,
+                new_expected,
+                backing_sats,
+                native_sats,
+                note.as_deref(),
+                &ids,
+            ) {
+                error!("[stable] db.save_channel_after_repricing failed: {}", e);
+                stable_channels::audit::audit_event(
+                    "DB_WRITE_FAILED",
+                    serde_json::json!({ "op": "save_channel_after_repricing", "channel_id": channel_id, "user_channel_id": ucid_str, "error": e.to_string() }),
+                );
+                saved = false;
+                continue;
+            }
+            self.stable_channels[idx].expected_usd = USD::from_f64(new_expected);
+            self.spend_repricing_pending.remove(&uid);
+            for (row, repriced) in rows.iter().zip(&repriced) {
+                stable_channels::audit::audit_event(
+                    "STABLE_SPEND_REPRICED",
+                    serde_json::json!({
+                        "channel_id": channel_id,
+                        "user_channel_id": ucid_str,
+                        "repricing_id": row.id,
+                        "booked_channel_id": row.channel_id,
+                        "kind": row.kind,
+                        "stable_sats": row.stable_sats,
+                        "usd_charged": row.usd_charged,
+                        "expected_usd_before": row.expected_usd_before,
+                        "answer": row.answer,
+                        "before": row.before,
+                        "provisional": row.provisional,
+                        "booked_at_ms": row.created_at_ms,
+                        "after": price,
+                        "final_price": repriced.final_price,
+                        "cap_usd": repriced.cap_usd,
+                        "true_usd": repriced.true_usd,
+                        "old_expected_usd": old_expected,
+                        "new_expected_usd": new_expected,
+                    }),
+                );
+            }
+            if listed.is_none() {
+                listed = Some(match ldk.list_channels(ListChannelsRequest {}).await {
+                    Ok(response) => Some(response.channels),
+                    Err(e) => {
+                        tracing::warn!("[stable] repriced books wait for their SYNC, list_channels failed: {}", e);
+                        None
+                    },
+                });
+            }
+            let live_sats = listed
+                .as_ref()
+                .and_then(Option::as_ref)
+                .and_then(|channels| channels.iter().find(|c| parse_user_channel_id(&c.user_channel_id) == Some(uid)))
+                .map(|c| channel_peer_balances(c).1);
+            // Backing above the live balance still holds an unreconciled spend. Publish once the books match it.
+            let sent = live_sats.is_some_and(|live| backing_sats <= live)
+                && self.send_sync_message(ldk, uid, &channel_id, new_expected, backing_sats, &counterparty).await;
+            if !sent {
+                self.startup_sync_pending.insert(uid);
+            }
+        }
+        saved
     }
 
     pub fn data_dir(&self) -> &std::path::Path {
@@ -1666,6 +1809,38 @@ impl StableChannelManager {
                 "DB_WRITE_FAILED",
                 serde_json::json!({ "op": "mark_channel_closed", "user_channel_id": user_channel_id, "channel_id": channel_id, "error": e.to_string() }),
             );
+        }
+        // A closed channel has no target left to reprice.
+        let repricing_key = target.map_or_else(|| user_channel_id.clone(), |t| t.to_string());
+        match self.db.delete_spend_repricings_for_channel(&repricing_key) {
+            Ok(rows) => {
+                for row in rows {
+                    stable_channels::audit::audit_event(
+                        "STABLE_SPEND_REPRICING_DROPPED",
+                        serde_json::json!({
+                            "channel_id": channel_id,
+                            "user_channel_id": user_channel_id,
+                            "repricing_id": row.id,
+                            "booked_channel_id": row.channel_id,
+                            "kind": row.kind,
+                            "stable_sats": row.stable_sats,
+                            "usd_charged": row.usd_charged,
+                            "expected_usd_before": row.expected_usd_before,
+                            "answer": row.answer,
+                            "before": row.before,
+                            "provisional": row.provisional,
+                            "booked_at_ms": row.created_at_ms,
+                        }),
+                    );
+                }
+                if let Some(t) = target {
+                    self.spend_repricing_pending.remove(&t);
+                }
+            },
+            Err(e) => stable_channels::audit::audit_event(
+                "DB_WRITE_FAILED",
+                serde_json::json!({ "op": "delete_spend_repricings_for_channel", "user_channel_id": user_channel_id, "channel_id": channel_id, "error": e.to_string() }),
+            ),
         }
         let peer = counterparty_node_id.as_deref().unwrap_or_default();
         if !was_usable && !self.record_limits.allow(peer, crate::record_limits::RecordKind::NeverUsable, crate::revenue::now_secs()) {
@@ -14107,5 +14282,267 @@ pub(crate) mod tests {
         assert!(after.is_hydrated());
         assert!(after.spend_repricing_pending.contains(&pause_uid()));
         assert!(fake.sends.lock().unwrap().is_empty(), "the startup SYNC waits for the correction");
+    }
+
+    fn repricing_row(stable_sats: u64, usd_charged: f64, expected_usd_before: f64, answer: Option<f64>, before: Option<f64>) -> stable_channels::db::SpendRepricingRecord {
+        stable_channels::db::SpendRepricingRecord {
+            id: 1,
+            user_channel_id: USER_CHANNEL_ID_DECIMAL.into(),
+            channel_id: CHANNEL_ID_HEX.into(),
+            kind: "forward".into(),
+            stable_sats,
+            usd_charged,
+            expected_usd_before,
+            answer,
+            before,
+            provisional: answer.or(before).unwrap_or_default(),
+            created_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn repricing_two_capped_spends_settle_to_the_price_after() {
+        let rows = [
+            repricing_row(100_000, 70.0, 100.0, Some(70_000.0), Some(60_000.0)),
+            repricing_row(60_000, 30.0, 30.0, Some(70_000.0), Some(60_000.0)),
+        ];
+        let (target, repriced) = reprice_spends(0.0, &rows, 60_100.0);
+        assert!((target - 3.84).abs() < 0.001, "{target}");
+        assert!((repriced[0].true_usd - 60.10).abs() < 1e-9 && (repriced[1].true_usd - 36.06).abs() < 1e-9);
+        assert_eq!((repriced[0].final_price, repriced[1].cap_usd), (60_100.0, 30.0 + 70.0 - repriced[0].true_usd));
+    }
+
+    #[test]
+    fn repricing_floored_spend_repriced_lower_gets_back_only_the_difference() {
+        let (target, repriced) = reprice_spends(0.0, &[repricing_row(10_000, 5.0, 5.0, None, Some(60_000.0))], 40_000.0);
+        assert!((target - 1.0).abs() < 1e-9, "{target}");
+        assert!((repriced[0].true_usd - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn repricing_floored_spend_repriced_higher_stays_at_zero() {
+        let (target, _) = reprice_spends(0.0, &[repricing_row(10_000, 5.0, 5.0, None, Some(60_000.0))], 70_000.0);
+        assert_eq!(target, 0.0);
+    }
+
+    #[test]
+    fn repricing_charges_a_spend_at_most_the_stable_value_it_had() {
+        // The whole $5 position was spent; a target raised since keeps what was added.
+        let (target, repriced) = reprice_spends(20.0, &[repricing_row(10_000, 5.0, 5.0, None, Some(60_000.0))], 70_000.0);
+        assert_eq!((target, repriced[0].cap_usd, repriced[0].true_usd), (20.0, 5.0, 5.0));
+    }
+
+    #[test]
+    fn repricing_never_takes_the_target_below_zero() {
+        // A target lowered since the spend can't go below $0 when the spend is repriced higher.
+        let (target, _) = reprice_spends(0.0, &[repricing_row(10_000, 1.0, 10.0, None, Some(60_000.0))], 70_000.0);
+        assert_eq!(target, 0.0);
+    }
+
+    /// Book the 98,039-sat pause forward at `answer` (last confirmed price $60k), then settle once a price of `after` returns.
+    async fn reprice_forward(answer: f64, after: f64) -> (StableChannelManager, FakeLdkServer) {
+        let (mut mgr, fake) = pause_fixture(Some(SpendPriceSnapshot { answer: Some(answer), before: Some(60_000.0), provisional: answer }));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        assert!(fake.sends.lock().unwrap().is_empty());
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, after).await);
+        (mgr, fake)
+    }
+
+    /// The correction is saved, its rows are gone, and the one SYNC carries the settled books.
+    fn assert_settled(mgr: &StableChannelManager, fake: &FakeLdkServer, expected: f64, backing: u64) {
+        assert_target_near(mgr, expected);
+        assert_eq!(mgr.stable_channels[0].backing_sats, backing);
+        assert!(mgr.db.load_spend_repricings().unwrap().is_empty());
+        assert!(mgr.spend_repricing_pending.is_empty());
+        assert_book_sync(fake, mgr.stable_channels[0].expected_usd.0, backing);
+    }
+
+    #[tokio::test]
+    async fn repricing_crash_is_charged_at_the_answer() {
+        let (mgr, fake) = reprice_forward(51_000.0, 48_000.0).await;
+        // Charged at 48,000 when the price returned, the target would be $52.94.
+        assert_settled(&mgr, &fake, 100.0 - 98_039.0 * 51_000.0 / 1e8, 68_628);
+    }
+
+    #[tokio::test]
+    async fn repricing_far_answer_is_charged_at_the_price_after() {
+        let (mgr, fake) = reprice_forward(70_000.0, 60_100.0).await;
+        assert_settled(&mgr, &fake, 100.0 - 98_039.0 * 60_100.0 / 1e8, 68_628);
+    }
+
+    #[tokio::test]
+    async fn repricing_spike_is_bounded_by_the_price_after() {
+        let (mgr, fake) = reprice_forward(40_000.0, 52_000.0).await;
+        assert_settled(&mgr, &fake, 100.0 - 98_039.0 * 52_000.0 / 1e8, 68_628);
+    }
+
+    #[tokio::test]
+    async fn repricing_rally_is_charged_at_the_answer() {
+        let (mgr, fake) = reprice_forward(64_000.0, 67_000.0).await;
+        assert_settled(&mgr, &fake, 100.0 - 98_039.0 * 64_000.0 / 1e8, 68_628);
+    }
+
+    #[tokio::test]
+    async fn repricing_settles_once_with_one_sync() {
+        let (mut mgr, fake) = pause_fixture(Some(SpendPriceSnapshot { answer: Some(70_000.0), before: Some(60_000.0), provisional: 70_000.0 }));
+        forward_in_pause(&mut mgr, &fake, 100_000).await;
+        forward_in_pause(&mut mgr, &fake, 60_000).await;
+        assert_eq!(mgr.stable_channels[0].expected_usd.0, 0.0, "the second spend is floored at $0");
+        assert_eq!(mgr.db.load_spend_repricings().unwrap().len(), 2);
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 60_100.0).await);
+        assert_settled(&mgr, &fake, 3.84, 6_667);
+    }
+
+    #[tokio::test]
+    async fn repricing_is_not_charged_twice() {
+        let (mut mgr, fake) = reprice_forward(51_000.0, 48_000.0).await;
+        let settled = mgr.stable_channels[0].expected_usd.0;
+        let push = test_push(&mgr);
+        for _ in 0..2 {
+            mgr.run_tick(&fake as &dyn LdkServerCalls, &push, 48_000.0).await;
+        }
+        assert_eq!((mgr.stable_channels[0].expected_usd.0, mgr.stable_channels[0].backing_sats), (settled, 68_628));
+        set_peer_sats(&fake, 58_628);
+        mgr.handle_payment_forwarded(
+            USER_CHANNEL_ID_DECIMAL.to_string(), Some("next-ucid".to_string()),
+            CHANNEL_ID_HEX.to_string(), "next-channel".to_string(),
+            COUNTERPARTY_HEX.to_string(), "next-node".to_string(),
+            10_000_000, 0, None, &fake as &dyn LdkServerCalls, 48_000.0,
+        ).await;
+        let sc = &mgr.stable_channels[0];
+        assert!((sc.expected_usd.0 - (settled - 4.80)).abs() < 1e-6, "{}", sc.expected_usd.0);
+        assert_eq!(sc.backing_sats, 58_628);
+    }
+
+    #[tokio::test]
+    async fn repricing_restart_settles_once() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        let mut after = restarted(&mgr);
+        after.reconcile_from_grpc(&fake as &dyn LdkServerCalls, 0.0).await;
+        assert!(after.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert_settled(&after, &fake, 100.0 - 98_039.0 * 51_000.0 / 1e8, 68_628);
+        assert!(after.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert_eq!(fake.sends.lock().unwrap().len(), 1, "settled once");
+    }
+
+    #[tokio::test]
+    async fn repricing_failed_settlement_holds_the_channel() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        let provisional = mgr.stable_channels[0].expected_usd.0;
+        let conn = save_test_connection(&mgr);
+        conn.execute_batch("CREATE TRIGGER d BEFORE DELETE ON spend_repricings BEGIN SELECT RAISE(ABORT,'x'); END;").unwrap();
+        assert!(!mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert_eq!(mgr.db.load_spend_repricings().unwrap().len(), 1);
+        assert!(mgr.spend_repricing_pending.contains(&pause_uid()));
+        assert_eq!(mgr.stable_channels[0].expected_usd.0, provisional);
+        let push = test_push(&mgr);
+        mgr.run_tick(&fake as &dyn LdkServerCalls, &push, 48_000.0).await;
+        assert!(fake.sends.lock().unwrap().is_empty(), "no SYNC and no top-up while the correction waits");
+        conn.execute_batch("DROP TRIGGER d").unwrap();
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert_settled(&mgr, &fake, 100.0 - 98_039.0 * 51_000.0 / 1e8, 68_628);
+    }
+
+    #[tokio::test]
+    async fn repricing_closed_channel_drops_its_rows() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        stable_channels::audit::enable_test_capture();
+        mgr.handle_channel_closed(CHANNEL_ID_HEX.into(), USER_CHANNEL_ID_DECIMAL.into(), Some(COUNTERPARTY_HEX.into()), None, 0, None);
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(mgr.db.load_spend_repricings().unwrap().is_empty());
+        assert!(mgr.spend_repricing_pending.is_empty());
+        let dropped: Vec<_> = events.iter().filter(|(name, _)| name == "STABLE_SPEND_REPRICING_DROPPED").collect();
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].1["stable_sats"], 98_039);
+    }
+
+    #[tokio::test]
+    async fn repricing_channel_missing_from_a_reload_keeps_its_rows() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        let provisional = mgr.stable_channels[0].expected_usd.0;
+        let listed = fake.channels.lock().unwrap().clone();
+        fake.channels.lock().unwrap().clear();
+        mgr.reconcile_from_grpc(&fake as &dyn LdkServerCalls, 0.0).await;
+        assert!(mgr.stable_channels.is_empty());
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert_eq!(mgr.db.load_spend_repricings().unwrap().len(), 1, "a channel that may come back keeps its correction");
+        assert!(mgr.spend_repricing_pending.contains(&pause_uid()));
+        // Back in the list, the channel settles on the next priced retry.
+        *fake.channels.lock().unwrap() = listed;
+        seed_channel(&mut mgr, pause_uid(), COUNTERPARTY_HEX, CHANNEL_ID_HEX, provisional, 68_628, 0, 68_628, 48_000.0);
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert_settled(&mgr, &fake, 100.0 - 98_039.0 * 51_000.0 / 1e8, 68_628);
+    }
+
+    #[tokio::test]
+    async fn repricing_settles_before_an_event_at_the_new_price() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        assert_eq!(mgr.settle_for_event(&fake as &dyn LdkServerCalls, 48_000.0).await, 48_000.0);
+        assert_settled(&mgr, &fake, 100.0 - 98_039.0 * 51_000.0 / 1e8, 68_628);
+
+        let (mut failing, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut failing, &fake, 98_039).await;
+        save_test_connection(&failing)
+            .execute_batch("CREATE TRIGGER d BEFORE DELETE ON spend_repricings BEGIN SELECT RAISE(ABORT,'x'); END;")
+            .unwrap();
+        assert_eq!(failing.settle_for_event(&fake as &dyn LdkServerCalls, 48_000.0).await, 0.0, "the event sees no price until the correction is saved");
+        assert_eq!(failing.db.load_spend_repricings().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn repricing_settlement_follows_a_splice_to_its_new_channel_id() {
+        const SPLICED_CHANNEL_ID: &str = "0a634c603646c60b0df9f07c3011708652125915c80300a9bb8fb37c9c0de05b";
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        mgr.stable_channels[0].channel_id = ldk_node::lightning::ln::types::ChannelId::from_bytes(parse_channel_id_hex(SPLICED_CHANNEL_ID));
+        fake.channels.lock().unwrap()[0].channel_id = SPLICED_CHANNEL_ID.into();
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        let saved = mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+        assert_eq!(saved.channel_id, SPLICED_CHANNEL_ID);
+        assert_settled(&mgr, &fake, 100.0 - 98_039.0 * 51_000.0 / 1e8, 68_628);
+    }
+
+    #[tokio::test]
+    async fn repricing_keeps_a_top_up_in_flight_undoable() {
+        // $50 on 50,000 sats; an older daemon sent a 12,500-sat top-up and raised backing to 62,500, then 10,000 sats leave during a pause.
+        let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
+        book_top_up_the_old_way(&mut mgr, 50_000, 62_500);
+        mgr.spend_price_source = Box::new(|| Some(SpendPriceSnapshot { answer: Some(75_000.0), before: Some(100_000.0), provisional: 75_000.0 }));
+        set_user_side_sats(&fake, 40_000);
+        mgr.handle_payment_forwarded(
+            USER_CHANNEL_ID_DECIMAL.into(), Some("next-ucid".into()),
+            CHANNEL_ID_HEX.into(), "next-channel".into(), COUNTERPARTY_HEX.into(),
+            "next-peer".into(), 10_000_000, 0, None, &fake, 0.0,
+        ).await;
+        assert_books(&mgr, 42.5, 52_500, 0);
+        // Repriced at 80,000, the price after: $8.00 instead of $7.50.
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 80_000.0).await);
+        assert!((mgr.stable_channels[0].expected_usd.0 - 42.0).abs() < 1e-9);
+        let rollback = mgr.handle_failed_stability_payment("old-top-up").expect("rollback metadata");
+        assert!(rollback.applied, "the correction must not strand the failed top-up in backing");
+        assert_eq!((mgr.stable_channels[0].backing_sats, mgr.stable_channels[0].native_sats), (40_000, 0));
+        assert!((mgr.stable_channels[0].expected_usd.0 - 42.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn repricing_sync_waits_for_a_readable_balance() {
+        let (mut mgr, fake) = pause_fixture(Some(PAUSE_SNAPSHOT));
+        forward_in_pause(&mut mgr, &fake, 98_039).await;
+        fake.list_channels_fails.store(true, Ordering::SeqCst);
+        assert!(mgr.retry_pending_reconciliations(&fake as &dyn LdkServerCalls, 48_000.0).await);
+        assert_target_near(&mgr, 100.0 - 98_039.0 * 51_000.0 / 1e8);
+        assert!(mgr.db.load_spend_repricings().unwrap().is_empty());
+        assert!(fake.sends.lock().unwrap().is_empty());
+        assert!(mgr.startup_sync_pending.contains(&pause_uid()));
+        fake.list_channels_fails.store(false, Ordering::SeqCst);
+        mgr.retry_startup_sync(&fake as &dyn LdkServerCalls).await;
+        assert_settled(&mgr, &fake, 100.0 - 98_039.0 * 51_000.0 / 1e8, 68_628);
     }
 }
