@@ -2,17 +2,17 @@ import XCTest
 @testable import StableChannels
 
 final class LspBackingPolicyTests: XCTestCase {
-    /// 10,000 sats is $10 at $100k. After a 30% fall the LSP pays 3/7 of the stable amount, so $10 backs $23.33.
-    func testTheLspSideBacksWhatItCouldPayAfterTheCoveredDrop() {
-        XCTAssertEqual(LspBackingPolicy.maxBackedUSD(lspSpendableSats: 10_000, price: 100_000), 23.33, accuracy: 0.01)
+    /// The LSP side must hold at least 10% of the stable amount: 10,000 sats ($10 at $100k) backs up to $100.
+    func testTheLspSideBacksTenTimesWhatItHolds() {
+        XCTAssertEqual(LspBackingPolicy.maxBackedUSD(lspSpendableSats: 10_000, price: 100_000), 100, accuracy: 0.0001)
         XCTAssertEqual(LspBackingPolicy.maxBackedUSD(lspSpendableSats: 0, price: 100_000), 0)
         XCTAssertEqual(LspBackingPolicy.maxBackedUSD(lspSpendableSats: 10_000, price: 0), 0)
     }
 
     func testHeadroomIsWhatIsLeftAboveTheCurrentPosition() {
-        XCTAssertEqual(LspBackingPolicy.headroomCents(expectedUSD: 0, lspSpendableSats: 10_000, price: 100_000), 2_333)
-        XCTAssertEqual(LspBackingPolicy.headroomCents(expectedUSD: 20, lspSpendableSats: 10_000, price: 100_000), 333)
-        XCTAssertEqual(LspBackingPolicy.headroomCents(expectedUSD: 30, lspSpendableSats: 10_000, price: 100_000), 0)
+        XCTAssertEqual(LspBackingPolicy.headroomCents(expectedUSD: 0, lspSpendableSats: 10_000, price: 100_000), 10_000)
+        XCTAssertEqual(LspBackingPolicy.headroomCents(expectedUSD: 20, lspSpendableSats: 10_000, price: 100_000), 8_000)
+        XCTAssertEqual(LspBackingPolicy.headroomCents(expectedUSD: 100, lspSpendableSats: 10_000, price: 100_000), 0)
         XCTAssertEqual(LspBackingPolicy.headroomCents(expectedUSD: 0, lspSpendableSats: 0, price: 100_000), 0)
     }
 

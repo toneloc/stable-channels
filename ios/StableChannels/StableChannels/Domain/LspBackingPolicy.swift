@@ -2,8 +2,8 @@ import Foundation
 
 /// The user's inbound capacity is what the LSP can still send.
 enum LspBackingPolicy {
-    /// The price fall the LSP side must still be able to pay out. A placeholder until the operator sets it.
-    static let coveredDrop = 0.30
+    /// The LSP side must hold at least this share of the stable amount (the operator splices in to keep it there).
+    static let minLspShareOfStable = 0.10
 
     static func lspSpendableSats(inboundCapacityMsat: UInt64) -> UInt64 {
         inboundCapacityMsat / 1_000
@@ -16,11 +16,10 @@ enum LspBackingPolicy {
         return lspSpendableSats(inboundCapacityMsat: readyChannel.inboundCapacityMsat)
     }
 
-    /// The largest stable amount the LSP side can back: after a `coveredDrop` fall it pays the lost value from its
-    /// side.
+    /// The largest stable amount the LSP side can back: the one it holds `minLspShareOfStable` of.
     static func maxBackedUSD(lspSpendableSats: UInt64, price: Double) -> Double {
         guard price.isFinite, price > 0 else { return 0 }
-        return BitcoinUnits.usd(sats: lspSpendableSats, price: price) * (1 - coveredDrop) / coveredDrop
+        return BitcoinUnits.usd(sats: lspSpendableSats, price: price) / minLspShareOfStable
     }
 
     /// How many more cents can be stabilized on top of `expectedUSD`; 0 once the position uses all the backing.

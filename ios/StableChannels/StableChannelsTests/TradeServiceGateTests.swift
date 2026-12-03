@@ -57,25 +57,25 @@ final class TradeServiceGateTests: XCTestCase {
 
     func testIncreaseIsCappedAtWhatTheLspSideCanBack() throws {
         nodeService.channelsOverride = [
-            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 10_000)
+            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 1_000)
         ]
         XCTAssertThrowsError(
             try tradeService.executeSell(sc: sc, amountUSD: 30, feeUSD: 0, price: price)
         ) { error in
-            XCTAssertEqual(error as? TradeValidationError, .exceedsLspBacking(2_333))
+            XCTAssertEqual(error as? TradeValidationError, .exceedsLspBacking(1_000))
         }
         XCTAssertFalse(try databaseService.channelRepo.hasUnattachedPreparedTrade())
     }
 
     func testIncreaseWithinTheBackingPassesTheLspCheck() {
         nodeService.channelsOverride = [
-            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 10_000)
+            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 1_000)
         ]
         do {
-            _ = try tradeService.executeSell(sc: sc, amountUSD: 20, feeUSD: 0, price: price)
+            _ = try tradeService.executeSell(sc: sc, amountUSD: 5, feeUSD: 0, price: price)
         } catch let error as TradeValidationError {
             XCTAssertNotEqual(error, .lspSideUnfunded)
-            XCTAssertNotEqual(error, .exceedsLspBacking(2_333))
+            XCTAssertNotEqual(error, .exceedsLspBacking(1_000))
         } catch {
             // Later steps need a running node; only the LSP check matters here.
         }
@@ -102,9 +102,9 @@ final class TradeServiceGateTests: XCTestCase {
         XCTAssertEqual(tradeService.maxSellCents(sc: sc, price: price), 0)
 
         nodeService.channelsOverride = [
-            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 10_000)
+            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 1_000)
         ]
-        XCTAssertEqual(tradeService.maxSellCents(sc: sc, price: price), 2_333)
+        XCTAssertEqual(tradeService.maxSellCents(sc: sc, price: price), 1_000)
     }
 
     func testLspSideUnfundedCopy() {
