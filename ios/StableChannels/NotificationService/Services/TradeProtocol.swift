@@ -320,10 +320,11 @@ enum TradeProtocol {
         return feeMsat(fromSats: feeSats)
     }
 
-    /// `feeSats` truncated like Rust and converted to msat (at least 1), or nil when it does not fit a UInt64.
-    /// Checked conversion and multiply, because Swift traps where Rust would wrap.
+    /// `feeSats` truncated like Rust and converted to msat (at least 1), or nil when it is negative or does not
+    /// fit a UInt64. Checked conversion and multiply, because Swift traps where Rust would wrap.
     static func feeMsat(fromSats feeSats: Double) -> UInt64? {
-        guard feeSats.isFinite, let sats = UInt64(exactly: feeSats.rounded(.towardZero)) else { return nil }
+        guard feeSats.isFinite, feeSats >= 0,
+              let sats = UInt64(exactly: feeSats.rounded(.towardZero)) else { return nil }
         let (msat, overflow) = sats.multipliedReportingOverflow(by: 1000)
         return overflow ? nil : max(msat, 1)
     }
