@@ -1120,6 +1120,50 @@ final class StabilityServiceTests: XCTestCase {
     }
 
     @MainActor
+    func testTheBannerMovesOffADroppedReceiveToTheNextOneThenClears() throws {
+        let (appState, db) = try makeDepositAppState()
+        appState.priceService.setPriceForTesting(100_000.0)
+        webSocketReceive(appState, txid: txA, sats: 50000)
+        webSocketReceive(appState, txid: txB, sats: 30000)
+        appState.reloadStateWrittenWhileSuspended()
+        let rowA = try XCTUnwrap(db.paymentRepo.payment(txid: txA)).id
+        let rowB = try XCTUnwrap(db.paymentRepo.payment(txid: txB)).id
+        XCTAssertEqual(appState.receivedBanner?.paymentRowId(showing: appState.statusMessage), rowB)
+
+        try explorerDrops(appState, db, txid: txB)
+        XCTAssertEqual(appState.receivedBanner?.paymentRowId(showing: appState.statusMessage), rowA)
+
+        try explorerDrops(appState, db, txid: txA)
+        XCTAssertNil(appState.receivedBanner)
+        XCTAssertEqual(appState.statusMessage, "")
+    }
+
+    @MainActor
+    func testTheBannerMovesOffAReceiveTheExpirySweepFails() throws {
+        let (appState, db) = try makeDepositAppState()
+        appState.priceService.setPriceForTesting(100_000.0)
+        webSocketReceive(appState, txid: txA, sats: 50000)
+        _ = try db.paymentRepo.recordPayment(
+            paymentId: "txidless", paymentType: "onchain", direction: "received", amountMsat: 20_000_000,
+            amountUSD: nil, btcPrice: nil, counterparty: nil, status: "pending"
+        )
+        let stale = try XCTUnwrap(db.paymentRepo.payment(paymentId: "txidless")).id
+        try db.rawSQL.execute(
+            "UPDATE payments SET created_at = created_at - ? WHERE id = ?",
+            params: [.integer(ConfirmationPolicy.stalePendingOnchainSeconds + 60), .integer(stale)]
+        )
+        appState.reloadStateWrittenWhileSuspended()
+        XCTAssertEqual(appState.receivedBanner?.paymentRowId(showing: appState.statusMessage), stale)
+
+        let cutoff = ConfirmationPolicy.staleCutoff(now: Int64(Date().timeIntervalSince1970))
+        XCTAssertEqual(try db.onchainRepo.failStalePlaceholders(createdBefore: cutoff), 1)
+        appState.refreshBannerIfItsRowFailed()
+
+        let rowA = try XCTUnwrap(db.paymentRepo.payment(txid: txA)).id
+        XCTAssertEqual(appState.receivedBanner?.paymentRowId(showing: appState.statusMessage), rowA)
+    }
+
+    @MainActor
     func testIdentifiedDepositFallsBackWhenItsTxidHasAFailedRow() throws {
         let (_, db) = try makeDepositAppState()
         _ = try db.paymentRepo.recordPayment(
