@@ -15,20 +15,20 @@ enum ReceiveRoutePolicy {
     static func route(
         presence: ChannelPresence,
         amountSats: UInt64?,
-        lspSpendableSats: UInt64
+        receivableSats: UInt64
     ) -> ReceiveRoute {
         switch presence {
         case .none, .opening:
             return .jitChannel
         case .readyUnconfirmed, .readyConfirmed:
-            if lspSpendableSats == 0 {
+            if receivableSats == 0 {
                 return .unavailable(.lspSideUnfunded)
             }
             if let amountSats, !LspBackingPolicy.allowsReceive(
                 amountSats: amountSats,
-                lspSpendableSats: lspSpendableSats
+                lspSpendableSats: receivableSats
             ) {
-                return .unavailable(.aboveLspBalance(maxSats: lspSpendableSats))
+                return .unavailable(.aboveLspBalance(maxSats: receivableSats))
             }
             return .existingChannel
         }

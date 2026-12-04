@@ -38,6 +38,23 @@ enum LspBackingPolicy {
         return UInt64(cents)
     }
 
+    /// Why raising the stable position from `currentUSD` to `newExpectedUSD` cannot go through, or nil when the
+    /// LSP side backs it.
+    static func increaseRefusal(
+        currentUSD: Double,
+        newExpectedUSD: Double,
+        lspSpendableSats: UInt64,
+        price: Double
+    ) -> TradeValidationError? {
+        guard lspSpendableSats > 0 else { return .lspSideUnfunded }
+        guard newExpectedUSD <= maxBackedUSD(lspSpendableSats: lspSpendableSats, price: price) else {
+            return .exceedsLspBacking(headroomCents(
+                expectedUSD: currentUSD, lspSpendableSats: lspSpendableSats, price: price
+            ))
+        }
+        return nil
+    }
+
     static func allowsReceive(amountSats: UInt64, lspSpendableSats: UInt64) -> Bool {
         amountSats > 0 && amountSats <= lspSpendableSats
     }

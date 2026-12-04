@@ -373,7 +373,7 @@ struct ReceiveView: View {
             switch ReceiveRoutePolicy.route(
                 presence: appState.channelPresence,
                 amountSats: sats,
-                lspSpendableSats: appState.lspLiquidity.receivableSats
+                receivableSats: appState.lspLiquidity.receivableSats
             ) {
             case .existingChannel:
                 inv = try appState.nodeService.receivePayment(
@@ -413,7 +413,7 @@ struct ReceiveView: View {
         switch ReceiveRoutePolicy.route(
             presence: appState.channelPresence,
             amountSats: nil,
-            lspSpendableSats: appState.lspLiquidity.receivableSats
+            receivableSats: appState.lspLiquidity.receivableSats
         ) {
         case .existingChannel:
             break

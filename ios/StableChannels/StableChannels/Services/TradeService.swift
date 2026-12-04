@@ -127,12 +127,13 @@ final class TradeService {
         }
         let snapshot = live.snapshot
         if newExpectedUSD > sc.expectedUSD.amount {
-            guard live.lspSpendableSats > 0 else { throw TradeValidationError.lspSideUnfunded }
-            let maxBackedUSD = LspBackingPolicy.maxBackedUSD(lspSpendableSats: live.lspSpendableSats, price: price)
-            guard newExpectedUSD <= maxBackedUSD else {
-                throw TradeValidationError.exceedsLspBacking(LspBackingPolicy.headroomCents(
-                    expectedUSD: sc.expectedUSD.amount, lspSpendableSats: live.lspSpendableSats, price: price
-                ))
+            if let refusal = LspBackingPolicy.increaseRefusal(
+                currentUSD: sc.expectedUSD.amount,
+                newExpectedUSD: newExpectedUSD,
+                lspSpendableSats: live.lspSpendableSats,
+                price: price
+            ) {
+                throw refusal
             }
             guard amountUSD * 100 < Double(Int64.max),
                   snapshot.accepts(UInt64((amountUSD * 100 + 1e-7).rounded(.down))) else {

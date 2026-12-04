@@ -83,6 +83,30 @@ final class LspBackingPolicyTests: XCTestCase {
             .showsUnfundedNote(stabilityShown: true, stableUSD: 0))
     }
 
+    func testIncreaseRefusalNamesWhyTheLspSideCannotBackIt() {
+        XCTAssertEqual(
+            LspBackingPolicy.increaseRefusal(currentUSD: 0, newExpectedUSD: 10, lspSpendableSats: 0, price: 100_000),
+            .lspSideUnfunded
+        )
+        XCTAssertEqual(
+            LspBackingPolicy.increaseRefusal(
+                currentUSD: 95,
+                newExpectedUSD: 105,
+                lspSpendableSats: 10_000,
+                price: 100_000
+            ),
+            .exceedsLspBacking(500)
+        )
+        XCTAssertNil(
+            LspBackingPolicy.increaseRefusal(
+                currentUSD: 95,
+                newExpectedUSD: 100,
+                lspSpendableSats: 10_000,
+                price: 100_000
+            )
+        )
+    }
+
     func testHeadroomTooLargeForCentsFailsClosed() {
         XCTAssertEqual(
             LspBackingPolicy.headroomCents(expectedUSD: 0, lspSpendableSats: .max, price: 100_000),
