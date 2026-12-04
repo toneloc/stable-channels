@@ -882,7 +882,6 @@ fun HomeScreen(
 /** Why the on-chain balance cannot open a channel yet, when the user can do something about it. */
 private fun channelOpenBlockedNote(offer: ChannelOpenOffer, invoiceSecsLeft: Long): String? =
     when ((offer as? ChannelOpenOffer.Blocked)?.reason) {
-        ChannelOpenOffer.Reason.BELOW_MINIMUM -> ChannelOpenMessages.belowMinimum()
         ChannelOpenOffer.Reason.INVOICE_OPEN -> ChannelOpenMessages.invoiceOpen(invoiceSecsLeft)
         else -> null
     }

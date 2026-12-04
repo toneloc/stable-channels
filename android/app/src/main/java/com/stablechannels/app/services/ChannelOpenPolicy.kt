@@ -177,9 +177,6 @@ object ChannelOpenMessages {
         "Your channel is being created. Receiving over Lightning turns on once Stable " +
             "Channels adds its side of your account."
 
-    fun belowMinimum(): String =
-        "Creating a channel from on-chain funds needs at least ${sats(Constants.MIN_CHANNEL_OPEN_SATS)}."
-
     fun invoiceOpen(secsLeft: Long): String {
         val minutes = ((secsLeft + 59L) / 60L).coerceAtLeast(1L)
         return "Creating a channel from on-chain funds is available in about $minutes min, " +
@@ -187,7 +184,9 @@ object ChannelOpenMessages {
     }
 
     fun feeTooHigh(feeSats: Long): String =
-        "Network fees are high right now (about ${sats(feeSats)}). Try again later."
+        "The network fee (about ${sats(feeSats)}) is more than " +
+            "${Constants.MAX_CHANNEL_OPEN_FEE_PERCENT}% of this amount. Add more bitcoin or try " +
+            "again later."
 
     private fun sats(amount: Long): String = String.format(Locale.US, "%,d sats", amount)
 }
