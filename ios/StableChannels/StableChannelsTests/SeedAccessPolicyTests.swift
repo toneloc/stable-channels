@@ -8,6 +8,12 @@ final class SeedAccessPolicyTests: XCTestCase {
         XCTAssertFalse(delegate.application(UIApplication.shared, shouldAllowExtensionPointIdentifier: .keyboard))
     }
 
+    func testOtherExtensionsStayAllowed() {
+        let delegate = AppDelegate()
+        let shareSheet = UIApplication.ExtensionPointIdentifier(rawValue: "com.apple.share-services")
+        XCTAssertTrue(delegate.application(UIApplication.shared, shouldAllowExtensionPointIdentifier: shareSheet))
+    }
+
     func testNoAuthWhenBothTogglesAreOff() {
         XCTAssertFalse(SeedAccessPolicy.requiresAuth(appUnlockEnabled: false, paymentConfirmationEnabled: false))
     }
