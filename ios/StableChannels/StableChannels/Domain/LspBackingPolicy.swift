@@ -42,3 +42,19 @@ enum LspBackingPolicy {
         amountSats > 0 && amountSats <= lspSpendableSats
     }
 }
+
+/// What the LSP side of the wallet's channels allows right now, read once from the live channel list.
+struct LspLiquidity: Equatable {
+    /// The largest Lightning payment any ready channel can take.
+    let receivableSats: UInt64
+    /// The stable channel's LSP side, which backs the stable position.
+    let backingSats: UInt64
+    /// A ready channel whose stable side the LSP has not funded yet, as after opening one from on-chain funds.
+    let isLspSideUnfunded: Bool
+
+    init(channels: [ChannelSnapshot], stableChannelId: String) {
+        receivableSats = LspBackingPolicy.receivableSats(channels: channels)
+        backingSats = LspBackingPolicy.backingSats(channels: channels, stableChannelId: stableChannelId)
+        isLspSideUnfunded = ChannelPresence.of(channels).hasReadyChannel && backingSats == 0
+    }
+}

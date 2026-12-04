@@ -227,7 +227,7 @@ struct HomeView: View {
                 }
             }
 
-            if appState.isLspSideUnfunded {
+            if appState.lspLiquidity.isLspSideUnfunded {
                 Text(TradeValidationError.lspSideUnfunded.errorDescription ?? "")
                     .font(.caption2)
                     .foregroundStyle(.secondary)

@@ -51,6 +51,26 @@ final class LspBackingPolicyTests: XCTestCase {
         XCTAssertEqual(LspBackingPolicy.backingSats(channels: [], stableChannelId: ""), 0)
     }
 
+    func testLiquidityReadsReceiveFromAnyChannelAndBackingFromTheStableOne() {
+        let stable = ChannelSnapshot(ChannelDetailsFixture.channel(id: "stable", inboundSats: 0))
+        let other = ChannelSnapshot(ChannelDetailsFixture.channel(id: "other", inboundSats: 7_000))
+        let liquidity = LspLiquidity(channels: [stable, other], stableChannelId: "stable")
+        XCTAssertEqual(liquidity.receivableSats, 7_000)
+        XCTAssertEqual(liquidity.backingSats, 0)
+        XCTAssertTrue(liquidity.isLspSideUnfunded)
+    }
+
+    func testLiquidityIsFundedOnceTheStableChannelHasAnLspSide() {
+        let stable = ChannelSnapshot(ChannelDetailsFixture.channel(id: "stable", inboundSats: 2_000))
+        XCTAssertFalse(LspLiquidity(channels: [stable], stableChannelId: "stable").isLspSideUnfunded)
+    }
+
+    func testNoReadyChannelIsNotUnfunded() {
+        let opening = ChannelSnapshot(ChannelDetailsFixture.channel(id: "stable", isReady: false, inboundSats: 0))
+        XCTAssertFalse(LspLiquidity(channels: [opening], stableChannelId: "stable").isLspSideUnfunded)
+        XCTAssertFalse(LspLiquidity(channels: [], stableChannelId: "").isLspSideUnfunded)
+    }
+
     func testHeadroomTooLargeForCentsFailsClosed() {
         XCTAssertEqual(
             LspBackingPolicy.headroomCents(expectedUSD: 0, lspSpendableSats: .max, price: 100_000),
