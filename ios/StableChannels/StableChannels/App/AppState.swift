@@ -732,6 +732,7 @@ class AppState {
         pollingService?.walletReceiveTxids = { [weak self] in self?.nodeService.inboundOnchain()?.txids }
         pollingService?.onUpdate = { [weak self] in
             guard let self else { return }
+            self.refreshBannerIfItsRowFailed()
             self.notifyPaymentsChanged()
             self.refreshBalances()
             self.syncWalletsInBackground()
@@ -4052,16 +4053,19 @@ class AppState {
     /// is what comes off; the row's [sats] may be the feed's.
     func receiveDropped(txid: String, sats: Int64) {
         depositBaseline.markRemoved(txid: txid, sats: walletInbound.sats[txid] ?? sats)
-        // The banner must not keep announcing a deposit that just failed; show the next eligible one, or none.
-        if let banner = receivedBanner,
-           banner.isStale(
-               showing: statusMessage,
-               row: try? databaseService?.paymentRepo.getPayment(byId: banner.paymentRowId)
-           ) {
-            statusMessage = ""
-            receivedBanner = nil
-            refreshLatestPaymentStatus()
-        }
+        refreshBannerIfItsRowFailed()
+    }
+
+    /// The banner must not keep announcing a payment that has since failed; show the next eligible one, or none.
+    func refreshBannerIfItsRowFailed() {
+        guard let banner = receivedBanner,
+              banner.isStale(
+                  showing: statusMessage,
+                  row: try? databaseService?.paymentRepo.getPayment(byId: banner.paymentRowId)
+              ) else { return }
+        statusMessage = ""
+        receivedBanner = nil
+        refreshLatestPaymentStatus()
     }
 
     func detectOnchainDeposit() {
