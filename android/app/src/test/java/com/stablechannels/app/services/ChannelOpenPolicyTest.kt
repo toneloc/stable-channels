@@ -55,17 +55,10 @@ class ChannelOpenPolicyTest {
     }
 
     @Test
-    fun `a balance under the minimum is blocked, the minimum itself is not`() {
-        val min = Constants.MIN_CHANNEL_OPEN_SATS
+    fun `any confirmed balance is offered, there is no minimum amount`() {
         assertEquals(
-            blocked(ChannelOpenOffer.Reason.BELOW_MINIMUM),
-            ChannelOpenPolicy.offer(
-                ready.copy(totalOnchainSats = min - 1, spendableOnchainSats = min - 1)
-            ),
-        )
-        assertEquals(
-            ChannelOpenOffer.Available(min),
-            ChannelOpenPolicy.offer(ready.copy(totalOnchainSats = min, spendableOnchainSats = min)),
+            ChannelOpenOffer.Available(1),
+            ChannelOpenPolicy.offer(ready.copy(totalOnchainSats = 1, spendableOnchainSats = 1)),
         )
     }
 

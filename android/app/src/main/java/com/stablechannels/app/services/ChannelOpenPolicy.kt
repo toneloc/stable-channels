@@ -19,7 +19,6 @@ sealed interface ChannelOpenOffer {
         BUSY,
         /** Some on-chain funds are unconfirmed; the funding transaction would spend them too. */
         DEPOSIT_CONFIRMING,
-        BELOW_MINIMUM,
         /** A payment to an unexpired first-payment invoice would open a second channel. */
         INVOICE_OPEN,
     }
@@ -77,8 +76,6 @@ object ChannelOpenPolicy {
                     pendingOnchainSends > 0 -> blocked(ChannelOpenOffer.Reason.BUSY)
                 spendableOnchainSats != totalOnchainSats ->
                     blocked(ChannelOpenOffer.Reason.DEPOSIT_CONFIRMING)
-                spendableOnchainSats < Constants.MIN_CHANNEL_OPEN_SATS ->
-                    blocked(ChannelOpenOffer.Reason.BELOW_MINIMUM)
                 openInvoiceSecsLeft > 0L -> blocked(ChannelOpenOffer.Reason.INVOICE_OPEN)
                 else -> ChannelOpenOffer.Available(spendableOnchainSats)
             }
