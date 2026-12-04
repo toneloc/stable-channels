@@ -341,19 +341,23 @@ class AppState {
     /// The active LSP configuration managed by `LSPService`.
     var activeLSP: LSPConfig { lspService.activeLSP }
 
+    private var channelSnapshots: [ChannelSnapshot] {
+        nodeService.channels.map(ChannelSnapshot.init)
+    }
+
     var channelPresence: ChannelPresence {
-        .of(nodeService.channels.map(ChannelSnapshot.init))
+        .of(channelSnapshots)
     }
 
     /// The largest Lightning payment any ready channel can take right now.
     var lspReceivableSats: UInt64 {
-        LspBackingPolicy.receivableSats(channels: nodeService.channels.map(ChannelSnapshot.init))
+        LspBackingPolicy.receivableSats(channels: channelSnapshots)
     }
 
     /// The LSP side of the stable channel, which backs the stable position.
     var lspBackingSats: UInt64 {
         LspBackingPolicy.backingSats(
-            channels: nodeService.channels.map(ChannelSnapshot.init),
+            channels: channelSnapshots,
             stableChannelId: stableChannel.userChannelId
         )
     }
@@ -4763,7 +4767,7 @@ class AppState {
         let price = spotOrBookedPrice
         StabilityService.updateBalances(
             &stableChannel,
-            channels: nodeService.channels.map(ChannelSnapshot.init),
+            channels: channelSnapshots,
             onchainBalanceSats: onchainBalanceSats,
             price: price
         )

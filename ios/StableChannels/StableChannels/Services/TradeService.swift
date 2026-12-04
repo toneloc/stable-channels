@@ -34,8 +34,10 @@ final class TradeService {
         if refresh {
             nodeService.refreshChannels()
         }
-        if let channel = nodeService.channels
-            .first(where: { $0.userChannelId == sc.userChannelId && $0.isChannelReady }) {
+        if let channel = ChannelSnapshot.readyStable(
+            in: nodeService.channels.map(ChannelSnapshot.init),
+            userChannelId: sc.userChannelId
+        ) {
             let capacity = channel.outboundCapacityMsat / 1000
             let lspSpendable = LspBackingPolicy.lspSpendableSats(inboundCapacityMsat: channel.inboundCapacityMsat)
             let snapshot = StabilizationSnapshot(receiverSats: capacity + (channel.unspendablePunishmentReserve ?? 0),

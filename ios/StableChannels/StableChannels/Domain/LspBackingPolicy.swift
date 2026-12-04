@@ -18,7 +18,7 @@ enum LspBackingPolicy {
 
     /// The LSP side that backs the stable position: the stable channel's only, 0 until it is ready.
     static func backingSats(channels: [ChannelSnapshot], stableChannelId: String) -> UInt64 {
-        guard let channel = channels.first(where: { $0.userChannelId == stableChannelId && $0.isChannelReady }) else {
+        guard let channel = ChannelSnapshot.readyStable(in: channels, userChannelId: stableChannelId) else {
             return 0
         }
         return lspSpendableSats(inboundCapacityMsat: channel.inboundCapacityMsat)
