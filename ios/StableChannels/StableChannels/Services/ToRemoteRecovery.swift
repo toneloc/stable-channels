@@ -84,9 +84,11 @@ actor ToRemoteRecovery {
         state = defaults.data(forKey: Self.stateKey)
             .flatMap { try? JSONDecoder().decode(State.self, from: $0) } ?? State()
         // Values an older build saved from a hostile explorer would overflow the sums below; found outputs
-        // never total more than the supply.
+        // never total more than the supply. When none are left, the funding txid is looked up again.
+        let hadFound = !state.found.isEmpty
         state.found.removeAll { !OnchainAmount.isPossibleOutput(sats: $0.valueSats) }
         if OnchainAmount.total(ofOutputSats: state.found.map(\.valueSats)) == nil { state.found = [] }
+        if hadFound, state.found.isEmpty { state.checkedFundingTxid = nil }
     }
 
     /// Sats found on chain and not swept yet: the wallet counts a sweep from its next sync.
@@ -182,12 +184,14 @@ actor ToRemoteRecovery {
         let newOutputs = (result?.outputs ?? []).filter { output in
             !s.found.contains { $0.txid == output.txid && $0.vout == output.vout }
         }
-        // A hostile explorer could list enough outputs to overflow a sum; real ones never pass the supply.
-        let added = OnchainAmount.total(ofOutputSats: (s.found + newOutputs).map(\.valueSats)) == nil ? [] : newOutputs
+        // A hostile explorer could list enough outputs to overflow a sum; real ones never pass the supply. Such a
+        // reply is not an answer, so the search goes on.
+        let possible = OnchainAmount.total(ofOutputSats: (s.found + newOutputs).map(\.valueSats)) != nil
+        let added = possible ? newOutputs : []
         update { current in
             guard current.generation == generation else { return }
             current.found += added
-            if ends {
+            if ends, possible {
                 current.fundingTxid = nil
                 current.checkedFundingTxid = fundingTxid
             }
@@ -228,8 +232,7 @@ actor ToRemoteRecovery {
             let matched = outputs.enumerated().compactMap { n, out -> Output? in
                 guard let script = (out["scriptpubkey"] as? String).flatMap({ Data(hex: $0) }),
                       let key = keys.match(script),
-                      let value = (out["value"] as? NSNumber)?.uint64Value,
-                      OnchainAmount.isPossibleOutput(sats: value) else { return nil }
+                      let value = OnchainAmount.outputSats(json: out["value"]) else { return nil }
                 return Output(txid: closeTxid, vout: UInt32(n), valueSats: value, keyIndex: key.index)
             }
             if matched.isEmpty { continue }
