@@ -361,14 +361,13 @@ final class OnchainReceiveRepository {
     @discardableResult
     func insertOnchainReceiveResolution(address: String) -> Int64? {
         do {
-            try rawSQL.execute(
+            return try rawSQL.executeReturningRowId(
                 """
                 INSERT INTO onchain_receive_txids (address, status)
                 VALUES (?, 'pending')
                 """,
                 params: [.text(address)]
             )
-            return rawSQL.lastInsertRowId
         } catch {
             AuditService.log("DB_INSERT_RECEIVE_RES_FAILED", data: ["error": "\(error)"])
             return nil

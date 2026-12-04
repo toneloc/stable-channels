@@ -302,12 +302,11 @@ final class ChannelRepository {
             INSERT INTO trades (channel_id, action, amount_usd, amount_btc, btc_price, fee_usd, payment_id, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """
-        try rawSQL.execute(sql, params: [
+        return try rawSQL.executeReturningRowId(sql, params: [
             .text(channelId), .text(action), .real(amountUSD), .real(amountBTC),
             .real(btcPrice), .real(feeUSD),
             paymentId.map { .text($0) } ?? .null, .text(status)
         ])
-        return rawSQL.lastInsertRowId
     }
 
     func recordPreparedTrade(_ trade: PreparedMobileTrade) throws -> Int64 {
@@ -325,7 +324,7 @@ final class ChannelRepository {
             guard unresolved.isEmpty else {
                 throw DatabaseError.executeFailed("A previous trade is still awaiting its signed result")
             }
-            try rawSQL.execute(
+            return try rawSQL.executeReturningRowId(
                 """
                 INSERT INTO trades (
                     channel_id, user_channel_id, action, amount_usd, amount_btc, btc_price,
@@ -344,7 +343,6 @@ final class ChannelRepository {
                     .integer(Int64(trade.expiresAt)), .integer(Int64(trade.createdAt))
                 ]
             )
-            return rawSQL.lastInsertRowId
         }
     }
 

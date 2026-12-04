@@ -71,7 +71,7 @@ final class SpliceRepository {
             throw DatabaseError.executeFailed("Splice operation identity is incomplete")
         }
         return try rawSQL.inTransaction {
-            try rawSQL.execute(
+            let rowId = try rawSQL.executeReturningRowId(
                 """
                 INSERT INTO payments (payment_type, direction, amount_msat, amount_usd, btc_price, status, address)
                 VALUES (?, ?, ?, ?, ?, 'pending', ?)
@@ -82,7 +82,6 @@ final class SpliceRepository {
                     btcPrice.map { .real($0) } ?? .null, address.map { .text($0) } ?? .null
                 ]
             )
-            let rowId = rawSQL.lastInsertRowId
             try rawSQL.execute(
                 """
                 INSERT INTO splice_operations (payment_row_id, user_channel_id, channel_id, previous_funding_txid, self_send)
