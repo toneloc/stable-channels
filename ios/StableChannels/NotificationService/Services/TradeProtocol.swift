@@ -146,6 +146,7 @@ enum TradeValidationError: LocalizedError, Equatable {
     case unavailableInThisBuild
     case lspSideUnfunded
     case exceedsLspBacking(UInt64)
+    case lspSideNotLoaded
 
     /// Fixed local copy. Says what happened and, where the user can act, what to do about it.
     var errorDescription: String? {
@@ -166,6 +167,8 @@ enum TradeValidationError: LocalizedError, Equatable {
             return "Stability turns on once Stable Channels adds its side of your account."
         case .exceedsLspBacking(let cents):
             return StabilizationPolicy.maximumMessage(cents) + "\nThat is what Stable Channels can back right now."
+        case .lspSideNotLoaded:
+            return "Reconnect to check what Stable Channels can back right now."
         }
     }
 }

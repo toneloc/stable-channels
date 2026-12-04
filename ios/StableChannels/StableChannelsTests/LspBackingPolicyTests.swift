@@ -10,10 +10,22 @@ final class LspBackingPolicyTests: XCTestCase {
     }
 
     func testHeadroomIsWhatIsLeftAboveTheCurrentPosition() {
-        XCTAssertEqual(LspBackingPolicy.headroomCents(expectedUSD: 0, lspSpendableSats: 10_000, price: 100_000), 10_000)
-        XCTAssertEqual(LspBackingPolicy.headroomCents(expectedUSD: 20, lspSpendableSats: 10_000, price: 100_000), 8_000)
-        XCTAssertEqual(LspBackingPolicy.headroomCents(expectedUSD: 100, lspSpendableSats: 10_000, price: 100_000), 0)
-        XCTAssertEqual(LspBackingPolicy.headroomCents(expectedUSD: 0, lspSpendableSats: 0, price: 100_000), 0)
+        XCTAssertEqual(
+            LspBackingPolicy.maxGrossOrderCents(expectedUSD: 0, lspSpendableSats: 10_000, price: 100_000, feeRate: 0),
+            10_000
+        )
+        XCTAssertEqual(
+            LspBackingPolicy.maxGrossOrderCents(expectedUSD: 20, lspSpendableSats: 10_000, price: 100_000, feeRate: 0),
+            8_000
+        )
+        XCTAssertEqual(
+            LspBackingPolicy.maxGrossOrderCents(expectedUSD: 100, lspSpendableSats: 10_000, price: 100_000, feeRate: 0),
+            0
+        )
+        XCTAssertEqual(
+            LspBackingPolicy.maxGrossOrderCents(expectedUSD: 0, lspSpendableSats: 0, price: 100_000, feeRate: 0),
+            0
+        )
     }
 
     func testReceiveMustFitTheLspSide() {
@@ -85,7 +97,13 @@ final class LspBackingPolicyTests: XCTestCase {
 
     func testIncreaseRefusalNamesWhyTheLspSideCannotBackIt() {
         XCTAssertEqual(
-            LspBackingPolicy.increaseRefusal(currentUSD: 0, newExpectedUSD: 10, lspSpendableSats: 0, price: 100_000),
+            LspBackingPolicy.increaseRefusal(
+                currentUSD: 0,
+                newExpectedUSD: 10,
+                lspSpendableSats: 0,
+                price: 100_000,
+                feeRate: 0.01
+            ),
             .lspSideUnfunded
         )
         XCTAssertEqual(
@@ -93,23 +111,46 @@ final class LspBackingPolicyTests: XCTestCase {
                 currentUSD: 95,
                 newExpectedUSD: 105,
                 lspSpendableSats: 10_000,
-                price: 100_000
+                price: 100_000,
+                feeRate: 0.01
             ),
-            .exceedsLspBacking(500)
+            .exceedsLspBacking(505)
         )
         XCTAssertNil(
             LspBackingPolicy.increaseRefusal(
                 currentUSD: 95,
                 newExpectedUSD: 100,
                 lspSpendableSats: 10_000,
-                price: 100_000
+                price: 100_000,
+                feeRate: 0.01
             )
+        )
+    }
+
+    func testMaxGrossOrderAddsTheFeeBackAndRoundsDown() {
+        XCTAssertEqual(
+            LspBackingPolicy
+                .maxGrossOrderCents(expectedUSD: 95, lspSpendableSats: 10_000, price: 100_000, feeRate: 0.01),
+            505
+        )
+        XCTAssertEqual(
+            LspBackingPolicy.maxGrossOrderCents(expectedUSD: 0, lspSpendableSats: 1_000, price: 100_000, feeRate: 0.01),
+            1_010
+        )
+        XCTAssertEqual(
+            LspBackingPolicy
+                .maxGrossOrderCents(expectedUSD: 100, lspSpendableSats: 10_000, price: 100_000, feeRate: 0.01),
+            0
+        )
+        XCTAssertEqual(
+            LspBackingPolicy.maxGrossOrderCents(expectedUSD: 0, lspSpendableSats: 10_000, price: 100_000, feeRate: 1),
+            0
         )
     }
 
     func testHeadroomTooLargeForCentsFailsClosed() {
         XCTAssertEqual(
-            LspBackingPolicy.headroomCents(expectedUSD: 0, lspSpendableSats: .max, price: 100_000),
+            LspBackingPolicy.maxGrossOrderCents(expectedUSD: 0, lspSpendableSats: .max, price: 100_000, feeRate: 0),
             0
         )
     }

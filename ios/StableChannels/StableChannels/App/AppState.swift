@@ -4678,7 +4678,6 @@ class AppState {
         }
         ud?.set(Int64(bitPattern: spendable), forKey: BalanceCacheKey.spendable)
         ud?.set(hasReadyChannel, forKey: BalanceCacheKey.hasReadyChannel)
-        ud?.set(Int64(bitPattern: lspLiquidity.backingSats), forKey: BalanceCacheKey.lspSpendable)
         if btcPrice > 0 {
             ud?.set(btcPrice, forKey: BalanceCacheKey.btcPrice)
         }
@@ -4765,6 +4764,9 @@ class AppState {
             stableChannel.note = ""
             StabilityService.recomputeNative(&stableChannel)
         }
+        // Written once the stable channel is known, so a restore never caches another channel's side, or none.
+        UserDefaults(suiteName: Constants.appGroupIdentifier)?
+            .set(Int64(bitPattern: lspLiquidity.backingSats), forKey: BalanceCacheKey.lspSpendable)
     }
 
     private func currentChannelFundingTxidMatches(_ txid: String) -> Bool {

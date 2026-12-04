@@ -30,10 +30,17 @@ enum LspBackingPolicy {
         return BitcoinUnits.usd(sats: lspSpendableSats, price: price) / minLspShareOfStable
     }
 
-    /// How many more cents can be stabilized on top of `expectedUSD`; 0 once the position uses all the backing.
-    static func headroomCents(expectedUSD: Double, lspSpendableSats: UInt64, price: Double) -> UInt64 {
+    /// The largest order, in whole cents before the trade fee, whose net amount still fits what the LSP side backs on
+    /// top of `expectedUSD`; 0 once the position uses all the backing.
+    static func maxGrossOrderCents(
+        expectedUSD: Double,
+        lspSpendableSats: UInt64,
+        price: Double,
+        feeRate: Double
+    ) -> UInt64 {
+        guard feeRate.isFinite, feeRate >= 0, feeRate < 1 else { return 0 }
         let headroom = maxBackedUSD(lspSpendableSats: lspSpendableSats, price: price) - expectedUSD
-        let cents = (headroom * 100).rounded(.down)
+        let cents = (headroom / (1 - feeRate) * 100).rounded(.down)
         guard cents.isFinite, cents > 0, cents < Double(Int64.max) else { return 0 }
         return UInt64(cents)
     }
@@ -44,12 +51,13 @@ enum LspBackingPolicy {
         currentUSD: Double,
         newExpectedUSD: Double,
         lspSpendableSats: UInt64,
-        price: Double
+        price: Double,
+        feeRate: Double
     ) -> TradeValidationError? {
         guard lspSpendableSats > 0 else { return .lspSideUnfunded }
         guard newExpectedUSD <= maxBackedUSD(lspSpendableSats: lspSpendableSats, price: price) else {
-            return .exceedsLspBacking(headroomCents(
-                expectedUSD: currentUSD, lspSpendableSats: lspSpendableSats, price: price
+            return .exceedsLspBacking(maxGrossOrderCents(
+                expectedUSD: currentUSD, lspSpendableSats: lspSpendableSats, price: price, feeRate: feeRate
             ))
         }
         return nil

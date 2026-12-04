@@ -30,7 +30,7 @@ final class TradeService {
     }
 
     private func liveSnapshot(sc: StableChannel, price: Double,
-                              refresh: Bool) -> (snapshot: StabilizationSnapshot, lspSpendableSats: UInt64)? {
+                              refresh: Bool) -> (snapshot: StabilizationSnapshot, lspSpendableSats: UInt64?)? {
         if refresh {
             nodeService.refreshChannels()
         }
@@ -52,20 +52,36 @@ final class TradeService {
         let snapshot = StabilizationSnapshot(receiverSats: cachedSats,
                                              spendableSats: cachedSats, backingSats: sc.backingSats,
                                              expectedUSD: sc.expectedUSD.amount, price: price)
-        // A cache written before the LSP side was recorded counts it as unfunded.
-        let lspSpendable = UInt64(bitPattern: Int64(ud?.integer(forKey: AppState.BalanceCacheKey.lspSpendable) ?? 0))
+        // A cache written before the LSP side was recorded leaves it unknown, which still refuses increases.
+        let lspSpendable = ud?.object(forKey: AppState.BalanceCacheKey.lspSpendable) == nil
+            ? nil
+            : UInt64(bitPattern: Int64(ud?.integer(forKey: AppState.BalanceCacheKey.lspSpendable) ?? 0))
         return (snapshot: snapshot, lspSpendableSats: lspSpendable)
     }
 
     func maxSellCents(sc: StableChannel, price: Double) -> UInt64 {
         guard stabilityEnabled else { return 0 }
-        guard let live = liveSnapshot(sc: sc, price: price, refresh: false) else { return 0 }
-        let headroom = LspBackingPolicy.headroomCents(
-            expectedUSD: sc.expectedUSD.amount, lspSpendableSats: live.lspSpendableSats, price: price
+        // Reads the channel list from the last refresh, which the periodic refresh keeps current; a trade refreshes
+        // before it runs, so a stale Max is refused there rather than sent.
+        guard let live = liveSnapshot(sc: sc, price: price, refresh: false),
+              let lspSpendable = live.lspSpendableSats else { return 0 }
+        let current = sc.expectedUSD.amount
+        let feeRate = Constants.stableChannelTradeFeeRate
+        let capped = min(
+            live.snapshot.maxOrderCents(),
+            LspBackingPolicy.maxGrossOrderCents(
+                expectedUSD: current, lspSpendableSats: lspSpendable, price: price, feeRate: feeRate
+            )
         )
-        let capped = min(live.snapshot.maxOrderCents(), headroom)
-        // Too little headroom can leave an amount the trade itself refuses (the fee rounds it away).
-        return live.snapshot.accepts(capped) ? capped : 0
+        // Offer only an amount the trade accepts: rounding or the fee can otherwise push it past either check.
+        let backed = LspBackingPolicy.increaseRefusal(
+            currentUSD: current,
+            newExpectedUSD: current + Double(capped) / 100 * (1 - feeRate),
+            lspSpendableSats: lspSpendable,
+            price: price,
+            feeRate: feeRate
+        ) == nil
+        return backed && live.snapshot.accepts(capped) ? capped : 0
     }
 
     func executeBuy(
@@ -127,11 +143,13 @@ final class TradeService {
         }
         let snapshot = live.snapshot
         if newExpectedUSD > sc.expectedUSD.amount {
+            guard let lspSpendable = live.lspSpendableSats else { throw TradeValidationError.lspSideNotLoaded }
             if let refusal = LspBackingPolicy.increaseRefusal(
                 currentUSD: sc.expectedUSD.amount,
                 newExpectedUSD: newExpectedUSD,
-                lspSpendableSats: live.lspSpendableSats,
-                price: price
+                lspSpendableSats: lspSpendable,
+                price: price,
+                feeRate: Constants.stableChannelTradeFeeRate
             ) {
                 throw refusal
             }

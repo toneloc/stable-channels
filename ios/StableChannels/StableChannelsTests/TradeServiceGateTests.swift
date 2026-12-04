@@ -62,7 +62,7 @@ final class TradeServiceGateTests: XCTestCase {
         XCTAssertThrowsError(
             try tradeService.executeSell(sc: sc, amountUSD: 30, feeUSD: 0, price: price)
         ) { error in
-            XCTAssertEqual(error as? TradeValidationError, .exceedsLspBacking(1_000))
+            XCTAssertEqual(error as? TradeValidationError, .exceedsLspBacking(1_010))
         }
         XCTAssertFalse(try databaseService.channelRepo.hasUnattachedPreparedTrade())
     }
@@ -75,7 +75,7 @@ final class TradeServiceGateTests: XCTestCase {
         XCTAssertThrowsError(
             try tradeService.executeSell(sc: sc, amountUSD: 10, feeUSD: 0, price: price)
         ) { error in
-            XCTAssertEqual(error as? TradeValidationError, .exceedsLspBacking(500))
+            XCTAssertEqual(error as? TradeValidationError, .exceedsLspBacking(505))
         }
     }
 
@@ -87,7 +87,7 @@ final class TradeServiceGateTests: XCTestCase {
             _ = try tradeService.executeSell(sc: sc, amountUSD: 5, feeUSD: 0, price: price)
         } catch let error as TradeValidationError {
             XCTAssertNotEqual(error, .lspSideUnfunded)
-            XCTAssertNotEqual(error, .exceedsLspBacking(1_000))
+            XCTAssertNotEqual(error, .exceedsLspBacking(1_010))
         } catch {
             // Later steps need a running node; only the LSP check matters here.
         }
@@ -98,13 +98,11 @@ final class TradeServiceGateTests: XCTestCase {
             ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 0)
         ]
         sc.expectedUSD = USD(amount: 5)
-        do {
-            _ = try tradeService.executeBuy(sc: sc, amountUSD: 1, feeUSD: 0, price: price)
-        } catch let error as TradeValidationError {
-            XCTAssertNotEqual(error, .lspSideUnfunded)
-        } catch {
-            // Non-validation errors (e.g. node not running) are allowed
-        }
+        sc.backingSats = 5_000
+        sc.channelId = String(repeating: "ab", count: 32)
+        // No node runs here, so the send fails after the trade is prepared and recorded.
+        _ = try? tradeService.executeBuy(sc: sc, amountUSD: 1, feeUSD: 0, price: price)
+        XCTAssertEqual(try databaseService.channelRepo.getRecentTrades(limit: 5).count, 1)
     }
 
     func testMaxSellIsZeroUnfundedAndCappedByTheLspSide() {
@@ -116,7 +114,7 @@ final class TradeServiceGateTests: XCTestCase {
         nodeService.channelsOverride = [
             ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 1_000)
         ]
-        XCTAssertEqual(tradeService.maxSellCents(sc: sc, price: price), 1_000)
+        XCTAssertEqual(tradeService.maxSellCents(sc: sc, price: price), 1_010)
     }
 
     func testMaxSellIsZeroWhenTheOnlyHeadroomIsTooSmallToTrade() {
@@ -124,6 +122,28 @@ final class TradeServiceGateTests: XCTestCase {
             ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 1)
         ]
         XCTAssertEqual(tradeService.maxSellCents(sc: sc, price: price), 0)
+    }
+
+    func testMaxSellAddsTheFeeBackOnTopOfTheHeadroom() {
+        nodeService.channelsOverride = [
+            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 10_000)
+        ]
+        sc.expectedUSD = USD(amount: 95)
+        XCTAssertEqual(tradeService.maxSellCents(sc: sc, price: price), 505)
+    }
+
+    func testOfflineWithoutACachedLspSideSaysItIsNotLoaded() throws {
+        let suite = "TradeServiceGateTests-\(UUID().uuidString)"
+        let cache = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { cache.removePersistentDomain(forName: suite) }
+        cache.set(Int64(100_000), forKey: AppState.BalanceCacheKey.lightning)
+        cache.set(true, forKey: AppState.BalanceCacheKey.hasReadyChannel)
+        nodeService.channelsOverride = []
+        let cachedOnly = TradeService(nodeService: nodeService, databaseService: databaseService, balanceCache: cache)
+        XCTAssertEqual(cachedOnly.maxSellCents(sc: sc, price: price), 0)
+        XCTAssertThrowsError(try cachedOnly.executeSell(sc: sc, amountUSD: 10, feeUSD: 0, price: price)) { error in
+            XCTAssertEqual(error as? TradeValidationError, .lspSideNotLoaded)
+        }
     }
 
     func testLspSideUnfundedCopy() {
@@ -169,9 +189,9 @@ final class TradeServiceGateTests: XCTestCase {
             databaseService: databaseService,
             balanceCache: cache
         )
-        XCTAssertEqual(cachedOnly.maxSellCents(sc: sc, price: price), 1_000)
+        XCTAssertEqual(cachedOnly.maxSellCents(sc: sc, price: price), 1_010)
         XCTAssertThrowsError(try cachedOnly.executeSell(sc: sc, amountUSD: 30, feeUSD: 0, price: price)) { error in
-            XCTAssertEqual(error as? TradeValidationError, .exceedsLspBacking(1_000))
+            XCTAssertEqual(error as? TradeValidationError, .exceedsLspBacking(1_010))
         }
     }
 }
