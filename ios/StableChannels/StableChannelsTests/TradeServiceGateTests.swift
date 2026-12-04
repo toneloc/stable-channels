@@ -119,6 +119,13 @@ final class TradeServiceGateTests: XCTestCase {
         XCTAssertEqual(tradeService.maxSellCents(sc: sc, price: price), 1_000)
     }
 
+    func testMaxSellIsZeroWhenTheOnlyHeadroomIsTooSmallToTrade() {
+        nodeService.channelsOverride = [
+            ChannelDetailsFixture.channel(id: "c1", outboundSats: 100_000, inboundSats: 1)
+        ]
+        XCTAssertEqual(tradeService.maxSellCents(sc: sc, price: price), 0)
+    }
+
     func testLspSideUnfundedCopy() {
         XCTAssertEqual(
             TradeValidationError.lspSideUnfunded.errorDescription,

@@ -63,7 +63,9 @@ final class TradeService {
         let headroom = LspBackingPolicy.headroomCents(
             expectedUSD: sc.expectedUSD.amount, lspSpendableSats: live.lspSpendableSats, price: price
         )
-        return min(live.snapshot.maxOrderCents(), headroom)
+        let capped = min(live.snapshot.maxOrderCents(), headroom)
+        // Too little headroom can leave an amount the trade itself refuses (the fee rounds it away).
+        return live.snapshot.accepts(capped) ? capped : 0
     }
 
     func executeBuy(

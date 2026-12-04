@@ -227,7 +227,10 @@ struct HomeView: View {
                 }
             }
 
-            if appState.lspLiquidity.isLspSideUnfunded {
+            if appState.lspLiquidity.showsUnfundedNote(
+                stabilityShown: StabilitySurface.current.showsStablePosition,
+                stableUSD: appState.stableChannel.expectedUSD.amount
+            ) {
                 Text(TradeValidationError.lspSideUnfunded.errorDescription ?? "")
                     .font(.caption2)
                     .foregroundStyle(.secondary)

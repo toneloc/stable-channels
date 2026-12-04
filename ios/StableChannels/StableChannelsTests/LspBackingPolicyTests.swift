@@ -71,6 +71,18 @@ final class LspBackingPolicyTests: XCTestCase {
         XCTAssertFalse(LspLiquidity(channels: [], stableChannelId: "").isLspSideUnfunded)
     }
 
+    func testUnfundedNoteShowsOnlyWithStabilityAndNothingStabilized() {
+        let stable = ChannelSnapshot(ChannelDetailsFixture.channel(id: "stable", inboundSats: 0))
+        let liquidity = LspLiquidity(channels: [stable], stableChannelId: "stable")
+        XCTAssertTrue(liquidity.showsUnfundedNote(stabilityShown: true, stableUSD: 0))
+        XCTAssertFalse(liquidity.showsUnfundedNote(stabilityShown: false, stableUSD: 0))
+        XCTAssertFalse(liquidity.showsUnfundedNote(stabilityShown: true, stableUSD: 25))
+
+        let funded = ChannelSnapshot(ChannelDetailsFixture.channel(id: "stable", inboundSats: 2_000))
+        XCTAssertFalse(LspLiquidity(channels: [funded], stableChannelId: "stable")
+            .showsUnfundedNote(stabilityShown: true, stableUSD: 0))
+    }
+
     func testHeadroomTooLargeForCentsFailsClosed() {
         XCTAssertEqual(
             LspBackingPolicy.headroomCents(expectedUSD: 0, lspSpendableSats: .max, price: 100_000),

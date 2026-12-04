@@ -57,4 +57,10 @@ struct LspLiquidity: Equatable {
         backingSats = LspBackingPolicy.backingSats(channels: channels, stableChannelId: stableChannelId)
         isLspSideUnfunded = ChannelPresence.of(channels).hasReadyChannel && backingSats == 0
     }
+
+    /// Home's "turns on once Stable Channels adds its side" note: only where stability is shown and nothing is
+    /// stabilized yet, since a drained side under an existing position is not "turning on".
+    func showsUnfundedNote(stabilityShown: Bool, stableUSD: Double) -> Bool {
+        stabilityShown && isLspSideUnfunded && stableUSD <= 0
+    }
 }
