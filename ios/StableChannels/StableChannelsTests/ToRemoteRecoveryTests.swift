@@ -237,10 +237,67 @@ final class ToRemoteRecoveryTests: XCTestCase {
         var saved = ToRemoteRecovery.State()
         let full = UInt64(OnchainAmount.maxSats)
         saved.found = [3, 4].map { ToRemoteRecovery.Output(txid: close, vout: $0, valueSats: full, keyIndex: 45) }
+        saved.checkedFundingTxid = funding
         defaults.set(try JSONEncoder().encode(saved), forKey: "to_remote_recovery")
         let recovery = recovery()
         let found = await recovery.state.found
+        let needsCheck = await recovery.needsCheck(funding)
         XCTAssertEqual(found, [])
+        // What was found is gone, so the funding txid is looked up again.
+        XCTAssertTrue(needsCheck)
+    }
+
+    /// The real output next to impossible ones is still found.
+    func testARealOutputNextToAnImpossibleOneIsFound() async {
+        let aboveSupply = UInt64(OnchainAmount.maxSats) + 1
+        closePaysUs()
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] =
+            "{\(fundingInput),\"vout\":[{\"scriptpubkey\":\"\(ours)\",\"value\":\(UInt64.max)},{\"scriptpubkey\":\"\(ours)\",\"value\":\(aboveSupply)},\(lspOutput),{\"scriptpubkey\":\"\(ours)\",\"value\":94467}]}"
+        let recovery = recovery()
+        await recovery.start(fundingTxid: funding, fundingVout: nil)
+        await runNow(recovery)
+        let found = await recovery.state.found
+        XCTAssertEqual(found, [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45)])
+    }
+
+    /// Explorer numbers that are not a whole count of sats within the supply are dropped, not read as small values.
+    func testExplorerValuesThatAreNotWholeSatsAreDropped() async {
+        for bad in ["18446744073709552616", "1000.5", "-1000"] {
+            defaults = UserDefaults(suiteName: "ToRemoteRecoveryTests-\(UUID().uuidString)")
+            closePaysUs()
+            ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] =
+                "{\(fundingInput),\"vout\":[{\"scriptpubkey\":\"\(ours)\",\"value\":\(bad)},\(lspOutput),\(lspOutput),{\"scriptpubkey\":\"\(ours)\",\"value\":94467}]}"
+            let recovery = recovery()
+            await recovery.start(fundingTxid: funding, fundingVout: nil)
+            await runNow(recovery)
+            let found = await recovery.state.found
+            XCTAssertEqual(
+                found,
+                [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45)],
+                "value \(bad)"
+            )
+        }
+    }
+
+    /// Outputs that together pass the supply are not added, and the search goes on so a corrected reply is found.
+    func testAReplyAboveTheSupplyKeepsSearching() async {
+        let supply = "{\"scriptpubkey\":\"\(ours)\",\"value\":\(OnchainAmount.maxSats)}"
+        closePaysUs()
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] =
+            "{\(fundingInput),\"vout\":[\(supply),\(supply),\(lspOutput),{\"scriptpubkey\":\"\(ours)\",\"value\":94467}]}"
+        var recovery = recovery()
+        await recovery.start(fundingTxid: funding, fundingVout: nil)
+        await runNow(recovery)
+        let state = await recovery.state
+        XCTAssertEqual(state.found, [])
+        XCTAssertEqual(state.fundingTxid, funding)
+        XCTAssertNil(state.checkedFundingTxid)
+
+        closePaysUs()
+        recovery = later(by: ToRemoteRecovery.backoffSeconds(1))
+        await runNow(recovery)
+        let found = await recovery.state.found
+        XCTAssertEqual(found, [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45)])
     }
 
     func testFindsTheCloseFromTheFundingTxidAndSweepsItOnceConfirmed() async {

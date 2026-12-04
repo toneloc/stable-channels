@@ -992,6 +992,11 @@ final class DatabaseServiceTests: XCTestCase {
         XCTAssertEqual(TradeProtocol.feeMsat(fromSats: 0), 1)
     }
 
+    func testTradeFeeMsatRejectsNegativeSats() {
+        XCTAssertNil(TradeProtocol.feeMsat(fromSats: -0.5))
+        XCTAssertNil(TradeProtocol.feeMsat(fromSats: -1))
+    }
+
     func testTradeProtocolHashAndFeeVectorsMatchRust() {
         let payload = #"{"type":"TRADE_V1","user_channel_id":"7","expected_usd":25.0}"#
         XCTAssertEqual(
