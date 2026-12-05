@@ -88,11 +88,14 @@ class PendingChannelOpenStore(private val prefs: SharedPreferences) {
             prefs.edit().putString(KEY_ENDED_UNFUNDED, value).commit()
         }
 
-    /** When the wallet last made a first-payment invoice, which a payment turns into a channel. */
+    /**
+     * When the wallet last made a first-payment invoice, which a payment turns into a channel.
+     * Written at once: the app can stop before a deferred write, and the invoice stays payable.
+     */
     var firstPaymentInvoiceAtMs: Long
         get() = prefs.getLong(KEY_INVOICE_AT, 0L)
         set(value) {
-            prefs.edit().putLong(KEY_INVOICE_AT, value).apply()
+            prefs.edit().putLong(KEY_INVOICE_AT, value).commit()
         }
 
     private companion object {

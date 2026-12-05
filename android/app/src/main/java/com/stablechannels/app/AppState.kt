@@ -4887,9 +4887,12 @@ class AppState(private val context: Context) : ViewModel() {
                     LspPreferencesManager.getLspAddress(context),
                 )
             } catch (e: Exception) {
-                // The node can fail after it has made the channel, so its list decides.
-                if (!nodeListsAChannel()) {
-                    abandonChannelOpen(e.message ?: e.javaClass.simpleName)
+                // The node can fail after it has made the channel, so its list decides, and so
+                // does a funding the open has already recorded.
+                val dropped =
+                    !nodeListsAChannel() &&
+                        abandonChannelOpen(e.message ?: e.javaClass.simpleName, afterCall = true)
+                if (dropped) {
                     return if (e is NodeException.ConnectionFailed) ChannelOpenMessages.UNREACHABLE
                     else WalletErrorMessages.operation(e, ChannelOpenMessages.NOT_AVAILABLE)
                 }
@@ -4933,11 +4936,22 @@ class AppState(private val context: Context) : ViewModel() {
         }
     }
 
-    /** The open was not sent, so the coins are untouched. */
-    private fun abandonChannelOpen(reason: String) {
-        synchronized(channelOpenLock) { setPendingChannelOpen(null) }
+    /**
+     * The open was not sent, so the coins are untouched. With [afterCall] the node was asked: an
+     * open whose funding was sent all the same is kept for the reconcile, and this returns false.
+     */
+    private fun abandonChannelOpen(reason: String, afterCall: Boolean = false): Boolean {
+        synchronized(channelOpenLock) {
+            val open = _pendingChannelOpen.value
+            if (afterCall && !ChannelOpenPolicy.canDropAfterFailedStart(open)) {
+                channelOpenStartNode = null
+                return false
+            }
+            setPendingChannelOpen(null)
+        }
         AuditService.log("CHANNEL_OPEN_NOT_STARTED", mapOf("reason" to reason))
         refreshAfterChannelOpenStep()
+        return true
     }
 
     /** The funding transaction is signed and sent. */
