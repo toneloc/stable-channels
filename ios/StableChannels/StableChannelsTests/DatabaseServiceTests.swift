@@ -1055,6 +1055,19 @@ final class DatabaseServiceTests: XCTestCase {
 
     // MARK: - Mobile trade-result protocol
 
+    /// Double(UInt64.max / 1000) rounds up, so a fee at that bound used to pass the guard and trap when multiplied.
+    func testTradeFeeMsatRejectsSatsThatOverflowOnConversion() {
+        XCTAssertNil(TradeProtocol.feeMsat(fromSats: Double(UInt64.max / 1000)))
+        XCTAssertNil(TradeProtocol.feeMsat(fromSats: 0x1p64))
+        XCTAssertEqual(TradeProtocol.feeMsat(fromSats: 1000.9), 1_000_000)
+        XCTAssertEqual(TradeProtocol.feeMsat(fromSats: 0), 1)
+    }
+
+    func testTradeFeeMsatRejectsNegativeSats() {
+        XCTAssertNil(TradeProtocol.feeMsat(fromSats: -0.5))
+        XCTAssertNil(TradeProtocol.feeMsat(fromSats: -1))
+    }
+
     func testTradeProtocolHashAndFeeVectorsMatchRust() {
         let payload = #"{"type":"TRADE_V1","user_channel_id":"7","expected_usd":25.0}"#
         XCTAssertEqual(
