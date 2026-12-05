@@ -18,6 +18,8 @@ sealed interface ChannelOpenOffer {
         BUSY,
         /** Some on-chain funds are unconfirmed; the funding transaction would spend them too. */
         DEPOSIT_CONFIRMING,
+        /** The balance is under the smallest channel, so it is under it after the fee too. */
+        BELOW_MINIMUM,
         /** A payment to an unexpired first-payment invoice would open a second channel. */
         INVOICE_OPEN,
     }
@@ -75,6 +77,8 @@ object ChannelOpenPolicy {
                     pendingOnchainSends > 0 -> blocked(ChannelOpenOffer.Reason.BUSY)
                 spendableOnchainSats != totalOnchainSats ->
                     blocked(ChannelOpenOffer.Reason.DEPOSIT_CONFIRMING)
+                spendableOnchainSats < Constants.MIN_CHANNEL_OPEN_SATS ->
+                    blocked(ChannelOpenOffer.Reason.BELOW_MINIMUM)
                 openInvoiceSecsLeft > 0L -> blocked(ChannelOpenOffer.Reason.INVOICE_OPEN)
                 else -> ChannelOpenOffer.Available(spendableOnchainSats)
             }
@@ -127,14 +131,22 @@ object ChannelOpenFee {
         return inputs.coerceAtLeast(1)
     }
 
-    fun isTooHigh(feeSats: Long, amountSats: Long): Boolean =
-        amountSats <= 0L || feeSats > amountSats / 100L * Constants.MAX_CHANNEL_OPEN_FEE_PERCENT
+    /** Whether the fee is a large share of the amount. It is a warning, the user decides. */
+    fun isHigh(feeSats: Long, amountSats: Long): Boolean =
+        amountSats <= 0L || feeSats > amountSats / 100L * Constants.HIGH_CHANNEL_OPEN_FEE_PERCENT
 }
 
 /** What the confirm sheet shows before the open is sent. */
 data class ChannelOpenQuote(val amountSats: Long, val feeSats: Long) {
-    val feeTooHigh: Boolean
-        get() = ChannelOpenFee.isTooHigh(feeSats, amountSats)
+    /** What the channel would hold: the balance less the estimated network fee. */
+    val channelSats: Long
+        get() = amountSats - feeSats
+
+    val belowMinimum: Boolean
+        get() = channelSats < Constants.MIN_CHANNEL_OPEN_SATS
+
+    val feeHigh: Boolean
+        get() = ChannelOpenFee.isHigh(feeSats, amountSats)
 }
 
 /** The open as Home shows it while the funding transaction confirms. */
