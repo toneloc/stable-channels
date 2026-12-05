@@ -239,6 +239,14 @@ class NodeService(private val context: Context) {
         }
     }
 
+    /** Whether the node holds an event the app has not marked handled yet. */
+    fun hasUnhandledEvent(): Boolean =
+        try {
+            node?.nextEvent() != null
+        } catch (e: Exception) {
+            false
+        }
+
     private fun startEventLoop() {
         eventJob = scope.launch {
             val n = node ?: return@launch

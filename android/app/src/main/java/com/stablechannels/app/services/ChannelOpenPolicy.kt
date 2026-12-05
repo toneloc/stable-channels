@@ -40,12 +40,29 @@ data class ChannelOpenInputs(
 
 /** What the on-chain wallet knows of an open's funding transaction once it was sent. */
 enum class FundingSight {
-    /** The wallet has a record of it, or it has a confirmation. */
+    /**
+     * The wallet's balance no longer counts the coins: it has a record of the funding, or the
+     * funding has a confirmation and the wallet synced well after it was sent.
+     */
     SEEN,
+    /** It has a confirmation, but the wallet has not synced past it and still counts the coins. */
+    CONFIRMED,
     /** Too early to say: the wallet has not synced long enough after it was sent. */
     WAIT,
     /** A sync well after it was sent did not find it, so it has not reached the network. */
     UNSEEN,
+}
+
+/** What a closed channel is to the wallet's open from on-chain funds. */
+enum class ClosedOpen {
+    /** Another channel: the close is handled as any close. */
+    OTHER,
+    /** The open, closed before any funding was sent: nothing moved, so no close is recorded. */
+    UNFUNDED,
+    /** The event of an open that already ended unfunded, delivered a second time. */
+    UNFUNDED_AGAIN,
+    /** The open's channel, closed after its funding was sent: a close like any other. */
+    FUNDED,
 }
 
 object ChannelOpenPolicy {
@@ -57,12 +74,35 @@ object ChannelOpenPolicy {
         confirmations: Int,
         fundedAtMs: Long,
         lastWalletSyncAtMs: Long?,
-    ): FundingSight =
-        when {
-            walletListsFunding || confirmations > 0 -> FundingSight.SEEN
-            lastWalletSyncAtMs != null &&
-                lastWalletSyncAtMs >= fundedAtMs + FUNDING_SIGHT_GRACE_MS -> FundingSight.UNSEEN
+    ): FundingSight {
+        val syncedSince =
+            lastWalletSyncAtMs != null && lastWalletSyncAtMs >= fundedAtMs + FUNDING_SIGHT_GRACE_MS
+        return when {
+            walletListsFunding -> FundingSight.SEEN
+            // A confirmation shows the funding is on the network, not that the wallet has synced.
+            confirmations > 0 -> if (syncedSince) FundingSight.SEEN else FundingSight.CONFIRMED
+            syncedSince -> FundingSight.UNSEEN
             else -> FundingSight.WAIT
+        }
+    }
+
+    /**
+     * What the close of the channel [eventUserChannelId] is to the saved open [open]. An open with
+     * no id yet has sent no funding, and the wallet had no channel when it started, so a close that
+     * arrives then is that open's. [endedUnfundedId] is the last open that ended unfunded here.
+     */
+    fun closedOpen(
+        open: PendingChannelOpen?,
+        endedUnfundedId: String?,
+        eventUserChannelId: String,
+    ): ClosedOpen =
+        when {
+            // Before the saved open: a repeat must not end an open that started after it.
+            endedUnfundedId == eventUserChannelId && open?.userChannelId != eventUserChannelId ->
+                ClosedOpen.UNFUNDED_AGAIN
+            open == null || !open.matches(eventUserChannelId) -> ClosedOpen.OTHER
+            open.fundingTxid == null -> ClosedOpen.UNFUNDED
+            else -> ClosedOpen.FUNDED
         }
 
     fun offer(inputs: ChannelOpenInputs): ChannelOpenOffer =

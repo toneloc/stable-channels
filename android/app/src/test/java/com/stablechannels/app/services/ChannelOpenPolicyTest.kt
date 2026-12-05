@@ -112,7 +112,7 @@ class ChannelOpenPolicyTest {
     }
 
     @Test
-    fun `the wallet's record of the funding, or a confirmation, ends the wait at once`() {
+    fun `the wallet's record of the funding ends the wait at once`() {
         val sent = 1_000_000L
         assertEquals(
             FundingSight.SEEN,
@@ -120,8 +120,67 @@ class ChannelOpenPolicyTest {
         )
         assertEquals(
             FundingSight.SEEN,
-            ChannelOpenPolicy.fundingSight(false, 1, sent, lastWalletSyncAtMs = null),
+            ChannelOpenPolicy.fundingSight(true, 6, sent, lastWalletSyncAtMs = null),
         )
+    }
+
+    @Test
+    fun `a confirmation alone does not show the wallet has synced past the funding`() {
+        val sent = 1_000_000L
+        val grace = ChannelOpenPolicy.FUNDING_SIGHT_GRACE_MS
+        fun sight(confirmations: Int, lastSync: Long?) =
+            ChannelOpenPolicy.fundingSight(false, confirmations, sent, lastSync)
+        // The wallet still counts the coins that went into the channel.
+        assertEquals(FundingSight.CONFIRMED, sight(1, null))
+        assertEquals(FundingSight.CONFIRMED, sight(6, sent - 1))
+        assertEquals(FundingSight.CONFIRMED, sight(6, sent + grace - 1))
+        // A sync that ended well after the funding was sent has seen the coins spent, even if the
+        // wallet's record of the funding cannot be read.
+        assertEquals(FundingSight.SEEN, sight(1, sent + grace))
+        // A confirmed funding is never given up as not sent.
+        assertEquals(FundingSight.SEEN, sight(6, sent + grace * 10))
+    }
+
+    @Test
+    fun `the close of an open that sent no funding is that open's and not a channel close`() {
+        val started = PendingChannelOpen(startedAtMs = 1, amountSats = 100_000)
+        val named = started.copy(userChannelId = "42")
+        // Before the node returned its id, and after a restart that lost it.
+        assertEquals(ClosedOpen.UNFUNDED, ChannelOpenPolicy.closedOpen(started, null, "42"))
+        assertEquals(ClosedOpen.UNFUNDED, ChannelOpenPolicy.closedOpen(named, null, "42"))
+        assertEquals(ClosedOpen.OTHER, ChannelOpenPolicy.closedOpen(named, null, "7"))
+        assertEquals(ClosedOpen.OTHER, ChannelOpenPolicy.closedOpen(null, null, "42"))
+    }
+
+    @Test
+    fun `the close of an open whose funding was sent is a channel close`() {
+        val funded =
+            PendingChannelOpen(
+                startedAtMs = 1,
+                amountSats = 100_000,
+                userChannelId = "42",
+                fundingTxid = "ab".repeat(32),
+                fundedAtMs = 2,
+            )
+        assertEquals(ClosedOpen.FUNDED, ChannelOpenPolicy.closedOpen(funded, null, "42"))
+        // Also when an earlier open with another id ended unfunded.
+        assertEquals(ClosedOpen.FUNDED, ChannelOpenPolicy.closedOpen(funded, "7", "42"))
+        assertEquals(ClosedOpen.OTHER, ChannelOpenPolicy.closedOpen(funded, null, "7"))
+    }
+
+    @Test
+    fun `an unfunded open's close that is delivered again is not a channel close either`() {
+        // The open is no longer saved when the event comes a second time.
+        assertEquals(ClosedOpen.UNFUNDED_AGAIN, ChannelOpenPolicy.closedOpen(null, "42", "42"))
+        // Only that exact channel: any other close is handled as a close.
+        assertEquals(ClosedOpen.OTHER, ChannelOpenPolicy.closedOpen(null, "42", "7"))
+        // It must not end an open that started after it.
+        val next = PendingChannelOpen(startedAtMs = 9, amountSats = 50_000)
+        assertEquals(ClosedOpen.UNFUNDED_AGAIN, ChannelOpenPolicy.closedOpen(next, "42", "42"))
+        assertEquals(ClosedOpen.UNFUNDED, ChannelOpenPolicy.closedOpen(next, "42", "43"))
+        // The same open's own event, still saved, is handled as the first delivery.
+        val same = next.copy(userChannelId = "42")
+        assertEquals(ClosedOpen.UNFUNDED, ChannelOpenPolicy.closedOpen(same, "42", "42"))
     }
 
     @Test
