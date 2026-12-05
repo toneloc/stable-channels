@@ -34,7 +34,8 @@ object StabilizationPolicy {
     const val RESERVE_NOTE = "Keeps a small BTC reserve in the channel."
     const val LSP_FUNDING_NOTE = "That is what Stable Channels can back right now."
     const val WAITING_FOR_LSP_FUNDING =
-        "BTC \u2192 USD turns on once Stable Channels adds its side of your account."
+        "Your Target USD feature will become available once the provider adds funds " +
+            "(approximately 1 hour)."
 
     fun limitNote(lspLimited: Boolean) = if (lspLimited) LSP_FUNDING_NOTE else RESERVE_NOTE
 
