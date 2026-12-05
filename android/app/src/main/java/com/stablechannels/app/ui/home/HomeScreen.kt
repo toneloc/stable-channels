@@ -41,6 +41,7 @@ import com.stablechannels.app.services.ChannelOpenOffer
 import com.stablechannels.app.services.EmailPromptStore
 import com.stablechannels.app.services.SellLimit
 import com.stablechannels.app.services.StabilizationPolicy
+import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.components.StatusCapsule
 import com.stablechannels.app.ui.email.rememberEmailSettingsModel
 import com.stablechannels.app.ui.history.OrderDetailBottomSheet
@@ -96,6 +97,8 @@ fun HomeScreen(
     var showBuy by remember { mutableStateOf(false) }
     var showSell by remember { mutableStateOf(false) }
     var showChannelOpen by remember { mutableStateOf(false) }
+    var showChannelOpenCancel by remember { mutableStateOf(false) }
+    var isCancellingChannelOpen by remember { mutableStateOf(false) }
     var showEmailPrompt by remember { mutableStateOf(false) }
     var prefillTradeAmount by remember { mutableDoubleStateOf(0.0) }
     var showBTC by remember { mutableStateOf(false) }
@@ -426,6 +429,16 @@ fun HomeScreen(
                                 requiredConfirmations = channelOpenProgress?.requiredConfirmations,
                                 btcPrice = btcPrice,
                             )
+                            if (channelOpenProgress?.canCancel == true) {
+                                // The funding never reached the network: the open can be given up.
+                                Spacer(Modifier.height(10.dp))
+                                OnchainActionRow(
+                                    label = ChannelOpenMessages.UNSEEN_ROW_LABEL,
+                                    button = ChannelOpenMessages.CANCEL_BUTTON,
+                                    enabled = !isCancellingChannelOpen,
+                                    onClick = { showChannelOpenCancel = true },
+                                )
+                            }
                             PendingReceiveRows(pendingReceives, context, btcPrice)
                         } else if (isSweeping && hasPendingOnchainReceive) {
                             // Move (splice-in) and a new deposit both in flight — show both
@@ -876,6 +889,36 @@ fun HomeScreen(
         ChannelOpenSheet(appState, btcPrice) { showChannelOpen = false }
     }
 
+    if (showChannelOpenCancel) {
+        AlertDialog(
+            onDismissRequest = { showChannelOpenCancel = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            tonalElevation = 3.dp,
+            title = { Text(ChannelOpenMessages.CANCEL_TITLE) },
+            text = { Text(ChannelOpenMessages.CANCEL_TEXT) },
+            confirmButton = {
+                NeutralTextButton(
+                    onClick = {
+                        showChannelOpenCancel = false
+                        isCancellingChannelOpen = true
+                        scope.launch(Dispatchers.IO) {
+                            // The open ends when the node reports the close; a failure is shown.
+                            appState.cancelChannelOpen()?.let { appState.setStatus(it) }
+                            isCancellingChannelOpen = false
+                        }
+                    }
+                ) {
+                    Text(ChannelOpenMessages.CANCEL_CONFIRM)
+                }
+            },
+            dismissButton = {
+                NeutralTextButton(onClick = { showChannelOpenCancel = false }) {
+                    Text(ChannelOpenMessages.CANCEL_DISMISS)
+                }
+            },
+        )
+    }
+
     if (showEmailPrompt) {
         EmailPromptSheet(
             model = rememberEmailSettingsModel(appState.nodeService),
@@ -905,7 +948,12 @@ private fun channelOpenBlockedNote(offer: ChannelOpenOffer, invoiceSecsLeft: Lon
 
 /** A label with a small tonal button, like the Move row of the Onchain Account card. */
 @Composable
-private fun OnchainActionRow(label: String, button: String, onClick: () -> Unit) {
+private fun OnchainActionRow(
+    label: String,
+    button: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -918,6 +966,7 @@ private fun OnchainActionRow(label: String, button: String, onClick: () -> Unit)
         )
         FilledTonalButton(
             onClick = onClick,
+            enabled = enabled,
             shape = RoundedCornerShape(12.dp),
             colors =
                 ButtonDefaults.filledTonalButtonColors(

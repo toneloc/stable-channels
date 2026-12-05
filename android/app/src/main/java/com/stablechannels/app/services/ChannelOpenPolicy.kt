@@ -234,6 +234,14 @@ object ChannelOpenMessages {
     const val BUTTON = "Open account"
     const val SHEET_TITLE = "Open account"
     const val OPENING = "Opening account onchain..."
+    const val UNSEEN_ROW_LABEL = "Transaction not on the network"
+    const val CANCEL_BUTTON = "Cancel"
+    const val CANCEL_TITLE = "Cancel opening the account?"
+    const val CANCEL_TEXT =
+        "The account's transaction has not reached the network. Your bitcoin is still " +
+            "on-chain, and you can open an account again."
+    const val CANCEL_CONFIRM = "Cancel opening"
+    const val CANCEL_DISMISS = "Not now"
     val SHEET_NOTES =
         listOf(
             "This uses all of your on-chain bitcoin. It can't be cancelled or sped up once sent.",
