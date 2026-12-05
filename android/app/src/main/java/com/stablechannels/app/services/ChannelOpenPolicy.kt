@@ -63,6 +63,11 @@ enum class ClosedOpen {
     UNFUNDED_AGAIN,
     /** The open's channel, closed after its funding was sent: a close like any other. */
     FUNDED,
+    /**
+     * The open's channel, closed because the user cancelled an open whose funding never reached the
+     * network: nothing moved, so no close is recorded.
+     */
+    CANCELLED,
 }
 
 object ChannelOpenPolicy {
@@ -87,23 +92,40 @@ object ChannelOpenPolicy {
     }
 
     /**
-     * What the close of the channel [eventUserChannelId] is to the saved open [open]. An open with
-     * no id yet has sent no funding, and the wallet had no channel when it started, so a close that
-     * arrives then is that open's. [endedUnfundedId] is the last open that ended unfunded here.
+     * What the close of the channel [closed] is to the saved open [open]. An open with no id yet
+     * has sent no funding, and the wallet had no channel when it started, so the close of a channel
+     * that can be its own is that open's. [endedUnfundedId] is the last open that ended with
+     * nothing moved here.
      */
     fun closedOpen(
         open: PendingChannelOpen?,
         endedUnfundedId: String?,
-        eventUserChannelId: String,
+        closed: OpenCandidate,
     ): ClosedOpen =
         when {
             // Before the saved open: a repeat must not end an open that started after it.
-            endedUnfundedId == eventUserChannelId && open?.userChannelId != eventUserChannelId ->
-                ClosedOpen.UNFUNDED_AGAIN
-            open == null || !open.matches(eventUserChannelId) -> ClosedOpen.OTHER
+            endedUnfundedId == closed.userChannelId &&
+                open?.userChannelId != closed.userChannelId -> ClosedOpen.UNFUNDED_AGAIN
+            open == null || !open.matches(closed) -> ClosedOpen.OTHER
             open.fundingTxid == null -> ClosedOpen.UNFUNDED
+            // Still unseen when the close arrives: a funding that showed up since is a real close.
+            open.cancelRequested && open.fundingUnseen -> ClosedOpen.CANCELLED
             else -> ClosedOpen.FUNDED
         }
+
+    /**
+     * Whether an open can be given up now. Only one whose funding never reached the network, and
+     * that is asked again after a fresh wallet sync: the funding has no confirmation and the wallet
+     * has no record of it. A transaction that spent the wallet's coins is in the wallet's own list
+     * once it syncs. [walletListsFunding] is null when the wallet could not be asked, which is no
+     * answer.
+     */
+    fun canCancel(
+        open: PendingChannelOpen?,
+        confirmations: Int,
+        walletListsFunding: Boolean?,
+    ): Boolean =
+        open != null && open.fundingUnseen && confirmations == 0 && walletListsFunding == false
 
     /**
      * Whether the saved open can be dropped when the call that starts it failed. Not once its
@@ -202,6 +224,8 @@ data class ChannelOpenProgress(
     val fundingTxid: String?,
     val confirmations: Int?,
     val requiredConfirmations: Int?,
+    /** The funding has not reached the network, so the user can give the open up. */
+    val canCancel: Boolean = false,
 )
 
 object ChannelOpenMessages {
@@ -214,8 +238,12 @@ object ChannelOpenMessages {
         "The provider can't open a new account right now. Your bitcoin is still on-chain."
     const val UNREACHABLE = "Couldn't reach the provider. Nothing was moved."
     const val NOT_CREATED = "The account was not opened. Your bitcoin is still on-chain."
-    /** What Home shows after an open that did not start. */
-    val FAILURES = setOf(REFUSED, UNREACHABLE, NOT_CREATED)
+    const val CANCELLED = "Opening the account was cancelled. Your bitcoin is still on-chain."
+    /** What Home shows after an open that ended with nothing moved. */
+    val FAILURES = setOf(REFUSED, UNREACHABLE, NOT_CREATED, CANCELLED)
+    const val CANCEL_TOO_LATE =
+        "The transaction has reached the network, so the account is still being opened."
+    const val CANCEL_FAILED = "Opening could not be cancelled right now. Try again later."
     const val FUNDING_UNSEEN =
         "The account's transaction has not reached the network. Your bitcoin is still on-chain."
     const val SPEND_LOCKED = "Your account is being opened. Try again in a few minutes."
