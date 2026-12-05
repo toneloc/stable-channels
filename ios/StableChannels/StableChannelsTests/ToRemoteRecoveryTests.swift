@@ -233,18 +233,59 @@ final class ToRemoteRecoveryTests: XCTestCase {
         XCTAssertEqual(pending, 94467)
     }
 
+    /// The close was handled, so the app has no funding txid; the last one checked is looked up again.
     func testSavedOutputsThatTogetherPassTheSupplyAreDroppedOnLoad() async throws {
         var saved = ToRemoteRecovery.State()
         let full = UInt64(OnchainAmount.maxSats)
         saved.found = [3, 4].map { ToRemoteRecovery.Output(txid: close, vout: $0, valueSats: full, keyIndex: 45) }
         saved.checkedFundingTxid = funding
+        saved.attempts = 7
+        saved.nextAt = clock + 1000
         defaults.set(try JSONEncoder().encode(saved), forKey: "to_remote_recovery")
         let recovery = recovery()
+        let state = await recovery.state
+        XCTAssertEqual(state.found, [])
+        XCTAssertEqual(state.fundingTxid, funding)
+        XCTAssertNil(state.checkedFundingTxid)
+        XCTAssertEqual(state.attempts, 0)
+        XCTAssertEqual(state.nextAt, 0)
+    }
+
+    /// As in the app: no funding txid is passed on refresh, and the real output is found again.
+    func testTheSearchRestartsAfterLoadDropsEveryFoundOutput() async throws {
+        var saved = ToRemoteRecovery.State()
+        let full = UInt64(OnchainAmount.maxSats)
+        saved.found = [3, 4].map { ToRemoteRecovery.Output(txid: close, vout: $0, valueSats: full, keyIndex: 45) }
+        saved.checkedFundingTxid = funding
+        defaults.set(try JSONEncoder().encode(saved), forKey: "to_remote_recovery")
+        closePaysUs()
+        let recovery = recovery()
+        let active = await recovery.onRefresh(savedFundingTxid: nil, ldkHasChannels: false, ldkHandlesClose: false)
+        XCTAssertTrue(active)
+        await runNow(recovery)
         let found = await recovery.state.found
-        let needsCheck = await recovery.needsCheck(funding)
-        XCTAssertEqual(found, [])
-        // What was found is gone, so the funding txid is looked up again.
-        XCTAssertTrue(needsCheck)
+        XCTAssertEqual(found, [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45)])
+    }
+
+    /// A matching output with an impossible value is not an answer: the real one is added, the lookup is not finished.
+    func testAReplyThatDroppedAMatchingOutputIsNotFinished() async {
+        closePaysUs()
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] =
+            "{\(fundingInput),\"vout\":[{\"scriptpubkey\":\"\(ours)\",\"value\":-1},\(lspOutput),\(lspOutput),{\"scriptpubkey\":\"\(ours)\",\"value\":94467}]}"
+        let recovery = recovery()
+        await recovery.start(fundingTxid: funding, fundingVout: nil)
+        await runNow(recovery)
+        let state = await recovery.state
+        XCTAssertEqual(state.found, [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45)])
+        XCTAssertEqual(state.fundingTxid, funding)
+        XCTAssertNil(state.checkedFundingTxid)
+    }
+
+    func testJsonBooleansAreNotOutputValues() throws {
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data("[true,false,1]".utf8)) as? [Any])
+        XCTAssertNil(OnchainAmount.outputSats(json: json[0]))
+        XCTAssertNil(OnchainAmount.outputSats(json: json[1]))
+        XCTAssertEqual(OnchainAmount.outputSats(json: json[2]), 1)
     }
 
     /// The real output next to impossible ones is still found.
