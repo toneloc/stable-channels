@@ -83,12 +83,23 @@ actor ToRemoteRecovery {
         self.log = log
         state = defaults.data(forKey: Self.stateKey)
             .flatMap { try? JSONDecoder().decode(State.self, from: $0) } ?? State()
-        // Values an older build saved from a hostile explorer would overflow the sums below; found outputs
-        // never total more than the supply. When none are left, the funding txid is looked up again.
-        let hadFound = !state.found.isEmpty
+        state = Self.cleaned(state)
+    }
+
+    /// Values an older build saved from a hostile explorer would overflow the sums elsewhere; found outputs never
+    /// total more than the supply. When none are left, the last funding txid checked is searched again, as the app
+    /// no longer has it.
+    static func cleaned(_ saved: State) -> State {
+        var state = saved
         state.found.removeAll { !OnchainAmount.isPossibleOutput(sats: $0.valueSats) }
         if OnchainAmount.total(ofOutputSats: state.found.map(\.valueSats)) == nil { state.found = [] }
-        if hadFound, state.found.isEmpty { state.checkedFundingTxid = nil }
+        if !saved.found.isEmpty, state.found.isEmpty {
+            state.fundingTxid = state.fundingTxid ?? state.checkedFundingTxid
+            state.checkedFundingTxid = nil
+            state.attempts = 0
+            state.nextAt = 0
+        }
+        return state
     }
 
     /// Sats found on chain and not swept yet: the wallet counts a sweep from its next sync.
@@ -184,10 +195,11 @@ actor ToRemoteRecovery {
         let newOutputs = (result?.outputs ?? []).filter { output in
             !s.found.contains { $0.txid == output.txid && $0.vout == output.vout }
         }
-        // A hostile explorer could list enough outputs to overflow a sum; real ones never pass the supply. Such a
-        // reply is not an answer, so the search goes on.
-        let possible = OnchainAmount.total(ofOutputSats: (s.found + newOutputs).map(\.valueSats)) != nil
-        let added = possible ? newOutputs : []
+        // A hostile explorer could list enough outputs to overflow a sum, or give one of ours a value that can't be
+        // real. Real outputs never pass the supply. Such a reply is not an answer, so the search goes on.
+        let sumPossible = OnchainAmount.total(ofOutputSats: (s.found + newOutputs).map(\.valueSats)) != nil
+        let possible = sumPossible && result?.dropped != true
+        let added = sumPossible ? newOutputs : []
         update { current in
             guard current.generation == generation else { return }
             current.found += added
@@ -215,12 +227,13 @@ actor ToRemoteRecovery {
         _ txid: String,
         vout: UInt32?,
         keys: ToRemoteKeys
-    ) async -> (outputs: [Output], spent: Bool)? {
+    ) async -> (outputs: [Output], spent: Bool, dropped: Bool)? {
         // A funding tx no explorer knows is not spent. That is an answer, unlike no reply.
         guard let spends = await getJSON("/tx/\(txid)/outspends", emptyIfMissing: true) as? [Any] else { return nil }
         let indices = vout.map { [Int($0)] } ?? Array(spends.indices)
         var fundingSpent = false
         var found: [Output] = []
+        var dropped = false
         for index in indices {
             guard index < spends.count,
                   let spend = spends[index] as? [String: Any],
@@ -231,8 +244,11 @@ actor ToRemoteRecovery {
             let outputs = close["vout"] as? [[String: Any]] ?? []
             let matched = outputs.enumerated().compactMap { n, out -> Output? in
                 guard let script = (out["scriptpubkey"] as? String).flatMap({ Data(hex: $0) }),
-                      let key = keys.match(script),
-                      let value = OnchainAmount.outputSats(json: out["value"]) else { return nil }
+                      let key = keys.match(script) else { return nil }
+                guard let value = OnchainAmount.outputSats(json: out["value"]) else {
+                    dropped = true
+                    return nil
+                }
                 return Output(txid: closeTxid, vout: UInt32(n), valueSats: value, keyIndex: key.index)
             }
             if matched.isEmpty { continue }
@@ -242,7 +258,7 @@ actor ToRemoteRecovery {
                 return !Self.isSpentAndConfirmed(spend)
             }
         }
-        return (found, fundingSpent)
+        return (found, fundingSpent, dropped)
     }
 
     /// Whether `tx` spends txid:index with a 2-of-2 multisig witness script.

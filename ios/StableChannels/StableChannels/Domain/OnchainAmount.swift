@@ -26,9 +26,10 @@ enum OnchainAmount {
 
     /// An output value from an explorer's JSON, or nil unless it is a whole number of sats from 0 to ``maxSats``.
     /// Read through Double, which holds every such value exactly, so a fraction, a negative or a number wider
-    /// than UInt64 is dropped instead of being truncated or wrapped into a small value.
+    /// than UInt64 is dropped instead of being truncated or wrapped into a small value. A JSON boolean is not a number.
     static func outputSats(json value: Any?) -> UInt64? {
-        guard let number = value as? NSNumber, let sats = UInt64(exactly: number.doubleValue),
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let sats = UInt64(exactly: number.doubleValue),
               isPossibleOutput(sats: sats) else { return nil }
         return sats
     }
