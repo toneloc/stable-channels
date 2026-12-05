@@ -55,11 +55,27 @@ class ChannelOpenPolicyTest {
     }
 
     @Test
-    fun `any confirmed balance is offered, there is no minimum amount`() {
+    fun `a balance under the minimum is blocked, the minimum itself is not`() {
+        val min = Constants.MIN_CHANNEL_OPEN_SATS
         assertEquals(
-            ChannelOpenOffer.Available(1),
-            ChannelOpenPolicy.offer(ready.copy(totalOnchainSats = 1, spendableOnchainSats = 1)),
+            blocked(ChannelOpenOffer.Reason.BELOW_MINIMUM),
+            ChannelOpenPolicy.offer(
+                ready.copy(totalOnchainSats = min - 1, spendableOnchainSats = min - 1)
+            ),
         )
+        assertEquals(
+            ChannelOpenOffer.Available(min),
+            ChannelOpenPolicy.offer(ready.copy(totalOnchainSats = min, spendableOnchainSats = min)),
+        )
+    }
+
+    @Test
+    fun `the minimum counts what is left after the network fee`() {
+        val min = Constants.MIN_CHANNEL_OPEN_SATS
+        val atMinimum = ChannelOpenQuote(amountSats = min + 200, feeSats = 200)
+        assertEquals(min, atMinimum.channelSats)
+        assertFalse(atMinimum.belowMinimum)
+        assertTrue(ChannelOpenQuote(amountSats = min + 199, feeSats = 200).belowMinimum)
     }
 
     @Test
@@ -154,11 +170,11 @@ class ChannelOpenPolicyTest {
     }
 
     @Test
-    fun `a fee above the allowed share of the amount is too high`() {
-        assertFalse(ChannelOpenFee.isTooHigh(feeSats = 1_000, amountSats = 50_000))
-        assertTrue(ChannelOpenFee.isTooHigh(feeSats = 1_001, amountSats = 50_000))
-        assertTrue(ChannelOpenFee.isTooHigh(feeSats = 1, amountSats = 0))
-        assertTrue(ChannelOpenQuote(amountSats = 50_000, feeSats = 2_000).feeTooHigh)
-        assertFalse(ChannelOpenQuote(amountSats = 100_000, feeSats = 427).feeTooHigh)
+    fun `a fee above two percent of the amount counts as high`() {
+        assertFalse(ChannelOpenFee.isHigh(feeSats = 1_000, amountSats = 50_000))
+        assertTrue(ChannelOpenFee.isHigh(feeSats = 1_001, amountSats = 50_000))
+        assertTrue(ChannelOpenFee.isHigh(feeSats = 1, amountSats = 0))
+        assertTrue(ChannelOpenQuote(amountSats = 50_000, feeSats = 2_000).feeHigh)
+        assertFalse(ChannelOpenQuote(amountSats = 100_000, feeSats = 427).feeHigh)
     }
 }
