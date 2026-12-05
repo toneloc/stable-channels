@@ -781,6 +781,21 @@ final class StabilityServiceTests: XCTestCase {
     private let txC = String(repeating: "c", count: 64)
 
     @MainActor
+    func testTheLspSideCacheKeepsItsValueWhileTheNodeIsStopped() throws {
+        let cache = try XCTUnwrap(UserDefaults(suiteName: Constants.appGroupIdentifier))
+        let key = AppState.BalanceCacheKey.lspSpendable
+        let saved = cache.object(forKey: key)
+        defer { cache.set(saved, forKey: key) }
+        cache.set(Int64(50_000), forKey: key)
+
+        let appState = AppState()
+        XCTAssertFalse(appState.nodeService.isRunning)
+        appState.cacheLspBackingIfNodeRunning()
+
+        XCTAssertEqual(cache.integer(forKey: key), 50_000)
+    }
+
+    @MainActor
     private func makeDepositAppState() throws -> (AppState, DatabaseService) {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)

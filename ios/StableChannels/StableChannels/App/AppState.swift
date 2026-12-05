@@ -280,6 +280,7 @@ class AppState {
         static let onchainTxids = "cached_onchain_wallet_txids"
         static let spendable = "cached_spendable_onchain_sats"
         static let hasReadyChannel = "cached_has_ready_channel"
+        static let lspSpendable = "cached_lsp_spendable_sats"
         static let btcPrice = "cached_btc_price"
         static let pendingAmount = "pending_outbound_onchain_sats"
         static let pendingIsSendAll = "pending_outbound_is_send_all"
@@ -341,8 +342,16 @@ class AppState {
     /// The active LSP configuration managed by `LSPService`.
     var activeLSP: LSPConfig { lspService.activeLSP }
 
+    private var channelSnapshots: [ChannelSnapshot] {
+        nodeService.channels.map(ChannelSnapshot.init)
+    }
+
     var channelPresence: ChannelPresence {
-        .of(nodeService.channels.map(ChannelSnapshot.init))
+        .of(channelSnapshots)
+    }
+
+    var lspLiquidity: LspLiquidity {
+        LspLiquidity(channels: channelSnapshots, stableChannelId: stableChannel.userChannelId)
     }
 
     var hasActiveChannel: Bool {
@@ -992,6 +1001,7 @@ class AppState {
         cachedOnchainTxids = nil
         shared?.set(Int64(0), forKey: BalanceCacheKey.spendable)
         shared?.set(false, forKey: BalanceCacheKey.hasReadyChannel)
+        shared?.set(Int64(0), forKey: BalanceCacheKey.lspSpendable)
         clearPendingOutboundSendCache(from: shared)
         shared?.set(false, forKey: "pending_push_payment")
         EmailPromptStore.shared.reset()
@@ -4760,7 +4770,7 @@ class AppState {
         let price = spotOrBookedPrice
         StabilityService.updateBalances(
             &stableChannel,
-            channels: nodeService.channels.map(ChannelSnapshot.init),
+            channels: channelSnapshots,
             onchainBalanceSats: onchainBalanceSats,
             price: price
         )
@@ -4772,6 +4782,15 @@ class AppState {
             stableChannel.note = ""
             StabilityService.recomputeNative(&stableChannel)
         }
+        cacheLspBackingIfNodeRunning()
+    }
+
+    /// Written once the stable channel is known, so a restore never caches another channel's side, or none.
+    /// A stopped node lists no channels, so it would cache 0 over the last real value.
+    func cacheLspBackingIfNodeRunning() {
+        guard nodeService.isRunning else { return }
+        UserDefaults(suiteName: Constants.appGroupIdentifier)?
+            .set(Int64(bitPattern: lspLiquidity.backingSats), forKey: BalanceCacheKey.lspSpendable)
     }
 
     private func currentChannelFundingTxidMatches(_ txid: String) -> Bool {
