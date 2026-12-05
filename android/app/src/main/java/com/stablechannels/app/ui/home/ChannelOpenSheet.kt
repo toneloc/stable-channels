@@ -43,6 +43,7 @@ import com.stablechannels.app.services.ChannelOpenQuote
 import com.stablechannels.app.ui.components.InkButton
 import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.theme.LocalDarkTheme
+import com.stablechannels.app.ui.theme.LocalSemanticColors
 import com.stablechannels.app.ui.trade.ConfirmRow
 import com.stablechannels.app.ui.transfer.findActivity
 import kotlinx.coroutines.Dispatchers
@@ -76,9 +77,13 @@ fun ChannelOpenSheet(appState: AppState, btcPrice: Double, onDismiss: () -> Unit
             ?: when {
                 isLoadingQuote -> null
                 quote == null -> quoteFailure ?: ChannelOpenMessages.NO_FEE_ESTIMATE
-                quote?.feeTooHigh == true -> ChannelOpenMessages.feeTooHigh(quote?.feeSats ?: 0L)
+                quote?.belowMinimum == true -> ChannelOpenMessages.belowMinimum()
                 else -> null
             }
+    // The fee is shown in the sheet; a high one is a warning and the user decides.
+    val feeWarning =
+        if (quote?.feeHigh == true && quote?.belowMinimum == false) ChannelOpenMessages.FEE_HIGH
+        else null
 
     ModalBottomSheet(
         onDismissRequest = { if (!isOpening) onDismiss() },
@@ -160,6 +165,16 @@ fun ChannelOpenSheet(appState: AppState, btcPrice: Double, onDismiss: () -> Unit
                 )
             }
 
+            feeWarning?.let {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    it,
+                    color = LocalSemanticColors.current.warning,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+            }
+
             message?.let {
                 Spacer(Modifier.height(4.dp))
                 Text(
@@ -207,7 +222,7 @@ fun ChannelOpenSheet(appState: AppState, btcPrice: Double, onDismiss: () -> Unit
                         }
                     }
                 },
-                enabled = !isOpening && quote?.feeTooHigh == false,
+                enabled = !isOpening && quote?.belowMinimum == false,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 if (isOpening || isLoadingQuote) CircularProgressIndicator(Modifier.size(20.dp))

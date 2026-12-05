@@ -162,7 +162,7 @@ object ChannelOpenMessages {
     const val ROW_LABEL = "No Lightning channel yet"
     const val BUTTON = "Create channel"
     const val SHEET_TITLE = "Create channel"
-    const val OPENING = "Creating channel..."
+    const val OPENING = "Opening account onchain..."
     val SHEET_NOTES =
         listOf(
             "This uses all of your on-chain bitcoin. It can't be cancelled or sped up once sent.",
@@ -195,10 +195,14 @@ object ChannelOpenMessages {
             "once your open Lightning invoice has expired."
     }
 
-    fun feeTooHigh(feeSats: Long): String =
-        "The network fee (about ${sats(feeSats)}) is more than " +
-            "${Constants.MAX_CHANNEL_OPEN_FEE_PERCENT}% of this amount. Add more bitcoin or try " +
-            "again later."
+    /** Shown with the fee when it is high; the open is still allowed. */
+    const val FEE_HIGH =
+        "Network fees are currently high relative to your balance. You may want to wait for " +
+            "lower fees."
+
+    fun belowMinimum(): String =
+        "Creating a channel from on-chain funds needs at least " +
+            "${sats(Constants.MIN_CHANNEL_OPEN_SATS)} after the network fee."
 
     private fun sats(amount: Long): String = String.format(Locale.US, "%,d sats", amount)
 }
