@@ -169,6 +169,16 @@ class ChannelOpenPolicyTest {
     }
 
     @Test
+    fun `a failed start drops the saved open only while no funding was sent`() {
+        val unsent = PendingChannelOpen(startedAtMs = 1, amountSats = 100_000)
+        assertTrue(ChannelOpenPolicy.canDropAfterFailedStart(unsent))
+        assertTrue(ChannelOpenPolicy.canDropAfterFailedStart(unsent.copy(userChannelId = "42")))
+        assertTrue(ChannelOpenPolicy.canDropAfterFailedStart(null))
+        val sent = unsent.copy(userChannelId = "42", fundingTxid = "ab".repeat(32), fundedAtMs = 2)
+        assertFalse(ChannelOpenPolicy.canDropAfterFailedStart(sent))
+    }
+
+    @Test
     fun `an unfunded open's close that is delivered again is not a channel close either`() {
         // The open is no longer saved when the event comes a second time.
         assertEquals(ClosedOpen.UNFUNDED_AGAIN, ChannelOpenPolicy.closedOpen(null, "42", "42"))

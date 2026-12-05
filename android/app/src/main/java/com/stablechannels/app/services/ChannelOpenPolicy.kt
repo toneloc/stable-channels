@@ -105,6 +105,12 @@ object ChannelOpenPolicy {
             else -> ClosedOpen.FUNDED
         }
 
+    /**
+     * Whether the saved open can be dropped when the call that starts it failed. Not once its
+     * funding was sent: the coins have left the wallet then, whatever failed after that.
+     */
+    fun canDropAfterFailedStart(open: PendingChannelOpen?): Boolean = open?.fundingTxid == null
+
     fun offer(inputs: ChannelOpenInputs): ChannelOpenOffer =
         with(inputs) {
             when {
