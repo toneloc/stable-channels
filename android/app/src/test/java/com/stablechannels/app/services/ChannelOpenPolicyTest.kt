@@ -243,6 +243,9 @@ class ChannelOpenPolicyTest {
         assertFalse(ChannelOpenFee.isHigh(feeSats = 1_000, amountSats = 50_000))
         assertTrue(ChannelOpenFee.isHigh(feeSats = 1_001, amountSats = 50_000))
         assertTrue(ChannelOpenFee.isHigh(feeSats = 1, amountSats = 0))
+        // Exactly two percent of an amount that is not a multiple of 100 is not above it.
+        assertFalse(ChannelOpenFee.isHigh(feeSats = 427, amountSats = 21_350))
+        assertTrue(ChannelOpenFee.isHigh(feeSats = 428, amountSats = 21_350))
         assertTrue(ChannelOpenQuote(amountSats = 50_000, feeSats = 2_000).feeHigh)
         assertFalse(ChannelOpenQuote(amountSats = 100_000, feeSats = 427).feeHigh)
     }

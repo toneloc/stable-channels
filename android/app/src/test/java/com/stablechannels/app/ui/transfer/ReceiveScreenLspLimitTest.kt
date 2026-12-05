@@ -117,7 +117,7 @@ class ReceiveScreenLspLimitTest {
     }
 
     @Test
-    fun theLimitIsTheLspSideOfTheReadyChannels() {
+    fun theLimitIsTheLspSideOfTheLargestReadyChannel() {
         assertNull(lightningReceiveLimitSats(emptyList()))
         // A channel that is still opening is not one to receive on.
         assertNull(lightningReceiveLimitSats(listOf(channel(false, 9_000_000uL))))
@@ -127,6 +127,13 @@ class ReceiveScreenLspLimitTest {
         assertEquals(
             7_000L,
             lightningReceiveLimitSats(listOf(channel(false, 9_000uL), channel(true, 7_000_000uL))),
+        )
+        // One payment has to fit in one channel, so two channels do not add up.
+        assertEquals(
+            7_000L,
+            lightningReceiveLimitSats(
+                listOf(channel(true, 5_000_000uL), channel(true, 7_000_000uL))
+            ),
         )
     }
 

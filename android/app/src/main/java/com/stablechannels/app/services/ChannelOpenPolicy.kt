@@ -179,7 +179,8 @@ object ChannelOpenFee {
 
     /** Whether the fee is a large share of the amount. It is a warning, the user decides. */
     fun isHigh(feeSats: Long, amountSats: Long): Boolean =
-        amountSats <= 0L || feeSats > amountSats / 100L * Constants.HIGH_CHANNEL_OPEN_FEE_PERCENT
+        // Multiplied out: a division rounds the share down and would warn at exactly the limit.
+        amountSats <= 0L || feeSats * 100L > amountSats * Constants.HIGH_CHANNEL_OPEN_FEE_PERCENT
 }
 
 /** What the confirm sheet shows before the open is sent. */
