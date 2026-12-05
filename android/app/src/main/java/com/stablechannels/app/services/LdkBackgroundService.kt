@@ -52,7 +52,7 @@ class LdkBackgroundService : Service() {
             when (intent?.getStringExtra(EXTRA_REASON)) {
                 REASON_SPLICE -> "Stable Channels is completing your on-chain move..."
                 REASON_LSP_SPLICE -> "Stable Channels is updating your channel..."
-                REASON_CHANNEL_OPEN -> "Stable Channels is creating your channel..."
+                REASON_CHANNEL_OPEN -> "Stable Channels is opening your account..."
                 else -> "Stable Channels is waiting for your payment to complete..."
             }
         val notification =
