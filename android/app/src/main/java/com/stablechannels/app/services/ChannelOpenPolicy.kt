@@ -171,22 +171,22 @@ object ChannelOpenMessages {
             "At first you can send over Lightning but not receive. Receiving and BTC \u2192 USD " +
                 "turn on once Stable Channels adds its side of your account.",
         )
-    const val READY = "Your channel is ready"
-    const val ALREADY_OPENING = "A channel is already being created."
+    const val READY = "Your account is ready"
+    const val ALREADY_OPENING = "An account is already being opened."
     const val BALANCE_CHANGED = "Your on-chain balance changed. Check the amount and try again."
-    const val NOT_AVAILABLE = "Creating a channel is not available right now."
+    const val NOT_AVAILABLE = "Opening an account is not available right now."
     const val NO_FEE_ESTIMATE = "The network fee could not be estimated. Try again later."
     const val REFUSED =
-        "The provider can't create a new channel right now. Your bitcoin is still on-chain."
+        "The provider can't open a new account right now. Your bitcoin is still on-chain."
     const val UNREACHABLE = "Couldn't reach the provider. Nothing was moved."
-    const val NOT_CREATED = "The channel was not created. Your bitcoin is still on-chain."
+    const val NOT_CREATED = "The account was not opened. Your bitcoin is still on-chain."
     /** What Home shows after an open that did not start. */
     val FAILURES = setOf(REFUSED, UNREACHABLE, NOT_CREATED)
     const val FUNDING_UNSEEN =
-        "The channel's transaction has not reached the network. Your bitcoin is still on-chain."
-    const val SPEND_LOCKED = "Your channel is being created. Try again in a few minutes."
+        "The account's transaction has not reached the network. Your bitcoin is still on-chain."
+    const val SPEND_LOCKED = "Your account is being opened. Try again in a few minutes."
     const val RECEIVE_WHILE_OPENING =
-        "Your channel is being created. Receiving over Lightning turns on once Stable " +
+        "Your account is being opened. Receiving over Lightning turns on once Stable " +
             "Channels adds its side of your account."
 
     fun invoiceOpen(secsLeft: Long): String {
