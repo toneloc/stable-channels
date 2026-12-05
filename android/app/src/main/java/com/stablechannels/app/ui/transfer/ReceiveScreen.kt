@@ -60,15 +60,15 @@ internal const val RECEIVE_WAITING_FOR_LSP_FUNDING =
     "Receiving over Lightning turns on once Stable Channels adds its side of your account."
 
 /**
- * The most a Lightning receive can be: the LSP pays it out of its side of the ready channels, and a
- * channel the user funded starts with nothing there. Null without a ready channel, where the first
- * payment opens one.
+ * The most a Lightning receive can be: the LSP pays it out of its side of one ready channel, and a
+ * channel the user funded starts with nothing there. The largest channel, not the sum: one payment
+ * has to fit in one channel. Null without a ready channel, where the first payment opens one.
  */
 internal fun lightningReceiveLimitSats(channels: List<ChannelDetails>): Long? =
     channels
         .filter { it.isChannelReady }
         .takeIf { it.isNotEmpty() }
-        ?.sumOf { (it.inboundCapacityMsat / 1000u).toLong() }
+        ?.maxOf { (it.inboundCapacityMsat / 1000u).toLong() }
 
 internal fun receiveLimitMessage(limitSats: Long, accountingPrice: Double): String {
     if (limitSats <= 0L) return RECEIVE_WAITING_FOR_LSP_FUNDING
