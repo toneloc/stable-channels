@@ -11,6 +11,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import com.stablechannels.app.AppState
+import com.stablechannels.app.services.ChannelOpenMessages
 import com.stablechannels.app.services.NodeService
 import com.stablechannels.app.services.PriceService
 import java.util.Date
@@ -51,6 +52,8 @@ class ReceiveScreenTrustedPriceTest {
         node = mock(NodeService::class.java)
         val channel = mock(ChannelDetails::class.java)
         `when`(channel.isChannelReady).thenReturn(true)
+        // 1 BTC on the LSP's side, so the amounts below fit.
+        `when`(channel.inboundCapacityMsat).thenReturn(100_000_000_000uL)
         `when`(node.channels).thenReturn(listOf(channel))
         // Stop at the node call; the test only checks what it was asked for.
         doAnswer { throw IllegalStateException("node not running") }
@@ -60,6 +63,7 @@ class ReceiveScreenTrustedPriceTest {
         `when`(state.nodeService).thenReturn(node)
         `when`(state.priceService).thenReturn(prices)
         `when`(state.isOnline).thenReturn(online)
+        `when`(state.isOpeningChannelFlow).thenReturn(MutableStateFlow(false))
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -105,6 +109,19 @@ class ReceiveScreenTrustedPriceTest {
         compose.onNodeWithText("Generate Invoice").assertIsEnabled().performClick()
         // $100 at $100,000/BTC is 100,000 sats.
         verify(node, timeout(2_000)).receivePayment(100_000_000L, "Stable Channels")
+    }
+
+    @Test
+    fun whileAChannelIsOpeningNoFirstPaymentInvoiceIsOffered() {
+        // A payment to one would have the LSP open a second channel (#283).
+        `when`(node.channels).thenReturn(emptyList())
+        `when`(state.isOpeningChannelFlow).thenReturn(MutableStateFlow(true))
+        priceRefreshed()
+        compose.setContent { MaterialTheme { ReceiveScreen(state) {} } }
+        compose.onNode(hasSetTextAction()).performTextInput("50")
+
+        compose.onNodeWithText(ChannelOpenMessages.RECEIVE_WHILE_OPENING).assertIsDisplayed()
+        compose.onNodeWithText("Generate Invoice").assertIsNotEnabled()
     }
 
     @Test

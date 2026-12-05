@@ -64,6 +64,27 @@ data class ClosedChannelFunds(
                 it.amountSatoshis.toLong()
             }
 
+        /**
+         * What LDK's lightning balance counts for [channelIds]. A channel that closed with a
+         * funding that never reached the network holds nothing, yet LDK lists its amount until it
+         * sees the close on chain, which cannot come (#543).
+         */
+        fun neverFundedSats(
+            lightningBalances: List<LightningBalance>,
+            channelIds: Set<String>,
+        ): Long =
+            if (channelIds.isEmpty()) 0L
+            else
+                lightningBalances.sumOf {
+                    if (
+                        it is LightningBalance.ClaimableOnChannelClose && it.channelId in channelIds
+                    ) {
+                        it.amountSatoshis.toLong()
+                    } else {
+                        0L
+                    }
+                }
+
         fun isCooperative(reason: ClosureReason?): Boolean =
             reason is ClosureReason.LegacyCooperativeClosure ||
                 reason is ClosureReason.CounterpartyInitiatedCooperativeClosure ||
