@@ -4764,7 +4764,13 @@ class AppState {
             stableChannel.note = ""
             StabilityService.recomputeNative(&stableChannel)
         }
-        // Written once the stable channel is known, so a restore never caches another channel's side, or none.
+        cacheLspBackingIfNodeRunning()
+    }
+
+    /// Written once the stable channel is known, so a restore never caches another channel's side, or none.
+    /// A stopped node lists no channels, so it would cache 0 over the last real value.
+    func cacheLspBackingIfNodeRunning() {
+        guard nodeService.isRunning else { return }
         UserDefaults(suiteName: Constants.appGroupIdentifier)?
             .set(Int64(bitPattern: lspLiquidity.backingSats), forKey: BalanceCacheKey.lspSpendable)
     }
