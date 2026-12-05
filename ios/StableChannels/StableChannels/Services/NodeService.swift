@@ -169,7 +169,7 @@ protocol NodeServiceProtocol {
 }
 
 /// The node as AppState and the views reading `appState.nodeService` use it.
-protocol AppNodeService: NodeServiceProtocol, EmailRequestSigning, AnyObject {
+protocol AppNodeService: NodeServiceProtocol, EmailRequestSigning, ChannelOpening, AnyObject {
     var isStarting: Bool { get }
     /// The wallet folder the node, its seed and its database live in.
     var dataDir: URL { get }
@@ -185,7 +185,6 @@ protocol AppNodeService: NodeServiceProtocol, EmailRequestSigning, AnyObject {
     func newOnchainAddress() throws -> String
     func signMessage(_ message: [UInt8]) throws -> String
     func verifySignature(message: [UInt8], signature: String, pubkey: PublicKey) -> Bool
-    func connectAndOpenChannel(pubkey: String, address: String, amountSats: UInt64) async throws
     func requestChannelClose(
         userChannelId: UserChannelId,
         counterpartyNodeId: PublicKey,
@@ -470,21 +469,20 @@ class NodeService: AppNodeService {
         node.map { WalletInboundOnchain($0.listPayments()) }
     }
 
-    func connectAndOpenChannel(
-        pubkey: String,
-        address: String,
-        amountSats: UInt64
-    ) async throws {
+    func connectAndOpenChannelWithAll(pubkey: String, address: String) async throws -> String {
         guard let node else { throw NodeServiceError.notRunning }
-        try node.connect(nodeId: pubkey, address: address, persist: true)
-        _ = try node.openChannel(
-            nodeId: pubkey,
-            address: address,
-            channelAmountSats: amountSats,
-            pushToCounterpartyMsat: nil,
-            channelConfig: nil
-        )
+        // connect() blocks on TCP + Noise XK handshake; keep it off the caller's actor.
+        let userChannelId = try await Task.detached(priority: .userInitiated) {
+            try node.connect(nodeId: pubkey, address: address, persist: true)
+            return try node.openChannelWithAll(
+                nodeId: pubkey,
+                address: address,
+                pushToCounterpartyMsat: nil,
+                channelConfig: nil
+            )
+        }.value
         refreshChannels()
+        return userChannelId
     }
 
     func closeChannel(userChannelId: UserChannelId, counterpartyNodeId: PublicKey) throws {

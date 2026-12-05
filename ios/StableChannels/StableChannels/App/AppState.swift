@@ -4279,43 +4279,6 @@ class AppState {
 
     // MARK: - Sweep to Channel
 
-    /// Sweep all on-chain funds into the Lightning channel (user-initiated splice-in).
-    func openChannelWithOnchainFunds() {
-        guard !isOpeningChannel else { return }
-        let spendable = nodeService.spendableOnchainSats()
-        guard spendable > 10_000 else {
-            statusMessage = "Not enough onchain funds"
-            return
-        }
-
-        isOpeningChannel = true
-        statusMessage = "Opening channel..."
-
-        Task {
-            do {
-                ensureLSPConnected()
-                // Reserve some sats for fees
-                let channelSats = spendable - 5_000
-                try await nodeService.connectAndOpenChannel(
-                    pubkey: activeLSP.pubkey,
-                    address: activeLSP.address,
-                    amountSats: channelSats
-                )
-                await MainActor.run {
-                    refreshBalances()
-                    statusMessage = "Channel opening..."
-                }
-            } catch {
-                await MainActor.run {
-                    statusMessage = "Open channel failed: \(error.localizedDescription)"
-                }
-            }
-            await MainActor.run {
-                isOpeningChannel = false
-            }
-        }
-    }
-
     /// The channel Move splices into: ready, with its funding confirmed. A zero-conf channel is ready
     /// before its funding reaches the chain, and a splice of it could then never be broadcast (#467).
     nonisolated static func moveChannel(in channels: [ChannelDetails]) -> ChannelDetails? {

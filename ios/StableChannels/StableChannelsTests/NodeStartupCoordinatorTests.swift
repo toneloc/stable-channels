@@ -1497,7 +1497,7 @@ private final class FakeNodeService: AppNodeService {
     func newOnchainAddress() throws -> String { throw NodeServiceError.notRunning }
     func signMessage(_: [UInt8]) throws -> String { throw NodeServiceError.notRunning }
     func verifySignature(message _: [UInt8], signature _: String, pubkey _: PublicKey) -> Bool { false }
-    func connectAndOpenChannel(pubkey _: String, address _: String, amountSats _: UInt64) async throws {
+    func connectAndOpenChannelWithAll(pubkey _: String, address _: String) async throws -> String {
         throw NodeServiceError.notRunning
     }
 
