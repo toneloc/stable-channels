@@ -148,6 +148,18 @@ final class LspBackingPolicyTests: XCTestCase {
         )
     }
 
+    func testLargestAcceptedOrderStepsDownAFewCentsAtMost() {
+        XCTAssertEqual(LspBackingPolicy.largestAcceptedOrderCents(upTo: 500) { $0 <= 498 }, 498)
+        XCTAssertEqual(LspBackingPolicy.largestAcceptedOrderCents(upTo: 500) { $0 <= 400 }, 0)
+        XCTAssertEqual(LspBackingPolicy.largestAcceptedOrderCents(upTo: 1) { _ in false }, 0)
+        XCTAssertEqual(LspBackingPolicy.largestAcceptedOrderCents(upTo: 0) { _ in true }, 0)
+    }
+
+    func testNetIsComputedTheWayTheTradeComputesIt() {
+        let amount = 421.75
+        XCTAssertEqual(LspBackingPolicy.netUSD(grossCents: 42_175, feeRate: 0.01), amount - amount * 0.01)
+    }
+
     func testHeadroomTooLargeForCentsFailsClosed() {
         XCTAssertEqual(
             LspBackingPolicy.maxGrossOrderCents(expectedUSD: 0, lspSpendableSats: .max, price: 100_000, feeRate: 0),

@@ -146,6 +146,45 @@ final class TradeServiceGateTests: XCTestCase {
         }
     }
 
+    /// The form's own trade for the offered Max: fee = amount x rate, net = amount - fee.
+    private func sellMaxPassesTheLspGate(price: Double) -> Bool {
+        let maxCents = tradeService.maxSellCents(sc: sc, price: price)
+        let amount = Double(maxCents) / 100
+        do {
+            _ = try tradeService.executeSell(
+                sc: sc, amountUSD: amount, feeUSD: amount * Constants.stableChannelTradeFeeRate, price: price
+            )
+        } catch let error as TradeValidationError {
+            if case .exceedsLspBacking = error { return false }
+        } catch {}
+        return maxCents > 0
+    }
+
+    func testOfferedMaxIsAcceptedWhenTheFeeLandsOnAWholeCent() {
+        nodeService.channelsOverride = [
+            ChannelDetailsFixture.channel(id: "c1", outboundSats: 1_000_000, inboundSats: 54_225)
+        ]
+        XCTAssertTrue(sellMaxPassesTheLspGate(price: 77_000))
+    }
+
+    func testBackingRefusalQuotesTheOfferedMax() {
+        nodeService.channelsOverride = [
+            ChannelDetailsFixture.channel(id: "c1", outboundSats: 1_000_000, inboundSats: 54_225)
+        ]
+        let offered = tradeService.maxSellCents(sc: sc, price: 77_000)
+        XCTAssertThrowsError(try tradeService.executeSell(sc: sc, amountUSD: 500, feeUSD: 5, price: 77_000)) { error in
+            XCTAssertEqual(error as? TradeValidationError, .exceedsLspBacking(offered))
+        }
+    }
+
+    func testOfferedMaxStepsDownInsteadOfShowingZero() {
+        nodeService.channelsOverride = [
+            ChannelDetailsFixture.channel(id: "c1", outboundSats: 1_000_000, inboundSats: 5_258)
+        ]
+        XCTAssertGreaterThanOrEqual(tradeService.maxSellCents(sc: sc, price: 81_000), 4_300)
+        XCTAssertTrue(sellMaxPassesTheLspGate(price: 81_000))
+    }
+
     func testLspSideUnfundedCopy() {
         XCTAssertEqual(
             TradeValidationError.lspSideUnfunded.errorDescription,

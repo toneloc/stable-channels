@@ -45,6 +45,26 @@ enum LspBackingPolicy {
         return UInt64(cents)
     }
 
+    /// How many cents a sell may step below its computed maximum to find one the trade accepts.
+    static let maxStepDownCents: UInt64 = 3
+
+    /// The net amount of a gross order, computed exactly as the trade computes it (amount minus amount x rate), so
+    /// a check and the trade never disagree in the last floating-point place.
+    static func netUSD(grossCents: UInt64, feeRate: Double) -> Double {
+        let gross = Double(grossCents) / 100
+        return gross - gross * feeRate
+    }
+
+    /// The largest order from `upperCents` down that `accepts` takes, trying only a few cents below: at a whole cent
+    /// the fee can put an order a hair over its limit. 0 when none of them is accepted.
+    static func largestAcceptedOrderCents(upTo upperCents: UInt64, accepts: (UInt64) -> Bool) -> UInt64 {
+        let lowest = upperCents > maxStepDownCents ? upperCents - maxStepDownCents : 0
+        for cents in stride(from: upperCents, to: lowest, by: -1) where accepts(cents) {
+            return cents
+        }
+        return 0
+    }
+
     /// Why raising the stable position from `currentUSD` to `newExpectedUSD` cannot go through, or nil when the
     /// LSP side backs it.
     static func increaseRefusal(

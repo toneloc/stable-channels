@@ -65,23 +65,34 @@ final class TradeService {
         // before it runs, so a stale Max is refused there rather than sent.
         guard let live = liveSnapshot(sc: sc, price: price, refresh: false),
               let lspSpendable = live.lspSpendableSats else { return 0 }
+        return offeredMaxCents(sc: sc, snapshot: live.snapshot, lspSpendableSats: lspSpendable, price: price)
+    }
+
+    /// The largest sell the trade itself accepts: within what the LSP side backs and what the channel can convert,
+    /// checked with the same net amount the trade computes. Max and the backing refusal both quote it.
+    private func offeredMaxCents(
+        sc: StableChannel,
+        snapshot: StabilizationSnapshot,
+        lspSpendableSats: UInt64,
+        price: Double
+    ) -> UInt64 {
         let current = sc.expectedUSD.amount
         let feeRate = Constants.stableChannelTradeFeeRate
-        let capped = min(
-            live.snapshot.maxOrderCents(),
+        let upper = min(
+            snapshot.maxOrderCents(),
             LspBackingPolicy.maxGrossOrderCents(
-                expectedUSD: current, lspSpendableSats: lspSpendable, price: price, feeRate: feeRate
+                expectedUSD: current, lspSpendableSats: lspSpendableSats, price: price, feeRate: feeRate
             )
         )
-        // Offer only an amount the trade accepts: rounding or the fee can otherwise push it past either check.
-        let backed = LspBackingPolicy.increaseRefusal(
-            currentUSD: current,
-            newExpectedUSD: current + Double(capped) / 100 * (1 - feeRate),
-            lspSpendableSats: lspSpendable,
-            price: price,
-            feeRate: feeRate
-        ) == nil
-        return backed && live.snapshot.accepts(capped) ? capped : 0
+        return LspBackingPolicy.largestAcceptedOrderCents(upTo: upper) { cents in
+            snapshot.accepts(cents) && LspBackingPolicy.increaseRefusal(
+                currentUSD: current,
+                newExpectedUSD: current + LspBackingPolicy.netUSD(grossCents: cents, feeRate: feeRate),
+                lspSpendableSats: lspSpendableSats,
+                price: price,
+                feeRate: feeRate
+            ) == nil
+        }
     }
 
     func executeBuy(
@@ -151,6 +162,12 @@ final class TradeService {
                 price: price,
                 feeRate: Constants.stableChannelTradeFeeRate
             ) {
+                // Quote the same checked maximum the sell screen offers, so entering it goes through.
+                if case .exceedsLspBacking = refusal {
+                    throw TradeValidationError.exceedsLspBacking(offeredMaxCents(
+                        sc: sc, snapshot: snapshot, lspSpendableSats: lspSpendable, price: price
+                    ))
+                }
                 throw refusal
             }
             guard amountUSD * 100 < Double(Int64.max),
