@@ -242,6 +242,7 @@ class AppState {
     }
 
     var statusMessage: String = ""
+    private(set) var receivedBanner: ReceivedPaymentBanner?
     private let syncStatusMessages: Set<String> = [
         "Syncing wallet...",
         "Network unstable. Retrying wallet sync...",
@@ -731,6 +732,7 @@ class AppState {
         pollingService?.walletReceiveTxids = { [weak self] in self?.nodeService.inboundOnchain()?.txids }
         pollingService?.onUpdate = { [weak self] in
             guard let self else { return }
+            self.refreshBannerIfItsRowFailed()
             self.notifyPaymentsChanged()
             self.refreshBalances()
             self.syncWalletsInBackground()
@@ -1773,6 +1775,7 @@ class AppState {
         } else {
             statusMessage = "Payment received: \(latest.amountSats.btcSpacedFormatted) BTC"
         }
+        receivedBanner = ReceivedPaymentBanner(message: statusMessage, paymentRowId: latest.id)
     }
 
     /// USD value for a payment row that was recorded without one: prefer the
@@ -2247,6 +2250,8 @@ class AppState {
             let sats = amountMsat / 1000
             statusMessage = "Payment received: \(sats.btcSpacedFormatted) BTC"
         }
+        receivedBanner = databaseService.paymentRepo.payment(paymentId: paymentIdStr)
+            .map { ReceivedPaymentBanner(message: statusMessage, paymentRowId: $0.id) }
 
         // Trigger payment received animation for user payments only
         if !isStabilityPayment {
@@ -4048,6 +4053,19 @@ class AppState {
     /// is what comes off; the row's [sats] may be the feed's.
     func receiveDropped(txid: String, sats: Int64) {
         depositBaseline.markRemoved(txid: txid, sats: walletInbound.sats[txid] ?? sats)
+        refreshBannerIfItsRowFailed()
+    }
+
+    /// The banner must not keep announcing a payment that has since failed; show the next eligible one, or none.
+    func refreshBannerIfItsRowFailed() {
+        guard let banner = receivedBanner,
+              banner.isStale(
+                  showing: statusMessage,
+                  row: try? databaseService?.paymentRepo.getPayment(byId: banner.paymentRowId)
+              ) else { return }
+        statusMessage = ""
+        receivedBanner = nil
+        refreshLatestPaymentStatus()
     }
 
     func detectOnchainDeposit() {

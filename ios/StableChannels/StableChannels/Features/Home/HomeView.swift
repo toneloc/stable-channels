@@ -296,7 +296,9 @@ struct HomeView: View {
     }
 
     private func openPaymentDetail() {
-        guard let payment = appState.paymentQueries.latestReceivedPayment() else { return }
+        let shownRowId = appState.receivedBanner?.paymentRowId(showing: appState.statusMessage)
+        guard let payment = shownRowId.flatMap({ try? appState.paymentQueries.payment(byId: $0) })
+            ?? appState.paymentQueries.latestReceivedPayment() else { return }
         paymentCoordinator.open(payment)
     }
 }
