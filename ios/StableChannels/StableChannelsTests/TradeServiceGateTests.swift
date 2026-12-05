@@ -188,7 +188,7 @@ final class TradeServiceGateTests: XCTestCase {
     func testLspSideUnfundedCopy() {
         XCTAssertEqual(
             TradeValidationError.lspSideUnfunded.errorDescription,
-            "Stability turns on once Stable Channels adds its side of your account."
+            "Your Target USD feature will become available once the provider adds funds (approximately 1 hour)."
         )
     }
 

@@ -386,7 +386,7 @@ struct ReceiveView: View {
                     description: "Stable Channels payment"
                 )
             case .unavailable(let reason):
-                errorMessage = ReceiveRoutePolicy.message(reason)
+                errorMessage = ReceiveRoutePolicy.message(reason, price: appState.priceService.accountingPrice)
                 return
             }
             invoiceAmountSats = sats
@@ -418,7 +418,7 @@ struct ReceiveView: View {
         case .existingChannel:
             break
         case .unavailable(let reason):
-            errorMessage = ReceiveRoutePolicy.message(reason)
+            errorMessage = ReceiveRoutePolicy.message(reason, price: appState.priceService.accountingPrice)
             return
         case .jitChannel:
             // The account closed or stopped between drawing the button and the tap.

@@ -34,9 +34,17 @@ enum ReceiveRoutePolicy {
         }
     }
 
-    static func message(_ reason: ReceiveUnavailable) -> String {
+    static func message(_ reason: ReceiveUnavailable, price: Double) -> String {
         switch reason {
         case .aboveLspBalance(let maxSats):
+            // The amount is typed in USD, so quote the limit in USD, rounded down to an amount that fits.
+            if price.isFinite, price > 0 {
+                let usd = (BitcoinUnits.usd(sats: maxSats, price: price) * 100).rounded(.down) / 100
+                return String(
+                    localized: "error_receive_above_lsp_balance_usd",
+                    defaultValue: "You can receive up to \(usd.usdFormatted) over Lightning right now."
+                )
+            }
             return String(
                 localized: "error_receive_above_lsp_balance",
                 defaultValue: "You can receive up to \(maxSats.satsFormatted) right now."
