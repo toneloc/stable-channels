@@ -31,11 +31,15 @@ class TradeService(
             sc.backingSats,
             sc.expectedUSD.amount,
             price,
+            lspSats = (channel.inboundCapacityMsat / 1000u).toLong(),
         )
     }
 
     fun maxSellCents(sc: StableChannel, price: Double): Long =
         liveSnapshot(sc, price)?.maxOrderCents() ?: 0L
+
+    fun sellLimit(sc: StableChannel, price: Double): SellLimit =
+        liveSnapshot(sc, price)?.sellLimit() ?: SellLimit(0L, false)
 
     fun executeBuy(
         sc: StableChannel,
@@ -108,7 +112,9 @@ class TradeService(
                 !snapshot.accepts(kotlin.math.floor(amountUsd * 100 + 1e-7).toLong())
         )
             throw TradeValidationException(
-                StabilizationPolicy.limitExceededMessage(snapshot.maxOrderCents())
+                snapshot.sellLimit().let {
+                    StabilizationPolicy.limitExceededMessage(it.maxCents, it.lspLimited)
+                }
             )
         val liveSc = sc.copy(stableReceiverBTC = Bitcoin(snapshot.receiverSats))
         // Only one of prepare()'s refusals is an allocation problem. Reporting a malformed

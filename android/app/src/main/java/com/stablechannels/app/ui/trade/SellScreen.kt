@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.sp
 import com.stablechannels.app.AppState
 import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.PendingTradePayment
+import com.stablechannels.app.services.SellLimit
 import com.stablechannels.app.services.StabilizationPolicy
 import com.stablechannels.app.services.WalletErrorMessages
 import com.stablechannels.app.ui.components.CurveProgressIndicator
@@ -57,10 +58,11 @@ fun SellScreen(appState: AppState, prefillAmountUSD: Double = 0.0, onDismiss: ()
     val btcPrice by appState.priceService.accountingPrice.collectAsState()
     val isOnline by appState.isOnline.collectAsState()
     val lightningSats by appState.lightningBalanceSats.collectAsState()
-    val maxSellUSD =
+    val sellLimit =
         remember(sc, btcPrice, lightningSats, appState.tradeService) {
-            (appState.tradeService?.maxSellCents(sc, btcPrice) ?: 0L) / 100.0
+            appState.tradeService?.sellLimit(sc, btcPrice) ?: SellLimit(0L, false)
         }
+    val maxSellUSD = sellLimit.maxCents / 100.0
     val amountUSD = amountText.toDoubleOrNull() ?: 0.0
     val feeUSD = amountUSD * Constants.STABLE_CHANNEL_TRADE_FEE_RATE
     val feeLabel =
@@ -209,6 +211,13 @@ fun SellScreen(appState: AppState, prefillAmountUSD: Double = 0.0, onDismiss: ()
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (sellLimit.lspLimited) {
+                        Text(
+                            StabilizationPolicy.LSP_FUNDING_NOTE,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
 
                 error?.let {
@@ -237,7 +246,8 @@ fun SellScreen(appState: AppState, prefillAmountUSD: Double = 0.0, onDismiss: ()
                         } else if (amountUSD > maxSellUSD) {
                             error =
                                 StabilizationPolicy.limitExceededMessage(
-                                    (maxSellUSD * 100 + 1e-7).toLong()
+                                    sellLimit.maxCents,
+                                    sellLimit.lspLimited,
                                 )
                         } else {
                             error = null

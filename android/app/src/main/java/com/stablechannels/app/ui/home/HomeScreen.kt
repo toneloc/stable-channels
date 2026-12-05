@@ -23,6 +23,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -38,6 +39,8 @@ import com.stablechannels.app.models.TradeRecord
 import com.stablechannels.app.services.ChannelOpenMessages
 import com.stablechannels.app.services.ChannelOpenOffer
 import com.stablechannels.app.services.EmailPromptStore
+import com.stablechannels.app.services.SellLimit
+import com.stablechannels.app.services.StabilizationPolicy
 import com.stablechannels.app.ui.components.StatusCapsule
 import com.stablechannels.app.ui.email.rememberEmailSettingsModel
 import com.stablechannels.app.ui.history.OrderDetailBottomSheet
@@ -192,6 +195,10 @@ fun HomeScreen(
     }
 
     val totalUSD = (totalSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice
+    // How much BTC can move to USD now, and whether the LSP's side of the channel limits it.
+    val sellLimit =
+        appState.tradeService?.sellLimit(sc, appState.priceService.accountingPrice.value)
+            ?: SellLimit(0L, false)
     val isDark = LocalDarkTheme.current
     val scope = rememberCoroutineScope()
 
@@ -260,11 +267,8 @@ fun HomeScreen(
                 nativeSats = nativeSatsCached,
                 totalSats = lightningSats,
                 btcPrice = btcPrice,
-                maxSellUSD =
-                    (appState.tradeService?.maxSellCents(
-                        sc,
-                        appState.priceService.accountingPrice.value,
-                    ) ?: 0L) / 100.0,
+                maxSellUSD = sellLimit.maxCents / 100.0,
+                sellLimitNote = StabilizationPolicy.limitNote(sellLimit.lspLimited),
                 isTrading = showBuy || showSell,
                 isOnline = isOnline,
                 showBtcFormat = showBTC,
@@ -748,9 +752,21 @@ fun HomeScreen(
                 Spacer(Modifier.height(8.dp))
             }
 
+            // A channel whose LSP side is still empty cannot be stabilized yet
+            if (hasReadyChannel && sellLimit.waitingForLsp) {
+                Text(
+                    StabilizationPolicy.WAITING_FOR_LSP_FUNDING,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+
             // Action buttons
             HomeActionButtons(
                 hasReadyChannel = hasReadyChannel,
+                sellEnabled = !sellLimit.waitingForLsp,
                 isOffline = !isOnline,
                 pulseReceive = !hasReadyChannel && totalSats == 0L && !isOpeningChannel,
                 onSend = { showSend = true },

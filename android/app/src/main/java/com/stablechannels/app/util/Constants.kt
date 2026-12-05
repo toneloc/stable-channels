@@ -7,6 +7,11 @@ object Constants {
     // Trade-entry only; never enforce these limits during settlement or reconciliation.
     const val MAX_STABLE_ALLOCATION_PERCENT = 99L
     const val CLIENT_SAFETY_MARGIN_SATS = 50L
+    /**
+     * A BTC -> USD trade is refused while the LSP's side of the channel is under this share of the
+     * USD balance the trade would give.
+     */
+    const val MIN_LSP_FUNDING_PERCENT = 10L
     const val SATS_IN_BTC: Long = 100_000_000L
     const val STABLE_CHANNEL_TLV_TYPE: Long = 13_377_331L
     const val SIGNED_STABILITY_TLV_TYPE: Long = 13_377_333L
