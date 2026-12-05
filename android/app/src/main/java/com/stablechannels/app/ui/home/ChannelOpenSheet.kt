@@ -199,10 +199,10 @@ fun ChannelOpenSheet(appState: AppState, btcPrice: Double, onDismiss: () -> Unit
                                 activity != null &&
                                     BiometricService.authenticate(
                                         activity,
-                                        "Confirm creating your channel",
+                                        "Confirm opening your account",
                                     ) == BiometricService.AuthResult.SUCCESS
                             if (!authenticated) {
-                                error = "Authentication required to create a channel"
+                                error = "Authentication required to open an account"
                                 isOpening = false
                                 return@launch
                             }

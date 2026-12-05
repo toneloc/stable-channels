@@ -159,14 +159,14 @@ data class ChannelOpenProgress(
 )
 
 object ChannelOpenMessages {
-    const val ROW_LABEL = "No Lightning channel yet"
-    const val BUTTON = "Create channel"
-    const val SHEET_TITLE = "Create channel"
+    const val ROW_LABEL = "No Lightning account yet"
+    const val BUTTON = "Open account"
+    const val SHEET_TITLE = "Open account"
     const val OPENING = "Opening account onchain..."
     val SHEET_NOTES =
         listOf(
             "This uses all of your on-chain bitcoin. It can't be cancelled or sped up once sent.",
-            "You can close the app. Your channel is ready the next time you open it after the " +
+            "You can close the app. Your account is ready the next time you open the app after the " +
                 "confirmations.",
             "At first you can send over Lightning but not receive. Receiving and BTC \u2192 USD " +
                 "turn on once Stable Channels adds its side of your account.",
@@ -191,7 +191,7 @@ object ChannelOpenMessages {
 
     fun invoiceOpen(secsLeft: Long): String {
         val minutes = ((secsLeft + 59L) / 60L).coerceAtLeast(1L)
-        return "Creating a channel from on-chain funds is available in about $minutes min, " +
+        return "Opening an account from on-chain funds is available in about $minutes min, " +
             "once your open Lightning invoice has expired."
     }
 
@@ -201,7 +201,7 @@ object ChannelOpenMessages {
             "lower fees."
 
     fun belowMinimum(): String =
-        "Creating a channel from on-chain funds needs at least " +
+        "Opening an account from on-chain funds needs at least " +
             "${sats(Constants.MIN_CHANNEL_OPEN_SATS)} after the network fee."
 
     private fun sats(amount: Long): String = String.format(Locale.US, "%,d sats", amount)
