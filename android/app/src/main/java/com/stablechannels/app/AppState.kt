@@ -5106,13 +5106,22 @@ class AppState(private val context: Context) : ViewModel() {
             Log.w("AppState", "Cancelling the channel open could not check it: ${e.message}")
             return ChannelOpenMessages.CANCEL_FAILED
         }
+        // The server the wallet syncs from can be behind, so every server is asked as well.
+        val serversKnowFunding = chainServersKnowTx(fundingTxid)
         val confirmations = channel?.confirmations?.toInt() ?: 0
-        if (
-            channel == null || !ChannelOpenPolicy.canCancel(open, confirmations, walletListsFunding)
-        ) {
+        val canCancel =
+            ChannelOpenPolicy.canCancel(
+                open,
+                confirmations,
+                walletListsFunding,
+                serversKnowFunding,
+            )
+        if (channel == null || !canCancel) {
             // The reconcile takes up what the sync found.
             refreshAfterChannelOpenStep()
-            return if (channel != null && walletListsFunding == null) {
+            val unanswered = walletListsFunding == null || serversKnowFunding == null
+            val found = walletListsFunding == true || serversKnowFunding == true
+            return if (channel != null && unanswered && !found) {
                 ChannelOpenMessages.CANCEL_FAILED
             } else {
                 ChannelOpenMessages.CANCEL_TOO_LATE
@@ -5147,6 +5156,28 @@ class AppState(private val context: Context) : ViewModel() {
             mapOf("user_channel_id" to channel.userChannelId, "funding_txid" to fundingTxid),
         )
         return null
+    }
+
+    /**
+     * Whether a chain server has [txid], asked of every server the wallet can use: true when one
+     * has it, false when all answered that they do not, null when one could not be asked.
+     */
+    private fun chainServersKnowTx(txid: String): Boolean? {
+        val urls = listOf(chainUrl, Constants.PRIMARY_CHAIN_URL, Constants.FALLBACK_CHAIN_URL)
+        var unanswered = false
+        for (baseUrl in urls.filter { it.isNotBlank() }.distinct()) {
+            try {
+                val request = Request.Builder().url("$baseUrl/tx/$txid").build()
+                httpClient.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) return true
+                    // 404 is the server's answer that it has no such transaction.
+                    if (response.code != 404) unanswered = true
+                }
+            } catch (_: Exception) {
+                unanswered = true
+            }
+        }
+        return if (unanswered) null else false
     }
 
     /**
