@@ -233,20 +233,26 @@ class ChannelOpenPolicyTest {
 
     @Test
     fun `an open can be cancelled only while its funding is nowhere to be found`() {
-        assertTrue(ChannelOpenPolicy.canCancel(unseen, 0, walletListsFunding = false))
-        // The wallet could not be asked: no answer is not a no.
-        assertFalse(ChannelOpenPolicy.canCancel(unseen, 0, walletListsFunding = null))
-        assertFalse(ChannelOpenPolicy.canCancel(unseen, 0, walletListsFunding = true))
-        assertFalse(ChannelOpenPolicy.canCancel(unseen, 1, walletListsFunding = false))
+        fun can(
+            open: PendingChannelOpen?,
+            confirmations: Int = 0,
+            wallet: Boolean? = false,
+            servers: Boolean? = false,
+        ) = ChannelOpenPolicy.canCancel(open, confirmations, wallet, servers)
+        assertTrue(can(unseen))
+        // The wallet or a server could not be asked: no answer is not a no.
+        assertFalse(can(unseen, wallet = null))
+        assertFalse(can(unseen, servers = null))
+        assertFalse(can(unseen, wallet = true))
+        // The server the wallet syncs from can be behind another one.
+        assertFalse(can(unseen, servers = true))
+        assertFalse(can(unseen, confirmations = 1))
         // Not before a late enough sync has looked for the funding, and not once it was seen.
-        val waiting = unseen.copy(walletSynced = false)
-        assertFalse(ChannelOpenPolicy.canCancel(waiting, 0, walletListsFunding = false))
-        val seen = unseen.copy(fundingSeen = true)
-        assertFalse(ChannelOpenPolicy.canCancel(seen, 0, walletListsFunding = false))
+        assertFalse(can(unseen.copy(walletSynced = false)))
+        assertFalse(can(unseen.copy(fundingSeen = true)))
         // An open that sent no funding ends by itself.
-        val unfunded = PendingChannelOpen(startedAtMs = 1, amountSats = 100_000)
-        assertFalse(ChannelOpenPolicy.canCancel(unfunded, 0, walletListsFunding = false))
-        assertFalse(ChannelOpenPolicy.canCancel(null, 0, walletListsFunding = false))
+        assertFalse(can(PendingChannelOpen(startedAtMs = 1, amountSats = 100_000)))
+        assertFalse(can(null))
     }
 
     @Test

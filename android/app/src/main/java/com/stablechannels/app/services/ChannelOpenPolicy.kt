@@ -115,17 +115,23 @@ object ChannelOpenPolicy {
 
     /**
      * Whether an open can be given up now. Only one whose funding never reached the network, and
-     * that is asked again after a fresh wallet sync: the funding has no confirmation and the wallet
-     * has no record of it. A transaction that spent the wallet's coins is in the wallet's own list
-     * once it syncs. [walletListsFunding] is null when the wallet could not be asked, which is no
-     * answer.
+     * that is asked again at the moment of the cancel: the funding has no confirmation, the wallet
+     * has no record of it after a fresh sync, and no chain server knows it. A transaction that
+     * spent the wallet's coins is in the wallet's own list once it syncs; the servers are asked as
+     * well because the one the wallet syncs from can be behind. [walletListsFunding] and
+     * [serversKnowFunding] are null when they could not be asked, which is no answer.
      */
     fun canCancel(
         open: PendingChannelOpen?,
         confirmations: Int,
         walletListsFunding: Boolean?,
+        serversKnowFunding: Boolean?,
     ): Boolean =
-        open != null && open.fundingUnseen && confirmations == 0 && walletListsFunding == false
+        open != null &&
+            open.fundingUnseen &&
+            confirmations == 0 &&
+            walletListsFunding == false &&
+            serversKnowFunding == false
 
     /**
      * Whether the saved open can be dropped when the call that starts it failed. Not once its
