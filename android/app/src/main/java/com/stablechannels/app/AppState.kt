@@ -4470,7 +4470,10 @@ class AppState(private val context: Context) : ViewModel() {
         // Recovery records by txid, so it can run during a splice: the DB skips the splice's own
         // txid and refuses while a splice has no txid yet (#421).
         recoverMissedReceive()
-        if (isSweeping || pendingSplice != null) {
+        // An open from on-chain funds shows the balance as 0 until the wallet syncs past its
+        // funding. The baseline must not follow it down, or the coins coming back into view would
+        // be recorded as a deposit.
+        if (isSweeping || pendingSplice != null || channelOpenHoldsOnchain) {
             return
         }
         // Only attaches txids to rows for deposits already received, so it waits for the same
@@ -4969,16 +4972,28 @@ class AppState(private val context: Context) : ViewModel() {
      * reach the close handling, which records a channel close and looks for its funds on chain.
      */
     private fun onChannelOpenClosed(userChannelId: String, reason: ClosureReason?): Boolean {
-        val open =
-            synchronized(channelOpenLock) {
-                val open = _pendingChannelOpen.value ?: return false
-                if (!open.matches(userChannelId)) return false
-                // Without an id, only the open this node is starting can be meant.
-                if (open.userChannelId == null && !isStartingChannelOpen) return false
-                setPendingChannelOpen(null)
-                open
+        synchronized(channelOpenLock) {
+            val closed =
+                ChannelOpenPolicy.closedOpen(
+                    _pendingChannelOpen.value,
+                    channelOpenStore.endedUnfundedId,
+                    userChannelId,
+                )
+            when (closed) {
+                ClosedOpen.OTHER -> return false
+                ClosedOpen.UNFUNDED_AGAIN -> return true
+                ClosedOpen.FUNDED -> {
+                    setPendingChannelOpen(null)
+                    return false
+                }
+                ClosedOpen.UNFUNDED -> {
+                    // Saved before the open is cleared: the node delivers this event again when
+                    // the app stops before it is marked handled.
+                    channelOpenStore.endedUnfundedId = userChannelId
+                    setPendingChannelOpen(null)
+                }
             }
-        if (open.fundingTxid != null) return false
+        }
         AuditService.log(
             "CHANNEL_OPEN_REFUSED",
             mapOf("user_channel_id" to userChannelId, "reason" to closureReasonData(reason)),
@@ -5023,12 +5038,11 @@ class AppState(private val context: Context) : ViewModel() {
     private fun reconcileChannelOpen() {
         var open = _pendingChannelOpen.value ?: return
         val channel = nodeService.channels.firstOrNull { open.matches(it.userChannelId) }
-        if (channel?.isChannelReady == true) {
-            onChannelOpenReady(channel.userChannelId)
-            return
-        }
         if (channel == null) {
             if (isStartingChannelOpen) return
+            // The node's events first: the close of an open that was never funded may be waiting,
+            // and it has to find the open still saved.
+            if (open.fundingTxid == null && nodeService.hasUnhandledEvent()) return
             // Never funded, or closed while the app was away; a close is handled by its event.
             val cleared =
                 synchronized(channelOpenLock) {
@@ -5054,7 +5068,7 @@ class AppState(private val context: Context) : ViewModel() {
             open = _pendingChannelOpen.value ?: return
         }
         val fundingTxid = open.fundingTxid
-        if (fundingTxid != null && !open.fundingSeen) {
+        if (fundingTxid != null && !(open.fundingSeen && open.walletSynced)) {
             val sight =
                 ChannelOpenPolicy.fundingSight(
                     walletListsFunding = walletListsOnchainTx(fundingTxid),
@@ -5072,6 +5086,13 @@ class AppState(private val context: Context) : ViewModel() {
                     updatePendingChannelOpen(open) {
                         it.copy(walletSynced = true, fundingSeen = true)
                     }
+                FundingSight.CONFIRMED -> {
+                    // The wallet still lists the coins: they stay hidden and locked until it syncs.
+                    if (!open.fundingSeen) {
+                        updatePendingChannelOpen(open) { it.copy(fundingSeen = true) }
+                    }
+                    syncWalletAfterChannelOpen()
+                }
                 FundingSight.WAIT -> syncWalletAfterChannelOpen()
                 FundingSight.UNSEEN ->
                     if (!open.walletSynced) {
@@ -5084,6 +5105,13 @@ class AppState(private val context: Context) : ViewModel() {
                         _statusMessage.value = ChannelOpenMessages.FUNDING_UNSEEN
                     }
             }
+            open = _pendingChannelOpen.value ?: return
+        }
+        // Ready ends the open only once the wallet no longer counts the coins that went into the
+        // channel; until then they would show on-chain as well and could be picked for a send.
+        if (channel.isChannelReady && (open.walletSynced || open.fundingTxid == null)) {
+            onChannelOpenReady(channel.userChannelId)
+            return
         }
         _channelOpenProgress.value =
             ChannelOpenProgress(

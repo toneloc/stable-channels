@@ -78,6 +78,16 @@ class PendingChannelOpenStore(private val prefs: SharedPreferences) {
         prefs.edit().remove(KEY).commit()
     }
 
+    /**
+     * The last open that ended before any funding was sent. The node delivers an event again when
+     * the app stops before the event is marked handled, and by then the open is no longer saved.
+     */
+    var endedUnfundedId: String?
+        get() = prefs.getString(KEY_ENDED_UNFUNDED, null)
+        set(value) {
+            prefs.edit().putString(KEY_ENDED_UNFUNDED, value).commit()
+        }
+
     /** When the wallet last made a first-payment invoice, which a payment turns into a channel. */
     var firstPaymentInvoiceAtMs: Long
         get() = prefs.getLong(KEY_INVOICE_AT, 0L)
@@ -88,5 +98,6 @@ class PendingChannelOpenStore(private val prefs: SharedPreferences) {
     private companion object {
         const val KEY = "pending_channel_open"
         const val KEY_INVOICE_AT = "first_payment_invoice_at_ms"
+        const val KEY_ENDED_UNFUNDED = "channel_open_ended_unfunded_id"
     }
 }
