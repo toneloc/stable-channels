@@ -2,6 +2,18 @@
 import XCTest
 
 final class SeedAccessPolicyTests: XCTestCase {
+    /// Seed words and the LSP token are typed into text fields; a third-party keyboard could log them.
+    func testThirdPartyKeyboardsAreBlockedAppWide() {
+        let delegate = AppDelegate()
+        XCTAssertFalse(delegate.application(UIApplication.shared, shouldAllowExtensionPointIdentifier: .keyboard))
+    }
+
+    func testOtherExtensionsStayAllowed() {
+        let delegate = AppDelegate()
+        let shareSheet = UIApplication.ExtensionPointIdentifier(rawValue: "com.apple.share-services")
+        XCTAssertTrue(delegate.application(UIApplication.shared, shouldAllowExtensionPointIdentifier: shareSheet))
+    }
+
     func testNoAuthWhenBothTogglesAreOff() {
         XCTAssertFalse(SeedAccessPolicy.requiresAuth(appUnlockEnabled: false, paymentConfirmationEnabled: false))
     }
