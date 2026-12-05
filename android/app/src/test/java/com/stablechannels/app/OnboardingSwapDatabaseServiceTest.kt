@@ -73,7 +73,12 @@ class OnboardingSwapDatabaseServiceTest {
     fun forgettingASwapReleasesTheBackgroundKeepAlive() {
         val db = DatabaseService(context)
         try {
-            val appState = AppState(context).also { it.databaseService = db }
+            val appState = AppState(context)
+            // databaseService has a private setter; the app sets it once the wallet opens.
+            AppState::class.java.getDeclaredField("databaseService").apply {
+                isAccessible = true
+                set(appState, db)
+            }
             db.savePendingOnboardingSwap(swap)
             // As after startOnboardingSwap: the node is kept up while the user sends the deposit.
             appState.isWaitingForPayment = true

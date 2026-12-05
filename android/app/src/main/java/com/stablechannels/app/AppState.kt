@@ -110,6 +110,8 @@ class AppState(private val context: Context) : ViewModel() {
         // The LSP's job waits up to 60 s for the channel and sends splice_init a few seconds
         // after its push; the lock follows within seconds.
         private const val LSP_SPLICE_HOLD_MS = 60_000L
+        // Stablecoin swap status refresh; the LSP's own provider poll runs every 30s.
+        private const val ONBOARDING_SWAP_POLL_MS = 10_000L
 
         data class ChannelState(
             val hasReady: Boolean,
@@ -1125,7 +1127,13 @@ class AppState(private val context: Context) : ViewModel() {
     val paymentFlash: StateFlow<Boolean> = _paymentFlash
 
     /** A stablecoin onboarding swap in progress (#391); [attempt] is null until status loads. */
-    data class OnboardingSwapSession(val pending: PendingOnboardingSwap, val attempt: SwapAttempt?)
+    data class OnboardingSwapSession(
+        val pending: PendingOnboardingSwap,
+        val attempt: SwapAttempt?,
+        /** The chosen rail and its USD range label as shown when the invoice was generated. */
+        val rail: SwapRail? = null,
+        val generatedRange: String? = null,
+    )
 
     private val _onboardingSwap = MutableStateFlow<OnboardingSwapSession?>(null)
     val onboardingSwap: StateFlow<OnboardingSwapSession?> = _onboardingSwap
@@ -5778,7 +5786,11 @@ class AppState(private val context: Context) : ViewModel() {
      * Create the JIT invoice (exactly as Receive does), persist it before any provider order exists
      * so a restart can always find it, then ask the LSP to open the provider order.
      */
-    fun startOnboardingSwap(amountSats: Long, rail: SwapRail): SwapAttempt {
+    fun startOnboardingSwap(
+        amountSats: Long,
+        rail: SwapRail,
+        generatedRange: String? = null,
+    ): SwapAttempt {
         val db = databaseService ?: throw IllegalStateException("Wallet database unavailable")
         val invoice = nodeService.receiveViaJitChannel(amountSats * 1000, "Stable Channels")
         val pending =
@@ -5807,8 +5819,35 @@ class AppState(private val context: Context) : ViewModel() {
         // Keep the node up while the user switches to another wallet to send the deposit: the JIT
         // channel can only open while this app is online.
         isWaitingForPayment = true
+        _onboardingSwap.value = OnboardingSwapSession(pending, null, rail, generatedRange)
         recordOnboardingSwap(pending, attempt)
+        pollOnboardingSwap()
         return attempt
+    }
+
+    private var onboardingSwapPollJob: Job? = null
+
+    /**
+     * Keep the swap's status fresh while one is in progress (History shows it; Receive only shows
+     * the invoice). Stops at a terminal state or when the swap is forgotten.
+     */
+    private fun pollOnboardingSwap() {
+        if (onboardingSwapPollJob?.isActive == true) return
+        onboardingSwapPollJob =
+            viewModelScope.launch(Dispatchers.IO) {
+                while (true) {
+                    delay(ONBOARDING_SWAP_POLL_MS)
+                    val state = _onboardingSwap.value?.attempt?.state
+                    if (_onboardingSwap.value == null || state?.isTerminal == true) break
+                    try {
+                        refreshOnboardingSwap()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w("AppState", "Swap status refresh failed: ${e.javaClass.simpleName}")
+                    }
+                }
+            }
     }
 
     /** Latest state from the LSP (its poller keeps it within ~30s of the provider). */
@@ -5842,20 +5881,25 @@ class AppState(private val context: Context) : ViewModel() {
      */
     fun forgetOnboardingSwap(paymentHash: String) {
         isWaitingForPayment = false
+        onboardingSwapPollJob?.cancel()
         databaseService?.clearPendingOnboardingSwap(paymentHash)
         if (_onboardingSwap.value?.pending?.paymentHash == paymentHash) _onboardingSwap.value = null
     }
 
     private fun recordOnboardingSwap(pending: PendingOnboardingSwap, attempt: SwapAttempt) {
         databaseService?.updatePendingOnboardingSwapState(pending.paymentHash, attempt.state.wire)
-        // Only create returns the fee; keep it across status refreshes of the same swap.
-        val previousFee =
-            _onboardingSwap.value?.attempt?.takeIf { it.paymentHash == attempt.paymentHash }?.fee
+        // Only create returns the fee, and only Receive knows the rail and range: keep them across
+        // status refreshes of the same swap.
+        val previous =
+            _onboardingSwap.value?.takeIf { it.pending.paymentHash == pending.paymentHash }
+        val previousFee = previous?.attempt?.fee
         _onboardingSwap.value =
             OnboardingSwapSession(
                 pending.copy(lastState = attempt.state.wire),
                 if (attempt.fee == null && previousFee != null) attempt.copy(fee = previousFee)
                 else attempt,
+                rail = previous?.rail,
+                generatedRange = previous?.generatedRange,
             )
     }
 
@@ -5877,6 +5921,7 @@ class AppState(private val context: Context) : ViewModel() {
                     _onboardingSwap.value = OnboardingSwapSession(pending, null)
                     isWaitingForPayment = true
                     runCatching { refreshOnboardingSwap() }
+                    pollOnboardingSwap()
                 }
                 OnboardingSwapResume.Action.CHECK_REFUND ->
                     try {
@@ -5884,6 +5929,7 @@ class AppState(private val context: Context) : ViewModel() {
                             onboardingSwapService.status(nodeService.nodeId, pending.paymentHash)
                         if (OnboardingSwapResume.isRefundPath(attempt.state)) {
                             recordOnboardingSwap(pending, attempt)
+                            pollOnboardingSwap()
                         } else {
                             forgetOnboardingSwap(pending.paymentHash)
                         }

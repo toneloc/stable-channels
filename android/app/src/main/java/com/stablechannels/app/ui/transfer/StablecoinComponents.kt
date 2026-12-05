@@ -1,6 +1,9 @@
 package com.stablechannels.app.ui.transfer
 
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import androidx.annotation.DrawableRes
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -35,13 +38,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import com.stablechannels.app.R
+import com.stablechannels.app.services.ChannelOpenMessages
 import com.stablechannels.app.services.DepositRisk
 import com.stablechannels.app.services.SwapAttempt
 import com.stablechannels.app.services.SwapFee
@@ -102,8 +114,41 @@ internal fun coinColor(coin: String): Color =
         else -> Color(0xFF8E8E93)
     }
 
+/** The coin's own mark (no network), e.g. for the USDT / USDC groups in the dropdown. */
+@DrawableRes
+internal fun coinLogoRes(coin: String): Int? =
+    when (coin.uppercase()) {
+        "USDT" -> R.drawable.ic_coin_usdt
+        "USDC" -> R.drawable.ic_coin_usdc
+        else -> null
+    }
+
+/** The coin mark with its network badge (Tron, Solana, Ethereum) for a pay-in asset. */
+@DrawableRes
+internal fun railLogoRes(payInAsset: String): Int? =
+    when (payInAsset) {
+        "USDT_TRON" -> R.drawable.ic_coin_usdt_tron
+        "USDT_SOL" -> R.drawable.ic_coin_usdt_sol
+        "USDT_ETH" -> R.drawable.ic_coin_usdt_eth
+        "USDC_SOL" -> R.drawable.ic_coin_usdc_sol
+        "USDC_ETH" -> R.drawable.ic_coin_usdc_eth
+        else -> null
+    }
+
+/** Draws [res] fitted inside a [size] square (the artwork keeps its own aspect ratio). */
 @Composable
-internal fun CoinBadge(coin: String, size: Int = 36) {
+private fun LogoImage(@DrawableRes res: Int, size: Int, contentDescription: String?) {
+    Image(
+        painter = painterResource(res),
+        contentDescription = contentDescription,
+        contentScale = ContentScale.Fit,
+        modifier = Modifier.size(size.dp),
+    )
+}
+
+/** Fallback for a coin with no artwork: a coloured circle with its symbol. */
+@Composable
+private fun LetterBadge(coin: String, size: Int) {
     Box(
         modifier = Modifier.size(size.dp).background(coinColor(coin), CircleShape),
         contentAlignment = Alignment.Center,
@@ -112,10 +157,110 @@ internal fun CoinBadge(coin: String, size: Int = 36) {
             text = if (coin.uppercase() == "USDT") "₮" else "$",
             color = Color.White,
             fontWeight = FontWeight.Bold,
-            style = MaterialTheme.typography.titleMedium,
+            fontSize = (size * 0.5f).sp,
         )
     }
 }
+
+@Composable
+internal fun CoinBadge(coin: String, size: Int = 36) {
+    val res = coinLogoRes(coin)
+    if (res != null) LogoImage(res, size, contentDescription = coin) else LetterBadge(coin, size)
+}
+
+/** A stablecoin rail's logo: coin + network badge, or the plain coin mark if none matches. */
+@Composable
+internal fun StablecoinLogo(payInAsset: String, coin: String, size: Int = 36) {
+    val res = railLogoRes(payInAsset)
+    if (res != null) LogoImage(res, size, contentDescription = null) else CoinBadge(coin, size)
+}
+
+/** Logo for a receive option, drawn everywhere one appears (dropdown, QR centre, History). */
+@Composable
+internal fun AssetLogo(asset: ReceiveAsset, size: Int = 36) {
+    when (asset) {
+        ReceiveAsset.Lightning ->
+            LogoImage(R.drawable.ic_coin_btc, size, contentDescription = "BTC")
+        is ReceiveAsset.Stablecoin -> StablecoinLogo(asset.rail.asset, asset.rail.coin, size)
+    }
+}
+
+/**
+ * Banner at the top of Receive for the chosen asset. Lightning keeps the existing activation note;
+ * a stablecoin gets a short lost-funds warning that names its network and token standard.
+ */
+@Composable
+internal fun ReceiveAssetBanner(asset: ReceiveAsset) {
+    when (asset) {
+        ReceiveAsset.Lightning ->
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    ChannelOpenMessages.ACTIVATE,
+                    modifier = Modifier.padding(12.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
+        is ReceiveAsset.Stablecoin -> {
+            // One short line: the coin and its token standard is what the sender has to match.
+            // The card is red for 0x (ERC-20) addresses, amber otherwise.
+            val rail = asset.rail
+            StablecoinNoticeCard(text = stablecoinBannerText(rail), risk = rail.depositRisk)
+        }
+    }
+}
+
+/** "Send only USDT (TRC-20)": the network's token standard, or its name if it has none. */
+internal fun stablecoinBannerText(rail: SwapRail): String =
+    "Send only ${rail.coin} (${tokenStandard(rail.network) ?: rail.network})"
+
+/** Compact lost-funds warning: amber for single-network addresses, red for 0x addresses. */
+@Composable
+internal fun StablecoinNoticeCard(text: String, risk: DepositRisk) {
+    val semantic = LocalSemanticColors.current
+    val accent = if (risk == DepositRisk.CHAIN_AMBIGUOUS) semantic.error else semantic.warning
+    Surface(
+        color = accent.copy(alpha = if (LocalDarkTheme.current) 0.16f else 0.10f),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.Top) {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(text = text, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/**
+ * QR with the highest error correction, so the coin logo drawn over its centre (about a fifth of
+ * the width) never stops it scanning. Dark modules on white, like the Lightning invoice QR.
+ */
+internal fun generateLogoQRCode(text: String, size: Int = 512): Bitmap? =
+    try {
+        val hints = mapOf(EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.H)
+        val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
+        val pixels = IntArray(size * size)
+        for (y in 0 until size) {
+            for (x in 0 until size) {
+                pixels[y * size + x] =
+                    if (matrix.get(x, y)) android.graphics.Color.BLACK
+                    else android.graphics.Color.WHITE
+            }
+        }
+        Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
+    } catch (_: Exception) {
+        null
+    }
 
 /**
  * A tap-to-copy row in the Onchain Receive style. [copyValue] is exactly what lands on the
@@ -193,41 +338,6 @@ internal fun GroupedCard(modifier: Modifier = Modifier, content: @Composable () 
         modifier = modifier.fillMaxWidth(),
     ) {
         Column { content() }
-    }
-}
-
-/**
- * The lost-funds warning. Both risks get it; an EVM (0x) address is the stronger one, because the
- * same address also works on other networks.
- */
-@Composable
-internal fun NetworkWarningCard(title: String, text: String, risk: DepositRisk) {
-    val semantic = LocalSemanticColors.current
-    val accent = if (risk == DepositRisk.CHAIN_AMBIGUOUS) semantic.error else semantic.warning
-    Surface(
-        color = accent.copy(alpha = if (LocalDarkTheme.current) 0.16f else 0.10f),
-        shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(modifier = Modifier.padding(14.dp)) {
-            Icon(
-                imageVector = Icons.Rounded.WarningAmber,
-                contentDescription = null,
-                tint = accent,
-                modifier = Modifier.size(22.dp),
-            )
-            Spacer(Modifier.width(10.dp))
-            Column {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = accent,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(text = text, style = MaterialTheme.typography.bodySmall)
-            }
-        }
     }
 }
 

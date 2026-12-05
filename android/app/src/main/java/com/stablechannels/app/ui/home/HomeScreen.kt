@@ -172,13 +172,6 @@ fun HomeScreen(
         }
     }
 
-    // A stablecoin swap restored at startup reopens Receive on its deposit or refund screen; keyed
-    // by invoice so dismissing the sheet sticks until the next swap.
-    val onboardingSwap by appState.onboardingSwap.collectAsState()
-    LaunchedEffect(onboardingSwap?.pending?.paymentHash) {
-        if (onboardingSwap != null) showReceive = true
-    }
-
     val context = LocalContext.current
     var notificationsEnabled by remember { mutableStateOf(true) }
     val lifecycleOwner = LocalLifecycleOwner.current

@@ -31,13 +31,16 @@ object Constants {
     const val DEFAULT_LSP_ALIAS = "lsp"
     const val DEFAULT_LSP_PORT = 9735
 
-    const val LSP_PUSH_REGISTER_URL = "https://stablechannels.com/api/register-push"
-    const val LSP_CHANNEL_EXISTS_URL = "https://stablechannels.com/api/channel-exists"
     /**
-     * Stablecoin onboarding swap API (#391): https://stablechannels.com/api/onboarding-swap in
-     * release (fixed in app/build.gradle.kts); a debug build can point it at a local LSP with
-     * `-PonboardingSwapUrl=http://10.0.2.2:<port>/api/onboarding-swap` (see app/build.gradle.kts).
+     * The LSP's HTTP API: https://stablechannels.com/api in release (fixed in
+     * app/build.gradle.kts). A debug build can point all of it at another LSP with
+     * `-PlspApiBaseUrl=https://<host>/api`, and only the onboarding swap API with
+     * `-PonboardingSwapUrl=<url>`.
      */
+    private val LSP_API_BASE_URL: String = BuildConfig.LSP_API_BASE_URL
+    val LSP_PUSH_REGISTER_URL = "$LSP_API_BASE_URL/register-push"
+    val LSP_CHANNEL_EXISTS_URL = "$LSP_API_BASE_URL/channel-exists"
+    /** Stablecoin onboarding swap API (#391). */
     val LSP_ONBOARDING_SWAP_BASE_URL: String = BuildConfig.ONBOARDING_SWAP_BASE_URL
     const val PRIVACY_POLICY_URL = "https://stablechannels.com/privacy.html"
     const val SUPPORT_EMAIL = "support@stablechannels.com"
