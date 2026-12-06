@@ -5040,10 +5040,12 @@ class AppState(private val context: Context) : ViewModel() {
                 ClosedOpen.UNFUNDED,
                 ClosedOpen.CANCELLED -> {
                     cancelledFunding = open?.fundingTxid.takeIf { closed == ClosedOpen.CANCELLED }
-                    // The node goes on counting the channel's amount, so the channel is kept with
-                    // its funding's txid, and the balance leaves it out.
-                    if (cancelledFunding != null) {
-                        channelOpenStore.addCancelledOpen(channelId, cancelledFunding)
+                    // Not saved: the open is kept and the next refresh books it. The event is this
+                    // open's all the same, so it is not handled as a channel close.
+                    if (
+                        cancelledFunding != null && !keepCancelledOpen(channelId, cancelledFunding)
+                    ) {
+                        return true
                     }
                     // Saved before the open is cleared: the node delivers this event again when
                     // the app stops before it is marked handled.
@@ -5053,19 +5055,7 @@ class AppState(private val context: Context) : ViewModel() {
             }
         }
         if (cancelledFunding != null) {
-            // The funding of a channel that never was is not one to look for on chain.
-            if (fundingTxid == cancelledFunding) {
-                fundingTxid = null
-                fundingVout = null
-            }
-            AuditService.log(
-                "CHANNEL_OPEN_CANCELLED",
-                mapOf(
-                    "user_channel_id" to userChannelId,
-                    "channel_id" to channelId,
-                    "funding_txid" to cancelledFunding,
-                ),
-            )
+            onCancelledOpenEnded(channelId, userChannelId, cancelledFunding, "event")
         } else {
             AuditService.log(
                 "CHANNEL_OPEN_REFUSED",
@@ -5082,6 +5072,41 @@ class AppState(private val context: Context) : ViewModel() {
                 else -> ChannelOpenMessages.NOT_CREATED
             }
         return true
+    }
+
+    /**
+     * The node goes on counting a cancelled open's channel amount, so the channel is kept with its
+     * funding's txid and the balance leaves it out. False when that could not be saved.
+     */
+    private fun keepCancelledOpen(channelId: String, cancelledFunding: String): Boolean {
+        val saved = channelOpenStore.addCancelledOpen(channelId, cancelledFunding)
+        if (!saved) {
+            AuditService.log("CHANNEL_OPEN_CANCELLED_NOT_SAVED", mapOf("channel_id" to channelId))
+        }
+        return saved
+    }
+
+    /** What follows once a cancelled open is booked and cleared. [by] is what booked it. */
+    private fun onCancelledOpenEnded(
+        channelId: String,
+        userChannelId: String?,
+        cancelledFunding: String,
+        by: String,
+    ) {
+        // The funding of a channel that never was is not one to look for on chain.
+        if (fundingTxid == cancelledFunding) {
+            fundingTxid = null
+            fundingVout = null
+        }
+        AuditService.log(
+            "CHANNEL_OPEN_CANCELLED",
+            mapOf(
+                "user_channel_id" to (userChannelId ?: ""),
+                "channel_id" to channelId,
+                "funding_txid" to cancelledFunding,
+                "by" to by,
+            ),
+        )
     }
 
     /**
@@ -5131,7 +5156,11 @@ class AppState(private val context: Context) : ViewModel() {
         val marked =
             synchronized(channelOpenLock) {
                 val unchanged = _pendingChannelOpen.value == open
-                if (unchanged) setPendingChannelOpen(open.copy(cancelRequested = true))
+                if (unchanged) {
+                    setPendingChannelOpen(
+                        open.copy(cancelRequested = true, cancelChannelId = channel.channelId)
+                    )
+                }
                 unchanged
             }
         if (!marked) return ChannelOpenMessages.CANCEL_FAILED
@@ -5142,7 +5171,12 @@ class AppState(private val context: Context) : ViewModel() {
             synchronized(channelOpenLock) {
                 val current = _pendingChannelOpen.value
                 if (current != null && current.cancelRequested != open.cancelRequested) {
-                    setPendingChannelOpen(current.copy(cancelRequested = open.cancelRequested))
+                    setPendingChannelOpen(
+                        current.copy(
+                            cancelRequested = open.cancelRequested,
+                            cancelChannelId = open.cancelChannelId,
+                        )
+                    )
                 }
             }
             AuditService.log(
@@ -5198,6 +5232,22 @@ class AppState(private val context: Context) : ViewModel() {
         return opens.keys - reached.keys
     }
 
+    /**
+     * The channel of an open whose funding has not reached the network. The node counts the open's
+     * amount in it while the coins are still on-chain, so a deposit or a send would not show.
+     */
+    private fun unseenOpenChannelIds(): Set<String> {
+        val open = _pendingChannelOpen.value ?: return emptySet()
+        val funding = open.fundingTxid ?: return emptySet()
+        if (!open.fundingUnseen) return emptySet()
+        val walletListsFunding = walletListsOnchainTxOrNull(funding)
+        if (!ChannelOpenPolicy.leavesOutUnseen(open, walletListsFunding)) return emptySet()
+        return nodeService.channels
+            .filter { open.matches(openCandidate(it)) }
+            .map { it.channelId }
+            .toSet()
+    }
+
     /** Replaces the saved open unless it changed since [expected] was read. */
     private fun updatePendingChannelOpen(
         expected: PendingChannelOpen,
@@ -5237,21 +5287,47 @@ class AppState(private val context: Context) : ViewModel() {
             // user cancelled, may be waiting, and it has to find the open still saved.
             val closeEndsIt = open.fundingTxid == null || open.cancelRequested
             if (closeEndsIt && nodeService.hasUnhandledEvent()) return
+            // A cancelled open whose close did not reach the app as an event (the push service
+            // handled it), or has yet to: booked here as that event would, channel and funding.
+            val cancelled =
+                open.fundingTxid?.let { funding ->
+                    open.cancelChannelId?.takeIf { open.cancelStands }?.let { it to funding }
+                }
             // Never funded, or closed while the app was away; a close is handled by its event.
             val cleared =
                 synchronized(channelOpenLock) {
                     val unchanged = _pendingChannelOpen.value == open && !isStartingChannelOpen
-                    if (unchanged) setPendingChannelOpen(null)
-                    unchanged
+                    // Not saved: the open is kept, and the next refresh tries again.
+                    val ends =
+                        unchanged &&
+                            (cancelled == null ||
+                                keepCancelledOpen(cancelled.first, cancelled.second))
+                    if (ends) {
+                        if (cancelled != null) {
+                            // A close that is still to come is then a repeat, not a channel close.
+                            open.userChannelId?.let { channelOpenStore.endedUnfundedId = it }
+                        }
+                        setPendingChannelOpen(null)
+                    }
+                    ends
                 }
-            if (cleared) {
-                AuditService.log(
-                    "CHANNEL_OPEN_ENDED",
-                    mapOf("funded" to (open.fundingTxid != null), "reason" to "not_listed"),
+            if (!cleared) return
+            if (cancelled != null) {
+                onCancelledOpenEnded(
+                    cancelled.first,
+                    open.userChannelId,
+                    cancelled.second,
+                    "refresh",
                 )
-                if (open.fundingTxid == null) {
-                    _statusMessage.value = ChannelOpenMessages.NOT_CREATED
-                }
+                _statusMessage.value = ChannelOpenMessages.CANCELLED
+                return
+            }
+            AuditService.log(
+                "CHANNEL_OPEN_ENDED",
+                mapOf("funded" to (open.fundingTxid != null), "reason" to "not_listed"),
+            )
+            if (open.fundingTxid == null) {
+                _statusMessage.value = ChannelOpenMessages.NOT_CREATED
             }
             return
         }
@@ -5719,15 +5795,6 @@ class AppState(private val context: Context) : ViewModel() {
     fun refreshBalances() {
         nodeService.refreshChannels()
         val balances = nodeService.balances() ?: return
-        // An open that was cancelled before its funding reached the network holds nothing.
-        val cancelledOpenIds = cancelledOpenChannelIds()
-        val lightning =
-            (balances.totalLightningBalanceSats.toLong() -
-                    ClosedChannelFunds.neverFundedSats(
-                        balances.lightningBalances,
-                        cancelledOpenIds,
-                    ))
-                .coerceAtLeast(0L)
         val rawOnchain = balances.totalOnchainBalanceSats.toLong()
         val rawSpendable = balances.spendableOnchainBalanceSats.toLong()
         val hasReady = nodeService.channels.any { it.isChannelReady }
@@ -5798,6 +5865,17 @@ class AppState(private val context: Context) : ViewModel() {
                 pendingOutboundSend
             }
         reconcileChannelOpen()
+        // An open that was cancelled before its funding reached the network holds nothing, and
+        // neither does one whose funding has not reached it. Read after the reconcile, which is
+        // where an open becomes either.
+        val cancelledOpenIds = cancelledOpenChannelIds()
+        val lightning =
+            (balances.totalLightningBalanceSats.toLong() -
+                    ClosedChannelFunds.neverFundedSats(
+                        balances.lightningBalances,
+                        cancelledOpenIds + unseenOpenChannelIds(),
+                    ))
+                .coerceAtLeast(0L)
         // The coins went into the channel; until the wallet syncs it would show them twice.
         val (onchain, spendable) =
             if (channelOpenHoldsOnchain) 0L to 0L
