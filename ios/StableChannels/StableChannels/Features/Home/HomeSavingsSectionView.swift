@@ -6,6 +6,8 @@ struct HomeSavingsSectionView: View {
     let showBTC: Bool
 
     @State private var isExpanded = false
+    @State private var showOpenSheet = false
+    @State private var confirmCancelOpen = false
 
     private var onchainUSD: Double {
         appState.btcPrice > 0
@@ -28,10 +30,28 @@ struct HomeSavingsSectionView: View {
             if !card.isExpandable || isExpanded {
                 VStack(spacing: 8) {
                     if let moveButton = card.moveButton {
-                        moveRow(moveButton)
+                        actionRow(
+                            moveLabel(moveButton),
+                            button: String(localized: "button_swap", defaultValue: "Move")
+                        ) { appState.sweepToChannel() }
                     }
                     ForEach(Array(card.rows.enumerated()), id: \.offset) { _, row in
                         pendingRow(row)
+                    }
+                    if card.showsCancelOpen {
+                        actionRow(
+                            String(
+                                localized: "channel_open_unseen_row",
+                                defaultValue: "Transaction not on the network"
+                            ),
+                            button: String(localized: "channel_open_cancel_button", defaultValue: "Cancel")
+                        ) { confirmCancelOpen = true }
+                    }
+                    if card.offersOpen {
+                        actionRow(
+                            String(localized: "channel_open_row", defaultValue: "No Lightning account yet"),
+                            button: String(localized: "channel_open_button", defaultValue: "Open account")
+                        ) { showOpenSheet = true }
                     }
                 }
                 .transition(.opacity.combined(with: .move(edge: .top)))
@@ -44,6 +64,11 @@ struct HomeSavingsSectionView: View {
                 ))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+            }
+            if let note = card.openNote {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             ForEach(Array(card.sendRows.enumerated()), id: \.offset) { _, row in
@@ -58,6 +83,28 @@ struct HomeSavingsSectionView: View {
             withAnimation(.easeInOut(duration: 0.2)) { isExpanded.toggle() }
         }
         .accessibilityAddTraits(card.isExpandable ? .isButton : [])
+        .sheet(isPresented: $showOpenSheet) {
+            ChannelOpenSheet(model: ChannelOpenSheetModel(actions: .live(appState)))
+        }
+        .alert(
+            String(localized: "channel_open_cancel_title", defaultValue: "Cancel opening the account?"),
+            isPresented: $confirmCancelOpen
+        ) {
+            Button(String(localized: "channel_open_cancel_dismiss", defaultValue: "Not now"), role: .cancel) {}
+            Button(
+                String(localized: "channel_open_cancel_confirm", defaultValue: "Cancel opening"),
+                role: .destructive
+            ) {
+                if let message = appState.channelOpenService.cancel().message {
+                    appState.statusMessage = message
+                }
+            }
+        } message: {
+            Text(String(
+                localized: "channel_open_cancel_text",
+                defaultValue: "The account's transaction has not reached the network. Your bitcoin is still on-chain, and you can open an account again."
+            ))
+        }
     }
 
     private var header: some View {
@@ -82,16 +129,15 @@ struct HomeSavingsSectionView: View {
         }
     }
 
-    private func moveRow(_ moveButton: HomeOnchainCard.MoveButton) -> some View {
+    /// A label with a small tonal button, like the Move row.
+    private func actionRow(_ label: String, button: String, action: @escaping () -> Void) -> some View {
         HStack {
-            Text(moveLabel(moveButton))
+            Text(label)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             Spacer()
-            Button {
-                appState.sweepToChannel()
-            } label: {
-                Text(String(localized: "button_swap", defaultValue: "Move"))
+            Button(action: action) {
+                Text(button)
                     .font(.caption.bold())
                     .padding(.horizontal, 16)
                     .padding(.vertical, 6)
@@ -151,7 +197,7 @@ struct HomeSavingsSectionView: View {
         case .channelClosingNoLink:
             String(localized: "info_close_pending_confirmation", defaultValue: "Channel closing - pending confirmation")
         case .channelOpening:
-            String(localized: "status_channel_opening", defaultValue: "Deposit confirming...")
+            String(localized: "status_account_opening", defaultValue: "Opening account onchain...")
         }
     }
 
@@ -215,5 +261,135 @@ private struct ConfirmationRing: View {
         }
         .frame(width: 12, height: 12)
         .accessibilityHidden(true)
+    }
+}
+
+/// Review and confirm opening an account with the whole on-chain balance.
+struct ChannelOpenSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+    @State private var model: ChannelOpenSheetModel
+
+    init(model: ChannelOpenSheetModel) {
+        _model = State(initialValue: model)
+    }
+
+    private var title: String {
+        String(localized: "channel_open_title", defaultValue: "Open account")
+    }
+
+    private var notes: [String] {
+        [
+            String(
+                localized: "channel_open_note_all_funds",
+                defaultValue: "This uses all of your on-chain bitcoin. It can't be cancelled or sped up once sent."
+            ),
+            String(
+                localized: "channel_open_note_close_app",
+                defaultValue: "You can close the app. Your account is ready the next time you open the app after the confirmations."
+            ),
+            StabilitySurface.current.showsStablePosition
+                ? String(
+                    localized: "channel_open_note_receive",
+                    defaultValue: "At first you can send over Lightning but not receive. Receiving and BTC \u{2192} USD turn on once Stable Channels adds its side of your account."
+                )
+                : String(
+                    localized: "channel_open_note_receive_only",
+                    defaultValue: "At first you can send over Lightning but not receive. Receiving turns on once Stable Channels adds its side of your account."
+                )
+        ]
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(spacing: 10) {
+                        row(
+                            String(localized: "channel_open_from", defaultValue: "From Onchain Account"),
+                            model.quote?.amountSats
+                        )
+                        Divider()
+                        row(
+                            String(localized: "channel_open_fee", defaultValue: "Network fee (estimate)"),
+                            model.quote?.feeSats
+                        )
+                        Divider()
+                        row(
+                            String(localized: "channel_open_to", defaultValue: "To Lightning Account"),
+                            model.quote?.amountAfterFee
+                        )
+                        Divider()
+                        row(
+                            String(localized: "channel_open_ready_in", defaultValue: "Ready in"),
+                            text: String(
+                                localized: "channel_open_ready_in_value",
+                                defaultValue: "Usually 1\u{2013}2 hours"
+                            )
+                        )
+                    }
+                    .sendCard()
+
+                    ForEach(notes, id: \.self) { note in
+                        Text(note)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let warning = model.feeWarning {
+                        Text(warning)
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                    if let message = model.message {
+                        SendErrorBanner(message: message)
+                    }
+
+                    Button {
+                        Task { await model.confirm() }
+                    } label: {
+                        Group {
+                            if model.isOpening {
+                                ProgressView()
+                            } else {
+                                Text(title)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(!model.canConfirm)
+                }
+                .padding()
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(String(localized: "button_cancel", defaultValue: "Cancel")) { dismiss() }
+                        .disabled(model.isOpening)
+                }
+            }
+        }
+        .interactiveDismissDisabled(model.isOpening)
+        .onChange(of: model.isDone) {
+            if model.isDone { dismiss() }
+        }
+    }
+
+    private func row(_ label: String, _ sats: UInt64?) -> some View {
+        row(label, text: sats.map {
+            HomeOnchainRows.amountText(sats: $0, btcPrice: appState.btcPrice, showBTC: false)
+        } ?? "\u{2014}")
+    }
+
+    private func row(_ label: String, text: String) -> some View {
+        HStack {
+            Text(label)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(text)
+        }
+        .font(.subheadline)
     }
 }

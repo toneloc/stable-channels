@@ -53,8 +53,11 @@ struct HomeView: View {
                         HomeOwnForceCloseView(closeTxid: closeTxid)
                     }
 
-                    if let onchainCard {
-                        HomeSavingsSectionView(card: onchainCard, showBTC: showBTC)
+                    // Ticks so a live first-payment invoice's minutes, and the open it holds back, stay current.
+                    TimelineView(.periodic(from: .now, by: 30)) { _ in
+                        if let onchainCard {
+                            HomeSavingsSectionView(card: onchainCard, showBTC: showBTC)
+                        }
                     }
 
                     PriceChartCard(compact: true)
@@ -89,6 +92,9 @@ struct HomeView: View {
             }
         }
         .task(id: pendingOnchainReloadKey) { loadPendingOnchain() }
+        .task(id: appState.spendableOnchainSats) {
+            await appState.channelOpenService.refreshFee(balanceSats: appState.spendableOnchainSats)
+        }
         .task { await presentEmailPromptIfDue() }
         .onAppear {
             checkNotifications()
@@ -276,8 +282,9 @@ struct HomeView: View {
             spliceRow: pendingSpliceRow,
             isChannelClosing: appState.isChannelClosing,
             lastCloseTxid: appState.transactionLinkService.lastCloseTxid,
-            isOpeningChannel: appState.isOpeningChannel,
-            fundingTxid: appState.fundingTxid,
+            openDecision: appState.channelOpenService.decide(ChannelOpenWallet(appState)),
+            invoiceSecsLeft: appState.channelOpenService.invoiceSecsLeft(),
+            openProgress: appState.channelOpenService.progress,
             lastReceiveTxid: appState.transactionLinkService.lastReceiveTxid,
             pendingReceives: pendingOnchainReceives,
             pendingSends: pendingOnchainSends

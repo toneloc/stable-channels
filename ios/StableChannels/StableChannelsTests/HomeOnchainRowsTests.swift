@@ -238,14 +238,112 @@ final class HomeOnchainRowsTests: XCTestCase {
         XCTAssertEqual(card.rows.map(\.kind), [.channelClosingNoLink, .receiving])
     }
 
-    func testChannelOpeningKeepsFundingRow() throws {
+    // MARK: Open account
+
+    private let offer = ChannelOpenPolicy.Decision.offerOpen(ChannelOpenQuote(amountSats: 50_000, feeSats: 500))
+
+    private func opening(
+        txid: String? = "fund",
+        confirmations: Int? = 1,
+        canCancel: Bool = false
+    ) -> ChannelOpenProgress {
+        ChannelOpenProgress(
+            amountSats: 50_000,
+            fundingTxid: txid,
+            confirmations: confirmations,
+            requiredConfirmations: 3,
+            canCancel: canCancel
+        )
+    }
+
+    func testAnOfferShowsTheOpenActionInPlaceOfTheHint() throws {
         let card = try XCTUnwrap(HomeOnchainRows.card(.init(
-            onchainBalanceSats: 3000,
-            isOpeningChannel: true,
-            fundingTxid: "fund",
+            onchainBalanceSats: 50_000,
+            spendableOnchainSats: 50_000,
+            openDecision: offer
+        )))
+        XCTAssertTrue(card.offersOpen)
+        XCTAssertFalse(card.showsActivationHint)
+        XCTAssertNil(card.openNote)
+    }
+
+    func testABlockedOpenSaysWhyBesideTheHint() throws {
+        let below = try XCTUnwrap(HomeOnchainRows.card(.init(
+            onchainBalanceSats: 9_000,
+            spendableOnchainSats: 9_000,
+            openDecision: .none(.belowMinimum)
+        )))
+        XCTAssertFalse(below.offersOpen)
+        XCTAssertTrue(below.showsActivationHint)
+        XCTAssertEqual(below.openNote, ChannelOpenPolicy.blockedNote(.belowMinimum, invoiceSecsLeft: 0))
+
+        let invoice = try XCTUnwrap(HomeOnchainRows.card(.init(
+            onchainBalanceSats: 50_000,
+            spendableOnchainSats: 50_000,
+            openDecision: .none(.invoiceLive),
+            invoiceSecsLeft: 90
+        )))
+        XCTAssertEqual(invoice.openNote, ChannelOpenPolicy.blockedNote(.invoiceLive, invoiceSecsLeft: 90))
+    }
+
+    /// A confirming deposit already has its own row, so no note repeats it.
+    func testAConfirmingDepositAddsNoNote() throws {
+        let card = try XCTUnwrap(HomeOnchainRows.card(.init(
+            onchainBalanceSats: 50_000,
+            spendableOnchainSats: 0,
+            openDecision: .none(.depositConfirming),
             pendingReceives: [payment()]
         )))
-        XCTAssertEqual(card.rows, [HomeOnchainRow(kind: .channelOpening, txid: "fund")])
+        XCTAssertFalse(card.offersOpen)
+        XCTAssertNil(card.openNote)
+        XCTAssertEqual(card.rows.map(\.kind), [.receiving])
+    }
+
+    /// The opening row shows the funding's confirmations; a deposit arriving meanwhile keeps its row.
+    func testAnOpenShowsItsProgressAndDeposits() throws {
+        let card = try XCTUnwrap(HomeOnchainRows.card(.init(
+            onchainBalanceSats: 3000,
+            spendableOnchainSats: 3000,
+            openDecision: .none(.openPending),
+            openProgress: opening(),
+            pendingReceives: [payment()]
+        )))
+        XCTAssertEqual(card.rows.first, HomeOnchainRow(
+            kind: .channelOpening,
+            txid: "fund",
+            amountSats: 50_000,
+            confirmations: 1,
+            requiredConfirmations: 3
+        ))
+        XCTAssertEqual(card.rows.map(\.kind), [.channelOpening, .receiving])
+        XCTAssertEqual(card.rows.first?.caption, .progress(confirmations: 1, required: 3))
+        XCTAssertFalse(card.offersOpen)
+        XCTAssertFalse(card.showsActivationHint)
+        XCTAssertFalse(card.showsCancelOpen)
+        XCTAssertNil(card.openNote)
+    }
+
+    /// The funding spends the whole balance: the card stays up to show the open.
+    func testAnOpenKeepsTheCardUpAtZeroBalance() throws {
+        let card = try XCTUnwrap(HomeOnchainRows.card(.init(openProgress: opening(txid: nil, confirmations: nil))))
+        XCTAssertEqual(card.rows.map(\.kind), [.channelOpening])
+        XCTAssertEqual(card.rows.first?.caption, .awaitingTxid)
+    }
+
+    func testAnUnseenFundingOffersCancel() throws {
+        let card = try XCTUnwrap(HomeOnchainRows.card(.init(openProgress: opening(confirmations: 0, canCancel: true))))
+        XCTAssertTrue(card.showsCancelOpen)
+    }
+
+    /// A close wins over an open: it is what the funds are doing now.
+    func testAClosingChannelHidesTheOpen() throws {
+        let card = try XCTUnwrap(HomeOnchainRows.card(.init(
+            onchainBalanceSats: 3000,
+            isChannelClosing: true,
+            openProgress: opening(canCancel: true)
+        )))
+        XCTAssertEqual(card.rows.map(\.kind), [.channelClosingNoLink])
+        XCTAssertFalse(card.showsCancelOpen)
     }
 
     // MARK: Row progress and caption
@@ -402,5 +500,109 @@ final class PendingOnchainPaymentsRepositoryTests: XCTestCase {
     func testDefaultLimitsMatchAndroid() {
         XCTAssertEqual(PaymentRepository.pendingOnchainReceivesLimit, 25)
         XCTAssertEqual(PaymentRepository.pendingOnchainSendsLimit, 10)
+    }
+}
+
+// MARK: - Confirm sheet
+
+@MainActor
+final class ChannelOpenSheetModelTests: XCTestCase {
+    private let quote = ChannelOpenQuote(amountSats: 50_000, feeSats: 500)
+    private var decision = ChannelOpenPolicy.Decision.offerOpen(ChannelOpenQuote(amountSats: 50_000, feeSats: 500))
+    private var requiresAuth = false
+    private var authResult = true
+    private var authError: String?
+    private var authReasons: [String] = []
+    private var opened: [ChannelOpenPolicy.Decision] = []
+    private var outcome = ChannelOpenOutcome.started(userChannelId: "u1")
+
+    private func model() -> ChannelOpenSheetModel {
+        ChannelOpenSheetModel(actions: .init(
+            decision: { self.decision },
+            requiresAuth: { self.requiresAuth },
+            authenticate: { reason in
+                self.authReasons.append(reason)
+                return self.authResult
+            },
+            authError: { self.authError },
+            open: { decision in
+                self.opened.append(decision)
+                return self.outcome
+            }
+        ))
+    }
+
+    func testAnOfferShowsItsQuote() {
+        let model = model()
+        XCTAssertEqual(model.quote, quote)
+        XCTAssertEqual(model.quote?.amountAfterFee, 49_500)
+        XCTAssertNil(model.message)
+        XCTAssertNil(model.feeWarning)
+        XCTAssertTrue(model.canConfirm)
+    }
+
+    /// A high fee warns, and the open is still allowed.
+    func testAHighFeeWarnsButStillConfirms() {
+        decision = .offerOpen(ChannelOpenQuote(amountSats: 20_000, feeSats: 1_000))
+        let model = model()
+        XCTAssertEqual(model.feeWarning, ChannelOpenFee.highFeeWarning)
+        XCTAssertTrue(model.canConfirm)
+    }
+
+    func testAnOpenNoLongerOnOfferSaysWhy() {
+        decision = .none(.closing)
+        let model = model()
+        XCTAssertNil(model.quote)
+        XCTAssertEqual(model.message, ChannelOpenOutcome.notAllowed(.closing).message)
+        XCTAssertFalse(model.canConfirm)
+    }
+
+    func testConfirmOpensWithoutAuthWhenItIsOff() async {
+        let model = model()
+        await model.confirm()
+        XCTAssertEqual(opened, [decision])
+        XCTAssertEqual(authReasons, [])
+        XCTAssertTrue(model.isDone)
+        XCTAssertNil(model.message)
+    }
+
+    func testConfirmAsksForAuthWhenItIsOn() async {
+        requiresAuth = true
+        let model = model()
+        await model.confirm()
+        XCTAssertEqual(authReasons, ["Confirm opening your account"])
+        XCTAssertEqual(opened, [decision])
+        XCTAssertTrue(model.isDone)
+    }
+
+    func testAFailedAuthOpensNothing() async {
+        requiresAuth = true
+        authResult = false
+        let model = model()
+
+        await model.confirm()
+        XCTAssertEqual(opened, [])
+        XCTAssertEqual(model.message, "Authentication required to open an account")
+        XCTAssertFalse(model.isDone)
+
+        authError = "Face ID failed"
+        await model.confirm()
+        XCTAssertEqual(model.message, "Face ID failed")
+    }
+
+    func testAFailedOpenShowsItsMessageAndStaysOpen() async {
+        outcome = .failed(.lspUnreachable)
+        let model = model()
+        await model.confirm()
+        XCTAssertEqual(model.message, ChannelOpenFailure.lspUnreachable.message)
+        XCTAssertFalse(model.isDone)
+        XCTAssertFalse(model.isOpening)
+    }
+
+    func testNothingIsOpenedWithoutAnOffer() async {
+        decision = .none(.closing)
+        let model = model()
+        await model.confirm()
+        XCTAssertEqual(opened, [])
     }
 }
