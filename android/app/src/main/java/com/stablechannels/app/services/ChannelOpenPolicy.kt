@@ -109,7 +109,7 @@ object ChannelOpenPolicy {
             open == null || !open.matches(closed) -> ClosedOpen.OTHER
             open.fundingTxid == null -> ClosedOpen.UNFUNDED
             // Still unseen when the close arrives: a funding that showed up since is a real close.
-            open.cancelRequested && open.fundingUnseen -> ClosedOpen.CANCELLED
+            open.cancelStands -> ClosedOpen.CANCELLED
             else -> ClosedOpen.FUNDED
         }
 
@@ -132,6 +132,15 @@ object ChannelOpenPolicy {
             confirmations == 0 &&
             walletListsFunding == false &&
             serversKnowFunding == false
+
+    /**
+     * Whether the node's figure for the open's channel is left out of the Lightning balance. While
+     * the funding has not reached the network the coins are still on-chain, and the node counts
+     * them in the channel as well. Only on the wallet's own answer that it has no record of the
+     * funding: [walletListsFunding] is null when it could not be asked, and then the figure stays.
+     */
+    fun leavesOutUnseen(open: PendingChannelOpen?, walletListsFunding: Boolean?): Boolean =
+        open != null && open.fundingUnseen && walletListsFunding == false
 
     /**
      * Whether the saved open can be dropped when the call that starts it failed. Not once its

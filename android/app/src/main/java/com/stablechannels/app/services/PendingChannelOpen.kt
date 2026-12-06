@@ -34,6 +34,11 @@ data class PendingChannelOpen(
     val fundingSeen: Boolean = false,
     /** The user gave the open up. Saved before the node is asked to close its channel. */
     val cancelRequested: Boolean = false,
+    /**
+     * The channel the node was asked to close for the cancel. Saved with [cancelRequested], so the
+     * open can still be booked as cancelled when its close never reaches the app as an event.
+     */
+    val cancelChannelId: String? = null,
 ) {
     /**
      * The funding was sent, and a wallet sync well after it found neither it nor a confirmation: it
@@ -41,6 +46,13 @@ data class PendingChannelOpen(
      */
     val fundingUnseen: Boolean
         get() = fundingTxid != null && walletSynced && !fundingSeen
+
+    /**
+     * The cancel still stands: it was asked for and the funding is still unseen, so nothing moved
+     * when the channel goes. A funding that showed up since makes that a channel close.
+     */
+    val cancelStands: Boolean
+        get() = cancelRequested && fundingUnseen
 
     /**
      * Whether [channel] is this open's. With its id saved, only that channel. Saved without one
@@ -65,6 +77,7 @@ data class PendingChannelOpen(
             .put(KEY_WALLET_SYNCED, walletSynced)
             .put(KEY_FUNDING_SEEN, fundingSeen)
             .put(KEY_CANCEL_REQUESTED, cancelRequested)
+            .putOpt(KEY_CANCEL_CHANNEL_ID, cancelChannelId)
             .toString()
 
     companion object {
@@ -76,6 +89,7 @@ data class PendingChannelOpen(
         private const val KEY_WALLET_SYNCED = "wallet_synced"
         private const val KEY_FUNDING_SEEN = "funding_seen"
         private const val KEY_CANCEL_REQUESTED = "cancel_requested"
+        private const val KEY_CANCEL_CHANNEL_ID = "cancel_channel_id"
 
         fun fromJson(json: String?): PendingChannelOpen? {
             if (json.isNullOrBlank()) return null
@@ -90,6 +104,7 @@ data class PendingChannelOpen(
                     walletSynced = o.optBoolean(KEY_WALLET_SYNCED, false),
                     fundingSeen = o.optBoolean(KEY_FUNDING_SEEN, false),
                     cancelRequested = o.optBoolean(KEY_CANCEL_REQUESTED, false),
+                    cancelChannelId = o.optString(KEY_CANCEL_CHANNEL_ID).ifEmpty { null },
                 )
             } catch (_: Exception) {
                 null

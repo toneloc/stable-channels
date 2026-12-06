@@ -232,6 +232,18 @@ class ChannelOpenPolicyTest {
     }
 
     @Test
+    fun `an unseen funding's channel is left out of the balance only on the wallet's own answer`() {
+        assertTrue(ChannelOpenPolicy.leavesOutUnseen(unseen, false))
+        // The wallet could not be asked: the funding may be there, so the figure stays.
+        assertFalse(ChannelOpenPolicy.leavesOutUnseen(unseen, null))
+        assertFalse(ChannelOpenPolicy.leavesOutUnseen(unseen, true))
+        // Not before a late enough sync has looked for the funding, and not once it was seen.
+        assertFalse(ChannelOpenPolicy.leavesOutUnseen(unseen.copy(walletSynced = false), false))
+        assertFalse(ChannelOpenPolicy.leavesOutUnseen(unseen.copy(fundingSeen = true), false))
+        assertFalse(ChannelOpenPolicy.leavesOutUnseen(null, false))
+    }
+
+    @Test
     fun `an open can be cancelled only while its funding is nowhere to be found`() {
         fun can(
             open: PendingChannelOpen?,
