@@ -1,6 +1,7 @@
 package com.stablechannels.app.services
 
 import com.stablechannels.app.util.Constants
+import java.util.Locale
 import kotlin.math.ceil
 
 /** What Home offers for on-chain funds while the wallet has no channel (#283). */
@@ -244,6 +245,26 @@ data class ChannelOpenProgress(
 )
 
 object ChannelOpenMessages {
+    const val ROW_LABEL = "No Lightning account yet"
+    const val BUTTON = "Open account"
+    const val SHEET_TITLE = "Open account"
+    const val OPENING = "Opening account onchain..."
+    const val UNSEEN_ROW_LABEL = "Transaction not on the network"
+    const val CANCEL_BUTTON = "Cancel"
+    const val CANCEL_TITLE = "Cancel opening the account?"
+    const val CANCEL_TEXT =
+        "The account's transaction has not reached the network. Your bitcoin is still " +
+            "on-chain, and you can open an account again."
+    const val CANCEL_CONFIRM = "Cancel opening"
+    const val CANCEL_DISMISS = "Not now"
+    val SHEET_NOTES =
+        listOf(
+            "This uses all of your on-chain bitcoin. It can't be cancelled or sped up once sent.",
+            "You can close the app. Your account is ready the next time you open the app after the " +
+                "confirmations.",
+            "At first you can send over Lightning but not receive. Receiving and BTC \u2192 USD " +
+                "turn on once Stable Channels adds its side of your account.",
+        )
     const val READY = "Your account is ready"
     const val ALREADY_OPENING = "An account is already being opened."
     const val BALANCE_CHANGED = "Your on-chain balance changed. Check the amount and try again."
@@ -265,4 +286,21 @@ object ChannelOpenMessages {
     const val RECEIVE_WHILE_OPENING =
         "Your account is being opened. Receiving over Lightning turns on once Stable " +
             "Channels adds its side of your account."
+
+    fun invoiceOpen(secsLeft: Long): String {
+        val minutes = ((secsLeft + 59L) / 60L).coerceAtLeast(1L)
+        return "Opening an account from on-chain funds is available in about $minutes min, " +
+            "once your open Lightning invoice has expired."
+    }
+
+    /** Shown with the fee when it is high; the open is still allowed. */
+    const val FEE_HIGH =
+        "Network fees are currently high relative to your balance. You may want to wait for " +
+            "lower fees."
+
+    fun belowMinimum(): String =
+        "Opening an account from on-chain funds needs at least " +
+            "${sats(Constants.MIN_CHANNEL_OPEN_SATS)} after the network fee."
+
+    private fun sats(amount: Long): String = String.format(Locale.US, "%,d sats", amount)
 }
