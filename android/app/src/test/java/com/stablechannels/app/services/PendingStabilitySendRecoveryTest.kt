@@ -85,6 +85,35 @@ class PendingStabilitySendRecoveryTest {
     }
 
     @Test
+    fun aPlannedKeysendStillPendingAfterTheTimeoutKeepsBlocking() {
+        assertEquals(
+            UnconfirmedStabilitySend.Wait,
+            resolvePlanned(keysend(plannedId, PaymentStatus.PENDING), now = createdAt + 121),
+        )
+    }
+
+    @Test
+    fun olderMarkerIsNotHeldByAPendingKeysendThatIsAlreadyBooked() {
+        // A trade fee of the same amount still in flight does not hold up the settlement.
+        assertEquals(
+            UnconfirmedStabilitySend.Sent(plannedId),
+            resolveOlder(
+                keysend(otherId, PaymentStatus.PENDING),
+                keysend(plannedId, PaymentStatus.SUCCEEDED),
+                booked = setOf(otherId),
+            ),
+        )
+        // Unbooked, the pending one could be the settlement: keep blocking.
+        assertEquals(
+            UnconfirmedStabilitySend.Wait,
+            resolveOlder(
+                keysend(otherId, PaymentStatus.PENDING),
+                keysend(plannedId, PaymentStatus.SUCCEEDED),
+            ),
+        )
+    }
+
+    @Test
     fun olderMarkerWaitsWhileASameAmountKeysendIsPending() {
         // An ordinary keysend of the same amount, already booked, and the settlement in flight.
         val outcome =

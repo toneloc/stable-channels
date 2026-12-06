@@ -40,21 +40,21 @@ object PendingStabilitySendRecovery {
         }
 
         // A marker saved by an older build, before the id was picked up front: only the amount
-        // is known. Take a match only when exactly one unbooked keysend fits.
+        // is known. Keysends already booked are other payments; of the rest, take a match only
+        // when exactly one fits.
         val candidates =
             payments().filter {
                 it.direction == PaymentDirection.OUTBOUND &&
                     it.kind is PaymentKind.Spontaneous &&
                     it.amountMsat?.toLong() == pending.amountMsat &&
-                    it.latestUpdateTimestamp.toLong() >= pending.createdAt - 10
+                    it.latestUpdateTimestamp.toLong() >= pending.createdAt - 10 &&
+                    !isRecorded(it.id)
             }
         if (candidates.any { it.status == PaymentStatus.PENDING })
             return UnconfirmedStabilitySend.Wait
-        val unbooked = candidates.filter {
-            it.status == PaymentStatus.SUCCEEDED && !isRecorded(it.id)
-        }
-        if (unbooked.size == 1) return UnconfirmedStabilitySend.Sent(unbooked.single().id)
-        if (unbooked.size > 1) return UnconfirmedStabilitySend.Wait
+        val succeeded = candidates.filter { it.status == PaymentStatus.SUCCEEDED }
+        if (succeeded.size == 1) return UnconfirmedStabilitySend.Sent(succeeded.single().id)
+        if (succeeded.size > 1) return UnconfirmedStabilitySend.Wait
         candidates
             .firstOrNull { it.status == PaymentStatus.FAILED }
             ?.let {
