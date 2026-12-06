@@ -100,7 +100,7 @@ enum ChannelOpenPolicy {
         case .ready:
             return .ready
         case .closed:
-            return open.fundingTxid == nil ? .refused : .fundedClose
+            return open.fundingTxid == nil ? .refused : open.closedAfterFunding
         }
     }
 
@@ -134,11 +134,69 @@ enum ChannelOpenPolicy {
         lspPubkey: String
     ) -> ChannelOpenStep {
         if open.locksOnchainSpend {
-            return open.userChannelId == nil ? .unrelated : .fundedClose
+            return open.userChannelId == nil ? .unrelated : open.closedAfterFunding
         }
         let mayBeItsChannel = listed.contains {
             PendingChannelOpen.isOutboundToLsp($0.counterpartyNodeId, isOutbound: $0.isOutbound, lspPubkey: lspPubkey)
         }
         return isOpenInFlight || mayBeItsChannel ? .unrelated : .refused
+    }
+}
+
+/// What the wallet knows of an open's funding transaction once it was sent.
+enum FundingSight: Equatable {
+    /// The wallet lists it, or it has a confirmation: it reached the network.
+    case seen
+    /// Too early to say: no wallet sync has started well after it was sent.
+    case wait
+    /// A wallet sync that started well after it was sent did not find it: it never reached the network.
+    case unseen
+}
+
+extension ChannelOpenPolicy {
+    /// After this a sent funding is on the server the wallet syncs from.
+    static let fundingSightGraceSecs: TimeInterval = 60
+
+    /// The node gives only when its last sync ended; a sync runs at most its timeout, so that one started
+    /// no earlier than its end less the timeout. A sync that merely ended after the funding may have read
+    /// the chain before it was sent, so only one known to have started after it can find it missing.
+    static func fundingSight(
+        walletListsFunding: Bool,
+        confirmations: UInt32,
+        fundedAt: Date?,
+        lastSyncEndedAt: Date?
+    ) -> FundingSight {
+        if walletListsFunding || confirmations > 0 {
+            return .seen
+        }
+        guard let fundedAt, let lastSyncEndedAt else { return .wait }
+        let syncStartedBy = lastSyncEndedAt - TimeInterval(Constants.onchainWalletSyncTimeoutSecs)
+        return syncStartedBy >= fundedAt + fundingSightGraceSecs ? .unseen : .wait
+    }
+
+    /// Only an open whose funding never reached the network, and never again once a cancel was asked for.
+    static func canCancel(_ open: PendingChannelOpen?, sight: FundingSight?) -> Bool {
+        guard let open, open.fundingTxid?.isEmpty == false else { return false }
+        return sight == .unseen && !open.cancelRequested
+    }
+
+    /// Why Home cannot offer an open, for the blocks the user can wait out; nil for the rest.
+    static func blockedNote(_ reason: Reason, invoiceSecsLeft: UInt64) -> String? {
+        switch reason {
+        case .belowMinimum:
+            let minimum = minimumChannelSats.satsFormatted
+            return String(
+                localized: "channel_open_below_minimum",
+                defaultValue: "Opening an account from on-chain funds needs at least \(minimum) after the network fee."
+            )
+        case .invoiceLive:
+            let minutes = max((invoiceSecsLeft + 59) / 60, 1)
+            return String(
+                localized: "channel_open_invoice_live",
+                defaultValue: "Opening an account from on-chain funds is available in about \(minutes) min, once your open Lightning invoice has expired."
+            )
+        default:
+            return nil
+        }
     }
 }

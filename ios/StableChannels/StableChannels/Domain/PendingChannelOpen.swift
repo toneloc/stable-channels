@@ -17,6 +17,14 @@ struct PendingChannelOpen: Codable, Equatable {
     /// Set once the funding transaction is signed and sent.
     var fundingTxid: String?
     var fundedAt: Date?
+    /// The user gave up an open whose funding never reached the network. Saved before the node is asked
+    /// to close its channel; the funding stays saved until that close arrives.
+    var cancelRequested = false
+
+    /// The close of the open's channel after its funding was sent.
+    var closedAfterFunding: ChannelOpenStep {
+        cancelRequested ? .cancelled : .fundedClose
+    }
 
     /// The funding spent the wallet's coins: until the channel is ready they must not be spent again.
     var locksOnchainSpend: Bool {
@@ -71,6 +79,30 @@ struct PendingChannelOpen: Codable, Equatable {
     }
 }
 
+extension PendingChannelOpen {
+    /// A record saved before a cancel could be asked for has no cancel flag.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        startedAt = try container.decode(Date.self, forKey: .startedAt)
+        amountSats = try container.decode(UInt64.self, forKey: .amountSats)
+        userChannelId = try container.decodeIfPresent(String.self, forKey: .userChannelId)
+        fundingTxid = try container.decodeIfPresent(String.self, forKey: .fundingTxid)
+        fundedAt = try container.decodeIfPresent(Date.self, forKey: .fundedAt)
+        cancelRequested = try container.decodeIfPresent(Bool.self, forKey: .cancelRequested) ?? false
+    }
+}
+
+/// The saved open as Home shows it while its funding confirms.
+struct ChannelOpenProgress: Equatable {
+    /// Nil when the saved open cannot be read.
+    let amountSats: UInt64?
+    let fundingTxid: String?
+    let confirmations: Int?
+    let requiredConfirmations: Int?
+    /// The funding never reached the network, so the user can give the open up.
+    let canCancel: Bool
+}
+
 /// A node channel event as the saved open sees it.
 struct ChannelOpenEvent: Equatable {
     enum Kind: Equatable {
@@ -96,9 +128,25 @@ enum ChannelOpenStep: Equatable {
     case refused
     /// Closed after its funding: a close like any other.
     case fundedClose
+    /// Closed after the user cancelled an open whose funding never reached the network: nothing moved.
+    case cancelled
 
     static let refusedMessage = String(
         localized: "error_channel_open_refused",
         defaultValue: "The provider can't open an account right now. Your bitcoin is still on-chain."
     )
+    static let cancelledMessage = String(
+        localized: "channel_open_cancelled",
+        defaultValue: "Opening the account was cancelled. Your bitcoin is still on-chain."
+    )
+
+    /// What to tell the user when the open ended with nothing moved, so there is no close to record; nil
+    /// for every other step.
+    var endedWithNothingMoved: String? {
+        switch self {
+        case .refused: Self.refusedMessage
+        case .cancelled: Self.cancelledMessage
+        case .unrelated, .save, .ready, .fundedClose: nil
+        }
+    }
 }

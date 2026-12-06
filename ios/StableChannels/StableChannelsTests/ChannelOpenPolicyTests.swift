@@ -368,8 +368,178 @@ final class ChannelOpenLifecycleTests: XCTestCase {
     }
 
     func testTheRecordRoundTripsAsJSON() throws {
-        let saved = open(id: "u1", funding: "tx1")
+        var saved = open(id: "u1", funding: "tx1")
+        saved.cancelRequested = true
         let data = try JSONEncoder().encode(saved)
         XCTAssertEqual(try JSONDecoder().decode(PendingChannelOpen.self, from: data), saved)
+    }
+
+    /// A record saved before a cancel could be asked for reads as not cancelled.
+    func testARecordWithoutTheCancelFlagIsNotCancelled() throws {
+        let json = #"{"startedAt":0,"amountSats":50000,"userChannelId":"u1","fundingTxid":"tx1"}"#
+        let decoded = try JSONDecoder().decode(PendingChannelOpen.self, from: Data(json.utf8))
+        XCTAssertFalse(decoded.cancelRequested)
+        XCTAssertEqual(decoded.fundingTxid, "tx1")
+    }
+
+    /// The close of a cancelled open moved nothing; the funding stays saved until that close arrives.
+    func testTheCloseOfACancelledOpenIsACancel() {
+        var cancelled = open(id: "u1", funding: "tx1")
+        cancelled.cancelRequested = true
+        XCTAssertTrue(cancelled.locksOnchainSpend)
+        XCTAssertEqual(step(cancelled, event(.closed, isOutbound: nil)), .cancelled)
+        XCTAssertEqual(reconcile(cancelled, []), .cancelled)
+        XCTAssertEqual(reconcile(cancelled, [listed(funding: "tx1")]), .unrelated)
+    }
+
+    func testOnlyOpensThatEndedWithNothingMovedSkipTheClose() {
+        XCTAssertEqual(ChannelOpenStep.refused.endedWithNothingMoved, ChannelOpenStep.refusedMessage)
+        XCTAssertEqual(
+            ChannelOpenStep.cancelled.endedWithNothingMoved,
+            "Opening the account was cancelled. Your bitcoin is still on-chain."
+        )
+        for step in [ChannelOpenStep.unrelated, .ready, .fundedClose, .save(open())] {
+            XCTAssertNil(step.endedWithNothingMoved, "\(step)")
+        }
+    }
+}
+
+final class ChannelOpenFundingSightTests: XCTestCase {
+    private let fundedAt = Date(timeIntervalSince1970: 1_000_000)
+    /// A sync that ended at this time is known to have started after the funding's grace.
+    private var firstUnseenSyncEnd: Date {
+        fundedAt + ChannelOpenPolicy.fundingSightGraceSecs + TimeInterval(Constants.onchainWalletSyncTimeoutSecs)
+    }
+
+    private func sight(
+        listed: Bool = false,
+        confirmations: UInt32 = 0,
+        fundedAt: Date? = nil,
+        syncEnded: Date?
+    ) -> FundingSight {
+        ChannelOpenPolicy.fundingSight(
+            walletListsFunding: listed,
+            confirmations: confirmations,
+            fundedAt: fundedAt ?? self.fundedAt,
+            lastSyncEndedAt: syncEnded
+        )
+    }
+
+    func testAListedOrConfirmedFundingIsSeen() {
+        XCTAssertEqual(sight(listed: true, syncEnded: nil), .seen)
+        XCTAssertEqual(sight(confirmations: 1, syncEnded: nil), .seen)
+        XCTAssertEqual(sight(listed: true, syncEnded: firstUnseenSyncEnd), .seen)
+    }
+
+    /// Only a sync that started after the funding can say it is missing: one that merely ended after it
+    /// may have read the chain before the funding was sent.
+    func testUnseenNeedsASyncThatStartedAfterTheFunding() {
+        XCTAssertEqual(sight(syncEnded: nil), .wait)
+        XCTAssertEqual(sight(syncEnded: firstUnseenSyncEnd), .unseen)
+        XCTAssertEqual(sight(syncEnded: firstUnseenSyncEnd + 600), .unseen)
+        XCTAssertEqual(sight(syncEnded: firstUnseenSyncEnd - 1), .wait)
+        XCTAssertEqual(sight(syncEnded: fundedAt + ChannelOpenPolicy.fundingSightGraceSecs + 1), .wait)
+        XCTAssertEqual(sight(syncEnded: fundedAt - 1), .wait)
+    }
+
+    func testAnOpenWithNoFundingTimeWaits() {
+        XCTAssertEqual(
+            ChannelOpenPolicy.fundingSight(
+                walletListsFunding: false,
+                confirmations: 0,
+                fundedAt: nil,
+                lastSyncEndedAt: firstUnseenSyncEnd
+            ),
+            .wait
+        )
+    }
+
+    /// Cancel is offered for a funding that never reached the network, and never again once asked for.
+    func testCancelIsOfferedOnlyForAnUnseenFundingNotYetCancelled() {
+        let funded = PendingChannelOpen(
+            startedAt: fundedAt,
+            amountSats: 50_000,
+            userChannelId: "u1",
+            fundingTxid: "tx1",
+            fundedAt: fundedAt
+        )
+        var cancelled = funded
+        cancelled.cancelRequested = true
+        let unfunded = PendingChannelOpen(startedAt: fundedAt, amountSats: 50_000)
+
+        XCTAssertTrue(ChannelOpenPolicy.canCancel(funded, sight: .unseen))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(funded, sight: .wait))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(funded, sight: .seen))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(funded, sight: nil))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(cancelled, sight: .unseen))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(unfunded, sight: .unseen))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(.unreadable, sight: .unseen))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(nil, sight: .unseen))
+    }
+}
+
+final class ChannelOpenCopyTests: XCTestCase {
+    func testHomeExplainsOnlyTheBlocksTheUserCanWaitOut() {
+        XCTAssertEqual(
+            ChannelOpenPolicy.blockedNote(.belowMinimum, invoiceSecsLeft: 0),
+            "Opening an account from on-chain funds needs at least \(UInt64(10_000).satsFormatted) after the network fee."
+        )
+        let others: [ChannelOpenPolicy.Reason] = [
+            .noFunds, .opening, .waitingForConfirmation, .closing, .moveInFlight, .channelExists,
+            .depositConfirming, .onchainSendInFlight, .openPending, .noFeeEstimate
+        ]
+        for reason in others {
+            XCTAssertNil(ChannelOpenPolicy.blockedNote(reason, invoiceSecsLeft: 600), "\(reason)")
+        }
+    }
+
+    /// Minutes round up, so the last seconds still read as one minute.
+    func testTheInvoiceNoteCountsWholeMinutes() {
+        let rows: [(UInt64, String)] = [(1, "1"), (60, "1"), (61, "2"), (3600, "60")]
+        for (secs, minutes) in rows {
+            XCTAssertEqual(
+                ChannelOpenPolicy.blockedNote(.invoiceLive, invoiceSecsLeft: secs),
+                "Opening an account from on-chain funds is available in about \(minutes) min, "
+                    + "once your open Lightning invoice has expired.",
+                "\(secs)s"
+            )
+        }
+    }
+
+    func testFailuresSayWhatHappenedToTheBitcoin() {
+        XCTAssertEqual(ChannelOpenFailure.lspUnreachable.message, "Couldn't reach the provider. Nothing was moved.")
+        XCTAssertEqual(
+            ChannelOpenFailure.insufficientFunds.message,
+            "Your on-chain balance changed. Check the amount and try again."
+        )
+        XCTAssertEqual(ChannelOpenFailure.refused("why").message, "why")
+    }
+
+    func testOutcomesShowAMessageOnlyWhenNothingStarted() {
+        XCTAssertNil(ChannelOpenOutcome.started(userChannelId: "u1").message)
+        XCTAssertEqual(ChannelOpenOutcome.notAllowed(.openPending).message, "An account is already being opened.")
+        XCTAssertEqual(
+            ChannelOpenOutcome.notAllowed(.closing).message,
+            "Opening an account is not available right now."
+        )
+        XCTAssertEqual(
+            ChannelOpenOutcome.notAllowed(.belowMinimum).message,
+            ChannelOpenPolicy.blockedNote(.belowMinimum, invoiceSecsLeft: 0)
+        )
+        XCTAssertEqual(
+            ChannelOpenOutcome.notAllowed(.noFeeEstimate).message,
+            "The network fee could not be estimated. Try again later."
+        )
+        XCTAssertEqual(
+            ChannelOpenOutcome.failed(.lspUnreachable).message,
+            ChannelOpenFailure.lspUnreachable.message
+        )
+    }
+
+    func testTheHighFeeWarningCopy() {
+        XCTAssertEqual(
+            ChannelOpenFee.highFeeWarning,
+            "Network fees are currently high relative to your balance. You may want to wait for lower fees."
+        )
     }
 }
