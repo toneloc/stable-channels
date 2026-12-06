@@ -2836,21 +2836,15 @@ class AppState {
         runOwnForceClose()
     }
 
-    /// What a channel event is to the saved open; the rule lives in `ChannelOpenPolicy.step`.
+    /// What a channel event is to the saved open; the routing lives in `ChannelOpenService.handle`.
     private func routeToChannelOpen(
         _ kind: ChannelOpenEvent.Kind,
         _ userChannelId: UserChannelId,
         _ counterpartyNodeId: PublicKey?
     ) -> ChannelOpenStep {
-        let listed = nodeService.channels.first { $0.userChannelId == userChannelId }
-        return channelOpenService.apply(
-            ChannelOpenEvent(
-                kind: kind,
-                userChannelId: userChannelId,
-                counterpartyNodeId: counterpartyNodeId,
-                isOutbound: listed?.isOutbound
-            ),
-            lspPubkey: activeLSP.pubkey
+        channelOpenService.handle(
+            kind, userChannelId: userChannelId, counterparty: counterpartyNodeId, listedChannels: channelSnapshots,
+            knownChannelIds: [stableChannel.userChannelId], lspPubkey: activeLSP.pubkey
         )
     }
 
@@ -4384,6 +4378,7 @@ class AppState {
             performBackgroundStop()
             throw CancellationError()
         }
+        channelOpenService.reconcile(listedChannels: channelSnapshots, lspPubkey: activeLSP.pubkey)
     }
 
     // MARK: - Balance Refresh
@@ -4529,6 +4524,7 @@ class AppState {
     func refreshBalances() {
         nodeService.refreshChannels()
         guard let balances = nodeService.balances() else { return }
+        channelOpenService.reconcile(listedChannels: channelSnapshots, lspPubkey: activeLSP.pubkey)
         // Read right after the balance so deposit detection compares the two. They are separate
         // reads: a wallet sync landing between them can put a txid in the baseline without its
         // sats, and that one deposit may then be recorded twice. Balances are unaffected.

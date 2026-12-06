@@ -8,7 +8,8 @@ protocol ChannelOpening: AnyObject {
 
 /// Where the saved open and the first-payment invoice marker live; each write is done when it returns.
 protocol ChannelOpenStore: AnyObject {
-    var pendingOpen: PendingChannelOpen? { get set }
+    /// The saved open as stored: the service reads it, so an unreadable record is caught there.
+    var pendingOpenData: Data? { get set }
     var firstPaymentInvoiceAt: Date? { get set }
 }
 
@@ -28,18 +29,9 @@ final class UserDefaultsChannelOpenStore: ChannelOpenStore {
         self.defaults = defaults
     }
 
-    var pendingOpen: PendingChannelOpen? {
-        get {
-            defaults?.data(forKey: Self.pendingOpenKey)
-                .flatMap { try? JSONDecoder().decode(PendingChannelOpen.self, from: $0) }
-        }
-        set {
-            if let newValue, let data = try? JSONEncoder().encode(newValue) {
-                defaults?.set(data, forKey: Self.pendingOpenKey)
-            } else {
-                defaults?.removeObject(forKey: Self.pendingOpenKey)
-            }
-        }
+    var pendingOpenData: Data? {
+        get { defaults?.data(forKey: Self.pendingOpenKey) }
+        set { defaults?.set(newValue, forKey: Self.pendingOpenKey) }
     }
 
     var firstPaymentInvoiceAt: Date? {
@@ -52,10 +44,18 @@ enum ChannelOpenFailure: Error, Equatable {
     case insufficientFunds, lspUnreachable, refused(String)
 
     static let fallbackMessage = "The account could not be opened. Nothing was spent. Try again."
+    static let fundedMessage = String(
+        localized: "error_channel_open_failed_funded",
+        defaultValue: "Your account is being opened. Your bitcoin is in the opening channel."
+    )
 
-    /// Any failure the opener did not type gets the wallet's usual copy.
-    static func from(_ error: Error) -> ChannelOpenFailure {
-        error as? ChannelOpenFailure ?? .refused(WalletErrorMessages.operation(error, fallback: fallbackMessage))
+    /// Once funded the coins are in the opening channel, whatever failed after that. Before, any failure
+    /// the opener did not type gets the wallet's usual copy.
+    static func from(_ error: Error, funded: Bool) -> ChannelOpenFailure {
+        if funded {
+            return .refused(fundedMessage)
+        }
+        return error as? ChannelOpenFailure ?? .refused(WalletErrorMessages.operation(error, fallback: fallbackMessage))
     }
 }
 
@@ -73,6 +73,10 @@ final class ChannelOpenService {
     private let log: (String, [String: Any]) -> Void
     /// The saved open, mirrored from the store so views follow it.
     private(set) var pendingOpen: PendingChannelOpen?
+    /// The node call runs: its open may still be funded, so the node's list must not drop it.
+    private var isOpenInFlight = false
+    /// A refusal ended the open while its call ran.
+    private var wasRefusedInFlight = false
 
     init(
         opener: any ChannelOpening,
@@ -84,7 +88,7 @@ final class ChannelOpenService {
         self.store = store
         self.feeRates = feeRates
         self.log = log
-        pendingOpen = store.pendingOpen
+        pendingOpen = Self.load(store.pendingOpenData, log: log)
     }
 
     func open(lsp: LSPConfig, decision: ChannelOpenPolicy.Decision, now: Date = Date()) async -> ChannelOpenOutcome {
@@ -102,13 +106,20 @@ final class ChannelOpenService {
             return refuse(.openPending)
         }
         save(PendingChannelOpen(startedAt: now, amountSats: quote.amountSats))
+        isOpenInFlight = true
+        wasRefusedInFlight = false
+        defer { isOpenInFlight = false }
 
         do {
             let userChannelId = try await opener.connectAndOpenChannelWithAll(
                 pubkey: lsp.pubkey,
                 address: lsp.address
             )
-            // Nil when the LSP's answer already ended the open during the call.
+            if wasRefusedInFlight {
+                log("CHANNEL_OPEN_FAILED", ["error": "refused", "user_channel_id": userChannelId])
+                return .failed(.refused(ChannelOpenStep.refusedMessage))
+            }
+            // Nil when the channel was already ready; set when the node's list already named it.
             if var open = pendingOpen, open.userChannelId == nil {
                 open.userChannelId = userChannelId
                 save(open)
@@ -117,27 +128,53 @@ final class ChannelOpenService {
             return .started(userChannelId: userChannelId)
         } catch {
             // Once funded the coins have left the wallet, whatever failed after that.
-            if pendingOpen?.fundingTxid == nil {
+            let funded = pendingOpen?.locksOnchainSpend == true
+            if !funded {
                 save(nil)
             }
             log("CHANNEL_OPEN_FAILED", ["error": "\(error)"])
-            return .failed(ChannelOpenFailure.from(error))
+            return .failed(ChannelOpenFailure.from(error, funded: funded))
         }
     }
 
-    /// Moves the saved open on with a node channel event and says what the event was to it.
-    func apply(_ event: ChannelOpenEvent, lspPubkey: String, now: Date = Date()) -> ChannelOpenStep {
-        let step = ChannelOpenPolicy.step(open: pendingOpen, event: event, lspPubkey: lspPubkey, now: now)
-        switch step {
-        case .unrelated:
-            return step
-        case let .save(open):
-            save(open)
-        case .ready, .refused, .fundedClose:
-            save(nil)
-        }
-        log("CHANNEL_OPEN_STEP", ["step": "\(step)", "user_channel_id": event.userChannelId])
+    /// Moves the saved open on with a node channel event and says what the event was to it. The event's
+    /// direction comes from the node's list; `knownChannelIds` are channels the wallet already had.
+    func handle(
+        _ kind: ChannelOpenEvent.Kind,
+        userChannelId: String,
+        counterparty: String?,
+        listedChannels: [ChannelSnapshot],
+        knownChannelIds: Set<String>,
+        lspPubkey: String,
+        now: Date = Date()
+    ) -> ChannelOpenStep {
+        let event = ChannelOpenEvent(
+            kind: kind,
+            userChannelId: userChannelId,
+            counterpartyNodeId: counterparty,
+            isOutbound: listedChannels.first { $0.userChannelId == userChannelId }?.isOutbound
+        )
+        let step = ChannelOpenPolicy.step(
+            open: pendingOpen,
+            event: event,
+            lspPubkey: lspPubkey,
+            knownChannelIds: knownChannelIds,
+            now: now
+        )
+        commit(step, userChannelId: userChannelId)
         return step
+    }
+
+    /// Settles the saved open against the node's channels, for the events the app never saw.
+    func reconcile(listedChannels: [ChannelSnapshot], lspPubkey: String, now: Date = Date()) {
+        let step = ChannelOpenPolicy.reconcile(
+            open: pendingOpen,
+            listed: listedChannels,
+            isOpenInFlight: isOpenInFlight,
+            lspPubkey: lspPubkey,
+            now: now
+        )
+        commit(step, userChannelId: pendingOpen?.userChannelId)
     }
 
     /// Paying a first-payment invoice opens a channel, so no open starts until it expires.
@@ -167,9 +204,42 @@ final class ChannelOpenService {
         return .notAllowed(reason)
     }
 
+    private func commit(_ step: ChannelOpenStep, userChannelId: String?) {
+        switch step {
+        case .unrelated:
+            return
+        case let .save(open):
+            save(open)
+        case .ready, .fundedClose:
+            save(nil)
+        case .refused:
+            save(nil)
+            wasRefusedInFlight = isOpenInFlight
+        }
+        log("CHANNEL_OPEN_STEP", ["step": "\(step)", "user_channel_id": userChannelId ?? ""])
+    }
+
     /// The store first: the open is on disk before anything acts on it.
     private func save(_ open: PendingChannelOpen?) {
-        store.pendingOpen = open
+        if let open {
+            // An open that cannot be written keeps the last saved record rather than erasing it.
+            do { store.pendingOpenData = try JSONEncoder().encode(open) } catch {
+                log("CHANNEL_OPEN_UNSAVED", ["error": "\(error)"])
+            }
+        } else {
+            store.pendingOpenData = nil
+        }
         pendingOpen = open
+    }
+
+    /// Fails closed: an unreadable record still holds receive, a second open and on-chain sends.
+    private static func load(_ data: Data?, log: (String, [String: Any]) -> Void) -> PendingChannelOpen? {
+        guard let data else { return nil }
+        do {
+            return try JSONDecoder().decode(PendingChannelOpen.self, from: data)
+        } catch {
+            log("CHANNEL_OPEN_UNREADABLE", ["error": "\(error)"])
+            return .unreadable
+        }
     }
 }

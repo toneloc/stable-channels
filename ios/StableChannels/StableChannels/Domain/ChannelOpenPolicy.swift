@@ -80,27 +80,64 @@ enum ChannelOpenPolicy {
         return left > 0 ? UInt64(left.rounded(.up)) : 0
     }
 
-    /// What the node's channel event is to the saved open.
+    /// What the node's channel event is to the saved open; `knownChannelIds` are channels the wallet already had.
     static func step(
         open: PendingChannelOpen?,
         event: ChannelOpenEvent,
         lspPubkey: String,
+        knownChannelIds: Set<String>,
         now: Date
     ) -> ChannelOpenStep {
-        guard let open, open.owns(event, lspPubkey: lspPubkey) else { return .unrelated }
+        guard let open, open.owns(event, lspPubkey: lspPubkey, knownChannelIds: knownChannelIds) else {
+            return .unrelated
+        }
         switch event.kind {
         case let .pending(fundingTxid):
             guard open.fundingTxid == nil else { return .unrelated }
-            var funded = open
-            funded.userChannelId = event.userChannelId
-            funded.fundingTxid = fundingTxid
-            funded.fundedAt = now
-            return .save(funded)
+            return .save(open.adopting(userChannelId: event.userChannelId, fundingTxid: fundingTxid, now: now))
         case .ready:
             return .ready
         case .closed:
             return open.fundingTxid == nil ? .refused : .fundedClose
         }
+    }
+
+    /// What the node's channel list is to the saved open, for events the app never saw: a call cut short
+    /// by a kill, or events the notification extension handled.
+    static func reconcile(
+        open: PendingChannelOpen?,
+        listed: [ChannelSnapshot],
+        isOpenInFlight: Bool,
+        lspPubkey: String,
+        now: Date
+    ) -> ChannelOpenStep {
+        guard let open else { return .unrelated }
+        guard let channel = listed.first(where: { open.owns($0, lspPubkey: lspPubkey) }) else {
+            return unlisted(open, listed: listed, isOpenInFlight: isOpenInFlight, lspPubkey: lspPubkey)
+        }
+        if channel.isChannelReady {
+            return .ready
+        }
+        let adopted = open.adopting(userChannelId: channel.userChannelId, fundingTxid: channel.fundingTxid, now: now)
+        return adopted == open ? .unrelated : .save(adopted)
+    }
+
+    /// The node keeps a funded channel until it closes, so a funded open no longer listed has closed; an
+    /// unreadable open's channel is unknown, so it stays. An unfunded open goes only once no call may still
+    /// fund it and no channel to the LSP could be its own: sooner, a second open could spend the same coins.
+    private static func unlisted(
+        _ open: PendingChannelOpen,
+        listed: [ChannelSnapshot],
+        isOpenInFlight: Bool,
+        lspPubkey: String
+    ) -> ChannelOpenStep {
+        if open.locksOnchainSpend {
+            return open.userChannelId == nil ? .unrelated : .fundedClose
+        }
+        let mayBeItsChannel = listed.contains {
+            PendingChannelOpen.isOutboundToLsp($0.counterpartyNodeId, isOutbound: $0.isOutbound, lspPubkey: lspPubkey)
+        }
+        return isOpenInFlight || mayBeItsChannel ? .unrelated : .refused
     }
 }
 
@@ -167,6 +204,10 @@ struct PendingChannelOpen: Codable, Equatable {
         defaultValue: "Your account is being opened. Try again in a few minutes."
     )
 
+    /// A saved open that cannot be read: held as funded, so receive, a second open and on-chain sends stay
+    /// blocked until the node's channels settle it.
+    static let unreadable = PendingChannelOpen(startedAt: .distantPast, amountSats: 0, fundingTxid: "")
+
     let startedAt: Date
     let amountSats: UInt64
     var userChannelId: String?
@@ -182,20 +223,48 @@ struct PendingChannelOpen: Codable, Equatable {
     /// With its id saved, only that channel. Without one, only an outbound channel to the LSP that is not
     /// ready yet: never a channel the LSP opened for a first payment. A closed channel is no longer
     /// listed, so its unknown direction still counts, and the refusal of an open whose id the call has
-    /// not returned yet still ends it.
-    func owns(_ event: ChannelOpenEvent, lspPubkey: String) -> Bool {
-        if let userChannelId {
-            return userChannelId == event.userChannelId
-        }
-        guard event.counterpartyNodeId?.caseInsensitiveCompare(lspPubkey) == .orderedSame else { return false }
+    /// not returned yet still ends it; the close of a channel the wallet already had is that channel's.
+    func owns(_ event: ChannelOpenEvent, lspPubkey: String, knownChannelIds: Set<String>) -> Bool {
+        if let match = savedIdMatches(event.userChannelId) { return match }
         switch event.kind {
         case .pending:
-            return event.isOutbound == true
+            return Self.isOutboundToLsp(event.counterpartyNodeId, isOutbound: event.isOutbound, lspPubkey: lspPubkey)
         case .ready:
             return false
         case .closed:
-            return event.isOutbound != false
+            return Self.isLsp(event.counterpartyNodeId, lspPubkey: lspPubkey) && event.isOutbound != false
+                && !knownChannelIds.contains(event.userChannelId)
         }
+    }
+
+    /// A listed channel by the same rule as a pending event: its saved id, or else outbound to the LSP.
+    func owns(_ channel: ChannelSnapshot, lspPubkey: String) -> Bool {
+        if let match = savedIdMatches(channel.userChannelId) { return match }
+        return Self.isOutboundToLsp(channel.counterpartyNodeId, isOutbound: channel.isOutbound, lspPubkey: lspPubkey)
+    }
+
+    /// With a saved id only that channel is this open's; nil leaves it to the direction rule.
+    private func savedIdMatches(_ id: String) -> Bool? {
+        userChannelId.map { $0 == id }
+    }
+
+    /// The channel and funding the node reports for this open; `fundedAt` moves only with the funding.
+    func adopting(userChannelId: String, fundingTxid: String?, now: Date) -> PendingChannelOpen {
+        var adopted = self
+        adopted.userChannelId = userChannelId
+        if let fundingTxid, fundingTxid != self.fundingTxid {
+            adopted.fundingTxid = fundingTxid
+            adopted.fundedAt = now
+        }
+        return adopted
+    }
+
+    static func isOutboundToLsp(_ counterparty: String?, isOutbound: Bool?, lspPubkey: String) -> Bool {
+        isOutbound == true && isLsp(counterparty, lspPubkey: lspPubkey)
+    }
+
+    private static func isLsp(_ counterparty: String?, lspPubkey: String) -> Bool {
+        counterparty?.caseInsensitiveCompare(lspPubkey) == .orderedSame
     }
 }
 

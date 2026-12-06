@@ -963,7 +963,9 @@ extension ChannelSnapshot {
             unspendablePunishmentReserve: details.unspendablePunishmentReserve,
             channelValueSats: details.channelValueSats,
             confirmations: details.confirmations,
-            inboundCapacityMsat: details.inboundCapacityMsat
+            inboundCapacityMsat: details.inboundCapacityMsat,
+            isOutbound: details.isOutbound,
+            fundingTxid: details.fundingTxo.map { "\($0.txid)" }
         )
     }
 }
