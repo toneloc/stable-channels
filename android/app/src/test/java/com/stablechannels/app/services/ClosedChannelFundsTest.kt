@@ -45,6 +45,19 @@ class ClosedChannelFundsTest {
     ) = ClosedChannelFunds.from(lightning, sweeps, open, coopClosed, height)
 
     @Test
+    fun `the amount LDK counts for a never funded channel is found by its id`() {
+        val balances = listOf(onClose("dead", 98_929), onClose("live", 50_000))
+        assertEquals(98_929L, ClosedChannelFunds.neverFundedSats(balances, setOf("dead")))
+        assertEquals(0L, ClosedChannelFunds.neverFundedSats(balances, emptySet()))
+        assertEquals(0L, ClosedChannelFunds.neverFundedSats(balances, setOf("gone")))
+        // Only what waits for a close: funds a close put on chain are real.
+        val onChain = listOf(awaiting(98_929, 900_100, BalanceSource.HOLDER_FORCE_CLOSED))
+        assertEquals(0L, ClosedChannelFunds.neverFundedSats(onChain, setOf("closed")))
+        // And such a channel shows no closed-channel funds on Home.
+        assertNull(from(lightning = listOf(onClose("dead", 98_929)), coopClosed = setOf("dead")))
+    }
+
+    @Test
     fun openChannelIsNotCounted() {
         assertNull(
             from(
