@@ -91,7 +91,7 @@ final class ChannelOpenServiceTests: XCTestCase {
 
     func testInsufficientFundsIsTypedAndReleasesTheGuard() async {
         let opener = FakeOpener()
-        opener.result = .failure(NodeError.InsufficientFunds(message: ""))
+        opener.result = .failure(ChannelOpenFailure.insufficientFunds)
         let service = ChannelOpenService(opener: opener, log: { _, _ in })
 
         let outcome = await service.open(lsp: lsp, decision: .offerOpen(spendableSats: 50_000))
@@ -102,7 +102,7 @@ final class ChannelOpenServiceTests: XCTestCase {
 
     func testConnectionFailureMeansLspUnreachable() async {
         let opener = FakeOpener()
-        opener.result = .failure(NodeError.ConnectionFailed(message: ""))
+        opener.result = .failure(ChannelOpenFailure.lspUnreachable)
         let service = ChannelOpenService(opener: opener, log: { _, _ in })
 
         let outcome = await service.open(lsp: lsp, decision: .offerOpen(spendableSats: 50_000))
@@ -110,7 +110,7 @@ final class ChannelOpenServiceTests: XCTestCase {
         XCTAssertEqual(outcome, .failed(.lspUnreachable))
     }
 
-    func testOtherErrorsUseTheWalletCopy() async {
+    func testUntypedErrorsUseTheWalletCopy() async {
         let opener = FakeOpener()
         let error = NodeError.ChannelCreationFailed(message: "")
         opener.result = .failure(error)
@@ -129,9 +129,16 @@ final class ChannelOpenServiceTests: XCTestCase {
 
         _ = await service.open(lsp: lsp, decision: .offerOpen(spendableSats: 50_000))
         _ = await service.open(lsp: lsp, decision: .none(.noFunds))
-        opener.result = .failure(NodeError.ConnectionFailed(message: ""))
+        opener.result = .failure(ChannelOpenFailure.lspUnreachable)
         _ = await service.open(lsp: lsp, decision: .offerOpen(spendableSats: 50_000))
 
         XCTAssertEqual(events, ["CHANNEL_OPEN_STARTED", "CHANNEL_OPEN_REFUSED", "CHANNEL_OPEN_FAILED"])
+    }
+
+    /// The node adapter turns the LDK errors the use case acts on into `ChannelOpenFailure`.
+    func testTheAdapterTypesTheLdkErrorsItCanActOn() {
+        XCTAssertEqual(ChannelOpenFailure(NodeError.InsufficientFunds(message: "")), .insufficientFunds)
+        XCTAssertEqual(ChannelOpenFailure(NodeError.ConnectionFailed(message: "")), .lspUnreachable)
+        XCTAssertNil(ChannelOpenFailure(NodeError.ChannelCreationFailed(message: "")))
     }
 }

@@ -1,28 +1,19 @@
 import Foundation
-import LDKNode
 
 protocol ChannelOpening: AnyObject {
     /// Connects to the LSP and opens a channel with all spendable on-chain funds; returns the user channel id.
+    /// Node failures the use case can act on arrive as `ChannelOpenFailure`.
     func connectAndOpenChannelWithAll(pubkey: String, address: String) async throws -> String
 }
 
-enum ChannelOpenFailure: Equatable {
+enum ChannelOpenFailure: Error, Equatable {
     case insufficientFunds, lspUnreachable, refused(String)
 
     static let fallbackMessage = "The account could not be opened. Nothing was spent. Try again."
 
+    /// Any failure the opener did not type gets the wallet's usual copy.
     static func from(_ error: Error) -> ChannelOpenFailure {
-        if let nodeError = error as? NodeError {
-            switch nodeError {
-            case .InsufficientFunds:
-                return .insufficientFunds
-            case .ConnectionFailed:
-                return .lspUnreachable
-            default:
-                break
-            }
-        }
-        return .refused(WalletErrorMessages.operation(error, fallback: fallbackMessage))
+        error as? ChannelOpenFailure ?? .refused(WalletErrorMessages.operation(error, fallback: fallbackMessage))
     }
 }
 

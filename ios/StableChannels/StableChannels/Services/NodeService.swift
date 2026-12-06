@@ -473,13 +473,17 @@ class NodeService: AppNodeService {
         guard let node else { throw NodeServiceError.notRunning }
         // connect() blocks on TCP + Noise XK handshake; keep it off the caller's actor.
         let userChannelId = try await Task.detached(priority: .userInitiated) {
-            try node.connect(nodeId: pubkey, address: address, persist: true)
-            return try node.openChannelWithAll(
-                nodeId: pubkey,
-                address: address,
-                pushToCounterpartyMsat: nil,
-                channelConfig: nil
-            )
+            do {
+                try node.connect(nodeId: pubkey, address: address, persist: true)
+                return try node.openChannelWithAll(
+                    nodeId: pubkey,
+                    address: address,
+                    pushToCounterpartyMsat: nil,
+                    channelConfig: nil
+                )
+            } catch let error as NodeError {
+                throw ChannelOpenFailure(error) ?? error
+            }
         }.value
         refreshChannels()
         return userChannelId
@@ -961,5 +965,16 @@ extension ChannelSnapshot {
             confirmations: details.confirmations,
             inboundCapacityMsat: details.inboundCapacityMsat
         )
+    }
+}
+
+extension ChannelOpenFailure {
+    /// The LDK errors the open use case acts on; nil keeps any other error as it is.
+    init?(_ error: NodeError) {
+        switch error {
+        case .InsufficientFunds: self = .insufficientFunds
+        case .ConnectionFailed: self = .lspUnreachable
+        default: return nil
+        }
     }
 }
