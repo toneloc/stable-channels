@@ -15,7 +15,11 @@ object PaymentFailureRecorder {
         lookupAmountMsat: () -> Long?,
     ): RecordedPaymentFailure {
         val pendingSend = db.loadPendingSend()
-        if (pendingSend?.paymentId == paymentId) {
+        // The planned id matches too: the sender may have stopped before saving that it sent.
+        if (
+            pendingSend != null &&
+                (pendingSend.paymentId == paymentId || pendingSend.plannedPaymentId == paymentId)
+        ) {
             db.clearPendingSend()
             return RecordedPaymentFailure(isStability = true)
         }

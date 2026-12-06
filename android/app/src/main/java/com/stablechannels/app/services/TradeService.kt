@@ -139,8 +139,10 @@ class TradeService(
                     throw TradeValidationException(preparation.reason.userMessage())
             }
 
-        // This row is the recovery authority. It must exist before the non-refundable fee send.
-        val tradeDbId = databaseService.recordPreparedTrade(prepared)
+        // This row is the recovery authority. It must exist before the non-refundable fee send, and
+        // it holds the fee's payment id, so recovery never has to guess which payment was the fee.
+        val preimage = KeysendPreimage.random()
+        val tradeDbId = databaseService.recordPreparedTrade(prepared, preimage.paymentId)
         val paymentId =
             try {
                 val signature =
@@ -157,6 +159,7 @@ class TradeService(
                     prepared.feeMsat,
                     sc.counterparty,
                     listOf(CustomTlvRecord(Constants.STABLE_CHANNEL_TLV_TYPE.toULong(), envelope)),
+                    preimage,
                 )
             } catch (error: Exception) {
                 // LDK can fail to persist its payment row after starting the keysend. Leave
