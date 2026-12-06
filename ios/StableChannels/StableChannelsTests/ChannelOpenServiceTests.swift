@@ -44,11 +44,16 @@ private final class FakeOpener: ChannelOpening {
 
 /// The saved open and the first-payment invoice marker, kept in memory.
 final class InMemoryChannelOpenStore: ChannelOpenStore {
-    var pendingOpen: PendingChannelOpen?
+    var pendingOpenData: Data?
     var firstPaymentInvoiceAt: Date?
 
+    /// The saved open as written.
+    var pendingOpen: PendingChannelOpen? {
+        pendingOpenData.flatMap { try? JSONDecoder().decode(PendingChannelOpen.self, from: $0) }
+    }
+
     init(pendingOpen: PendingChannelOpen? = nil) {
-        self.pendingOpen = pendingOpen
+        pendingOpenData = pendingOpen.flatMap { try? JSONEncoder().encode($0) }
     }
 }
 
@@ -80,8 +85,30 @@ final class ChannelOpenServiceTests: XCTestCase {
         ChannelOpenService(opener: opener, store: store, feeRates: FixedFees(fees: fees), log: log)
     }
 
-    private func event(_ kind: ChannelOpenEvent.Kind, id: String = "u1") -> ChannelOpenEvent {
-        ChannelOpenEvent(kind: kind, userChannelId: id, counterpartyNodeId: lsp.pubkey, isOutbound: true)
+    private func lspChannel(_ id: String = "u1", ready: Bool = false) -> ChannelSnapshot {
+        ChannelSnapshot(ChannelDetailsFixture.channel(
+            id: id,
+            isReady: ready,
+            counterparty: lsp.pubkey,
+            isOutbound: true
+        ))
+    }
+
+    /// A node channel event as the app forwards it: a closed channel is no longer listed.
+    private func handle(
+        _ service: ChannelOpenService,
+        _ kind: ChannelOpenEvent.Kind,
+        id: String = "u1",
+        known: Set<String> = []
+    ) -> ChannelOpenStep {
+        service.handle(
+            kind,
+            userChannelId: id,
+            counterparty: lsp.pubkey,
+            listedChannels: kind == .closed ? [] : [lspChannel(id, ready: kind == .ready)],
+            knownChannelIds: known,
+            lspPubkey: lsp.pubkey
+        )
     }
 
     func testOfferOpenCallsTheNodeOnceAndStarts() async {
@@ -178,21 +205,16 @@ final class ChannelOpenServiceTests: XCTestCase {
         opener.result = .failure(ChannelOpenFailure.lspUnreachable)
         let store = InMemoryChannelOpenStore()
         let service = service(opener, store: store)
-        opener.duringCall = { [lsp] in
-            _ = service.apply(
-                ChannelOpenEvent(
-                    kind: .pending(fundingTxid: "tx1"),
-                    userChannelId: "u1",
-                    counterpartyNodeId: lsp.pubkey,
-                    isOutbound: true
-                ),
-                lspPubkey: lsp.pubkey
-            )
-        }
+        opener.duringCall = { _ = self.handle(service, .pending(fundingTxid: "tx1")) }
 
         let outcome = await service.open(lsp: lsp, decision: .offerOpen(quote))
 
-        XCTAssertEqual(outcome, .failed(.lspUnreachable))
+        // Not "nothing was spent": the coins are in the opening channel.
+        XCTAssertEqual(outcome, .failed(.refused(ChannelOpenFailure.fundedMessage)))
+        XCTAssertEqual(
+            ChannelOpenFailure.fundedMessage,
+            "Your account is being opened. Your bitcoin is in the opening channel."
+        )
         XCTAssertEqual(store.pendingOpen?.fundingTxid, "tx1")
         XCTAssertEqual(service.pendingOpen?.fundingTxid, "tx1")
     }
@@ -202,16 +224,12 @@ final class ChannelOpenServiceTests: XCTestCase {
         let opener = FakeOpener()
         let store = InMemoryChannelOpenStore()
         let service = service(opener, store: store)
-        opener.duringCall = { [lsp] in
-            _ = service.apply(
-                ChannelOpenEvent(kind: .closed, userChannelId: "u1", counterpartyNodeId: lsp.pubkey, isOutbound: nil),
-                lspPubkey: lsp.pubkey
-            )
-        }
+        opener.duringCall = { _ = self.handle(service, .closed) }
 
-        _ = await service.open(lsp: lsp, decision: .offerOpen(quote))
+        let outcome = await service.open(lsp: lsp, decision: .offerOpen(quote))
 
         XCTAssertNil(store.pendingOpen)
+        XCTAssertEqual(outcome, .failed(.refused(ChannelOpenStep.refusedMessage)))
     }
 
     func testUntypedErrorsUseTheWalletCopy() async {
@@ -244,14 +262,14 @@ final class ChannelOpenServiceTests: XCTestCase {
         let store = InMemoryChannelOpenStore(pendingOpen: PendingChannelOpen(startedAt: now, amountSats: 50_000))
         let service = service(FakeOpener(), store: store)
 
-        XCTAssertEqual(service.apply(event(.ready, id: "other"), lspPubkey: lsp.pubkey), .unrelated)
-        guard case .save = service.apply(event(.pending(fundingTxid: "tx1")), lspPubkey: lsp.pubkey) else {
+        XCTAssertEqual(handle(service, .ready, id: "other"), .unrelated)
+        guard case .save = handle(service, .pending(fundingTxid: "tx1")) else {
             return XCTFail("Expected the pending event to fund the open")
         }
         XCTAssertEqual(store.pendingOpen?.userChannelId, "u1")
         XCTAssertEqual(store.pendingOpen?.fundingTxid, "tx1")
 
-        XCTAssertEqual(service.apply(event(.ready), lspPubkey: lsp.pubkey), .ready)
+        XCTAssertEqual(handle(service, .ready), .ready)
         XCTAssertNil(store.pendingOpen)
         XCTAssertNil(service.pendingOpen)
     }
@@ -260,7 +278,7 @@ final class ChannelOpenServiceTests: XCTestCase {
         let unfunded = InMemoryChannelOpenStore(
             pendingOpen: PendingChannelOpen(startedAt: now, amountSats: 50_000, userChannelId: "u1")
         )
-        XCTAssertEqual(service(FakeOpener(), store: unfunded).apply(event(.closed), lspPubkey: lsp.pubkey), .refused)
+        XCTAssertEqual(handle(service(FakeOpener(), store: unfunded), .closed), .refused)
         XCTAssertNil(unfunded.pendingOpen)
 
         let funded = InMemoryChannelOpenStore(
@@ -268,8 +286,67 @@ final class ChannelOpenServiceTests: XCTestCase {
                 startedAt: now, amountSats: 50_000, userChannelId: "u1", fundingTxid: "tx1", fundedAt: now
             )
         )
-        XCTAssertEqual(service(FakeOpener(), store: funded).apply(event(.closed), lspPubkey: lsp.pubkey), .fundedClose)
+        XCTAssertEqual(handle(service(FakeOpener(), store: funded), .closed), .fundedClose)
         XCTAssertNil(funded.pendingOpen)
+    }
+
+    /// The close of a channel the wallet already had keeps the open and stays a close of that channel.
+    func testACloseOfAKnownChannelLeavesTheOpen() {
+        let store = InMemoryChannelOpenStore(pendingOpen: PendingChannelOpen(startedAt: now, amountSats: 50_000))
+        let service = service(FakeOpener(), store: store)
+
+        XCTAssertEqual(handle(service, .closed, id: "old", known: ["old"]), .unrelated)
+        XCTAssertNotNil(store.pendingOpen)
+        XCTAssertEqual(handle(service, .closed, id: "u2", known: ["old"]), .refused)
+        XCTAssertNil(store.pendingOpen)
+    }
+
+    /// The node's list adopts and ends an open whose events the app never saw.
+    func testReconcileAdoptsAndEndsTheOpenFromTheNodesList() {
+        let store = InMemoryChannelOpenStore(pendingOpen: PendingChannelOpen(startedAt: now, amountSats: 50_000))
+        let service = service(FakeOpener(), store: store)
+
+        service.reconcile(listedChannels: [lspChannel()], lspPubkey: lsp.pubkey)
+        XCTAssertEqual(store.pendingOpen?.userChannelId, "u1")
+        XCTAssertEqual(service.pendingOpen, store.pendingOpen)
+
+        service.reconcile(listedChannels: [lspChannel(ready: true)], lspPubkey: lsp.pubkey)
+        XCTAssertNil(store.pendingOpen)
+        XCTAssertNil(service.pendingOpen)
+    }
+
+    /// A stale unfunded open is dropped, but never while its call may still fund it.
+    func testReconcileDropsAStaleOpenButNotOneInFlight() async {
+        let opener = FakeOpener()
+        let store = InMemoryChannelOpenStore()
+        let service = service(opener, store: store)
+        var keptDuringCall: PendingChannelOpen?
+        opener.duringCall = { [lsp] in
+            service.reconcile(listedChannels: [], lspPubkey: lsp.pubkey)
+            keptDuringCall = store.pendingOpen
+        }
+
+        let outcome = await service.open(lsp: lsp, decision: .offerOpen(quote), now: now)
+
+        XCTAssertEqual(outcome, .started(userChannelId: "u1"))
+        XCTAssertEqual(keptDuringCall, PendingChannelOpen(startedAt: now, amountSats: 50_000))
+        service.reconcile(listedChannels: [], lspPubkey: lsp.pubkey)
+        XCTAssertNil(store.pendingOpen)
+        XCTAssertNil(service.pendingOpen)
+    }
+
+    /// Fails closed: an unreadable open still holds a second open and on-chain sends, and is audited.
+    func testAnUnreadableSavedOpenIsHeldAndAudited() async {
+        var events: [String] = []
+        let store = InMemoryChannelOpenStore()
+        store.pendingOpenData = Data("{\"amountSats\":".utf8)
+        let service = service(FakeOpener(), store: store, log: { event, _ in events.append(event) })
+
+        XCTAssertEqual(service.pendingOpen, .unreadable)
+        XCTAssertEqual(service.pendingOpen?.locksOnchainSpend, true)
+        let outcome = await service.open(lsp: lsp, decision: .offerOpen(quote))
+        XCTAssertEqual(outcome, .notAllowed(.openPending))
+        XCTAssertEqual(events, ["CHANNEL_OPEN_UNREADABLE", "CHANNEL_OPEN_REFUSED"])
     }
 
     func testTheFirstPaymentInvoiceIsRemembered() {
@@ -310,16 +387,18 @@ final class ChannelOpenServiceTests: XCTestCase {
         let store = UserDefaultsChannelOpenStore(defaults: defaults)
         let saved = PendingChannelOpen(startedAt: now, amountSats: 50_000, userChannelId: "u1", fundingTxid: "tx1")
 
-        store.pendingOpen = saved
+        let data = try JSONEncoder().encode(saved)
+
+        store.pendingOpenData = data
         store.firstPaymentInvoiceAt = now
 
         let reloaded = UserDefaultsChannelOpenStore(defaults: defaults)
-        XCTAssertEqual(reloaded.pendingOpen, saved)
+        XCTAssertEqual(reloaded.pendingOpenData, data)
         XCTAssertEqual(reloaded.firstPaymentInvoiceAt, now)
 
-        reloaded.pendingOpen = nil
+        reloaded.pendingOpenData = nil
         reloaded.firstPaymentInvoiceAt = nil
-        XCTAssertNil(UserDefaultsChannelOpenStore(defaults: defaults).pendingOpen)
+        XCTAssertNil(UserDefaultsChannelOpenStore(defaults: defaults).pendingOpenData)
         XCTAssertNil(UserDefaultsChannelOpenStore(defaults: defaults).firstPaymentInvoiceAt)
     }
 

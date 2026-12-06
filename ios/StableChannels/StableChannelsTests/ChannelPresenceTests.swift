@@ -23,6 +23,13 @@ final class ChannelPresenceTests: XCTestCase {
         XCTAssertEqual(snapshot.inboundCapacityMsat, 12_000_000)
     }
 
+    func testSnapshotKeepsDirectionAndFunding() {
+        let snapshot = ChannelSnapshot(ChannelDetailsFixture.channel(isOutbound: true, fundingTxid: "tx1"))
+        XCTAssertTrue(snapshot.isOutbound)
+        XCTAssertEqual(snapshot.fundingTxid, "tx1")
+        XCTAssertNil(ChannelSnapshot(ChannelDetailsFixture.channel()).fundingTxid)
+    }
+
     func testPresenceComesFromTheChannelListOnly() {
         XCTAssertEqual(ChannelPresence.of([]), .none)
         XCTAssertEqual(ChannelPresence.of([snapshot(isReady: false, confirmations: nil)]), .opening)

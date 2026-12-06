@@ -209,8 +209,94 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         ChannelOpenEvent(kind: kind, userChannelId: id, counterpartyNodeId: counterparty ?? lsp, isOutbound: isOutbound)
     }
 
-    private func step(_ open: PendingChannelOpen?, _ event: ChannelOpenEvent) -> ChannelOpenStep {
-        ChannelOpenPolicy.step(open: open, event: event, lspPubkey: lsp, now: now)
+    private func step(
+        _ open: PendingChannelOpen?,
+        _ event: ChannelOpenEvent,
+        known: Set<String> = []
+    ) -> ChannelOpenStep {
+        ChannelOpenPolicy.step(open: open, event: event, lspPubkey: lsp, knownChannelIds: known, now: now)
+    }
+
+    private func listed(
+        _ id: String = "u1",
+        ready: Bool = false,
+        outbound: Bool = true,
+        funding: String? = nil,
+        counterparty: String? = nil
+    ) -> ChannelSnapshot {
+        ChannelSnapshot(ChannelDetailsFixture.channel(
+            id: id,
+            isReady: ready,
+            counterparty: counterparty ?? lsp,
+            isOutbound: outbound,
+            fundingTxid: funding
+        ))
+    }
+
+    private func reconcile(
+        _ open: PendingChannelOpen?,
+        _ channels: [ChannelSnapshot],
+        inFlight: Bool = false
+    ) -> ChannelOpenStep {
+        ChannelOpenPolicy.reconcile(open: open, listed: channels, isOpenInFlight: inFlight, lspPubkey: lsp, now: now)
+    }
+
+    /// The node's list settles an open whose events the app never saw.
+    func testReconcileAdoptsTheOpensChannelFromTheList() {
+        var adopted = open(id: "u1", funding: "tx1")
+        adopted.fundedAt = now
+        XCTAssertEqual(reconcile(open(), [listed(funding: "tx1")]), .save(adopted))
+        XCTAssertEqual(reconcile(open(id: "u1"), [listed(funding: "tx1")]), .save(adopted))
+        XCTAssertEqual(reconcile(open(), [listed()]), .save(open(id: "u1")))
+        XCTAssertEqual(reconcile(open(id: "u1"), [listed()]), .unrelated)
+        XCTAssertEqual(reconcile(open(id: "u1", funding: "tx1"), [listed(funding: "tx1")]), .unrelated)
+        // A channel the LSP opened, or one to another node, is never the open's.
+        XCTAssertEqual(reconcile(open(), [listed(outbound: false), listed("u2", counterparty: "03ff")]), .refused)
+        XCTAssertEqual(reconcile(open(id: "u1"), [listed("u2", funding: "tx2")]), .unrelated)
+    }
+
+    func testReconcileEndsTheOpenOnceItsChannelIsReady() {
+        XCTAssertEqual(reconcile(open(id: "u1", funding: "tx1"), [listed(ready: true, funding: "tx1")]), .ready)
+        XCTAssertEqual(reconcile(open(), [listed(ready: true, funding: "tx1")]), .ready)
+        XCTAssertEqual(reconcile(nil, [listed(ready: true)]), .unrelated)
+    }
+
+    /// Dropped only when nothing is in flight and no channel to the LSP could be its own: a second open
+    /// of the same coins is never let through.
+    func testReconcileDropsAnUnfundedOpenOnlyWhenNothingCanBeItsChannel() {
+        XCTAssertEqual(reconcile(open(), []), .refused)
+        XCTAssertEqual(reconcile(open(id: "u1"), []), .refused)
+        XCTAssertEqual(reconcile(open(), [], inFlight: true), .unrelated)
+        XCTAssertEqual(reconcile(open(id: "u1"), [], inFlight: true), .unrelated)
+    }
+
+    /// A funded open's channel is persisted by the node: once it is no longer listed it closed.
+    func testReconcileEndsAFundedOpenWhoseChannelIsGone() {
+        XCTAssertEqual(reconcile(open(id: "u1", funding: "tx1"), []), .fundedClose)
+        XCTAssertEqual(reconcile(open(id: "u1", funding: "tx1"), [], inFlight: true), .fundedClose)
+    }
+
+    /// An unreadable open is held as funded until the list names its channel.
+    func testReconcileKeepsAnUnreadableOpenUntilItsChannelIsListed() {
+        XCTAssertTrue(PendingChannelOpen.unreadable.locksOnchainSpend)
+        XCTAssertEqual(reconcile(.unreadable, []), .unrelated)
+        var adopted = PendingChannelOpen.unreadable
+        adopted.userChannelId = "u1"
+        adopted.fundingTxid = "tx1"
+        adopted.fundedAt = now
+        XCTAssertEqual(reconcile(.unreadable, [listed(funding: "tx1")]), .save(adopted))
+        XCTAssertEqual(reconcile(.unreadable, [listed(ready: true)]), .ready)
+    }
+
+    /// A close of a channel the wallet already had is that channel's, not this open's refusal.
+    func testACloseOfAKnownChannelIsNotTheOpens() {
+        XCTAssertEqual(step(open(), event(.closed, id: "old", isOutbound: nil), known: ["old"]), .unrelated)
+        XCTAssertEqual(step(open(), event(.closed, id: "u1", isOutbound: nil), known: ["old"]), .refused)
+        // The open's own channel may already be the stable one when its pending event arrives.
+        XCTAssertEqual(
+            step(open(), event(.pending(fundingTxid: "tx1")), known: ["u1"]),
+            step(open(), event(.pending(fundingTxid: "tx1")))
+        )
     }
 
     func testNoSavedOpenIsUnrelated() {

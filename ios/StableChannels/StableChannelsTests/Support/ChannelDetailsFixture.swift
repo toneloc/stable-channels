@@ -8,12 +8,15 @@ enum ChannelDetailsFixture {
         isReady: Bool = true,
         confirmations: UInt32? = 6,
         outboundSats: UInt64 = 50_000,
-        inboundSats: UInt64 = 50_000
+        inboundSats: UInt64 = 50_000,
+        counterparty: String = "020202020202020202020202020202020202020202020202020202020202020202",
+        isOutbound: Bool = false,
+        fundingTxid: String? = nil
     ) -> ChannelDetails {
         ChannelDetails(
             channelId: id,
-            counterpartyNodeId: "020202020202020202020202020202020202020202020202020202020202020202",
-            fundingTxo: nil,
+            counterpartyNodeId: counterparty,
+            fundingTxo: fundingTxid.map { OutPoint(txid: $0, vout: 0) },
             fundingRedeemScript: nil,
             shortChannelId: nil,
             outboundScidAlias: nil,
@@ -26,7 +29,7 @@ enum ChannelDetailsFixture {
             inboundCapacityMsat: inboundSats * 1_000,
             confirmationsRequired: 1,
             confirmations: confirmations,
-            isOutbound: false,
+            isOutbound: isOutbound,
             isChannelReady: isReady,
             isUsable: isReady,
             isAnnounced: false,
