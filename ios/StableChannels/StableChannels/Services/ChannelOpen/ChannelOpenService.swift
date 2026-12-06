@@ -49,8 +49,8 @@ final class ChannelOpenService {
         case .offerOpen:
             break
         case .offerMove:
-            log("CHANNEL_OPEN_REFUSED", ["reason": "opening"])
-            return .notAllowed(.opening)
+            log("CHANNEL_OPEN_REFUSED", ["reason": "channelExists"])
+            return .notAllowed(.channelExists)
         case let .none(reason):
             log("CHANNEL_OPEN_REFUSED", ["reason": "\(reason)"])
             return .notAllowed(reason)

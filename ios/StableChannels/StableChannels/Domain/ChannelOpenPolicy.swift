@@ -1,10 +1,9 @@
 import Foundation
 
+/// When the wallet may open a channel from on-chain funds, or Move them into the one it has. No minimum amount.
 enum ChannelOpenPolicy {
-    static let minChannelSats: UInt64 = 20_000
-
     enum Reason: Equatable {
-        case noFunds, belowMinimum(minSats: UInt64), opening, waitingForConfirmation, closing, moveInFlight
+        case noFunds, opening, waitingForConfirmation, closing, moveInFlight, channelExists
     }
 
     enum Decision: Equatable {
@@ -31,13 +30,7 @@ enum ChannelOpenPolicy {
             }
             return spendableOnchainSats > 0 ? .offerMove : .none(.noFunds)
         case .none:
-            if spendableOnchainSats == 0 {
-                return .none(.noFunds)
-            }
-            if spendableOnchainSats < minChannelSats {
-                return .none(.belowMinimum(minSats: minChannelSats))
-            }
-            return .offerOpen(spendableSats: spendableOnchainSats)
+            return spendableOnchainSats > 0 ? .offerOpen(spendableSats: spendableOnchainSats) : .none(.noFunds)
         }
     }
 }

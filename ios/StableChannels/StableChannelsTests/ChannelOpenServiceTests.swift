@@ -82,10 +82,10 @@ final class ChannelOpenServiceTests: XCTestCase {
         let service = ChannelOpenService(opener: opener, log: { _, _ in })
 
         let moveOutcome = await service.open(lsp: lsp, decision: .offerMove)
-        let belowMinOutcome = await service.open(lsp: lsp, decision: .none(.belowMinimum(minSats: 20_000)))
+        let noFundsOutcome = await service.open(lsp: lsp, decision: .none(.noFunds))
 
-        XCTAssertEqual(moveOutcome, .notAllowed(.opening))
-        XCTAssertEqual(belowMinOutcome, .notAllowed(.belowMinimum(minSats: 20_000)))
+        XCTAssertEqual(moveOutcome, .notAllowed(.channelExists))
+        XCTAssertEqual(noFundsOutcome, .notAllowed(.noFunds))
         XCTAssertTrue(opener.calls.isEmpty)
     }
 
