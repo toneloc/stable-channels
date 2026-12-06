@@ -1223,6 +1223,14 @@ final class MempoolWebSocketServiceTests: XCTestCase {
         XCTAssertNil(OnchainAmount.total(of: [Int64.max, 1]))
         XCTAssertNil(OnchainAmount.total(of: [1, Int64.max]))
         XCTAssertNil(OnchainAmount.total(of: [OnchainAmount.maxSats, 1]))
+        XCTAssertEqual(
+            OnchainAmount.total(ofOutputSats: [UInt64(OnchainAmount.maxSats)]),
+            UInt64(OnchainAmount.maxSats)
+        )
+        XCTAssertNil(OnchainAmount.total(ofOutputSats: [UInt64(OnchainAmount.maxSats), 1]))
+        XCTAssertNil(OnchainAmount.total(ofOutputSats: [UInt64.max]))
+        XCTAssertTrue(OnchainAmount.isPossibleOutput(sats: UInt64(OnchainAmount.maxSats)))
+        XCTAssertFalse(OnchainAmount.isPossibleOutput(sats: UInt64(OnchainAmount.maxSats) + 1))
 
         XCTAssertEqual(OnchainAmount.msats(fromSats: 1000), 1_000_000)
         XCTAssertEqual(OnchainAmount.msats(fromSats: OnchainAmount.maxSats), UInt64(OnchainAmount.maxSats) * 1000)

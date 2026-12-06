@@ -128,6 +128,17 @@ final class RawSQL {
     /// the statement itself (sqlite3_changes is per-connection, so reading it in a
     /// separate call could observe another statement's count).
     func executeReturningChanges(_ sql: String, params: [SQLValue] = []) throws -> Int {
+        try execute(sql, params: params) { Int(sqlite3_changes($0)) }
+    }
+
+    /// Executes an INSERT and returns its row id, read under the same lock as the statement
+    /// (sqlite3_last_insert_rowid is per-connection, like sqlite3_changes).
+    func executeReturningRowId(_ sql: String, params: [SQLValue] = []) throws -> Int64 {
+        try execute(sql, params: params) { sqlite3_last_insert_rowid($0) }
+    }
+
+    /// Runs one statement and reads `result` from the connection before releasing the lock.
+    private func execute<T>(_ sql: String, params: [SQLValue], result read: (OpaquePointer) -> T) throws -> T {
         try synchronized {
             guard let db = getDB() else {
                 throw DatabaseError.executeFailed("Database handle is nil")
@@ -144,7 +155,7 @@ final class RawSQL {
             guard result == SQLITE_DONE || result == SQLITE_ROW else {
                 throw DatabaseError.executeFailed(String(cString: sqlite3_errmsg(db)))
             }
-            return Int(sqlite3_changes(db))
+            return read(db)
         }
     }
 
@@ -201,20 +212,6 @@ final class RawSQL {
                 try? execute("ROLLBACK")
                 throw error
             }
-        }
-    }
-
-    var changes: Int32 {
-        synchronized {
-            guard let db = getDB() else { return 0 }
-            return sqlite3_changes(db)
-        }
-    }
-
-    var lastInsertRowId: Int64 {
-        synchronized {
-            guard let db = getDB() else { return 0 }
-            return Int64(sqlite3_last_insert_rowid(db))
         }
     }
 }

@@ -242,6 +242,7 @@ class AppState {
     }
 
     var statusMessage: String = ""
+    private(set) var receivedBanner: ReceivedPaymentBanner?
     private let syncStatusMessages: Set<String> = [
         "Syncing wallet...",
         "Network unstable. Retrying wallet sync...",
@@ -279,6 +280,7 @@ class AppState {
         static let onchainTxids = "cached_onchain_wallet_txids"
         static let spendable = "cached_spendable_onchain_sats"
         static let hasReadyChannel = "cached_has_ready_channel"
+        static let lspSpendable = "cached_lsp_spendable_sats"
         static let btcPrice = "cached_btc_price"
         static let pendingAmount = "pending_outbound_onchain_sats"
         static let pendingIsSendAll = "pending_outbound_is_send_all"
@@ -340,8 +342,16 @@ class AppState {
     /// The active LSP configuration managed by `LSPService`.
     var activeLSP: LSPConfig { lspService.activeLSP }
 
+    private var channelSnapshots: [ChannelSnapshot] {
+        nodeService.channels.map(ChannelSnapshot.init)
+    }
+
     var channelPresence: ChannelPresence {
-        .of(nodeService.channels.map(ChannelSnapshot.init))
+        .of(channelSnapshots)
+    }
+
+    var lspLiquidity: LspLiquidity {
+        LspLiquidity(channels: channelSnapshots, stableChannelId: stableChannel.userChannelId)
     }
 
     var hasActiveChannel: Bool {
@@ -731,6 +741,7 @@ class AppState {
         pollingService?.walletReceiveTxids = { [weak self] in self?.nodeService.inboundOnchain()?.txids }
         pollingService?.onUpdate = { [weak self] in
             guard let self else { return }
+            self.refreshBannerIfItsRowFailed()
             self.notifyPaymentsChanged()
             self.refreshBalances()
             self.syncWalletsInBackground()
@@ -990,6 +1001,7 @@ class AppState {
         cachedOnchainTxids = nil
         shared?.set(Int64(0), forKey: BalanceCacheKey.spendable)
         shared?.set(false, forKey: BalanceCacheKey.hasReadyChannel)
+        shared?.set(Int64(0), forKey: BalanceCacheKey.lspSpendable)
         clearPendingOutboundSendCache(from: shared)
         shared?.set(false, forKey: "pending_push_payment")
         EmailPromptStore.shared.reset()
@@ -1773,6 +1785,7 @@ class AppState {
         } else {
             statusMessage = "Payment received: \(latest.amountSats.btcSpacedFormatted) BTC"
         }
+        receivedBanner = ReceivedPaymentBanner(message: statusMessage, paymentRowId: latest.id)
     }
 
     /// USD value for a payment row that was recorded without one: prefer the
@@ -2247,6 +2260,8 @@ class AppState {
             let sats = amountMsat / 1000
             statusMessage = "Payment received: \(sats.btcSpacedFormatted) BTC"
         }
+        receivedBanner = databaseService.paymentRepo.payment(paymentId: paymentIdStr)
+            .map { ReceivedPaymentBanner(message: statusMessage, paymentRowId: $0.id) }
 
         // Trigger payment received animation for user payments only
         if !isStabilityPayment {
@@ -4048,6 +4063,19 @@ class AppState {
     /// is what comes off; the row's [sats] may be the feed's.
     func receiveDropped(txid: String, sats: Int64) {
         depositBaseline.markRemoved(txid: txid, sats: walletInbound.sats[txid] ?? sats)
+        refreshBannerIfItsRowFailed()
+    }
+
+    /// The banner must not keep announcing a payment that has since failed; show the next eligible one, or none.
+    func refreshBannerIfItsRowFailed() {
+        guard let banner = receivedBanner,
+              banner.isStale(
+                  showing: statusMessage,
+                  row: try? databaseService?.paymentRepo.getPayment(byId: banner.paymentRowId)
+              ) else { return }
+        statusMessage = ""
+        receivedBanner = nil
+        refreshLatestPaymentStatus()
     }
 
     func detectOnchainDeposit() {
@@ -4742,7 +4770,7 @@ class AppState {
         let price = spotOrBookedPrice
         StabilityService.updateBalances(
             &stableChannel,
-            channels: nodeService.channels.map(ChannelSnapshot.init),
+            channels: channelSnapshots,
             onchainBalanceSats: onchainBalanceSats,
             price: price
         )
@@ -4754,6 +4782,15 @@ class AppState {
             stableChannel.note = ""
             StabilityService.recomputeNative(&stableChannel)
         }
+        cacheLspBackingIfNodeRunning()
+    }
+
+    /// Written once the stable channel is known, so a restore never caches another channel's side, or none.
+    /// A stopped node lists no channels, so it would cache 0 over the last real value.
+    func cacheLspBackingIfNodeRunning() {
+        guard nodeService.isRunning else { return }
+        UserDefaults(suiteName: Constants.appGroupIdentifier)?
+            .set(Int64(bitPattern: lspLiquidity.backingSats), forKey: BalanceCacheKey.lspSpendable)
     }
 
     private func currentChannelFundingTxidMatches(_ txid: String) -> Bool {

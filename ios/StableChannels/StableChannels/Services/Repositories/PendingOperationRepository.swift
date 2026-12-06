@@ -56,15 +56,14 @@ final class PendingOperationRepository {
     @discardableResult
     func updatePendingOperation(opId: String, closingTxid: String, status: String) -> Bool {
         do {
-            try rawSQL.execute(
+            return try rawSQL.executeReturningChanges(
                 """
                 UPDATE pending_operations
                 SET closing_txid = ?, status = ?, resolved_at = strftime('%s', 'now')
                 WHERE op_id = ? AND status = 'pending'
                 """,
                 params: [.text(closingTxid), .text(status), .text(opId)]
-            )
-            return rawSQL.changes > 0
+            ) > 0
         } catch {
             return false
         }
