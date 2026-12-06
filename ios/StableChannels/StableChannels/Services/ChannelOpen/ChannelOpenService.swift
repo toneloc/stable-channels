@@ -4,6 +4,23 @@ protocol ChannelOpening: AnyObject {
     /// Connects to the LSP and opens a channel with all spendable on-chain funds; returns the user channel id.
     /// Node failures the use case can act on arrive as `ChannelOpenFailure`.
     func connectAndOpenChannelWithAll(pubkey: String, address: String) async throws -> String
+    /// Whether the on-chain wallet has a record of the transaction `txid`.
+    func listsOnchainTx(_ txid: String) -> Bool
+    /// When the last on-chain wallet sync ended; nil before the first.
+    func lastOnchainSyncEndedAt() -> Date?
+    /// The amounts of the wallet's on-chain deposits, newest first.
+    func depositSatsNewestFirst() -> [UInt64]
+    func closeChannel(userChannelId: String, counterpartyNodeId: String) throws
+}
+
+/// The wallet's side of the open rule; the service adds the open's own state.
+struct ChannelOpenWallet: Equatable {
+    let presence: ChannelPresence
+    let isChannelClosing: Bool
+    let isMovePending: Bool
+    let isOnchainSendInFlight: Bool
+    let totalOnchainSats: UInt64
+    let spendableOnchainSats: UInt64
 }
 
 /// Where the saved open and the first-payment invoice marker live; each write is done when it returns.
@@ -57,12 +74,79 @@ enum ChannelOpenFailure: Error, Equatable {
         }
         return error as? ChannelOpenFailure ?? .refused(WalletErrorMessages.operation(error, fallback: fallbackMessage))
     }
+
+    var message: String {
+        switch self {
+        case .insufficientFunds:
+            String(
+                localized: "error_channel_open_balance_changed",
+                defaultValue: "Your on-chain balance changed. Check the amount and try again."
+            )
+        case .lspUnreachable:
+            String(
+                localized: "error_channel_open_unreachable",
+                defaultValue: "Couldn't reach the provider. Nothing was moved."
+            )
+        case let .refused(message):
+            message
+        }
+    }
 }
 
 enum ChannelOpenOutcome: Equatable {
     case started(userChannelId: String)
     case notAllowed(ChannelOpenPolicy.Reason)
     case failed(ChannelOpenFailure)
+
+    /// What to show when nothing started; nil once the open did.
+    var message: String? {
+        switch self {
+        case .started:
+            nil
+        case let .failed(failure):
+            failure.message
+        case .notAllowed(.openPending):
+            String(localized: "error_channel_open_already_opening", defaultValue: "An account is already being opened.")
+        case .notAllowed(.noFeeEstimate):
+            String(
+                localized: "error_channel_open_no_fee",
+                defaultValue: "The network fee could not be estimated. Try again later."
+            )
+        case .notAllowed(.belowMinimum):
+            ChannelOpenPolicy.blockedNote(.belowMinimum, invoiceSecsLeft: 0)
+        case .notAllowed:
+            String(
+                localized: "error_channel_open_not_available",
+                defaultValue: "Opening an account is not available right now."
+            )
+        }
+    }
+}
+
+enum ChannelOpenCancelOutcome: Equatable {
+    /// The node was asked to close the channel; the open ends when that close arrives.
+    case requested
+    /// The funding may be on the network, or a cancel was already asked for.
+    case tooLate
+    /// The node did not close the channel; the open goes on.
+    case failed
+
+    var message: String? {
+        switch self {
+        case .requested:
+            nil
+        case .tooLate:
+            String(
+                localized: "error_channel_open_cancel_too_late",
+                defaultValue: "The transaction has reached the network, so the account is still being opened."
+            )
+        case .failed:
+            String(
+                localized: "error_channel_open_cancel_failed",
+                defaultValue: "Opening could not be cancelled right now. Try again later."
+            )
+        }
+    }
 }
 
 @MainActor @Observable
@@ -77,6 +161,11 @@ final class ChannelOpenService {
     private var isOpenInFlight = false
     /// A refusal ended the open while its call ran.
     private var wasRefusedInFlight = false
+    /// The network fee of an open with the whole balance; nil until first estimated.
+    private(set) var quotedFeeSats: UInt64?
+    /// The saved open's channel and funding as the last reconcile found them.
+    private var openChannel: ChannelSnapshot?
+    private var fundingSight: FundingSight?
 
     init(
         opener: any ChannelOpening,
@@ -175,6 +264,78 @@ final class ChannelOpenService {
             now: now
         )
         commit(step, userChannelId: pendingOpen?.userChannelId)
+        openChannel = pendingOpen.flatMap { open in listedChannels.first { open.owns($0, lspPubkey: lspPubkey) } }
+        fundingSight = pendingOpen.flatMap(sight)
+    }
+
+    /// The open rule on the wallet's state and the open's own.
+    func decide(_ wallet: ChannelOpenWallet, now: Date = Date()) -> ChannelOpenPolicy.Decision {
+        ChannelOpenPolicy.decide(ChannelOpenPolicy.Inputs(
+            presence: wallet.presence,
+            isChannelClosing: wallet.isChannelClosing,
+            isMovePending: wallet.isMovePending,
+            hasPendingOpen: pendingOpen != nil,
+            isOnchainSendInFlight: wallet.isOnchainSendInFlight,
+            totalOnchainSats: wallet.totalOnchainSats,
+            spendableOnchainSats: wallet.spendableOnchainSats,
+            invoiceSecsLeft: invoiceSecsLeft(now: now),
+            feeSats: quotedFeeSats
+        ))
+    }
+
+    func refreshFee(balanceSats: UInt64) async {
+        quotedFeeSats = await feeSats(balanceSats: balanceSats, depositsNewestFirst: opener.depositSatsNewestFirst())
+    }
+
+    var canCancel: Bool {
+        ChannelOpenPolicy.canCancel(pendingOpen, sight: fundingSight)
+    }
+
+    var progress: ChannelOpenProgress? {
+        guard let open = pendingOpen else { return nil }
+        return ChannelOpenProgress(
+            amountSats: open.amountSats > 0 ? open.amountSats : nil,
+            fundingTxid: open.fundingTxid?.isEmpty == false ? open.fundingTxid : nil,
+            confirmations: openChannel?.confirmations.map(Int.init),
+            requiredConfirmations: openChannel?.confirmationsRequired.map(Int.init),
+            canCancel: canCancel
+        )
+    }
+
+    /// Gives up an open whose funding never reached the network by closing its channel. The funding stays
+    /// saved, so on-chain sends stay held, until the close arrives.
+    func cancel() -> ChannelOpenCancelOutcome {
+        guard canCancel, var open = pendingOpen, let channel = openChannel else {
+            log("CHANNEL_OPEN_CANCEL_REFUSED", [:])
+            return .tooLate
+        }
+        open.cancelRequested = true
+        // Saved before the node is asked: its close can arrive before the call returns.
+        save(open)
+        do {
+            try opener.closeChannel(
+                userChannelId: channel.userChannelId,
+                counterpartyNodeId: channel.counterpartyNodeId
+            )
+        } catch {
+            // The channel is still there, so the open goes on as it was.
+            open.cancelRequested = false
+            save(open)
+            log("CHANNEL_OPEN_CANCEL_FAILED", ["error": "\(error)"])
+            return .failed
+        }
+        log("CHANNEL_OPEN_CANCEL_REQUESTED", ["user_channel_id": channel.userChannelId])
+        return .requested
+    }
+
+    private func sight(_ open: PendingChannelOpen) -> FundingSight? {
+        guard let txid = open.fundingTxid, !txid.isEmpty else { return nil }
+        return ChannelOpenPolicy.fundingSight(
+            walletListsFunding: opener.listsOnchainTx(txid),
+            confirmations: openChannel?.confirmations ?? 0,
+            fundedAt: open.fundedAt,
+            lastSyncEndedAt: opener.lastOnchainSyncEndedAt()
+        )
     }
 
     /// Paying a first-payment invoice opens a channel, so no open starts until it expires.
@@ -210,12 +371,14 @@ final class ChannelOpenService {
             return
         case let .save(open):
             save(open)
-        case .ready, .fundedClose:
+        case .ready, .fundedClose, .cancelled:
             save(nil)
         case .refused:
             save(nil)
             wasRefusedInFlight = isOpenInFlight
         }
+        // Read for the open as it was; the next reconcile reads it again.
+        fundingSight = nil
         log("CHANNEL_OPEN_STEP", ["step": "\(step)", "user_channel_id": userChannelId ?? ""])
     }
 

@@ -490,6 +490,28 @@ class NodeService: AppNodeService {
         return userChannelId
     }
 
+    func listsOnchainTx(_ txid: String) -> Bool {
+        node?.listPayments().contains { payment in
+            if case let .onchain(paymentTxid, _) = payment.kind { return paymentTxid == txid }
+            return false
+        } ?? false
+    }
+
+    func lastOnchainSyncEndedAt() -> Date? {
+        node?.status().latestOnchainWalletSyncTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+    }
+
+    func depositSatsNewestFirst() -> [UInt64] {
+        (node?.listPayments() ?? [])
+            .filter { payment in
+                guard case .onchain = payment.kind, payment.direction == .inbound else { return false }
+                if case .failed = payment.status { return false }
+                return true
+            }
+            .sorted { $0.latestUpdateTimestamp > $1.latestUpdateTimestamp }
+            .compactMap { $0.amountMsat.map { $0 / 1000 } }
+    }
+
     func closeChannel(userChannelId: UserChannelId, counterpartyNodeId: PublicKey) throws {
         guard let node else { throw NodeServiceError.notRunning }
         try node.closeChannel(userChannelId: userChannelId, counterpartyNodeId: counterpartyNodeId)
@@ -964,6 +986,7 @@ extension ChannelSnapshot {
             unspendablePunishmentReserve: details.unspendablePunishmentReserve,
             channelValueSats: details.channelValueSats,
             confirmations: details.confirmations,
+            confirmationsRequired: details.confirmationsRequired,
             inboundCapacityMsat: details.inboundCapacityMsat,
             isOutbound: details.isOutbound,
             fundingTxid: details.fundingTxo.map { "\($0.txid)" },

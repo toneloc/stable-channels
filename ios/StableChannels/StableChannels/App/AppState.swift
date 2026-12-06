@@ -2096,10 +2096,15 @@ class AppState {
             )
 
         case .channelClosed(let channelId, let userChannelId, let counterpartyNodeId, let reason):
-            // A refused open never held funds: no close to record or recover.
-            guard routeToChannelOpen(.closed, userChannelId, counterpartyNodeId) != .refused else {
+            // An open that ended with nothing moved: no close to record or recover, only its channel to forget.
+            if let message = routeToChannelOpen(.closed, userChannelId, counterpartyNodeId).endedWithNothingMoved {
+                rememberCooperativeClose(channelId, reason)
+                if stableChannel.userChannelId == userChannelId {
+                    stableChannel.forgetChannel()
+                    fundingTxid = nil
+                }
                 refreshBalances()
-                statusMessage = ChannelOpenStep.refusedMessage
+                statusMessage = message
                 return
             }
             handleChannelClosed(
@@ -2876,11 +2881,7 @@ class AppState {
         counterpartyNodeId: PublicKey?,
         reason: ClosureReason?
     ) {
-        if ClosedChannelFunds.isCooperative(reason) {
-            let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
-            let ids = shared?.stringArray(forKey: Self.coopClosedChannelIdsKey) ?? []
-            shared?.set(ids + ["\(channelId)"], forKey: Self.coopClosedChannelIdsKey)
-        }
+        rememberCooperativeClose(channelId, reason)
         let balanceSats = stableChannel.stableReceiverBTC.sats
 
         var data: [String: Any] = [
@@ -2906,14 +2907,7 @@ class AppState {
         // Clear stable state if this is our channel or no channels remain
         if stableChannel.userChannelId == userChannelId.description || nodeService.channels.isEmpty {
             try? databaseService?.channelRepo.deleteChannel(userChannelId: "\(userChannelId)")
-            stableChannel.expectedUSD = .zero
-            stableChannel.backingSats = 0
-            stableChannel.nativeSats = 0
-            stableChannel.nativeChannelBTC = .zero
-            stableChannel.stableReceiverBTC = .zero
-            stableChannel.stableReceiverUSD = .zero
-            stableChannel.channelId = ""
-            stableChannel.userChannelId = ""
+            stableChannel.forgetChannel()
             // If LDK can't claim this close (lost or stale channel data, #348), the funds are found
             // by what spent the funding tx (#364). Skipped while LDK handles the close itself.
             if let closedFunding = fundingTxid {
@@ -2922,10 +2916,8 @@ class AppState {
                     await toRemoteRecovery.start(fundingTxid: closedFunding, fundingVout: closedVout)
                 }
             }
-            // Stale after close: would otherwise link to the old channel's funding tx.
+            // Stale after close: would otherwise link to the old channel's funding tx; its didSet clears the key.
             fundingTxid = nil
-            UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                .removeObject(forKey: "funding_txid")
             UserDefaults(suiteName: Constants.appGroupIdentifier)?
                 .removeObject(forKey: "funding_outpoint")
         }
@@ -2937,6 +2929,14 @@ class AppState {
         // Cancel prior; new task only clears state if generation still matches
         let opId = "close-\(userChannelId)"
         txidResolutionService.startCloseTxidResolver(opId: opId)
+    }
+
+    /// The closed channel card leaves cooperative closes out.
+    private func rememberCooperativeClose(_ channelId: ChannelId, _ reason: ClosureReason?) {
+        guard ClosedChannelFunds.isCooperative(reason) else { return }
+        let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
+        let ids = shared?.stringArray(forKey: Self.coopClosedChannelIdsKey) ?? []
+        shared?.set(ids + ["\(channelId)"], forKey: Self.coopClosedChannelIdsKey)
     }
 
     private func handleCloseTxidResolved(opId: String, closingTxid: String) {

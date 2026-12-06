@@ -40,6 +40,29 @@ private final class FakeOpener: ChannelOpening {
         }
         return try result.get()
     }
+
+    var listedTxids: Set<String> = []
+    var syncEndedAt: Date?
+    var deposits: [UInt64] = []
+    var closeCalls: [String] = []
+    var closeError: Error?
+
+    func listsOnchainTx(_ txid: String) -> Bool {
+        listedTxids.contains(txid)
+    }
+
+    func lastOnchainSyncEndedAt() -> Date? {
+        syncEndedAt
+    }
+
+    func depositSatsNewestFirst() -> [UInt64] {
+        deposits
+    }
+
+    func closeChannel(userChannelId: String, counterpartyNodeId _: String) throws {
+        closeCalls.append(userChannelId)
+        if let closeError { throw closeError }
+    }
 }
 
 /// The saved open and the first-payment invoice marker, kept in memory.
@@ -443,5 +466,201 @@ final class ChannelOpenServiceTests: XCTestCase {
         XCTAssertEqual(ChannelOpenFailure(NodeError.InsufficientFunds(message: "")), .insufficientFunds)
         XCTAssertEqual(ChannelOpenFailure(NodeError.ConnectionFailed(message: "")), .lspUnreachable)
         XCTAssertNil(ChannelOpenFailure(NodeError.ChannelCreationFailed(message: "")))
+    }
+
+    // MARK: - Home and the confirm sheet
+
+    private func wallet(
+        presence: ChannelPresence = .none,
+        isOnchainSendInFlight: Bool = false,
+        total: UInt64 = 50_000,
+        spendable: UInt64 = 50_000
+    ) -> ChannelOpenWallet {
+        ChannelOpenWallet(
+            presence: presence,
+            isChannelClosing: false,
+            isMovePending: false,
+            isOnchainSendInFlight: isOnchainSendInFlight,
+            totalOnchainSats: total,
+            spendableOnchainSats: spendable
+        )
+    }
+
+    /// The wallet's state comes from the caller; the saved open, the invoice and the fee from the service.
+    func testTheRuleReadsTheOpensOwnState() async {
+        let opener = FakeOpener()
+        opener.deposits = [50_000]
+        let store = InMemoryChannelOpenStore()
+        let service = service(opener, store: store)
+
+        XCTAssertEqual(service.decide(wallet(), now: now), .none(.noFeeEstimate))
+        await service.refreshFee(balanceSats: 50_000)
+        // One input at the six-block rate of 5 sat/vB: (54 + 68) * 5.
+        XCTAssertEqual(
+            service.decide(wallet(), now: now),
+            .offerOpen(ChannelOpenQuote(amountSats: 50_000, feeSats: 610))
+        )
+        XCTAssertEqual(service.decide(wallet(isOnchainSendInFlight: true), now: now), .none(.onchainSendInFlight))
+        XCTAssertEqual(service.decide(wallet(spendable: 40_000), now: now), .none(.depositConfirming))
+
+        service.noteFirstPaymentInvoice(now: now)
+        XCTAssertEqual(service.decide(wallet(), now: now), .none(.invoiceLive))
+
+        store.firstPaymentInvoiceAt = nil
+        let opened = await service.open(lsp: lsp, decision: service.decide(wallet(), now: now), now: now)
+        XCTAssertEqual(opened, .started(userChannelId: "u1"))
+        XCTAssertEqual(service.decide(wallet(), now: now), .none(.openPending))
+    }
+
+    /// The fee counts the coins the balance is made of, read from the node.
+    func testTheFeeCountsTheDepositsAsInputs() async {
+        let opener = FakeOpener()
+        opener.deposits = [20_000, 20_000, 20_000, 20_000]
+        let service = service(opener)
+
+        await service.refreshFee(balanceSats: 50_000)
+
+        XCTAssertEqual(service.quotedFeeSats, ChannelOpenFee.estimateSats(rateSatVb: 5, inputs: 3))
+    }
+
+    private func fundedStore() -> InMemoryChannelOpenStore {
+        InMemoryChannelOpenStore(pendingOpen: PendingChannelOpen(
+            startedAt: now,
+            amountSats: 50_000,
+            userChannelId: "u1",
+            fundingTxid: "tx1",
+            fundedAt: now
+        ))
+    }
+
+    private var syncAfterTheFunding: Date {
+        now + ChannelOpenPolicy.fundingSightGraceSecs + TimeInterval(Constants.onchainWalletSyncTimeoutSecs)
+    }
+
+    private func fundingChannel(confirmations: UInt32 = 0) -> ChannelSnapshot {
+        ChannelSnapshot(ChannelDetailsFixture.channel(
+            id: "u1",
+            isReady: false,
+            confirmations: confirmations,
+            counterparty: lsp.pubkey,
+            isOutbound: true,
+            fundingTxid: "tx1"
+        ))
+    }
+
+    /// Home shows the open with its funding's confirmations, and offers no cancel while it may be out there.
+    func testProgressShowsTheFundingConfirmations() {
+        let opener = FakeOpener()
+        let service = service(opener, store: fundedStore())
+
+        service.reconcile(listedChannels: [fundingChannel(confirmations: 1)], lspPubkey: lsp.pubkey)
+
+        XCTAssertEqual(service.progress, ChannelOpenProgress(
+            amountSats: 50_000,
+            fundingTxid: "tx1",
+            confirmations: 1,
+            requiredConfirmations: 1,
+            canCancel: false
+        ))
+    }
+
+    func testNoProgressWithoutASavedOpen() {
+        let service = service(FakeOpener())
+        service.reconcile(listedChannels: [fundingChannel()], lspPubkey: lsp.pubkey)
+        XCTAssertNil(service.progress)
+    }
+
+    /// A funding a later sync did not find is cancelled by closing its channel, once; the close ends it.
+    func testAnUnseenFundingCanBeCancelledOnce() {
+        let opener = FakeOpener()
+        opener.syncEndedAt = syncAfterTheFunding
+        let store = fundedStore()
+        let service = service(opener, store: store)
+
+        service.reconcile(listedChannels: [fundingChannel()], lspPubkey: lsp.pubkey)
+        XCTAssertTrue(service.canCancel)
+        XCTAssertEqual(service.progress?.canCancel, true)
+
+        XCTAssertEqual(service.cancel(), .requested)
+        XCTAssertEqual(opener.closeCalls, ["u1"])
+        XCTAssertEqual(store.pendingOpen?.cancelRequested, true)
+        XCTAssertEqual(store.pendingOpen?.fundingTxid, "tx1")
+        XCTAssertFalse(service.canCancel)
+
+        XCTAssertEqual(service.cancel(), .tooLate)
+        XCTAssertEqual(opener.closeCalls, ["u1"])
+
+        XCTAssertEqual(handle(service, .closed), .cancelled)
+        XCTAssertNil(store.pendingOpen)
+    }
+
+    /// A sight read for one open never offers Cancel for the next before the node is read again.
+    func testANewOpenIsNotCancellableOnTheLastOnesSight() async {
+        let opener = FakeOpener()
+        opener.syncEndedAt = syncAfterTheFunding
+        let service = service(opener, store: fundedStore())
+        service.reconcile(listedChannels: [fundingChannel()], lspPubkey: lsp.pubkey)
+        XCTAssertEqual(service.cancel(), .requested)
+        XCTAssertEqual(handle(service, .closed), .cancelled)
+
+        opener.result = .success("u2")
+        _ = await service.open(lsp: lsp, decision: .offerOpen(quote), now: now)
+        _ = handle(service, .pending(fundingTxid: "tx2"), id: "u2")
+
+        XCTAssertEqual(service.pendingOpen?.fundingTxid, "tx2")
+        XCTAssertFalse(service.canCancel)
+    }
+
+    func testAFundingOnTheNetworkOrNotYetCheckedIsNotCancelled() {
+        let opener = FakeOpener()
+        let service = service(opener, store: fundedStore())
+
+        service.reconcile(listedChannels: [fundingChannel()], lspPubkey: lsp.pubkey)
+        XCTAssertFalse(service.canCancel)
+        XCTAssertEqual(service.cancel(), .tooLate)
+
+        opener.syncEndedAt = syncAfterTheFunding
+        opener.listedTxids = ["tx1"]
+        service.reconcile(listedChannels: [fundingChannel()], lspPubkey: lsp.pubkey)
+        XCTAssertFalse(service.canCancel)
+        XCTAssertEqual(service.cancel(), .tooLate)
+        XCTAssertEqual(opener.closeCalls, [])
+    }
+
+    /// The node did not close the channel, so the open goes on and can be cancelled again.
+    func testAFailedCloseLeavesTheOpenCancellable() {
+        let opener = FakeOpener()
+        opener.syncEndedAt = syncAfterTheFunding
+        opener.closeError = NodeServiceError.notRunning
+        let store = fundedStore()
+        let service = service(opener, store: store)
+        service.reconcile(listedChannels: [fundingChannel()], lspPubkey: lsp.pubkey)
+
+        XCTAssertEqual(service.cancel(), .failed)
+
+        XCTAssertEqual(store.pendingOpen?.cancelRequested, false)
+        XCTAssertTrue(service.canCancel)
+    }
+
+    func testCancelOutcomesExplainThemselves() {
+        XCTAssertNil(ChannelOpenCancelOutcome.requested.message)
+        XCTAssertEqual(
+            ChannelOpenCancelOutcome.tooLate.message,
+            "The transaction has reached the network, so the account is still being opened."
+        )
+        XCTAssertEqual(
+            ChannelOpenCancelOutcome.failed.message,
+            "Opening could not be cancelled right now. Try again later."
+        )
+    }
+
+    /// AppState hands the rule the on-chain send it is still waiting on.
+    func testAppStateWiresTheSendInFlight() {
+        let appState = AppState(channelOpenStore: InMemoryChannelOpenStore())
+        appState.onchainBalanceSats = 50_000
+        appState.spendableOnchainSats = 50_000
+        appState.pendingOutboundSend = BalanceCalculator.PendingOutboundSend(amountSats: 1_000, txids: ["s1"])
+
+        XCTAssertEqual(appState.channelOpenService.decide(ChannelOpenWallet(appState)), .none(.onchainSendInFlight))
     }
 }
