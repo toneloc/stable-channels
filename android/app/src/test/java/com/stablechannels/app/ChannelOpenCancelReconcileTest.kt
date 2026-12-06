@@ -2,6 +2,9 @@ package com.stablechannels.app
 
 import android.content.Context
 import com.stablechannels.app.services.ChannelOpenMessages
+import com.stablechannels.app.services.ChannelOpenPolicy
+import com.stablechannels.app.services.ClosedOpen
+import com.stablechannels.app.services.OpenCandidate
 import com.stablechannels.app.services.PendingChannelOpen
 import com.stablechannels.app.services.PendingChannelOpenStore
 import org.junit.Assert.assertEquals
@@ -61,6 +64,28 @@ class ChannelOpenCancelReconcileTest {
         assertEquals(mapOf(channelId to funding), store().cancelledOpens())
         assertEquals("42", store().endedUnfundedId)
         assertEquals(ChannelOpenMessages.CANCELLED, state.statusMessage.value)
+    }
+
+    @Test
+    fun `an open that sent no funding ends with a marker, so its close coming late is a repeat`() {
+        val state = reconciled(PendingChannelOpen(1, 100_000, userChannelId = "42"))
+
+        assertNull(store().load())
+        assertEquals("42", store().endedUnfundedId)
+        assertEquals(emptyMap<String, String>(), store().cancelledOpens())
+        assertEquals(ChannelOpenMessages.NOT_CREATED, state.statusMessage.value)
+        assertEquals(
+            ClosedOpen.UNFUNDED_AGAIN,
+            ChannelOpenPolicy.closedOpen(null, store().endedUnfundedId, OpenCandidate("42")),
+        )
+    }
+
+    @Test
+    fun `an open that sent no funding and has no id ends without a marker`() {
+        reconciled(PendingChannelOpen(1, 100_000))
+
+        assertNull(store().load())
+        assertNull(store().endedUnfundedId)
     }
 
     @Test

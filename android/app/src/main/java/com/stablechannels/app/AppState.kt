@@ -5303,8 +5303,10 @@ class AppState(private val context: Context) : ViewModel() {
                             (cancelled == null ||
                                 keepCancelledOpen(cancelled.first, cancelled.second))
                     if (ends) {
-                        if (cancelled != null) {
-                            // A close that is still to come is then a repeat, not a channel close.
+                        // Nothing moved, so a close that is still to come is then a repeat, not a
+                        // channel close. A funded open's close is a real one and is left alone. An
+                        // open saved without an id has none to remember.
+                        if (cancelled != null || open.fundingTxid == null) {
                             open.userChannelId?.let { channelOpenStore.endedUnfundedId = it }
                         }
                         setPendingChannelOpen(null)
