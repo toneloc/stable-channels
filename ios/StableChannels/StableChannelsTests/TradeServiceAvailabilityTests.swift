@@ -79,6 +79,8 @@ final class TradeServiceAvailabilityTests: XCTestCase {
         defer { cache.removePersistentDomain(forName: suite) }
         cache.set(Int64(50_000), forKey: AppState.BalanceCacheKey.lightning)
         cache.set(true, forKey: AppState.BalanceCacheKey.hasReadyChannel)
+        // The LSP side is funded, so only the build decides whether a sell is offered.
+        cache.set(Int64(100_000), forKey: AppState.BalanceCacheKey.lspSpendable)
         func service(stabilityEnabled: Bool) -> TradeService {
             TradeService(
                 nodeService: nodeService,

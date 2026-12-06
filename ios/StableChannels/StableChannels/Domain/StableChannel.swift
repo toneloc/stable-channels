@@ -166,3 +166,10 @@ struct ChannelSnapshot: Equatable {
     var confirmations: UInt32?
     var inboundCapacityMsat: UInt64 = 0
 }
+
+extension ChannelSnapshot {
+    /// The stable channel once it is ready; nil while it opens or after it closes.
+    static func readyStable(in channels: [ChannelSnapshot], userChannelId: String) -> ChannelSnapshot? {
+        channels.first(where: { $0.userChannelId == userChannelId && $0.isChannelReady })
+    }
+}
