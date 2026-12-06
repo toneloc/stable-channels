@@ -475,7 +475,7 @@ class NodeService: AppNodeService {
         let userChannelId = try await Task.detached(priority: .userInitiated) {
             do {
                 try node.connect(nodeId: pubkey, address: address, persist: true)
-                return try node.openChannelWithAll(
+                return try node.open0reserveChannelWithAll(
                     nodeId: pubkey,
                     address: address,
                     pushToCounterpartyMsat: nil,
@@ -975,6 +975,55 @@ extension ChannelOpenFailure {
         case .InsufficientFunds: self = .insufficientFunds
         case .ConnectionFailed: self = .lspUnreachable
         default: return nil
+        }
+    }
+}
+
+extension ClosureReason {
+    /// How a close reason is written to the audit log.
+    static func auditData(_ reason: ClosureReason?) -> [String: Any] {
+        guard let reason else { return ["kind": "UNKNOWN"] }
+        switch reason {
+        case .counterpartyForceClosed(let peerMsg):
+            return ["kind": "COUNTERPARTY_FORCE_CLOSED", "peer_msg": peerMsg]
+        case .holderForceClosed(let broadcastedLatestTxn, let message):
+            var d: [String: Any] = ["kind": "HOLDER_FORCE_CLOSED", "message": message]
+            if let broadcastedLatestTxn { d["broadcasted_latest_txn"] = broadcastedLatestTxn }
+            return d
+        case .legacyCooperativeClosure:
+            return ["kind": "LEGACY_COOPERATIVE_CLOSURE"]
+        case .counterpartyInitiatedCooperativeClosure:
+            return ["kind": "COUNTERPARTY_INITIATED_COOPERATIVE_CLOSURE"]
+        case .locallyInitiatedCooperativeClosure:
+            return ["kind": "LOCALLY_INITIATED_COOPERATIVE_CLOSURE"]
+        case .commitmentTxConfirmed:
+            return ["kind": "COMMITMENT_TX_CONFIRMED"]
+        case .fundingTimedOut:
+            return ["kind": "FUNDING_TIMED_OUT"]
+        case .processingError(let err):
+            return ["kind": "PROCESSING_ERROR", "err": err]
+        case .disconnectedPeer:
+            return ["kind": "DISCONNECTED_PEER"]
+        case .outdatedChannelManager:
+            return ["kind": "OUTDATED_CHANNEL_MANAGER"]
+        case .counterpartyCoopClosedUnfundedChannel:
+            return ["kind": "COUNTERPARTY_COOP_CLOSED_UNFUNDED_CHANNEL"]
+        case .locallyCoopClosedUnfundedChannel:
+            return ["kind": "LOCALLY_COOP_CLOSED_UNFUNDED_CHANNEL"]
+        case .fundingBatchClosure:
+            return ["kind": "FUNDING_BATCH_CLOSURE"]
+        case .htlCsTimedOut(let paymentHash):
+            var d: [String: Any] = ["kind": "HTLCS_TIMED_OUT"]
+            if let paymentHash { d["payment_hash"] = paymentHash }
+            return d
+        case .peerFeerateTooLow(let peerFeerateSatPerKw, let requiredFeerateSatPerKw):
+            return [
+                "kind": "PEER_FEERATE_TOO_LOW",
+                "peer_feerate_sat_per_kw": Int(peerFeerateSatPerKw),
+                "required_feerate_sat_per_kw": Int(requiredFeerateSatPerKw)
+            ]
+        @unknown default:
+            return ["kind": "OTHER"]
         }
     }
 }

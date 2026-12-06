@@ -21,10 +21,15 @@ final class ReceiveRoutePolicyTests: XCTestCase {
         )
     }
 
-    func testOpeningChannelStillUsesJitToday() {
+    /// A JIT invoice paid while the account opens would open a second channel.
+    func testAnOpeningAccountRefusesLightningReceives() {
         XCTAssertEqual(
             ReceiveRoutePolicy.route(presence: .opening, amountSats: 5_000, receivableSats: 5_000),
-            .jitChannel
+            .unavailable(.accountOpening)
+        )
+        XCTAssertEqual(
+            ReceiveRoutePolicy.route(presence: .opening, amountSats: nil, receivableSats: 0),
+            .unavailable(.accountOpening)
         )
     }
 
@@ -58,10 +63,6 @@ final class ReceiveRoutePolicyTests: XCTestCase {
             ReceiveRoutePolicy.route(presence: .none, amountSats: 5_000, receivableSats: 0),
             .jitChannel
         )
-        XCTAssertEqual(
-            ReceiveRoutePolicy.route(presence: .opening, amountSats: 5_000, receivableSats: 0),
-            .jitChannel
-        )
     }
 
     func testTheReceiveLimitIsQuotedInUsdRoundedDown() {
@@ -80,6 +81,10 @@ final class ReceiveRoutePolicyTests: XCTestCase {
         XCTAssertEqual(
             ReceiveRoutePolicy.message(.lspSideUnfunded, price: 100_000),
             "Receiving over Lightning turns on once Stable Channels adds its side of your account."
+        )
+        XCTAssertEqual(
+            ReceiveRoutePolicy.message(.accountOpening, price: 100_000),
+            "Your account is being opened. Receiving over Lightning turns on once Stable Channels adds its side."
         )
     }
 }

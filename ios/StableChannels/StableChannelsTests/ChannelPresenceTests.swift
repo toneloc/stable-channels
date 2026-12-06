@@ -50,6 +50,14 @@ final class ChannelPresenceTests: XCTestCase {
         XCTAssertEqual(ChannelPresence.of([opening, confirmed]), .readyConfirmed)
     }
 
+    /// A saved open is an opening account before the node lists its channel.
+    func testASavedOpenIsOpeningWhileNoChannelIsListed() {
+        XCTAssertEqual(ChannelPresence.none.withSavedOpen(true), .opening)
+        XCTAssertEqual(ChannelPresence.none.withSavedOpen(false), .none)
+        XCTAssertEqual(ChannelPresence.opening.withSavedOpen(true), .opening)
+        XCTAssertEqual(ChannelPresence.readyConfirmed.withSavedOpen(true), .readyConfirmed)
+    }
+
     func testMoveTargetNeedsReadyAndConfirmed() {
         XCTAssertTrue(ChannelPresence.isMoveTarget(isChannelReady: true, confirmations: 1))
         XCTAssertFalse(ChannelPresence.isMoveTarget(isChannelReady: true, confirmations: 0))

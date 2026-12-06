@@ -27,4 +27,9 @@ enum ChannelPresence: Equatable {
     var canMove: Bool {
         self == .readyConfirmed
     }
+
+    /// A saved open is an opening account before the node lists its channel.
+    func withSavedOpen(_ hasSavedOpen: Bool) -> ChannelPresence {
+        self == .none && hasSavedOpen ? .opening : self
+    }
 }

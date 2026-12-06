@@ -3,6 +3,7 @@ import Foundation
 enum ReceiveUnavailable: Equatable {
     case aboveLspBalance(maxSats: UInt64)
     case lspSideUnfunded
+    case accountOpening
 }
 
 enum ReceiveRoute: Equatable {
@@ -18,8 +19,11 @@ enum ReceiveRoutePolicy {
         receivableSats: UInt64
     ) -> ReceiveRoute {
         switch presence {
-        case .none, .opening:
+        case .none:
             return .jitChannel
+        case .opening:
+            // A JIT invoice paid now would open a second channel.
+            return .unavailable(.accountOpening)
         case .readyUnconfirmed, .readyConfirmed:
             if receivableSats == 0 {
                 return .unavailable(.lspSideUnfunded)
@@ -53,6 +57,11 @@ enum ReceiveRoutePolicy {
             return String(
                 localized: "error_receive_lsp_side_unfunded",
                 defaultValue: "Receiving over Lightning turns on once Stable Channels adds its side of your account."
+            )
+        case .accountOpening:
+            return String(
+                localized: "error_receive_account_opening",
+                defaultValue: "Your account is being opened. Receiving over Lightning turns on once Stable Channels adds its side."
             )
         }
     }

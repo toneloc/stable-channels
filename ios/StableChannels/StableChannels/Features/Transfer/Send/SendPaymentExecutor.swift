@@ -150,6 +150,7 @@ struct SendPaymentExecutor {
                 userInfo: [NSLocalizedDescriptionKey: "Invalid amount"]
             )
         }
+        try ensureNoOpenHoldsOnchain(appState)
         // A sweep has committed the whole on-chain balance to a splice-in; any on-chain send now
         // (splice-out or plain) would spend the same UTXOs. Checked before the branch because
         // isSpliceOut is false while sweeping, which would route the send around this guard.
@@ -214,12 +215,24 @@ struct SendPaymentExecutor {
         }
     }
 
+    /// An account's funding spent the wallet's coins; until its channel is ready they must not be spent again.
+    private static func ensureNoOpenHoldsOnchain(_ appState: AppState) throws {
+        guard appState.channelOpenService.pendingOpen?.locksOnchainSpend != true else {
+            throw NSError(
+                domain: "Send",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: PendingChannelOpen.spendLockedMessage]
+            )
+        }
+    }
+
     static func sendAllOnchain(
         address: String,
         price: Double,
         feeRateSatVb: Double?,
         appState: AppState
     ) async throws -> SendPaymentResult {
+        try ensureNoOpenHoldsOnchain(appState)
         guard !appState.isSweeping else {
             throw NSError(
                 domain: "Send",
