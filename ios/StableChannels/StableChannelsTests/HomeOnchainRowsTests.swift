@@ -519,6 +519,7 @@ final class ChannelOpenSheetModelTests: XCTestCase {
     private func model() -> ChannelOpenSheetModel {
         ChannelOpenSheetModel(actions: .init(
             decision: { self.decision },
+            refreshQuote: {},
             requiresAuth: { self.requiresAuth },
             authenticate: { reason in
                 self.authReasons.append(reason)
@@ -605,6 +606,7 @@ final class ChannelOpenSheetModelTests: XCTestCase {
         var quoteWhileOpening: ChannelOpenQuote?
         let opening = ChannelOpenSheetModel(actions: .init(
             decision: { self.decision },
+            refreshQuote: {},
             requiresAuth: { false },
             authenticate: { _ in true },
             authError: { nil },

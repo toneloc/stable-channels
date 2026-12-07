@@ -380,7 +380,7 @@ class AppState {
                 || !stableChannel.userChannelId.isEmpty
                 || hasReadyChannel,
             isChannelClosing: isChannelClosing,
-            isOpeningChannel: isOpeningChannel,
+            isOpeningChannel: channelOpenService.onchainHoldsFunding,
             isSweeping: isSweeping
         )
     }

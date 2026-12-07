@@ -4,7 +4,7 @@ import Foundation
 struct PendingChannelOpen: Codable, Equatable {
     static let spendLockedMessage = String(
         localized: "error_channel_open_spend_locked",
-        defaultValue: "Your account is being opened. Try again in a few minutes."
+        defaultValue: "Your account is being opened. On-chain sends are paused until it's ready."
     )
 
     /// A saved open that cannot be read: held as funded, so receive, a second open and on-chain sends stay
@@ -116,6 +116,12 @@ struct ChannelOpenEvent: Equatable {
     let isOutbound: Bool?
 }
 
+/// The channel of an open that ended with nothing moved, so its close event is never taken for a channel close.
+struct EndedOpen: Equatable {
+    let userChannelId: String
+    let wasCancelled: Bool
+}
+
 /// What a channel event is to the saved open.
 enum ChannelOpenStep: Equatable {
     /// Another channel, or no saved open.
@@ -130,8 +136,8 @@ enum ChannelOpenStep: Equatable {
     case fundedClose
     /// Closed after the user cancelled an open whose funding never reached the network: nothing moved.
     case cancelled
-    /// The close of a refused open's channel, arriving after the node's list had already ended the open.
-    case refusedEarlier
+    /// The close of an open's channel that the node's list had already ended with nothing moved.
+    case endedEarlier(EndedOpen)
     /// An unreadable open the node's channels show no trace of: nothing to tell the user.
     case released
 
@@ -148,8 +154,9 @@ enum ChannelOpenStep: Equatable {
     /// for every other step.
     var endedWithNothingMoved: String? {
         switch self {
-        case .refused, .refusedEarlier: Self.refusedMessage
+        case .refused: Self.refusedMessage
         case .cancelled: Self.cancelledMessage
+        case let .endedEarlier(ended): ended.wasCancelled ? Self.cancelledMessage : Self.refusedMessage
         case .unrelated, .save, .ready, .fundedClose, .released: nil
         }
     }

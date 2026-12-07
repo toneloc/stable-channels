@@ -84,7 +84,7 @@ struct HomeSavingsSectionView: View {
         }
         .accessibilityAddTraits(card.isExpandable ? .isButton : [])
         .sheet(isPresented: $showOpenSheet) {
-            ChannelOpenSheet(model: ChannelOpenSheetModel(actions: .live(appState)))
+            ChannelOpenSheet(model: ChannelOpenSheetModel(actions: .live(appState)), showBTC: showBTC)
         }
         .alert(
             String(localized: "channel_open_cancel_title", defaultValue: "Cancel opening the account?"),

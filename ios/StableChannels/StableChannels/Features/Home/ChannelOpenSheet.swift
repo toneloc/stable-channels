@@ -5,9 +5,11 @@ struct ChannelOpenSheet: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
     @State private var model: ChannelOpenSheetModel
+    private let showBTC: Bool
 
-    init(model: ChannelOpenSheetModel) {
+    init(model: ChannelOpenSheetModel, showBTC: Bool) {
         _model = State(initialValue: model)
+        self.showBTC = showBTC
     }
 
     private var title: String {
@@ -102,12 +104,12 @@ struct ChannelOpenSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
+                    // While opening this only closes the sheet: the saved open goes on and Home shows it.
                     Button(String(localized: "button_cancel", defaultValue: "Cancel")) { dismiss() }
-                        .disabled(model.isOpening)
                 }
             }
         }
-        .interactiveDismissDisabled(model.isOpening)
+        .task { await model.load() }
         .onChange(of: model.isDone) {
             if model.isDone { dismiss() }
         }
@@ -115,7 +117,7 @@ struct ChannelOpenSheet: View {
 
     private func row(_ label: String, _ sats: UInt64?) -> some View {
         row(label, text: sats.map {
-            HomeOnchainRows.amountText(sats: $0, btcPrice: appState.btcPrice, showBTC: false)
+            HomeOnchainRows.amountText(sats: $0, btcPrice: appState.btcPrice, showBTC: showBTC)
         } ?? "\u{2014}")
     }
 

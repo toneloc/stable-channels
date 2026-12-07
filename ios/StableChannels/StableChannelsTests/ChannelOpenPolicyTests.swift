@@ -214,14 +214,14 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         _ open: PendingChannelOpen?,
         _ event: ChannelOpenEvent,
         known: Set<String> = [],
-        refused: String? = nil
+        ended: EndedOpen? = nil
     ) -> ChannelOpenStep {
         ChannelOpenPolicy.step(
             open: open,
             event: event,
             lspPubkey: lsp,
             knownChannelIds: known,
-            refusedChannelId: refused,
+            ended: ended,
             now: now
         )
     }
@@ -328,11 +328,15 @@ final class ChannelOpenLifecycleTests: XCTestCase {
     /// The node's list ended the refused open before its close event arrived: still a refusal, not a close,
     /// and a newer open is left alone.
     func testTheCloseOfAnAlreadyRefusedOpenIsStillARefusal() {
-        XCTAssertEqual(step(nil, event(.closed, id: "u1", isOutbound: nil), refused: "u1"), .refusedEarlier)
-        XCTAssertEqual(step(open(), event(.closed, id: "u1", isOutbound: nil), refused: "u1"), .refusedEarlier)
-        XCTAssertEqual(step(nil, event(.closed, id: "u2", isOutbound: nil), refused: "u1"), .unrelated)
-        XCTAssertEqual(step(nil, event(.pending(fundingTxid: "tx1"), id: "u1"), refused: "u1"), .unrelated)
-        XCTAssertEqual(ChannelOpenStep.refusedEarlier.endedWithNothingMoved, ChannelOpenStep.refusedMessage)
+        let refused = EndedOpen(userChannelId: "u1", wasCancelled: false)
+        XCTAssertEqual(step(nil, event(.closed, id: "u1", isOutbound: nil), ended: refused), .endedEarlier(refused))
+        XCTAssertEqual(step(open(), event(.closed, id: "u1", isOutbound: nil), ended: refused), .endedEarlier(refused))
+        XCTAssertEqual(step(nil, event(.closed, id: "u2", isOutbound: nil), ended: refused), .unrelated)
+        XCTAssertEqual(step(nil, event(.pending(fundingTxid: "tx1"), id: "u1"), ended: refused), .unrelated)
+        XCTAssertEqual(ChannelOpenStep.endedEarlier(refused).endedWithNothingMoved, ChannelOpenStep.refusedMessage)
+        let cancelled = EndedOpen(userChannelId: "u1", wasCancelled: true)
+        XCTAssertEqual(step(nil, event(.closed, id: "u1", isOutbound: nil), ended: cancelled), .endedEarlier(cancelled))
+        XCTAssertEqual(ChannelOpenStep.endedEarlier(cancelled).endedWithNothingMoved, ChannelOpenStep.cancelledMessage)
     }
 
     /// A close of a channel the wallet already had is that channel's, not this open's refusal.
@@ -402,7 +406,7 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         XCTAssertTrue(open(id: "u1", funding: "tx1").locksOnchainSpend)
         XCTAssertEqual(
             PendingChannelOpen.spendLockedMessage,
-            "Your account is being opened. Try again in a few minutes."
+            "Your account is being opened. On-chain sends are paused until it's ready."
         )
     }
 
@@ -513,14 +517,16 @@ final class ChannelOpenFundingSightTests: XCTestCase {
         cancelled.cancelRequested = true
         let unfunded = PendingChannelOpen(startedAt: fundedAt, amountSats: 50_000)
 
-        XCTAssertTrue(ChannelOpenPolicy.canCancel(funded, sight: .unseen))
-        XCTAssertFalse(ChannelOpenPolicy.canCancel(funded, sight: .wait))
-        XCTAssertFalse(ChannelOpenPolicy.canCancel(funded, sight: .seen))
-        XCTAssertFalse(ChannelOpenPolicy.canCancel(funded, sight: nil))
-        XCTAssertFalse(ChannelOpenPolicy.canCancel(cancelled, sight: .unseen))
-        XCTAssertFalse(ChannelOpenPolicy.canCancel(unfunded, sight: .unseen))
-        XCTAssertFalse(ChannelOpenPolicy.canCancel(.unreadable, sight: .unseen))
-        XCTAssertFalse(ChannelOpenPolicy.canCancel(nil, sight: .unseen))
+        XCTAssertTrue(ChannelOpenPolicy.canCancel(funded, sight: .unseen, cancelInFlight: false))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(funded, sight: .wait, cancelInFlight: false))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(funded, sight: .seen, cancelInFlight: false))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(funded, sight: nil, cancelInFlight: false))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(funded, sight: .unseen, cancelInFlight: true))
+        // A cancel saved before a relaunch may never have reached the node: it can be asked again.
+        XCTAssertTrue(ChannelOpenPolicy.canCancel(cancelled, sight: .unseen, cancelInFlight: false))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(unfunded, sight: .unseen, cancelInFlight: false))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(.unreadable, sight: .unseen, cancelInFlight: false))
+        XCTAssertFalse(ChannelOpenPolicy.canCancel(nil, sight: .unseen, cancelInFlight: false))
     }
 }
 

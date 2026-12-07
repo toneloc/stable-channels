@@ -83,18 +83,18 @@ enum ChannelOpenPolicy {
     }
 
     /// What the node's channel event is to the saved open; `knownChannelIds` are channels the wallet already
-    /// had, `refusedChannelId` the channel of the last open the node's list showed refused.
+    /// had, `ended` the last open that ended with nothing moved.
     static func step(
         open: PendingChannelOpen?,
         event: ChannelOpenEvent,
         lspPubkey: String,
         knownChannelIds: Set<String>,
-        refusedChannelId: String?,
+        ended: EndedOpen?,
         now: Date
     ) -> ChannelOpenStep {
-        // User channel ids are random, so this close can only be the refusal a reconcile already settled.
-        if case .closed = event.kind, event.userChannelId == refusedChannelId {
-            return .refusedEarlier
+        // User channel ids are random, so this close can only be the end a reconcile already settled.
+        if case .closed = event.kind, let ended, event.userChannelId == ended.userChannelId {
+            return .endedEarlier(ended)
         }
         guard let open, open.owns(event, lspPubkey: lspPubkey, knownChannelIds: knownChannelIds) else {
             return .unrelated
@@ -191,10 +191,11 @@ extension ChannelOpenPolicy {
         return syncStartedBy >= fundedAt + fundingSightGraceSecs ? .unseen : .wait
     }
 
-    /// Only an open whose funding never reached the network, and never again once a cancel was asked for.
-    static func canCancel(_ open: PendingChannelOpen?, sight: FundingSight?) -> Bool {
+    /// Only an open whose funding never reached the network, and not while a cancel asked for in this run
+    /// is under way. A cancel saved before a relaunch may never have reached the node, so it can be asked again.
+    static func canCancel(_ open: PendingChannelOpen?, sight: FundingSight?, cancelInFlight: Bool) -> Bool {
         guard let open, open.fundingTxid?.isEmpty == false else { return false }
-        return sight == .unseen && !open.cancelRequested
+        return sight == .unseen && !cancelInFlight
     }
 
     /// Why Home cannot offer an open, for the blocks the user can wait out; nil for the rest.

@@ -20,6 +20,7 @@ extension ChannelOpenSheetModel.Actions {
     @MainActor static func live(_ appState: AppState) -> Self {
         Self(
             decision: { appState.channelOpenService.decide(ChannelOpenWallet(appState)) },
+            refreshQuote: { await appState.channelOpenService.refreshFee(balanceSats: appState.spendableOnchainSats) },
             requiresAuth: { UserDefaults.standard.bool(forKey: Constants.transactionAuthEnabledKey) },
             authenticate: { await appState.authenticate(reason: $0) },
             authError: { appState.authError },
@@ -33,6 +34,8 @@ extension ChannelOpenSheetModel.Actions {
 final class ChannelOpenSheetModel {
     struct Actions {
         let decision: () -> ChannelOpenPolicy.Decision
+        /// Estimates the fee again, so the sheet never shows an hours-old quote.
+        let refreshQuote: () async -> Void
         /// The user turned on confirmation for payments, as on-chain sends ask.
         let requiresAuth: () -> Bool
         let authenticate: (String) async -> Bool
@@ -76,6 +79,10 @@ final class ChannelOpenSheetModel {
         case let .none(reason): return ChannelOpenOutcome.notAllowed(reason).message
         case .offerMove: return ChannelOpenOutcome.notAllowed(.channelExists).message
         }
+    }
+
+    func load() async {
+        await actions.refreshQuote()
     }
 
     var canConfirm: Bool {
