@@ -82,14 +82,20 @@ enum ChannelOpenPolicy {
         return left > 0 ? UInt64(left.rounded(.up)) : 0
     }
 
-    /// What the node's channel event is to the saved open; `knownChannelIds` are channels the wallet already had.
+    /// What the node's channel event is to the saved open; `knownChannelIds` are channels the wallet already
+    /// had, `refusedChannelId` the channel of the last open the node's list showed refused.
     static func step(
         open: PendingChannelOpen?,
         event: ChannelOpenEvent,
         lspPubkey: String,
         knownChannelIds: Set<String>,
+        refusedChannelId: String?,
         now: Date
     ) -> ChannelOpenStep {
+        // User channel ids are random, so this close can only be the refusal a reconcile already settled.
+        if case .closed = event.kind, event.userChannelId == refusedChannelId {
+            return .refusedEarlier
+        }
         guard let open, open.owns(event, lspPubkey: lspPubkey, knownChannelIds: knownChannelIds) else {
             return .unrelated
         }
@@ -110,12 +116,19 @@ enum ChannelOpenPolicy {
         open: PendingChannelOpen?,
         listed: [ChannelSnapshot],
         isOpenInFlight: Bool,
+        walletSyncedSinceLoad: Bool,
         lspPubkey: String,
         now: Date
     ) -> ChannelOpenStep {
         guard let open else { return .unrelated }
         guard let channel = listed.first(where: { open.owns($0, lspPubkey: lspPubkey) }) else {
-            return unlisted(open, listed: listed, isOpenInFlight: isOpenInFlight, lspPubkey: lspPubkey)
+            return unlisted(
+                open,
+                listed: listed,
+                isOpenInFlight: isOpenInFlight,
+                walletSyncedSinceLoad: walletSyncedSinceLoad,
+                lspPubkey: lspPubkey
+            )
         }
         if channel.isChannelReady {
             return .ready
@@ -124,19 +137,23 @@ enum ChannelOpenPolicy {
         return adopted == open ? .unrelated : .save(adopted)
     }
 
-    /// The node keeps a funded channel until it closes, so a funded open no longer listed has closed; an
-    /// unreadable open's channel is unknown, so it stays. An unfunded open goes only once no call may still
-    /// fund it and no channel to the LSP could be its own: sooner, a second open could spend the same coins.
+    /// The node keeps a funded channel until it closes, so a funded open no longer listed has closed. An
+    /// unreadable open's channel is unknown: it goes only once a wallet sync since launch lists no channel
+    /// still opening. An unfunded open goes only once no call may still fund it and no channel to the LSP
+    /// could be its own (with a saved id, only that one): sooner, a second open could spend the same coins.
     private static func unlisted(
         _ open: PendingChannelOpen,
         listed: [ChannelSnapshot],
         isOpenInFlight: Bool,
+        walletSyncedSinceLoad: Bool,
         lspPubkey: String
     ) -> ChannelOpenStep {
         if open.locksOnchainSpend {
-            return open.userChannelId == nil ? .unrelated : open.closedAfterFunding
+            guard open.userChannelId == nil else { return open.closedAfterFunding }
+            let settled = walletSyncedSinceLoad && listed.allSatisfy(\.isChannelReady)
+            return settled ? .released : .unrelated
         }
-        let mayBeItsChannel = listed.contains {
+        let mayBeItsChannel = open.userChannelId == nil && listed.contains {
             PendingChannelOpen.isOutboundToLsp($0.counterpartyNodeId, isOutbound: $0.isOutbound, lspPubkey: lspPubkey)
         }
         return isOpenInFlight || mayBeItsChannel ? .unrelated : .refused

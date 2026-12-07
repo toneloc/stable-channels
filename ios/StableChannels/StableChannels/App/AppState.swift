@@ -1996,7 +1996,7 @@ class AppState {
         }
     }
 
-    private func handleEvent(_ event: Event, ackToken: EventAckToken? = nil) {
+    func handleEvent(_ event: Event, ackToken: EventAckToken? = nil) {
         switch event {
         case .channelPending(let channelId, let userChannelId, _, let counterpartyNodeId, let fundingTxo):
             if stableChannel.userChannelId.isEmpty {
@@ -2863,7 +2863,7 @@ class AppState {
         runOwnForceClose()
     }
 
-    /// What a channel event is to the saved open; the routing lives in `ChannelOpenService.handle`.
+    /// What a channel event is to the saved open; a channel the wallet recorded is never its refusal.
     private func routeToChannelOpen(
         _ kind: ChannelOpenEvent.Kind,
         _ userChannelId: UserChannelId,
@@ -2871,7 +2871,9 @@ class AppState {
     ) -> ChannelOpenStep {
         channelOpenService.handle(
             kind, userChannelId: userChannelId, counterparty: counterpartyNodeId, listedChannels: channelSnapshots,
-            knownChannelIds: [stableChannel.userChannelId], lspPubkey: activeLSP.pubkey
+            knownChannelIds: Set([stableChannel.userChannelId])
+                .union(databaseService?.channelRepo.recordedIds(userChannelId) ?? []),
+            lspPubkey: activeLSP.pubkey
         )
     }
 

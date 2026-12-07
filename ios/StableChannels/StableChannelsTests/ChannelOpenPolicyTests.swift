@@ -213,9 +213,17 @@ final class ChannelOpenLifecycleTests: XCTestCase {
     private func step(
         _ open: PendingChannelOpen?,
         _ event: ChannelOpenEvent,
-        known: Set<String> = []
+        known: Set<String> = [],
+        refused: String? = nil
     ) -> ChannelOpenStep {
-        ChannelOpenPolicy.step(open: open, event: event, lspPubkey: lsp, knownChannelIds: known, now: now)
+        ChannelOpenPolicy.step(
+            open: open,
+            event: event,
+            lspPubkey: lsp,
+            knownChannelIds: known,
+            refusedChannelId: refused,
+            now: now
+        )
     }
 
     private func listed(
@@ -237,9 +245,17 @@ final class ChannelOpenLifecycleTests: XCTestCase {
     private func reconcile(
         _ open: PendingChannelOpen?,
         _ channels: [ChannelSnapshot],
-        inFlight: Bool = false
+        inFlight: Bool = false,
+        synced: Bool = false
     ) -> ChannelOpenStep {
-        ChannelOpenPolicy.reconcile(open: open, listed: channels, isOpenInFlight: inFlight, lspPubkey: lsp, now: now)
+        ChannelOpenPolicy.reconcile(
+            open: open,
+            listed: channels,
+            isOpenInFlight: inFlight,
+            walletSyncedSinceLoad: synced,
+            lspPubkey: lsp,
+            now: now
+        )
     }
 
     /// The node's list settles an open whose events the app never saw.
@@ -253,7 +269,8 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         XCTAssertEqual(reconcile(open(id: "u1", funding: "tx1"), [listed(funding: "tx1")]), .unrelated)
         // A channel the LSP opened, or one to another node, is never the open's.
         XCTAssertEqual(reconcile(open(), [listed(outbound: false), listed("u2", counterparty: "03ff")]), .refused)
-        XCTAssertEqual(reconcile(open(id: "u1"), [listed("u2", funding: "tx2")]), .unrelated)
+        // With its id saved, another channel to the LSP is not the open's: its own is gone, so it was refused.
+        XCTAssertEqual(reconcile(open(id: "u1"), [listed("u2", funding: "tx2")]), .refused)
     }
 
     func testReconcileEndsTheOpenOnceItsChannelIsReady() {
@@ -287,6 +304,35 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         adopted.fundedAt = now
         XCTAssertEqual(reconcile(.unreadable, [listed(funding: "tx1")]), .save(adopted))
         XCTAssertEqual(reconcile(.unreadable, [listed(ready: true)]), .ready)
+    }
+
+    /// Released only once a wallet sync since launch lists no channel still opening: a funding still
+    /// confirming keeps receive, a second open and on-chain sends held.
+    func testAnUnreadableOpenIsReleasedOnlyAfterASyncListsNothingOpening() {
+        XCTAssertEqual(reconcile(.unreadable, [], synced: false), .unrelated)
+        XCTAssertEqual(reconcile(.unreadable, [], synced: true), .released)
+        XCTAssertEqual(reconcile(.unreadable, [listed("j1", outbound: false)], synced: true), .unrelated)
+        XCTAssertEqual(reconcile(.unreadable, [listed("j1", ready: true, outbound: false)], synced: true), .released)
+        XCTAssertNil(ChannelOpenStep.released.endedWithNothingMoved)
+        // A funded open with its id is settled by its own channel, never released.
+        XCTAssertEqual(reconcile(open(id: "u1", funding: "tx1"), [], synced: true), .fundedClose)
+    }
+
+    /// With a saved id only that channel can be the open's, so another channel to the LSP does not hold it.
+    func testAnOpenWhoseSavedChannelIsGoneIsRefusedBesideAnotherChannel() {
+        XCTAssertEqual(reconcile(open(id: "u1"), [listed("u2")]), .refused)
+        XCTAssertEqual(reconcile(open(id: "u1"), [listed("u2")], inFlight: true), .unrelated)
+        XCTAssertEqual(reconcile(open(), [listed("u2", outbound: false)]), .refused)
+    }
+
+    /// The node's list ended the refused open before its close event arrived: still a refusal, not a close,
+    /// and a newer open is left alone.
+    func testTheCloseOfAnAlreadyRefusedOpenIsStillARefusal() {
+        XCTAssertEqual(step(nil, event(.closed, id: "u1", isOutbound: nil), refused: "u1"), .refusedEarlier)
+        XCTAssertEqual(step(open(), event(.closed, id: "u1", isOutbound: nil), refused: "u1"), .refusedEarlier)
+        XCTAssertEqual(step(nil, event(.closed, id: "u2", isOutbound: nil), refused: "u1"), .unrelated)
+        XCTAssertEqual(step(nil, event(.pending(fundingTxid: "tx1"), id: "u1"), refused: "u1"), .unrelated)
+        XCTAssertEqual(ChannelOpenStep.refusedEarlier.endedWithNothingMoved, ChannelOpenStep.refusedMessage)
     }
 
     /// A close of a channel the wallet already had is that channel's, not this open's refusal.

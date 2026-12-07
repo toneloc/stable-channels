@@ -161,6 +161,10 @@ final class ChannelOpenService {
     private var isOpenInFlight = false
     /// A refusal ended the open while its call ran.
     private var wasRefusedInFlight = false
+    /// The channel of the last refused open, so its close event is not taken for a channel close.
+    private var refusedChannelId: String?
+    /// When the saved open was read: only a wallet sync after it can show an unreadable open has no channel.
+    private let loadedAt = Date()
     /// The network fee of an open with the whole balance; nil until first estimated.
     private(set) var quotedFeeSats: UInt64?
     /// The saved open's channel and funding as the last reconcile found them.
@@ -248,6 +252,7 @@ final class ChannelOpenService {
             event: event,
             lspPubkey: lspPubkey,
             knownChannelIds: knownChannelIds,
+            refusedChannelId: refusedChannelId,
             now: now
         )
         commit(step, userChannelId: userChannelId)
@@ -256,10 +261,15 @@ final class ChannelOpenService {
 
     /// Settles the saved open against the node's channels, for the events the app never saw.
     func reconcile(listedChannels: [ChannelSnapshot], lspPubkey: String, now: Date = Date()) {
+        // A first payment opens a channel: once one is listed the invoice no longer holds an open back.
+        if !listedChannels.isEmpty, store.firstPaymentInvoiceAt != nil {
+            store.firstPaymentInvoiceAt = nil
+        }
         let step = ChannelOpenPolicy.reconcile(
             open: pendingOpen,
             listed: listedChannels,
             isOpenInFlight: isOpenInFlight,
+            walletSyncedSinceLoad: opener.lastOnchainSyncEndedAt().map { $0 > loadedAt } ?? false,
             lspPubkey: lspPubkey,
             now: now
         )
@@ -367,15 +377,16 @@ final class ChannelOpenService {
 
     private func commit(_ step: ChannelOpenStep, userChannelId: String?) {
         switch step {
-        case .unrelated:
+        case .unrelated, .refusedEarlier:
             return
         case let .save(open):
             save(open)
-        case .ready, .fundedClose, .cancelled:
+        case .ready, .fundedClose, .cancelled, .released:
             save(nil)
         case .refused:
             save(nil)
             wasRefusedInFlight = isOpenInFlight
+            refusedChannelId = userChannelId ?? refusedChannelId
         }
         // Read for the open as it was; the next reconcile reads it again.
         fundingSight = nil

@@ -130,6 +130,10 @@ enum ChannelOpenStep: Equatable {
     case fundedClose
     /// Closed after the user cancelled an open whose funding never reached the network: nothing moved.
     case cancelled
+    /// The close of a refused open's channel, arriving after the node's list had already ended the open.
+    case refusedEarlier
+    /// An unreadable open the node's channels show no trace of: nothing to tell the user.
+    case released
 
     static let refusedMessage = String(
         localized: "error_channel_open_refused",
@@ -144,9 +148,9 @@ enum ChannelOpenStep: Equatable {
     /// for every other step.
     var endedWithNothingMoved: String? {
         switch self {
-        case .refused: Self.refusedMessage
+        case .refused, .refusedEarlier: Self.refusedMessage
         case .cancelled: Self.cancelledMessage
-        case .unrelated, .save, .ready, .fundedClose: nil
+        case .unrelated, .save, .ready, .fundedClose, .released: nil
         }
     }
 }
