@@ -668,6 +668,102 @@ class ToRemoteRecoveryTest {
     }
 
     @Test
+    fun withoutAVoutAReplyThatHasNotSeenOurCloseKeepsWhatWasFound() {
+        // The funding tx's other output (the opener's change) is spent, so the reply names a
+        // spender, but not of our channel's output.
+        val changeSpend = "cc".repeat(32)
+        routes["/tx/$funding"] =
+            """{"vout":[{"scriptpubkey":"$p2wsh","value":200000},$lspOutput]}"""
+        routes["/tx/$changeSpend"] = """{"vout":[$lspOutput]}"""
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$close","vin":0,"status":{"confirmed":false}},{"spent":true,"txid":"$changeSpend","vin":0,"status":{"confirmed":true}}]"""
+        routes["/tx/$close"] = """{"vout":[$lspOutput,{"scriptpubkey":"$ours","value":94467}]}"""
+        routes["/tx/$close/outspends"] = """[{"spent":false},{"spent":false}]"""
+        val recovery = recovery()
+        recovery.start(funding, null)
+        recovery.runNow()
+        assertEquals(94_467, recovery.pendingSats)
+
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":false},{"spent":true,"txid":"$changeSpend","vin":0,"status":{"confirmed":true}}]"""
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertEquals(94_467, recovery.pendingSats)
+    }
+
+    @Test
+    fun aOneTimeCheckIsNotEndedByAReplyThatHasNotSeenItsClose() {
+        val replacement = "bb".repeat(32)
+        closePaysUs(confirmed = false)
+        val recovery = recovery()
+        recovery.startAfterRestore(funding, 0, repeat = false)
+        recovery.runNow()
+        routes["/tx/$funding/outspends"] = """[{"spent":false}]"""
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertEquals(funding, recovery.state.fundingTxid)
+
+        // Another commitment confirms instead: it is found, and the replaced output dropped.
+        missing += "/tx/$close/outspend/3"
+        missing += "/tx/$close/status"
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$replacement","vin":0,"status":{"confirmed":true}}]"""
+        routes["/tx/$replacement"] = """{"vout":[{"scriptpubkey":"$ours","value":94000}]}"""
+        routes["/tx/$replacement/outspends"] = """[{"spent":false}]"""
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertEquals(94_000L, recovery.pendingSats)
+        assertNull(recovery.state.fundingTxid)
+    }
+
+    @Test
+    fun aOneTimeCheckWithoutAVoutWaitsWhileItsFoundOutputIsUnconfirmed() {
+        // Our close pays us but is unconfirmed: whether another 2-of-2 output is unspent, or the
+        // funding tx can't be looked up, the check goes on.
+        routes["/tx/$funding"] =
+            """{"vout":[{"scriptpubkey":"$p2wsh","value":200000},{"scriptpubkey":"$p2wsh","value":50000}]}"""
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$close","vin":0,"status":{"confirmed":false}},{"spent":false}]"""
+        routes["/tx/$close"] = """{"vout":[$lspOutput,{"scriptpubkey":"$ours","value":94467}]}"""
+        routes["/tx/$close/outspends"] = """[{"spent":false},{"spent":false}]"""
+        val recovery = recovery()
+        recovery.startAfterRestore(funding, null, repeat = false)
+        recovery.runNow()
+        assertEquals(funding, recovery.state.fundingTxid)
+
+        routes.remove("/tx/$funding")
+        missing += "/tx/$funding"
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertEquals(funding, recovery.state.fundingTxid)
+    }
+
+    @Test
+    fun aDustOutputFoundAgainEachSearchKeepsOneSweepAddress() {
+        // Our channel's output is unspent; another 2-of-2 output's spend pays our key dust.
+        val decoy = "bb".repeat(32)
+        routes["/tx/$funding"] =
+            """{"vout":[{"scriptpubkey":"$p2wsh","value":200000},{"scriptpubkey":"$p2wsh","value":1000}]}"""
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":false},{"spent":true,"txid":"$decoy","vin":0,"status":{"confirmed":true}}]"""
+        routes["/tx/$decoy"] = """{"vout":[{"scriptpubkey":"$ours","value":330}]}"""
+        routes["/tx/$decoy/outspends"] = """[{"spent":false}]"""
+        routes["/tx/$decoy/outspend/0"] = """{"spent":false}"""
+        routes["/tx/$decoy/status"] = """{"confirmed":true}"""
+        val recovery = recovery()
+        recovery.start(funding, null)
+        repeat(3) {
+            recovery.runNow()
+            afterSettleInterval()
+            recovery.runNow()
+            clock = maxOf(clock, recovery.state.nextAt)
+        }
+        assertEquals(funding, recovery.state.fundingTxid)
+        assertTrue(posted.isEmpty())
+        assertEquals(1, addressRequests)
+    }
+
+    @Test
     fun anotherFundingSearchKeepsAnEarlierChannelsOutput() {
         closePaysUs(confirmed = false)
         val recovery = recovery()

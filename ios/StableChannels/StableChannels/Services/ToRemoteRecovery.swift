@@ -193,19 +193,23 @@ actor ToRemoteRecovery {
         let time = now()
         // An explorer that can't be reached is not an answer, so even a one-time check is retried. Past `until`, a
         // one-time check ends, and a repeating search goes on once a day, as the LSP may close later still.
-        // A one-time check doesn't end on a close still waiting to confirm.
-        let ends = result.map { $0.closed || s.oneTime == true && time >= s.until && !$0.pending } ?? false
         let daily = s.oneTime != true && time >= s.until
         let newOutputs = (result?.outputs ?? []).filter { output in
             !s.found.contains { $0.txid == output.txid && $0.vout == output.vout }
         }
-        // An output this search found in a close that no longer spends the funding output was replaced by another
-        // commitment, so it will never confirm. A reply naming no spender (an explorer that hasn't seen the close)
-        // says nothing about it.
+        // An output this search found in a close that no longer spends our channel's output was replaced by another
+        // commitment, so it will never confirm. A reply that shows no spender of our channel's output (an explorer
+        // that hasn't seen the close) says nothing about it.
         let stillSpent: (Output) -> Bool = { output in
-            guard let result, !result.closes.isEmpty, output.fundingTxid == fundingTxid else { return true }
+            guard let result, !result.channelCloses.isEmpty, output.fundingTxid == fundingTxid else { return true }
             return result.closes.contains(output.txid)
         }
+        // A one-time check doesn't end on a close still waiting to confirm, nor while an output this search found is
+        // still tracked.
+        let waits = (s.found.filter(stillSpent) + newOutputs).contains { $0.fundingTxid == fundingTxid }
+        let ends = result.map {
+            $0.closed || s.oneTime == true && time >= s.until && !$0.pending && !waits
+        } ?? false
         // A hostile explorer could list enough outputs to overflow a sum, or give one of ours a value that can't be
         // real. Real outputs never pass the supply. Such a reply is not an answer, so the search goes on.
         let sumPossible = OnchainAmount.total(ofOutputSats: (s.found.filter(stillSpent) + newOutputs).map(\.valueSats))
@@ -292,6 +296,7 @@ actor ToRemoteRecovery {
         return FundingSpend(
             outputs: found,
             closes: closes,
+            channelCloses: Set(channelSpends.compactMap { Self.spentBy($0) }),
             closed: closed,
             pending: pending,
             paid: paid,
@@ -303,6 +308,8 @@ actor ToRemoteRecovery {
         let outputs: [Output]
         /// The txids spending the funding outputs looked at.
         let closes: Set<String>
+        /// The txids spending what may be our channel's output.
+        let channelCloses: Set<String>
         /// Our channel's close is confirmed.
         let closed: Bool
         /// Our channel's close may be in the mempool, so it could still be replaced.
@@ -421,7 +428,9 @@ actor ToRemoteRecovery {
             for index in current.found.indices where swept.contains(current.found[index]) {
                 current.found[index].swept = true
             }
-            if current.found.isEmpty { current.destination = nil }
+            // Kept while the search goes on, so a dust output found again and again doesn't use up a wallet
+            // address each time.
+            if current.found.isEmpty, current.fundingTxid == nil { current.destination = nil }
         }
         if !state.active { log("TO_REMOTE_RECOVERY_END", ["found": true]) }
     }

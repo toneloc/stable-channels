@@ -184,20 +184,26 @@ class ToRemoteRecovery(
         // An explorer that can't be reached is not an answer, so even a one-time check is retried.
         // Past until, a one-time check ends, and a repeating search goes on once a day, as the LSP
         // may close later still.
-        // A one-time check doesn't end on a close still waiting to confirm.
-        val ends =
-            result != null && (result.closed || s.oneTime && time >= s.until && !result.pending)
         val daily = !s.oneTime && time >= s.until
         val added = found.filter { o -> s.found.none { it.txid == o.txid && it.vout == o.vout } }
+        // An output this search found in a close that no longer spends our channel's output was
+        // replaced by another commitment, so it will never confirm. A reply that shows no spender
+        // of
+        // our channel's output (an explorer that hasn't seen the close) says nothing about it.
+        fun kept(o: Output) =
+            result == null ||
+                result.channelCloses.isEmpty() ||
+                o.fundingTxid != fundingTxid ||
+                o.txid in result.closes
+        // A one-time check doesn't end on a close still waiting to confirm, nor while an output
+        // this search found is still tracked.
+        val waits = (s.found.filter(::kept) + added).any { it.fundingTxid == fundingTxid }
+        val ends =
+            result != null &&
+                (result.closed || s.oneTime && time >= s.until && !result.pending && !waits)
         update {
             if (it.generation != generation) return@update it
-            // An output this search found in a close that no longer spends the funding output was
-            // replaced by another commitment, so it will never confirm. A reply naming no spender
-            // (an explorer that hasn't seen the close) says nothing about it.
-            val kept =
-                if (result == null || result.closes.isEmpty()) it.found
-                else
-                    it.found.filter { o -> o.fundingTxid != fundingTxid || o.txid in result.closes }
+            val kept = it.found.filter(::kept)
             it.copy(
                 found = kept + added,
                 fundingTxid = if (ends) null else it.fundingTxid,
@@ -265,13 +271,16 @@ class ToRemoteRecovery(
         val closed = spent && channelSpends.all { isSpentAndConfirmed(it) }
         // Not knowing the channel outputs counts as pending too.
         val pending = channelOutputs == null || spent && !closed
-        return FundingSpend(found, closes, closed, pending, paid)
+        val channelCloses = channelSpends.mapNotNull { it?.let(::spentBy) }.toSet()
+        return FundingSpend(found, closes, channelCloses, closed, pending, paid)
     }
 
     private class FundingSpend(
         val found: List<Output>,
         /** The txids spending the funding outputs looked at. */
         val closes: Set<String>,
+        /** The txids spending what may be our channel's output. */
+        val channelCloses: Set<String>,
         /** Our channel's close is confirmed. */
         val closed: Boolean,
         /** Our channel's close may be in the mempool, so it could still be replaced. */
@@ -388,7 +397,9 @@ class ToRemoteRecovery(
             val left = s.found.filterNot { it in done }
             s.copy(
                 found = left.map { if (it in swept) it.copy(swept = true) else it },
-                destination = if (left.isEmpty()) null else s.destination,
+                // Kept while the search goes on, so a dust output found again and again doesn't
+                // use up a wallet address each time.
+                destination = if (left.isEmpty() && s.fundingTxid == null) null else s.destination,
             )
         }
         if (!state.active) log("TO_REMOTE_RECOVERY_END", mapOf("found" to true))
