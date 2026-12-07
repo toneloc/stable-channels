@@ -84,9 +84,10 @@ final class ChannelOpenSheetModel {
 
     func confirm() async {
         guard canConfirm else { return }
+        // Read before opening starts: from then on `quote` is the confirmed one.
+        confirmedQuote = quote
         isOpening = true
         error = nil
-        confirmedQuote = quote
         defer { isOpening = false }
         if actions.requiresAuth(), await !actions.authenticate(Self.authReason) {
             error = actions.authError() ?? Self.authRequiredMessage

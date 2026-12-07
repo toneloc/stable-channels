@@ -599,6 +599,30 @@ final class ChannelOpenSheetModelTests: XCTestCase {
         XCTAssertFalse(model.isOpening)
     }
 
+    /// The saved open ends the offer as soon as the node is asked, so the sheet keeps the quote it confirmed.
+    func testTheConfirmedQuoteStaysWhileOpeningAndAfter() async {
+        var model: ChannelOpenSheetModel?
+        var quoteWhileOpening: ChannelOpenQuote?
+        let opening = ChannelOpenSheetModel(actions: .init(
+            decision: { self.decision },
+            requiresAuth: { false },
+            authenticate: { _ in true },
+            authError: { nil },
+            open: { _ in
+                self.decision = .none(.openPending)
+                quoteWhileOpening = model?.quote
+                return .started(userChannelId: "u1")
+            }
+        ))
+        model = opening
+
+        await opening.confirm()
+
+        XCTAssertEqual(quoteWhileOpening, quote)
+        XCTAssertEqual(opening.quote, quote)
+        XCTAssertTrue(opening.isDone)
+    }
+
     func testNothingIsOpenedWithoutAnOffer() async {
         decision = .none(.closing)
         let model = model()
