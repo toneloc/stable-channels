@@ -9,7 +9,7 @@ use ldk_server_client::ldk_server_grpc::api::{
     GetPaymentDetailsRequest, ListChannelsRequest, ListPaymentsRequest, SpontaneousSendRequest,
 };
 use ldk_server_client::ldk_server_grpc::types::{
-    payment_kind, transaction_type, Channel, Payment, PaymentDirection, PaymentStatus,
+    payment_kind, transaction_type, Channel, Payment, PaymentDirection, PaymentStatus, RouteParametersConfig,
 };
 use sc_protos::revenue::{RevenueItem, RevenueLine};
 use stable_channels::db::{forward_detail_fingerprint, Database, RevenueLedgerRow, SettlementLabel, TradeDecisionSummary, TradeFeeRefund};
@@ -640,6 +640,8 @@ pub enum RefundError {
     AlreadyRefunded,
     RefundPending,
     OutcomeUnknown,
+    /// LDK Server did not answer a lookup, so nothing is known about a refund that may be in flight.
+    Unanswered(String),
     Send(String),
     Db(String),
 }
@@ -651,14 +653,28 @@ impl RefundError {
             RefundError::AlreadyRefunded => "This trade fee was already refunded".into(),
             RefundError::RefundPending => "A refund for this trade fee is still in flight".into(),
             RefundError::OutcomeUnknown => "A refund was started but its outcome is unknown; check Payments before retrying".into(),
+            RefundError::Unanswered(error) => format!("LDK Server did not answer ({error}); a refund may be in flight, so try again later"),
             RefundError::Send(error) => format!("Refund keysend failed: {error}"),
             RefundError::Db(error) => format!("Refund bookkeeping failed: {error}"),
         }
     }
 }
 
+/// One refund at a time, the operator's or the worker's, so no two read the same claim before either sends.
+static REFUND_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// Refunds a rejected trade fee exactly once: claim, keysend the received amount back, record the payment id.
 pub async fn refund_trade_fee(
+    db: &Arc<Database>,
+    ldk: &dyn LdkServerCalls,
+    trade_payment_id: &str,
+    now: i64,
+) -> Result<(String, u64), RefundError> {
+    let _one_at_a_time = REFUND_LOCK.lock().await;
+    refund_trade_fee_alone(db, ldk, trade_payment_id, now).await
+}
+
+async fn refund_trade_fee_alone(
     db: &Arc<Database>,
     ldk: &dyn LdkServerCalls,
     trade_payment_id: &str,
@@ -670,7 +686,7 @@ pub async fn refund_trade_fee(
         return Err(RefundError::NotRejectedTradeFee);
     };
     let details = |payment_id: String| ldk.get_payment_details(GetPaymentDetailsRequest { payment_id });
-    let received = details(trade_payment_id.to_owned()).await.map_err(|e| RefundError::Send(e.to_string()))?.payment;
+    let received = details(trade_payment_id.to_owned()).await.map_err(|e| RefundError::Unanswered(e.to_string()))?.payment;
     let amount_msat = received
         .filter(|p| p.direction == PaymentDirection::Inbound as i32 && p.status == PaymentStatus::Succeeded as i32)
         .and_then(|p| p.amount_msat)
@@ -684,15 +700,18 @@ pub async fn refund_trade_fee(
             // A claim written before refunds carried a deterministic id: nothing can say whether it left.
             return Err(RefundError::OutcomeUnknown);
         };
-        let status = details(previous.clone()).await.map_err(|e| RefundError::Send(e.to_string()))?.payment.map(|p| p.status);
+        let status = details(previous.clone()).await.map_err(|e| RefundError::Unanswered(e.to_string()))?.payment.map(|p| p.status);
         match status {
             Some(s) if s == PaymentStatus::Failed as i32 => {
-                if !db.retake_failed_trade_fee_refund(trade_payment_id, &previous, now).map_err(db_error)? {
+                if !db.retake_failed_trade_fee_refund(trade_payment_id, &previous, &expected_payment_id, now).map_err(db_error)? {
                     return Err(RefundError::RefundPending);
                 }
             },
-            Some(s) if s == PaymentStatus::Succeeded as i32 => return Err(RefundError::AlreadyRefunded),
-            Some(_) => return Err(RefundError::RefundPending),
+            // A refund that left is labelled again, in case the write after its send failed.
+            Some(s) => {
+                db.record_trade_fee_refund_payment(trade_payment_id, &previous).map_err(db_error)?;
+                return Err(if s == PaymentStatus::Succeeded as i32 { RefundError::AlreadyRefunded } else { RefundError::RefundPending });
+            },
             // LDK holds no payment under the id this refund always uses: the earlier attempt never
             // left. Sending the same preimage again can only produce that same payment, never a second refund.
             None if previous == expected_payment_id => {},
@@ -702,7 +721,7 @@ pub async fn refund_trade_fee(
     let request = SpontaneousSendRequest {
         amount_msat,
         node_id: decision.counterparty.clone(),
-        route_parameters: None,
+        route_parameters: Some(refund_route_parameters()),
         custom_tlvs: Vec::new(),
         preimage: Some(preimage),
     };
@@ -716,6 +735,17 @@ pub async fn refund_trade_fee(
                 | LdkServerErrorCode::AuthError
                 | LdkServerErrorCode::AuthorizationError
         ) => {
+            // LDK refuses this payment again when an attempt it had not listed yet already made it: the claim then stays with that payment.
+            let status = match details(expected_payment_id.clone()).await {
+                Ok(response) => response.payment.map(|p| p.status),
+                // Without an answer the claim stays, and the next attempt asks again.
+                Err(lookup) => return Err(RefundError::Unanswered(format!("{error}, then {lookup}"))),
+            };
+            let left = status.filter(|s| *s == PaymentStatus::Succeeded as i32 || *s == PaymentStatus::Pending as i32);
+            if let Some(status) = left {
+                db.record_trade_fee_refund_payment(trade_payment_id, &expected_payment_id).map_err(db_error)?;
+                return Err(if status == PaymentStatus::Succeeded as i32 { RefundError::AlreadyRefunded } else { RefundError::RefundPending });
+            }
             let _ = db.release_trade_fee_refund(trade_payment_id, Some(&expected_payment_id));
             return Err(RefundError::Send(error.to_string()));
         },
@@ -724,12 +754,19 @@ pub async fn refund_trade_fee(
         Err(error) => {
             stable_channels::audit::audit_event(
                 "TRADE_FEE_REFUND_OUTCOME_UNKNOWN",
-                serde_json::json!({ "trade_payment_id": trade_payment_id, "counterparty": decision.counterparty, "error": error.to_string() }),
+                serde_json::json!({
+                    "trade_payment_id": trade_payment_id,
+                    "refund_payment_id": expected_payment_id,
+                    "amount_msat": amount_msat,
+                    "counterparty": decision.counterparty,
+                    "user_channel_id": decision.user_channel_id,
+                    "error": error.to_string(),
+                }),
             );
             return Err(RefundError::OutcomeUnknown);
         },
     };
-    db.record_trade_fee_refund_payment(trade_payment_id, &refund_payment_id).map_err(db_error)?;
+    // Recorded before the bookkeeping write, so a failed write cannot keep this refund out of the ledger.
     stable_channels::audit::audit_event(
         "TRADE_FEE_REFUND_SENT",
         serde_json::json!({
@@ -740,7 +777,91 @@ pub async fn refund_trade_fee(
             "user_channel_id": decision.user_channel_id,
         }),
     );
+    db.record_trade_fee_refund_payment(trade_payment_id, &refund_payment_id).map_err(db_error)?;
     Ok((refund_payment_id, amount_msat))
+}
+
+/// A refund returns exactly the fee received, so it may cost no routing fee; the other limits copy rust-lightning's `RouteParametersConfig` defaults.
+fn refund_route_parameters() -> RouteParametersConfig {
+    RouteParametersConfig {
+        max_total_routing_fee_msat: Some(0),
+        max_total_cltv_expiry_delta: 1_008,
+        max_path_count: 10,
+        max_channel_saturation_power_of_half: 2,
+    }
+}
+
+/// The first wait before an automatic refund is looked at again; each later look waits twice as long, up to `AUTO_REFUND_BACKOFF_MAX_SECS`.
+const AUTO_REFUND_RECHECK_SECS: i64 = 60;
+const AUTO_REFUND_BACKOFF_MAX_SECS: i64 = 3_600;
+/// How long an automatic refund is retried before it is left to the operator, who can still refund it by hand; one that may be in flight then gets as long again.
+const AUTO_REFUND_GIVE_UP_SECS: i64 = 7 * 86_400;
+const AUTO_REFUNDS_PER_PASS: usize = 32;
+
+/// Refunds the fees of trades refused only for want of a price, through `refund_trade_fee`: each is watched until its refund succeeds, retried with backoff for a week (two while it may be in flight), then left to the operator. True if any refund was sent.
+pub async fn run_due_trade_fee_auto_refunds(db: &Arc<Database>, ldk: &dyn LdkServerCalls, now: i64) -> bool {
+    let due = match db.due_trade_fee_auto_refunds(now, AUTO_REFUNDS_PER_PASS) {
+        Ok(due) => due,
+        Err(error) => {
+            stable_channels::audit::audit_event(
+                "DB_READ_FAILED",
+                serde_json::json!({ "op": "due_trade_fee_auto_refunds", "error": error.to_string() }),
+            );
+            return false;
+        },
+    };
+    let mut sent = false;
+    for refund in due {
+        let id = refund.trade_payment_id.as_str();
+        // Every look that does not end the refund, a send included, waits longer than the last.
+        let next_attempt_at = now.saturating_add(AUTO_REFUND_BACKOFF_MAX_SECS.min(AUTO_REFUND_RECHECK_SECS << refund.attempts.min(16)));
+        let unfinished = match refund_trade_fee(db, ldk, id, now).await {
+            Ok(_) => {
+                sent = true;
+                None
+            },
+            // The refund succeeded, this pass's or the operator's.
+            Err(RefundError::AlreadyRefunded) => {
+                if let Err(error) = db.finish_trade_fee_auto_refund(id) {
+                    stable_channels::audit::audit_event(
+                        "DB_WRITE_FAILED",
+                        serde_json::json!({ "op": "trade_fee_auto_refund", "trade_payment_id": id, "error": error.to_string() }),
+                    );
+                }
+                continue;
+            },
+            // An ambiguous send keeps its claim, and the next attempt asks LDK whether it left, so it is retried like a failure.
+            Err(error) => Some(error),
+        };
+        let age = now.saturating_sub(refund.created_at);
+        // Only a refused send or an unlisted fee proves nothing is in flight; any other refund is watched another week, longer than a payment can stay pending.
+        let nothing_in_flight = matches!(unfinished, Some(RefundError::Send(_) | RefundError::NotRejectedTradeFee));
+        let written = if age >= AUTO_REFUND_GIVE_UP_SECS && (nothing_in_flight || age >= 2 * AUTO_REFUND_GIVE_UP_SECS) {
+            let decision = db.trade_decision_summary(id).ok().flatten();
+            stable_channels::audit::audit_event(
+                "TRADE_FEE_AUTO_REFUND_FAILED",
+                serde_json::json!({
+                    "trade_payment_id": id,
+                    "counterparty": decision.as_ref().map(|d| d.counterparty.as_str()),
+                    "user_channel_id": decision.as_ref().map(|d| d.user_channel_id.as_str()),
+                    "attempts": refund.attempts,
+                    "created_at": refund.created_at,
+                    "reason": unfinished.as_ref().map_or_else(|| "A refund was sent again and has not been seen to succeed".to_owned(), RefundError::message),
+                    "next_step": "left to the operator, who can refund it by hand",
+                }),
+            );
+            db.finish_trade_fee_auto_refund(id)
+        } else {
+            db.reschedule_trade_fee_auto_refund(id, next_attempt_at, unfinished.as_ref().map(RefundError::message).as_deref())
+        };
+        if let Err(error) = written {
+            stable_channels::audit::audit_event(
+                "DB_WRITE_FAILED",
+                serde_json::json!({ "op": "trade_fee_auto_refund", "trade_payment_id": id, "error": error.to_string() }),
+            );
+        }
+    }
+    sent
 }
 
 #[cfg(test)]
@@ -1069,7 +1190,16 @@ mod tests {
         pub send_denied: bool,
         pub ambiguous_send: bool,
         pub details_fail: bool,
+        /// Whether a send waits a turn before it reaches the node, so two refunds can overlap.
+        pub send_yields: bool,
+        /// A payment that lands as any send is made, which the node then refuses as its duplicate.
+        pub duplicate_send: StdMutex<Option<Payment>>,
         pub sends: StdMutex<Vec<SpontaneousSendRequest>>,
+        /// The id ldk-node gives every keysend of one preimage, when set; otherwise each send gets a new one.
+        pub send_id: Option<String>,
+        /// Whether lookups fail once a send was tried, as when LDK Server stops answering after refusing it.
+        pub lookups_fail_after_send: bool,
+        send_tried: AtomicBool,
         // Serve `payments` (newest first) in pages of this size, like LDK Server does.
         pub page_size: Option<usize>,
         pub list_calls: AtomicUsize,
@@ -1081,6 +1211,7 @@ mod tests {
             Ok(ListChannelsResponse { channels: self.channels.clone() })
         }
         async fn spontaneous_send(&self, req: SpontaneousSendRequest) -> Result<SpontaneousSendResponse, LdkServerError> {
+            self.send_tried.store(true, Ordering::SeqCst);
             if self.send_fails {
                 return Err(LdkServerError::new(LdkServerErrorCode::LightningError, "no route".to_string()));
             }
@@ -1090,9 +1221,19 @@ mod tests {
             if self.ambiguous_send {
                 return Err(LdkServerError::new(LdkServerErrorCode::InternalError, "connection reset".to_string()));
             }
+            if self.send_yields {
+                tokio::task::yield_now().await;
+            }
+            if let Some(landed) = self.duplicate_send.lock().unwrap().clone() {
+                let mut payments = self.payments.lock().unwrap();
+                if !payments.iter().any(|p| p.payment_id == landed.payment_id) {
+                    payments.push(landed);
+                }
+                return Err(LdkServerError::new(LdkServerErrorCode::LightningError, "duplicate payment".to_string()));
+            }
             let mut sends = self.sends.lock().unwrap();
             sends.push(req);
-            Ok(SpontaneousSendResponse { payment_id: format!("refund-{}", sends.len()) })
+            Ok(SpontaneousSendResponse { payment_id: self.send_id.clone().unwrap_or_else(|| format!("refund-{}", sends.len())) })
         }
         async fn sign_message(&self, _req: SignMessageRequest) -> Result<SignMessageResponse, LdkServerError> {
             unreachable!("revenue never signs")
@@ -1115,7 +1256,7 @@ mod tests {
             Ok(ListPaymentsResponse { payments, next_page_token: self.endless.then(|| "t".to_owned()) })
         }
         async fn get_payment_details(&self, req: GetPaymentDetailsRequest) -> Result<GetPaymentDetailsResponse, LdkServerError> {
-            if self.details_fail {
+            if self.details_fail || (self.lookups_fail_after_send && self.send_tried.load(Ordering::SeqCst)) {
                 return Err(LdkServerError::new(LdkServerErrorCode::InternalServerError, "down".to_string()));
             }
             let find = |list: &StdMutex<Vec<Payment>>| list.lock().unwrap().iter().find(|p| p.payment_id == req.payment_id).cloned();
@@ -1289,6 +1430,8 @@ mod tests {
         assert_eq!((sends.len(), sends[0].amount_msat, sends[0].node_id.as_str(), sends[0].custom_tlvs.len()), (1, 1_234_000, "02aa", 0));
         let (preimage, _) = stable_channels::trade::trade_fee_refund_preimage("t1");
         assert_eq!(sends[0].preimage.as_deref(), Some(preimage.as_str()), "the refund always uses the same preimage");
+        let limits = RouteParametersConfig { max_total_routing_fee_msat: Some(0), max_total_cltv_expiry_delta: 1_008, max_path_count: 10, max_channel_saturation_power_of_half: 2 };
+        assert_eq!(sends[0].route_parameters, Some(limits), "no routing fee, and LDK's usual limits otherwise");
         assert_eq!(db.list_trade_fee_refunds().unwrap()[0].refund_payment_id.as_deref(), Some("refund-1"));
         assert_eq!(refund_trade_fee(&db, &fake, "t1", 201).await, Err(RefundError::RefundPending), "the refund payment is not in LDK's list yet");
         fake.payments.lock().unwrap().push(pay("refund-1", false, PaymentStatus::Succeeded, Some(1_234_000), Some(0), 202, None));
@@ -1372,6 +1515,362 @@ mod tests {
         fake.payments.lock().unwrap().push(pay(&expected_id, false, PaymentStatus::Succeeded, Some(5_000), Some(0), 21, None));
         assert_eq!(refund_trade_fee(&db, &fake, "t1", 22).await, Err(RefundError::AlreadyRefunded));
         assert!(fake.sends.lock().unwrap().is_empty());
+    }
+
+    // A trade refused only for want of a price at `at`, whose fee of `amount` msat the node received.
+    fn price_refused_trade(db: &stable_channels::db::Database, fake: &Fake, id: &str, amount: u64, at: i64) {
+        db.record_settlement(id, "trade").unwrap();
+        assert!(db.persist_trade_rejection_with_fee_refund(id, &format!("trade-{id}"), "hash", "chan", "7", "02aa", "invalid_quote", at, "{}").unwrap());
+        fake.payments.lock().unwrap().push(pay(id, true, PaymentStatus::Succeeded, Some(amount), None, at as u64, None));
+    }
+
+    fn auto_refunds(db: &stable_channels::db::Database) -> Vec<stable_channels::db::TradeFeeAutoRefund> {
+        db.due_trade_fee_auto_refunds(i64::MAX, 10).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_refund_that_keeps_failing_after_it_left_is_sent_again_ever_more_slowly_then_left_to_the_operator() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_dir, db) = temp_db();
+        let fake = Fake::default();
+        price_refused_trade(&db, &fake, "t1", 5_000, 100);
+        stable_channels::audit::enable_test_capture();
+        let (mut now, mut waits) = (100, Vec::new());
+        for _ in 0..1_000 {
+            if run_due_trade_fee_auto_refunds(&db, &fake, now).await {
+                // Each refund leaves, then fails.
+                let sent = fake.sends.lock().unwrap().len();
+                fake.payments.lock().unwrap().push(pay(&format!("refund-{sent}"), false, PaymentStatus::Failed, Some(5_000), Some(0), now as u64, None));
+            }
+            let Some(row) = auto_refunds(&db).into_iter().next() else { break };
+            waits.push(row.next_attempt_at - now);
+            now = row.next_attempt_at;
+        }
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(auto_refunds(&db).is_empty(), "left to the operator");
+        assert_eq!(waits[..8], [60, 120, 240, 480, 960, 1_920, 3_600, 3_600]);
+        assert!((100 + 14 * 86_400..100 + 14 * 86_400 + 3_600).contains(&now), "each look may have left it in flight, so given up after two weeks, at {now}");
+        assert_eq!(fake.sends.lock().unwrap().len(), waits.len() + 1, "one send a pass");
+        assert_eq!(events.iter().filter(|(name, _)| name == "TRADE_FEE_AUTO_REFUND_FAILED").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_refunds_of_one_fee_at_once_send_it_once() {
+        let (_dir, db) = temp_db();
+        let fake = Fake { send_yields: true, ..Default::default() };
+        rejected_trade(&db, &fake, "t1", 5_000);
+        let (first, second) = tokio::join!(refund_trade_fee(&db, &fake, "t1", 200), refund_trade_fee(&db, &fake, "t1", 200));
+        assert_eq!(fake.sends.lock().unwrap().len(), 1, "{first:?} {second:?}");
+        assert_eq!((first.map(|(_, amount)| amount), second), (Ok(5_000), Err(RefundError::RefundPending)));
+    }
+
+    #[tokio::test]
+    async fn a_refund_refused_as_the_duplicate_of_one_that_left_keeps_its_claim() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_dir, db) = temp_db();
+        let (_, expected_id) = stable_channels::trade::trade_fee_refund_preimage("t1");
+        let fake = Fake::default();
+        price_refused_trade(&db, &fake, "t1", 5_000, 100);
+        // An operator refund claimed and sent, which LDK had not listed yet when the worker looked.
+        db.claim_trade_fee_refund("t1", 5_000, "02aa", 100, Some(&expected_id)).unwrap();
+        *fake.duplicate_send.lock().unwrap() = Some(pay(&expected_id, false, PaymentStatus::Pending, Some(5_000), Some(0), 100, None));
+        stable_channels::audit::enable_test_capture();
+        assert!(!run_due_trade_fee_auto_refunds(&db, &fake, 100).await);
+        let claims = db.list_trade_fee_refunds().unwrap();
+        assert_eq!(claims.iter().map(|c| c.refund_payment_id.as_deref()).collect::<Vec<_>>(), [Some(expected_id.as_str())], "the claim of the refund that left is kept");
+        for payment in fake.payments.lock().unwrap().iter_mut().filter(|p| p.payment_id == expected_id) {
+            payment.status = PaymentStatus::Succeeded as i32;
+        }
+        let next = auto_refunds(&db)[0].next_attempt_at;
+        assert!(!run_due_trade_fee_auto_refunds(&db, &fake, next).await);
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(auto_refunds(&db).is_empty(), "done once the refund that left succeeded");
+        assert!(!events.iter().any(|(name, _)| name == "TRADE_FEE_AUTO_REFUND_FAILED"));
+        assert!(fake.sends.lock().unwrap().is_empty(), "nothing else left");
+    }
+
+    #[tokio::test]
+    async fn the_trade_result_retry_pass_sends_due_automatic_refunds_and_asks_for_a_rebuild() {
+        let (_dir, db) = temp_db();
+        let fake = Fake::default();
+        let store = RevenueStore::default();
+        let now = now_secs();
+        price_refused_trade(&db, &fake, "t1", 5_000, now);
+        crate::trade_response_retry::run_pass(&db, &fake, &store, now).await;
+        assert!(fake.sends.lock().unwrap().iter().any(|send| send.amount_msat == 5_000), "the fee went back");
+        assert!(fake.sends.lock().unwrap().iter().any(|send| send.amount_msat == 1 && !send.custom_tlvs.is_empty()), "the trade result went out");
+        assert!(tokio::time::timeout(Duration::ZERO, store.wake.notified()).await.is_ok(), "the revenue figures are rebuilt");
+    }
+
+    #[tokio::test]
+    async fn a_fee_refused_for_want_of_a_price_is_refunded_by_itself_once() {
+        let (_dir, db) = temp_db();
+        let fake = Fake::default();
+        price_refused_trade(&db, &fake, "t1", 1_234_000, 100);
+        assert!(run_due_trade_fee_auto_refunds(&db, &fake, 100).await, "a refund was sent");
+        let sends = fake.sends.lock().unwrap().clone();
+        let (preimage, _) = stable_channels::trade::trade_fee_refund_preimage("t1");
+        assert_eq!((sends.len(), sends[0].amount_msat, sends[0].node_id.as_str()), (1, 1_234_000, "02aa"), "the fee received, to the trader");
+        assert_eq!(sends[0].preimage.as_deref(), Some(preimage.as_str()), "the same preimage as an operator refund");
+        assert_eq!(sends[0].route_parameters, Some(refund_route_parameters()), "no routing fee on an automatic refund either");
+        assert_eq!(db.list_trade_fee_refunds().unwrap()[0].refund_payment_id.as_deref(), Some("refund-1"));
+        // The refund is watched until it goes through, and never sent again meanwhile.
+        assert!(!run_due_trade_fee_auto_refunds(&db, &fake, 159).await);
+        assert_eq!(auto_refunds(&db)[0].next_attempt_at, 160);
+        assert!(!run_due_trade_fee_auto_refunds(&db, &fake, 160).await, "still in flight");
+        assert_eq!(auto_refunds(&db)[0].next_attempt_at, 280, "each look waits longer");
+        fake.payments.lock().unwrap().push(pay("refund-1", false, PaymentStatus::Succeeded, Some(1_234_000), Some(0), 161, None));
+        assert!(!run_due_trade_fee_auto_refunds(&db, &fake, 280).await);
+        assert!(auto_refunds(&db).is_empty(), "done once the refund succeeded");
+        assert!(!run_due_trade_fee_auto_refunds(&db, &fake, 10_000).await);
+        assert_eq!(fake.sends.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_automatic_refund_is_retried_with_backoff_until_it_goes_through() {
+        let (_dir, db) = temp_db();
+        let failing = Fake { send_fails: true, ..Default::default() };
+        price_refused_trade(&db, &failing, "t1", 5_000, 100);
+        assert!(!run_due_trade_fee_auto_refunds(&db, &failing, 100).await);
+        let row = &auto_refunds(&db)[0];
+        assert_eq!((row.attempts, row.next_attempt_at), (1, 160));
+        assert!(row.last_error.as_deref().is_some_and(|e| e.contains("no route")), "{:?}", row.last_error);
+        assert!(db.list_trade_fee_refunds().unwrap().is_empty(), "nothing left, so nothing is claimed");
+        assert!(!run_due_trade_fee_auto_refunds(&db, &failing, 160).await);
+        assert_eq!((auto_refunds(&db)[0].attempts, auto_refunds(&db)[0].next_attempt_at), (2, 280), "the wait doubles");
+        // An answer that may follow a send that left pauses it the same way; the next attempt finds nothing left and sends once.
+        let unsure = Fake { ambiguous_send: true, ..Default::default() };
+        unsure.payments.lock().unwrap().push(pay("t1", true, PaymentStatus::Succeeded, Some(5_000), None, 100, None));
+        assert!(!run_due_trade_fee_auto_refunds(&db, &unsure, 280).await);
+        assert_eq!((auto_refunds(&db)[0].attempts, auto_refunds(&db)[0].next_attempt_at), (3, 520));
+        let fake = Fake::default();
+        fake.payments.lock().unwrap().push(pay("t1", true, PaymentStatus::Succeeded, Some(5_000), None, 100, None));
+        assert!(!run_due_trade_fee_auto_refunds(&db, &fake, 519).await, "not due yet");
+        assert!(run_due_trade_fee_auto_refunds(&db, &fake, 520).await);
+        assert_eq!(fake.sends.lock().unwrap().len(), 1);
+        assert_eq!(failing.sends.lock().unwrap().len() + unsure.sends.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_automatic_refund_the_operator_already_made_is_not_sent_again() {
+        let (_dir, db) = temp_db();
+        let fake = Fake::default();
+        price_refused_trade(&db, &fake, "t1", 5_000, 100);
+        refund_trade_fee(&db, &fake, "t1", 100).await.unwrap();
+        assert!(!run_due_trade_fee_auto_refunds(&db, &fake, 100).await, "the operator's refund is still in flight");
+        assert_eq!(auto_refunds(&db).len(), 1);
+        fake.payments.lock().unwrap().push(pay("refund-1", false, PaymentStatus::Succeeded, Some(5_000), Some(0), 101, None));
+        assert!(!run_due_trade_fee_auto_refunds(&db, &fake, 160).await);
+        assert!(auto_refunds(&db).is_empty());
+        assert_eq!(fake.sends.lock().unwrap().len(), 1, "only the operator's refund left");
+    }
+
+    #[tokio::test]
+    async fn an_automatic_refund_failing_for_a_week_is_left_to_the_operator() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_dir, db) = temp_db();
+        let failing = Fake { send_fails: true, ..Default::default() };
+        price_refused_trade(&db, &failing, "t1", 5_000, 100);
+        stable_channels::audit::enable_test_capture();
+        assert!(!run_due_trade_fee_auto_refunds(&db, &failing, 100 + 7 * 86_400 - 1).await);
+        assert_eq!(auto_refunds(&db).len(), 1, "a week is not up yet");
+        assert!(!run_due_trade_fee_auto_refunds(&db, &failing, 100 + 7 * 86_400 + 59).await);
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(auto_refunds(&db).is_empty(), "no more automatic attempts");
+        let alarms: Vec<_> = events.iter().filter(|(name, _)| name == "TRADE_FEE_AUTO_REFUND_FAILED").collect();
+        assert_eq!(alarms.len(), 1);
+        assert_eq!((&alarms[0].1["trade_payment_id"], &alarms[0].1["counterparty"], &alarms[0].1["user_channel_id"]), (&"t1".into(), &"02aa".into(), &"7".into()));
+        // A week to the second is the limit.
+        let (_exact_dir, exact) = temp_db();
+        price_refused_trade(&exact, &failing, "t2", 5_000, 100);
+        assert!(!run_due_trade_fee_auto_refunds(&exact, &failing, 100 + 7 * 86_400).await);
+        assert!(auto_refunds(&exact).is_empty());
+        // The operator can still refund it by hand.
+        let fake = Fake::default();
+        fake.payments.lock().unwrap().push(pay("t1", true, PaymentStatus::Succeeded, Some(5_000), None, 100, None));
+        assert_eq!(refund_trade_fee(&db, &fake, "t1", 100 + 7 * 86_400 + 60).await.unwrap().1, 5_000);
+    }
+
+    #[tokio::test]
+    async fn a_resent_refund_whose_outcome_is_unknown_is_resolved_by_its_payment_id() {
+        let (_dir, db) = temp_db();
+        let (_, id) = stable_channels::trade::trade_fee_refund_preimage("t1");
+        let listing = |fake: &Fake, refund: PaymentStatus| {
+            fake.payments.lock().unwrap().extend([pay("t1", true, PaymentStatus::Succeeded, Some(5_000), None, 100, None), pay(&id, false, refund, Some(5_000), Some(0), 101, None)]);
+        };
+        let fake = Fake { send_id: Some(id.clone()), ..Default::default() };
+        price_refused_trade(&db, &fake, "t1", 5_000, 100);
+        assert!(run_due_trade_fee_auto_refunds(&db, &fake, 100).await);
+        // The refund left and failed, and LDK Server gave no answer to its resend.
+        let unsure = Fake { send_id: Some(id.clone()), ambiguous_send: true, ..Default::default() };
+        listing(&unsure, PaymentStatus::Failed);
+        assert!(!run_due_trade_fee_auto_refunds(&db, &unsure, 160).await);
+        assert_eq!(db.list_trade_fee_refunds().unwrap()[0].refund_payment_id.as_deref(), Some(id.as_str()), "the claim still names the payment");
+        // Had the resend left and succeeded, the operator's route and the next look both find it there.
+        let landed = Fake { send_id: Some(id.clone()), ..Default::default() };
+        listing(&landed, PaymentStatus::Succeeded);
+        assert_eq!(refund_trade_fee(&db, &landed, "t1", 200).await, Err(RefundError::AlreadyRefunded));
+        assert!(!run_due_trade_fee_auto_refunds(&db, &landed, auto_refunds(&db)[0].next_attempt_at).await);
+        assert!(auto_refunds(&db).is_empty());
+        let (labels, _) = db.list_settlement_labels_after(0).unwrap();
+        assert!(labels.iter().any(|l| l.payment_id == id && l.kind == "refund"));
+        // Had it not left, the next look sends it again.
+        let (_dir, db) = temp_db();
+        price_refused_trade(&db, &fake, "t1", 5_000, 100);
+        db.claim_trade_fee_refund("t1", 5_000, "02aa", 100, Some(&id)).unwrap();
+        let failed = Fake { send_id: Some(id.clone()), ..Default::default() };
+        listing(&failed, PaymentStatus::Failed);
+        assert!(run_due_trade_fee_auto_refunds(&db, &failed, 100).await);
+        assert_eq!(failed.sends.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refund_that_left_while_its_bookkeeping_write_failed_is_in_the_ledger_and_labelled_by_the_next_look() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (dir, db) = temp_db();
+        let (_, id) = stable_channels::trade::trade_fee_refund_preimage("t1");
+        let fake = Fake { send_id: Some(id.clone()), ..Default::default() };
+        rejected_trade(&db, &fake, "t1", 5_000);
+        let side = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
+        side.execute_batch("CREATE TRIGGER no_refund_label BEFORE INSERT ON settlement_payments WHEN NEW.kind = 'refund' BEGIN SELECT RAISE(ABORT, 'forced'); END;").unwrap();
+        stable_channels::audit::enable_test_capture();
+        let said = refund_trade_fee(&db, &fake, "t1", 10).await;
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(matches!(said, Err(RefundError::Db(_))), "{said:?}");
+        let sent: Vec<_> = events.iter().filter(|(name, _)| name == "TRADE_FEE_REFUND_SENT").collect();
+        assert_eq!(sent.len(), 1, "the refund left, so the ledger has it");
+        assert_eq!(sent[0].1["refund_payment_id"], id.as_str());
+        assert_eq!(db.list_trade_fee_refunds().unwrap()[0].refund_payment_id.as_deref(), Some(id.as_str()), "the claim names the payment");
+        side.execute_batch("DROP TRIGGER no_refund_label;").unwrap();
+        fake.payments.lock().unwrap().push(pay(&id, false, PaymentStatus::Pending, Some(5_000), Some(0), 10, None));
+        assert_eq!(refund_trade_fee(&db, &fake, "t1", 11).await, Err(RefundError::RefundPending));
+        let (labels, _) = db.list_settlement_labels_after(0).unwrap();
+        assert!(labels.iter().any(|l| l.payment_id == id && l.kind == "refund"), "labelled by the look");
+        assert_eq!(fake.sends.lock().unwrap().len(), 1, "never sent twice");
+    }
+
+    #[tokio::test]
+    async fn a_resend_refused_with_no_answer_to_the_lookup_after_it_keeps_its_claim() {
+        let (_dir, db) = temp_db();
+        let (_, id) = stable_channels::trade::trade_fee_refund_preimage("t1");
+        let refused = Fake { send_fails: true, lookups_fail_after_send: true, ..Default::default() };
+        price_refused_trade(&db, &refused, "t1", 5_000, 100);
+        refused.payments.lock().unwrap().push(pay(&id, false, PaymentStatus::Failed, Some(5_000), Some(0), 100, None));
+        db.claim_trade_fee_refund("t1", 5_000, "02aa", 100, Some(&id)).unwrap();
+        assert!(matches!(refund_trade_fee(&db, &refused, "t1", 101).await, Err(RefundError::Unanswered(_))));
+        assert_eq!(db.list_trade_fee_refunds().unwrap()[0].refund_payment_id.as_deref(), Some(id.as_str()), "nothing says the refund did not leave");
+        let fake = Fake { send_id: Some(id.clone()), ..Default::default() };
+        fake.payments.lock().unwrap().push(pay("t1", true, PaymentStatus::Succeeded, Some(5_000), None, 100, None));
+        assert_eq!(refund_trade_fee(&db, &fake, "t1", 102).await.map(|(sent, _)| sent), Ok(id.clone()), "LDK holds nothing under its id, so it is sent");
+        // Refused as the duplicate of a refund that already succeeded: done, and labelled.
+        let (_dir, db) = temp_db();
+        let duplicate = Fake::default();
+        price_refused_trade(&db, &duplicate, "t1", 5_000, 100);
+        *duplicate.duplicate_send.lock().unwrap() = Some(pay(&id, false, PaymentStatus::Succeeded, Some(5_000), Some(0), 100, None));
+        assert_eq!(refund_trade_fee(&db, &duplicate, "t1", 101).await, Err(RefundError::AlreadyRefunded));
+        let (labels, _) = db.list_settlement_labels_after(0).unwrap();
+        assert!(labels.iter().any(|l| l.payment_id == id && l.kind == "refund"));
+        assert_eq!(db.list_trade_fee_refunds().unwrap()[0].refund_payment_id.as_deref(), Some(id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn an_automatic_refund_whose_fee_ldk_does_not_list_yet_waits_for_it() {
+        let (_dir, db) = temp_db();
+        let empty = Fake::default();
+        assert!(db.persist_trade_rejection_with_fee_refund("t1", "trade-t1", "hash", "chan", "7", "02aa", "invalid_quote", 100, "{}").unwrap());
+        assert!(!run_due_trade_fee_auto_refunds(&db, &empty, 100).await);
+        assert_eq!(auto_refunds(&db)[0].attempts, 1, "tried again later");
+        let fake = Fake::default();
+        fake.payments.lock().unwrap().push(pay("t1", true, PaymentStatus::Succeeded, Some(5_000), None, 100, None));
+        assert!(run_due_trade_fee_auto_refunds(&db, &fake, 160).await);
+    }
+
+    #[tokio::test]
+    async fn one_pass_sends_at_most_thirty_two_automatic_refunds() {
+        let (_dir, db) = temp_db();
+        let fake = Fake::default();
+        for i in 0..33 {
+            price_refused_trade(&db, &fake, &format!("t{i}"), 5_000, 100);
+        }
+        assert!(run_due_trade_fee_auto_refunds(&db, &fake, 100).await);
+        assert_eq!(fake.sends.lock().unwrap().len(), 32);
+        assert!(run_due_trade_fee_auto_refunds(&db, &fake, 100).await);
+        assert_eq!(fake.sends.lock().unwrap().len(), 33);
+    }
+
+    #[tokio::test]
+    async fn a_refund_in_flight_at_the_week_mark_is_watched_until_it_lands() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let week = 7 * 86_400;
+        let (_, id) = stable_channels::trade::trade_fee_refund_preimage("t1");
+        stable_channels::audit::enable_test_capture();
+        // Sent 30 s before the limit, still pending after it, then succeeded: no alarm.
+        let (_dir, db) = temp_db();
+        let fake = Fake { send_id: Some(id.clone()), ..Default::default() };
+        price_refused_trade(&db, &fake, "t1", 5_000, 100);
+        assert!(run_due_trade_fee_auto_refunds(&db, &fake, 100 + week - 30).await);
+        fake.payments.lock().unwrap().push(pay(&id, false, PaymentStatus::Pending, Some(5_000), Some(0), 100, None));
+        let next = auto_refunds(&db)[0].next_attempt_at;
+        assert!(next > 100 + week);
+        assert!(!run_due_trade_fee_auto_refunds(&db, &fake, next).await);
+        assert_eq!(auto_refunds(&db).len(), 1, "still watched");
+        for payment in fake.payments.lock().unwrap().iter_mut().filter(|p| p.payment_id == id) {
+            payment.status = PaymentStatus::Succeeded as i32;
+        }
+        assert!(!run_due_trade_fee_auto_refunds(&db, &fake, auto_refunds(&db)[0].next_attempt_at).await);
+        assert!(auto_refunds(&db).is_empty());
+        // Sent by the first look past the limit, or with no answer to that send: watched, not left.
+        for unsure in [false, true] {
+            let (_dir, db) = temp_db();
+            let fake = Fake { send_id: Some(id.clone()), ambiguous_send: unsure, ..Default::default() };
+            price_refused_trade(&db, &fake, "t1", 5_000, 100);
+            assert_eq!(run_due_trade_fee_auto_refunds(&db, &fake, 100 + week).await, !unsure);
+            assert_eq!(auto_refunds(&db).len(), 1, "unsure={unsure}");
+            fake.payments.lock().unwrap().push(pay(&id, false, PaymentStatus::Succeeded, Some(5_000), Some(0), 100, None));
+            assert!(!run_due_trade_fee_auto_refunds(&db, &fake, auto_refunds(&db)[0].next_attempt_at).await);
+            assert!(auto_refunds(&db).is_empty(), "unsure={unsure}");
+        }
+        // A lookup LDK Server does not answer, or a failed write after a send, says nothing about what is in flight: watched, not left.
+        let (_dir, db) = temp_db();
+        let fake = Fake { send_id: Some(id.clone()), ..Default::default() };
+        price_refused_trade(&db, &fake, "t1", 5_000, 100);
+        assert!(run_due_trade_fee_auto_refunds(&db, &fake, 100 + week - 30).await);
+        let silent = Fake { details_fail: true, ..Default::default() };
+        assert!(!run_due_trade_fee_auto_refunds(&db, &silent, auto_refunds(&db)[0].next_attempt_at).await);
+        assert_eq!(auto_refunds(&db).len(), 1, "an unanswered lookup");
+        let (dir, db) = temp_db();
+        let fake = Fake { send_id: Some(id.clone()), ..Default::default() };
+        price_refused_trade(&db, &fake, "t1", 5_000, 100);
+        let side = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
+        side.execute_batch("CREATE TRIGGER no_refund_label BEFORE INSERT ON settlement_payments WHEN NEW.kind = 'refund' BEGIN SELECT RAISE(ABORT, 'forced'); END;").unwrap();
+        assert!(!run_due_trade_fee_auto_refunds(&db, &fake, 100 + week).await);
+        assert_eq!(auto_refunds(&db).len(), 1, "a failed write after a send");
+        side.execute_batch("DROP TRIGGER no_refund_label;").unwrap();
+        // One that stays pending is left to the operator a week later.
+        let (_dir, db) = temp_db();
+        let stuck = Fake { send_id: Some(id.clone()), ..Default::default() };
+        price_refused_trade(&db, &stuck, "t1", 5_000, 100);
+        assert!(run_due_trade_fee_auto_refunds(&db, &stuck, 100).await);
+        stuck.payments.lock().unwrap().push(pay(&id, false, PaymentStatus::Pending, Some(5_000), Some(0), 100, None));
+        let mut now = 100;
+        while let Some(row) = auto_refunds(&db).into_iter().next() {
+            now = row.next_attempt_at;
+            assert!(!run_due_trade_fee_auto_refunds(&db, &stuck, now).await);
+        }
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!((100 + 2 * week..100 + 2 * week + 3_600).contains(&now), "left at {now}");
+        let alarms: Vec<_> = events.iter().filter(|(name, _)| name == "TRADE_FEE_AUTO_REFUND_FAILED").collect();
+        assert_eq!(alarms.len(), 1, "only the stuck refund");
+        let unknown: Vec<_> = events.iter().filter(|(name, _)| name == "TRADE_FEE_REFUND_OUTCOME_UNKNOWN").collect();
+        assert_eq!(unknown.len(), 1);
+        let fields = ["refund_payment_id", "amount_msat", "user_channel_id"].map(|key| unknown[0].1[key].clone());
+        assert_eq!(fields, [serde_json::json!(id), serde_json::json!(5_000), serde_json::json!("7")], "an unanswered send is in the ledger with what it would pay");
+        assert_eq!(stuck.sends.lock().unwrap().len(), 1, "never sent twice");
     }
 
     #[test]

@@ -1031,6 +1031,7 @@ pub const CHANNEL_STATE_EVENTS: &[&str] = &[
     // Operator refunds of rejected trade fees: money left the node, so the record must survive.
     "TRADE_FEE_REFUND_SENT",
     "TRADE_FEE_REFUND_OUTCOME_UNKNOWN",
+    "TRADE_FEE_AUTO_REFUND_FAILED",
     // Integrity alarms: a store or replay that went wrong must survive a restart.
     "STABILITY_PAYMENT_STATE_DIVERGENCE",
     "STABILITY_PAYMENT_REPLAY_CONFLICT",

@@ -22,6 +22,7 @@ use stable_channels::constants::{
     STABILITY_PAYMENT_AUTH_TTL_SECS,
 };
 use stable_channels::db::{Database, InboundStabilityRegistration, PendingTradeResponse};
+use stable_channels::price_feeds::PriceSnapshot;
 use stable_channels::stable::StabilityPaymentDirection;
 use stable_channels::trade::TradeRejectionReason;
 use stable_channels::types::{Bitcoin, StableChannel, USD};
@@ -490,6 +491,8 @@ pub struct StableChannelManager {
     hydrated: bool,
     /// A ready channel could not be registered or its row could not be read, so the next tick loads the list again.
     reconcile_wanted: bool,
+    /// What the feeds last said, which vouches for a trade quote while money has no price; tests set their own.
+    pub(crate) price_snapshot_source: fn() -> Option<PriceSnapshot>,
 }
 
 /// Outcome of a `release_stability_payment` call. `needs_acknowledgement` means nothing was done yet: `status` holds the channel's figures and what the answer would do, for the operator to confirm.
@@ -805,6 +808,7 @@ impl StableChannelManager {
         user_channel_id: &str,
         counterparty: &str,
         reason: TradeRejectionReason,
+        refund_fee: bool,
     ) -> Handled {
         let decided_at = Self::unix_time_secs();
         let payload = crate::messages::build_trade_rejected_payload(
@@ -836,7 +840,10 @@ impl StableChannelManager {
             }
         };
         let envelope = crate::messages::build_envelope(payload, signature);
-        match self.db.persist_trade_rejection(
+        // The refund is written with the rejection, so the fee is refunded exactly when the trade is refused.
+        let persist = if refund_fee { Database::persist_trade_rejection_with_fee_refund } else { Database::persist_trade_rejection };
+        match persist(
+            &self.db,
             inbound_payment_id,
             trade_id,
             request_hash,
@@ -847,9 +854,8 @@ impl StableChannelManager {
             decided_at,
             &envelope,
         ) {
-            Ok(true) => stable_channels::audit::audit_event(
-                "TRADE_REJECTION_QUEUED",
-                serde_json::json!({
+            Ok(true) => {
+                let mut data = serde_json::json!({
                     "protocol_path": "hardened",
                     "user_channel_id": user_channel_id,
                     "channel_id": channel_id,
@@ -857,13 +863,17 @@ impl StableChannelManager {
                     "trade_payment_id": inbound_payment_id,
                     "request_hash": request_hash,
                     "reason_code": reason.as_str(),
-                }),
-            ),
+                });
+                if refund_fee {
+                    data["fee_refund"] = "automatic".into();
+                }
+                stable_channels::audit::audit_event("TRADE_REJECTION_QUEUED", data);
+            },
             Ok(false) => {}
             Err(error) => stable_channels::audit::audit_event(
                 "DB_WRITE_FAILED",
                 serde_json::json!({
-                    "op": "persist_trade_rejection",
+                    "op": if refund_fee { "persist_trade_rejection_with_fee_refund" } else { "persist_trade_rejection" },
                     "trade_id": trade_id,
                     "error": error.to_string(),
                 }),
@@ -1219,6 +1229,7 @@ impl StableChannelManager {
             sync_retry_blocked_reported: std::collections::HashSet::new(),
             hydrated: false,
             reconcile_wanted: false,
+            price_snapshot_source: stable_channels::price_feeds::get_price_snapshot_no_fetch,
         }
     }
 
@@ -4176,6 +4187,7 @@ impl StableChannelManager {
                         &chan.user_channel_id,
                         &chan.counterparty_node_id,
                         TradeRejectionReason::InternalFailure,
+                        false,
                     )
                     .await;
                     return;
@@ -4201,6 +4213,7 @@ impl StableChannelManager {
                         &chan.user_channel_id,
                         &chan.counterparty_node_id,
                         TradeRejectionReason::InternalFailure,
+                        false,
                     )
                     .await;
                     return;
@@ -4208,7 +4221,10 @@ impl StableChannelManager {
             }
 
             macro_rules! reject_correlated {
-                ($reason:expr) => {{
+                ($reason:expr) => {
+                    reject_correlated!($reason, false)
+                };
+                ($reason:expr, $refund_fee:expr) => {{
                     *handled = self.reject_correlated_trade(
                         ldk,
                         inbound_payment_id,
@@ -4219,6 +4235,7 @@ impl StableChannelManager {
                         &chan.user_channel_id,
                         &chan.counterparty_node_id,
                         $reason,
+                        $refund_fee,
                     )
                     .await;
                     return;
@@ -4254,11 +4271,7 @@ impl StableChannelManager {
             let Some(quote_price) = payload.quote_price else {
                 reject_correlated!(TradeRejectionReason::InvalidQuote);
             };
-            if !quote_price.is_finite()
-                || quote_price <= 0.0
-                || !btc_price.is_finite()
-                || btc_price <= 0.0
-            {
+            if !quote_price.is_finite() || quote_price <= 0.0 {
                 reject_correlated!(TradeRejectionReason::InvalidQuote);
             }
             let Some(expected_fee_msat) = expected_trade_fee_msat(
@@ -4271,6 +4284,17 @@ impl StableChannelManager {
             let tolerance_msat = trade_fee_tolerance_msat(expected_fee_msat, true);
             if received_msat.abs_diff(expected_fee_msat) > tolerance_msat {
                 reject_correlated!(TradeRejectionReason::InvalidFee);
+            }
+            // Every check that needs no price passed, so the fault is the LSP's and the fee goes back, unless its quote is far from what the feeds last said.
+            if !btc_price.is_finite() || btc_price <= 0.0 {
+                // With no answer from the feeds in the last two minutes, nothing current says the quote is wrong.
+                let quote_is_plausible = (self.price_snapshot_source)().filter(|snapshot| snapshot.answer.is_some()).is_none_or(|snapshot| {
+                    [snapshot.answer, snapshot.before]
+                        .into_iter()
+                        .flatten()
+                        .any(|price| ((quote_price - price) / price * 100.0).abs() <= MAX_TRADE_QUOTE_DEVIATION_PERCENT)
+                });
+                reject_correlated!(TradeRejectionReason::InvalidQuote, quote_is_plausible);
             }
             let quote_deviation_percent =
                 ((quote_price - btc_price) / btc_price * 100.0).abs();
@@ -11463,6 +11487,86 @@ pub(crate) mod tests {
                 .await,
             TradeRejectionReason::InternalFailure
         );
+    }
+
+    #[tokio::test]
+    async fn a_trade_refused_only_for_want_of_a_price_has_its_fee_refunded_automatically() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (trade_id, payment_id) = ("5".repeat(64), "6".repeat(64));
+        let fee = expected_trade_fee_msat(50.0, 60.0, 100_000.0).unwrap();
+        for lsp_price in [0.0, f64::NAN] {
+            let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
+            // The shared price cache is process-wide, so the feeds' view is pinned here rather than read from it.
+            manager.price_snapshot_source = || None;
+            let envelope = correlated_trade_envelope_at(&trade_id, 60.0, Some(100_000.0), test_unix_now());
+            stable_channels::audit::enable_test_capture();
+            let reason = correlated_rejection_reason(&mut manager, &fake, &envelope, &payment_id, fee, lsp_price).await;
+            let events = stable_channels::audit::drain_test_capture();
+            stable_channels::audit::disable_test_capture();
+            assert_eq!(reason, TradeRejectionReason::InvalidQuote, "the wallet hears the same reason as before");
+            let refunds = manager.db.due_trade_fee_auto_refunds(i64::MAX, 10).unwrap();
+            assert_eq!(refunds.iter().map(|r| r.trade_payment_id.as_str()).collect::<Vec<_>>(), [payment_id.as_str()], "one refund, of this payment");
+            let queued: Vec<_> = events.iter().filter(|(name, _)| name == "TRADE_REJECTION_QUEUED").collect();
+            assert_eq!(queued.len(), 1);
+            assert_eq!((queued[0].1["reason_code"].as_str(), queued[0].1["fee_refund"].as_str()), (Some("invalid_quote"), Some("automatic")));
+            // The same request again is not decided, nor refunded, twice.
+            manager.handle_trade_payment(&envelope, Some(&payment_id), Some(fee), &fake, lsp_price).await;
+            assert_eq!(manager.db.due_trade_fee_auto_refunds(i64::MAX, 10).unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trade_refused_for_any_other_reason_keeps_its_fee() {
+        let (trade_id, payment_id) = ("5".repeat(64), "6".repeat(64));
+        let fee = expected_trade_fee_msat(50.0, 60.0, 100_000.0).unwrap();
+        // (quote, paid, LSP price, reason): a fee or quote that is wrong whatever the price is refused for that, price or not.
+        let cases = [
+            (Some(100_000.0), 1, 0.0, TradeRejectionReason::InvalidFee),
+            (Some(100_000.0), fee * 2, 0.0, TradeRejectionReason::InvalidFee),
+            (None, fee, 0.0, TradeRejectionReason::InvalidQuote),
+            (Some(0.0), fee, 0.0, TradeRejectionReason::InvalidQuote),
+            (Some(90_000.0), expected_trade_fee_msat(50.0, 60.0, 90_000.0).unwrap(), 100_000.0, TradeRejectionReason::QuoteDeviation),
+        ];
+        for (quote, paid, lsp_price, expected) in cases {
+            let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
+            let envelope = correlated_trade_envelope_at(&trade_id, 60.0, quote, test_unix_now());
+            let reason = correlated_rejection_reason(&mut manager, &fake, &envelope, &payment_id, paid, lsp_price).await;
+            assert_eq!(reason, expected, "quote {quote:?}, paid {paid}, price {lsp_price}");
+            assert!(manager.db.due_trade_fee_auto_refunds(i64::MAX, 10).unwrap().is_empty(), "no refund for {expected:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fee_is_refunded_for_want_of_a_price_only_when_its_quote_is_near_what_the_feeds_said() {
+        let (trade_id, payment_id) = ("5".repeat(64), "6".repeat(64));
+        let answered: fn() -> Option<PriceSnapshot> = || Some(PriceSnapshot { answer: Some(100_000.0), before: Some(102_000.0) });
+        let unanswered: fn() -> Option<PriceSnapshot> = || Some(PriceSnapshot { answer: None, before: Some(102_000.0) });
+        // (feeds, quote, refunded): near the feeds' answer or the price before it, exactly at the tolerance, or far from both; with no recent answer, any quote.
+        let cases = [
+            (answered, 99_700.0, true),
+            (answered, 102_300.0, true),
+            (answered, 100_500.0, true),
+            (answered, 100_501.0, false),
+            (answered, 101_000.0, false),
+            (answered, 1.0, false),
+            (unanswered, 101_000.0, true),
+        ];
+        for (feeds, quote, refunded) in cases {
+            let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
+            manager.price_snapshot_source = feeds;
+            let fee = expected_trade_fee_msat(50.0, 60.0, quote).unwrap();
+            let envelope = correlated_trade_envelope_at(&trade_id, 60.0, Some(quote), test_unix_now());
+            let reason = correlated_rejection_reason(&mut manager, &fake, &envelope, &payment_id, fee, 0.0).await;
+            assert_eq!(reason, TradeRejectionReason::InvalidQuote, "quote {quote}");
+            assert_eq!(manager.db.due_trade_fee_auto_refunds(i64::MAX, 10).unwrap().len(), usize::from(refunded), "quote {quote}");
+        }
+    }
+
+    #[test]
+    fn the_manager_vouches_for_quotes_from_the_shared_price_cache() {
+        let mgr = make_manager();
+        let shared: fn() -> Option<PriceSnapshot> = stable_channels::price_feeds::get_price_snapshot_no_fetch;
+        assert!(std::ptr::fn_addr_eq(mgr.price_snapshot_source, shared));
     }
 
     #[tokio::test]

@@ -55,6 +55,17 @@ pub struct PriceCache {
     steady_run: Option<SteadyRun>,
     /// Refreshes brought forward to confirm a first answer since this cache was emptied.
     early_refreshes: u8,
+    /// The latest consensus of any kind, accepted, waiting or paused.
+    latest_answer: Option<(f64, Instant)>,
+}
+
+/// What the feeds last said, which vouches for a trade quote while money has no price.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PriceSnapshot {
+    /// The latest consensus, if at most `MAX_CANDIDATE_AGE_SECS` old.
+    pub answer: Option<f64>,
+    /// The last accepted price.
+    pub before: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -120,12 +131,26 @@ impl PriceCache {
             paused: false,
             steady_run: None,
             early_refreshes: 0,
+            latest_answer: None,
         }
     }
 
     fn seed(&mut self, price: f64, now: Instant) {
         *self = Self::empty(now);
+        self.latest_answer = Some((price, now));
         self.accept(price, now);
+    }
+
+    /// The feeds' latest answer and the last accepted price, for checking a trade quote while money has no price.
+    fn price_snapshot(&self, now: Instant) -> Option<PriceSnapshot> {
+        let answer = self
+            .latest_answer
+            .filter(|(price, at)| {
+                now.saturating_duration_since(*at) <= Duration::from_secs(MAX_CANDIDATE_AGE_SECS) && is_plausible_price(*price)
+            })
+            .map(|(price, _)| price);
+        let before = Some(self.price).filter(|price| is_plausible_price(*price));
+        (answer.is_some() || before.is_some()).then_some(PriceSnapshot { answer, before })
     }
 
     /// Admit one refresh's consensus; Ok only when the price is accepted for money.
@@ -137,6 +162,7 @@ impl PriceCache {
         self.updating = false;
         // A failed refresh says nothing new: a pause and its steady run stay as they are.
         let price = consensus?;
+        self.latest_answer = Some((price, now));
         let window = Duration::from_secs(MOVE_WINDOW_SECS);
         while self.accepted.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) > window) {
             self.accepted.pop_front();
@@ -262,6 +288,12 @@ pub fn get_cached_price_no_fetch() -> f64 {
 pub fn get_fresh_cached_price_no_fetch() -> f64 {
     let cache = PRICE_CACHE.lock().unwrap();
     cache.accounting_price(Instant::now()).unwrap_or(0.0)
+}
+
+/// The feeds' latest answer and the last accepted price. Never a money price: only the LSP uses it, to check a trade quote while money has no price.
+pub fn get_price_snapshot_no_fetch() -> Option<PriceSnapshot> {
+    let cache = PRICE_CACHE.lock().unwrap();
+    cache.price_snapshot(Instant::now())
 }
 
 /// Set the cached price directly — for regtest/integration testing.
@@ -1327,6 +1359,60 @@ mod tests {
             price *= 1.005;
         }
         assert!(cache.is_paused());
+    }
+
+    #[test]
+    fn every_consensus_answer_is_remembered_for_quote_checks() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        assert!(cache.admit(Err(PriceRefreshError::transient("feeds down")), t0).is_err());
+        assert_eq!(cache.price_snapshot(t0), None, "a failed refresh is no answer");
+        cache.seed(60_000.0, t0);
+        assert_eq!(cache.price_snapshot(t0), Some(PriceSnapshot { answer: Some(60_000.0), before: Some(60_000.0) }));
+        assert_eq!(cache.admit(Ok(61_000.0), at(t0, 15)).unwrap_err().kind, PriceRefreshErrorKind::Unconfirmed);
+        assert_eq!(cache.price_snapshot(at(t0, 15)).unwrap().answer, Some(61_000.0), "a waiting answer");
+        assert_eq!(cache.admit(Ok(70_000.0), at(t0, 30)).unwrap_err().kind, PriceRefreshErrorKind::LargeMove);
+        assert_eq!(cache.price_snapshot(at(t0, 30)), Some(PriceSnapshot { answer: Some(70_000.0), before: Some(60_000.0) }), "a paused answer");
+        assert!(cache.admit(Err(PriceRefreshError::transient("feeds down")), at(t0, 45)).is_err());
+        assert_eq!(cache.price_snapshot(at(t0, 45)).unwrap().answer, Some(70_000.0), "a failed refresh keeps the last answer");
+        let mut accepted = PriceCache::empty(t0);
+        accepted.seed(60_000.0, t0);
+        assert_eq!(accepted.admit(Ok(60_150.0), at(t0, 15)), Ok(60_150.0));
+        assert_eq!(accepted.price_snapshot(at(t0, 15)), Some(PriceSnapshot { answer: Some(60_150.0), before: Some(60_150.0) }), "an accepted answer");
+    }
+
+    #[test]
+    fn a_price_snapshot_uses_an_answer_at_most_two_minutes_old() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(60_000.0, t0);
+        assert_eq!(cache.admit(Ok(51_000.0), at(t0, 10)).unwrap_err().kind, PriceRefreshErrorKind::LargeMove);
+        assert_eq!(cache.price_snapshot(at(t0, 130)), Some(PriceSnapshot { answer: Some(51_000.0), before: Some(60_000.0) }));
+        assert_eq!(cache.price_snapshot(at(t0, 131)), Some(PriceSnapshot { answer: None, before: Some(60_000.0) }));
+    }
+
+    #[test]
+    fn an_implausible_answer_vouches_for_no_quote() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(60_000.0, t0);
+        assert!(cache.admit(Ok(500.0), at(t0, 15)).is_err());
+        assert_eq!(cache.price_snapshot(at(t0, 15)), Some(PriceSnapshot { answer: None, before: Some(60_000.0) }));
+    }
+
+    #[test]
+    fn an_empty_cache_gives_no_price_snapshot() {
+        let t0 = Instant::now();
+        assert_eq!(PriceCache::empty(t0).price_snapshot(t0), None);
+        let mut waiting = PriceCache::empty(t0);
+        assert!(waiting.admit(Ok(60_000.0), t0).is_err());
+        assert_eq!(waiting.price_snapshot(t0), Some(PriceSnapshot { answer: Some(60_000.0), before: None }), "a first answer with no price before it");
+    }
+
+    #[test]
+    fn the_price_snapshot_reads_the_shared_price_cache() {
+        set_cached_price(63_000.0);
+        assert_eq!(get_price_snapshot_no_fetch(), Some(PriceSnapshot { answer: Some(63_000.0), before: Some(63_000.0) }));
     }
 
     // Integration test (requires network)

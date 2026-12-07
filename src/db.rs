@@ -351,6 +351,16 @@ pub struct TradeFeeRefund {
     pub created_at: i64,
 }
 
+/// A rejected trade fee the daemon refunds by itself, retried until the refund goes through.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeFeeAutoRefund {
+    pub trade_payment_id: String,
+    pub created_at: i64,
+    pub attempts: u32,
+    pub next_attempt_at: i64,
+    pub last_error: Option<String>,
+}
+
 /// A ledger row the revenue snapshot reads: forward fees and channel funding events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RevenueLedgerRow {
@@ -410,6 +420,35 @@ fn trade_fee_refund_row(row: &rusqlite::Row<'_>) -> SqliteResult<TradeFeeRefund>
         counterparty: row.get(3)?,
         created_at: row.get(4)?,
     })
+}
+
+/// Writes a trade rejection unless the payment already has a decision; true if it was written.
+#[allow(clippy::too_many_arguments)]
+fn insert_trade_rejection(
+    conn: &Connection,
+    inbound_payment_id: &str,
+    trade_id: &str,
+    request_hash: &str,
+    channel_id: &str,
+    user_channel_id: &str,
+    counterparty: &str,
+    reason_code: &str,
+    decided_at: i64,
+    response_envelope: &str,
+) -> SqliteResult<bool> {
+    let deadline = decided_at.saturating_add(
+        crate::constants::TRADE_RESPONSE_RETRY_WINDOW_SECS.min(i64::MAX as u64) as i64,
+    );
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO trade_decisions (
+            inbound_payment_id, trade_id, request_hash, channel_id, user_channel_id,
+            counterparty, outcome, reason_code, decided_at, response_envelope,
+            next_response_attempt_at, delivery_deadline
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'rejected', ?7, ?8, ?9, ?8, ?10)",
+        params![inbound_payment_id, trade_id, request_hash, channel_id, user_channel_id,
+            counterparty, reason_code, decided_at, response_envelope, deadline],
+    )?;
+    Ok(inserted == 1)
 }
 
 /// An LSP splice-in the operator queued for a channel. The daemon wakes the phone and runs the
@@ -1028,6 +1067,17 @@ impl Database {
             );",
         )?;
 
+        // Fees of trades refused only for want of a price, which the daemon refunds by itself; written with the rejection.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS trade_fee_auto_refunds (
+                trade_payment_id TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at INTEGER NOT NULL,
+                last_error TEXT
+            );",
+        )?;
+
         // LSP splice-ins the operator queued; the wake job finishes them once the phone is online.
         // One row per channel: a finished row is replaced by the next request.
         conn.execute_batch(
@@ -1282,13 +1332,19 @@ impl Database {
         .map(Some)
     }
 
-    /// Takes over a refund whose keysend failed, only if no one else already did.
-    pub fn retake_failed_trade_fee_refund(&self, trade_payment_id: &str, failed_payment_id: &str, now: i64) -> SqliteResult<bool> {
+    /// Takes over a refund whose keysend failed, only if no one else already did; the claim names its next send, so a lookup can always resolve it.
+    pub fn retake_failed_trade_fee_refund(
+        &self,
+        trade_payment_id: &str,
+        failed_payment_id: &str,
+        next_payment_id: &str,
+        now: i64,
+    ) -> SqliteResult<bool> {
         let conn = self.conn.lock().unwrap();
         let updated = conn.execute(
-            "UPDATE trade_fee_refunds SET refund_payment_id = NULL, created_at = ?3
+            "UPDATE trade_fee_refunds SET refund_payment_id = ?3, created_at = ?4
              WHERE trade_payment_id = ?1 AND refund_payment_id = ?2",
-            params![trade_payment_id, failed_payment_id, now],
+            params![trade_payment_id, failed_payment_id, next_payment_id, now],
         )?;
         Ok(updated == 1)
     }
@@ -1317,6 +1373,43 @@ impl Database {
              WHERE trade_payment_id = ?1 AND (refund_payment_id IS NULL OR refund_payment_id = ?2)",
             params![trade_payment_id, attempted_payment_id],
         )?;
+        Ok(())
+    }
+
+    /// Automatic fee refunds due by `now`, oldest first.
+    pub fn due_trade_fee_auto_refunds(&self, now: i64, limit: usize) -> SqliteResult<Vec<TradeFeeAutoRefund>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT trade_payment_id, created_at, attempts, next_attempt_at, last_error FROM trade_fee_auto_refunds
+             WHERE next_attempt_at <= ?1 ORDER BY next_attempt_at, created_at, trade_payment_id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now, limit as i64], |row| {
+            Ok(TradeFeeAutoRefund {
+                trade_payment_id: row.get(0)?,
+                created_at: row.get(1)?,
+                attempts: row.get::<_, i64>(2)?.clamp(0, u32::MAX as i64) as u32,
+                next_attempt_at: row.get(3)?,
+                last_error: row.get(4)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Counts one more attempt at an automatic fee refund and sets when the next one is due.
+    pub fn reschedule_trade_fee_auto_refund(&self, trade_payment_id: &str, next_attempt_at: i64, error: Option<&str>) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE trade_fee_auto_refunds SET attempts = attempts + 1, next_attempt_at = ?2, last_error = ?3
+             WHERE trade_payment_id = ?1",
+            params![trade_payment_id, next_attempt_at, error],
+        )?;
+        Ok(())
+    }
+
+    /// Ends an automatic fee refund: it went through, someone else refunded it, or it waits for the operator.
+    pub fn finish_trade_fee_auto_refund(&self, trade_payment_id: &str) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM trade_fee_auto_refunds WHERE trade_payment_id = ?1", params![trade_payment_id])?;
         Ok(())
     }
 
@@ -2255,20 +2348,37 @@ impl Database {
         decided_at: i64,
         response_envelope: &str,
     ) -> SqliteResult<bool> {
-        let deadline = decided_at.saturating_add(
-            crate::constants::TRADE_RESPONSE_RETRY_WINDOW_SECS.min(i64::MAX as u64) as i64,
-        );
         let conn = self.conn.lock().unwrap();
-        let inserted = conn.execute(
-            "INSERT OR IGNORE INTO trade_decisions (
-                inbound_payment_id, trade_id, request_hash, channel_id, user_channel_id,
-                counterparty, outcome, reason_code, decided_at, response_envelope,
-                next_response_attempt_at, delivery_deadline
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'rejected', ?7, ?8, ?9, ?8, ?10)",
-            params![inbound_payment_id, trade_id, request_hash, channel_id, user_channel_id,
-                counterparty, reason_code, decided_at, response_envelope, deadline],
-        )?;
-        Ok(inserted == 1)
+        insert_trade_rejection(&conn, inbound_payment_id, trade_id, request_hash, channel_id,
+            user_channel_id, counterparty, reason_code, decided_at, response_envelope)
+    }
+
+    /// `persist_trade_rejection`, and in the same transaction an automatic refund of the trade's fee when the rejection is new.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_trade_rejection_with_fee_refund(
+        &self,
+        inbound_payment_id: &str,
+        trade_id: &str,
+        request_hash: &str,
+        channel_id: &str,
+        user_channel_id: &str,
+        counterparty: &str,
+        reason_code: &str,
+        decided_at: i64,
+        response_envelope: &str,
+    ) -> SqliteResult<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let inserted = insert_trade_rejection(&tx, inbound_payment_id, trade_id, request_hash, channel_id,
+            user_channel_id, counterparty, reason_code, decided_at, response_envelope)?;
+        if inserted {
+            tx.execute(
+                "INSERT OR IGNORE INTO trade_fee_auto_refunds (trade_payment_id, created_at, next_attempt_at) VALUES (?1, ?2, ?2)",
+                params![inbound_payment_id, decided_at],
+            )?;
+        }
+        tx.commit()?;
+        Ok(inserted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5875,10 +5985,11 @@ mod tests {
         let existing = db.claim_trade_fee_refund("trade-1", 1_000_000, "02ab", 101, Some("ignored")).unwrap().expect("second claim sees the row");
         assert_eq!(existing.refund_payment_id, None);
         db.record_trade_fee_refund_payment("trade-1", "refund-1").unwrap();
-        assert!(!db.retake_failed_trade_fee_refund("trade-1", "other", 102).unwrap(), "only the recorded payment can be retaken");
-        assert!(db.retake_failed_trade_fee_refund("trade-1", "refund-1", 103).unwrap());
-        assert!(!db.retake_failed_trade_fee_refund("trade-1", "refund-1", 104).unwrap(), "a retake happens once");
-        db.release_trade_fee_refund("trade-1", None).unwrap();
+        assert!(!db.retake_failed_trade_fee_refund("trade-1", "other", "expected-1", 102).unwrap(), "only the recorded payment can be retaken");
+        assert!(db.retake_failed_trade_fee_refund("trade-1", "refund-1", "expected-1", 103).unwrap());
+        assert!(!db.retake_failed_trade_fee_refund("trade-1", "refund-1", "expected-1", 104).unwrap(), "a retake happens once");
+        assert_eq!(db.list_trade_fee_refunds().unwrap()[0].refund_payment_id.as_deref(), Some("expected-1"), "the retaken claim names its next send");
+        db.release_trade_fee_refund("trade-1", Some("expected-1")).unwrap();
         assert!(db.list_trade_fee_refunds().unwrap().is_empty(), "an unsent claim can be released");
         db.claim_trade_fee_refund("trade-2", 5_000, "02cd", 200, Some("expected-2")).unwrap();
         db.release_trade_fee_refund("trade-2", Some("other")).unwrap();
@@ -5890,6 +6001,48 @@ mod tests {
         assert_eq!((rows[0].amount_msat, rows[0].counterparty.as_str(), rows[0].refund_payment_id.as_deref()), (5_000, "02cd", Some("refund-2")));
         let (labels, _) = db.list_settlement_labels_after(0).unwrap();
         assert!(labels.iter().any(|l| l.payment_id == "refund-2" && l.kind == "refund"));
+    }
+
+    fn reject_with_refund(db: &Database, payment_id: &str, decided_at: i64) -> SqliteResult<bool> {
+        db.persist_trade_rejection_with_fee_refund(payment_id, &format!("trade-{payment_id}"), "hash", "chan", "7", "02ab", "invalid_quote", decided_at, "{}")
+    }
+
+    #[test]
+    fn a_rejection_and_its_automatic_fee_refund_are_written_together_once() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(reject_with_refund(&db, "pay-1", 100).unwrap());
+        assert!(!reject_with_refund(&db, "pay-1", 101).unwrap(), "a decision already made is not made again");
+        let due = db.due_trade_fee_auto_refunds(i64::MAX, 10).unwrap();
+        assert_eq!(due.len(), 1, "one refund for one decision");
+        assert_eq!((due[0].trade_payment_id.as_str(), due[0].created_at, due[0].next_attempt_at, due[0].attempts), ("pay-1", 100, 100, 0));
+        assert_eq!(db.trade_decision_summary("pay-1").unwrap().unwrap().outcome, "rejected");
+        // A payment already decided without a refund never gets one later.
+        assert!(db.persist_trade_rejection("pay-2", "trade-pay-2", "hash", "chan", "7", "02ab", "invalid_fee", 100, "{}").unwrap());
+        assert!(!reject_with_refund(&db, "pay-2", 101).unwrap());
+        assert_eq!(db.due_trade_fee_auto_refunds(i64::MAX, 10).unwrap().len(), 1);
+        // Neither row is written without the other.
+        db.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER reject_refund BEFORE INSERT ON trade_fee_auto_refunds BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+        ).unwrap();
+        assert!(reject_with_refund(&db, "pay-3", 100).is_err());
+        assert!(db.trade_decision_summary("pay-3").unwrap().is_none(), "the rejection rolls back with its refund");
+    }
+
+    #[test]
+    fn automatic_fee_refunds_come_due_oldest_first_and_are_rescheduled_until_finished() {
+        let db = Database::open_in_memory().unwrap();
+        for (id, at) in [("late", 300), ("early", 100), ("middle", 200)] {
+            assert!(reject_with_refund(&db, id, at).unwrap());
+        }
+        let ids = |now| db.due_trade_fee_auto_refunds(now, 10).unwrap().into_iter().map(|r| r.trade_payment_id).collect::<Vec<_>>();
+        assert_eq!(ids(250), ["early", "middle"], "only those due, oldest first");
+        assert_eq!(db.due_trade_fee_auto_refunds(i64::MAX, 2).unwrap().len(), 2, "at most the limit");
+        db.reschedule_trade_fee_auto_refund("early", 400, Some("no route")).unwrap();
+        assert_eq!(ids(350), ["middle", "late"]);
+        let early = db.due_trade_fee_auto_refunds(400, 10).unwrap().into_iter().find(|r| r.trade_payment_id == "early").unwrap();
+        assert_eq!((early.attempts, early.next_attempt_at, early.last_error.as_deref(), early.created_at), (1, 400, Some("no route"), 100));
+        db.finish_trade_fee_auto_refund("middle").unwrap();
+        assert_eq!(ids(i64::MAX), ["late", "early"]);
     }
 
     #[test]
