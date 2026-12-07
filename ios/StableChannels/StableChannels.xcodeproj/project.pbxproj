@@ -217,6 +217,8 @@
 		49C46D3B3080C47C005A2FF5 /* NodeStartupCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C46D383080C47C005A2FF5 /* NodeStartupCoordinatorTests.swift */; };
 		49C46D3D3080C492005A2FF5 /* NodeStartupPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C46D3C3080C492005A2FF5 /* NodeStartupPolicy.swift */; };
 		49C46D3F3080D63C005A2FF5 /* SendPreflight.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C46D3E3080D63C005A2FF5 /* SendPreflight.swift */; };
+		49D0DEC530C6601F00D127BB /* ChannelOpenSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D0DEC330C6601F00D127BB /* ChannelOpenSheet.swift */; };
+		49D0DEC630C6601F00D127BB /* ChannelOpenSheetModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D0DEC430C6601F00D127BB /* ChannelOpenSheetModel.swift */; };
 		49D113F42257E24445B49506 /* HomeActionButtonsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D2E016357DA1F64326A795 /* HomeActionButtonsView.swift */; };
 		49D13059527F63344795B77C /* HomeSavingsSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D213CA84EA308A42C9AB71 /* HomeSavingsSectionView.swift */; };
 		49D14393B7D122254E3EBBD4 /* HomeNotificationBannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D27DDAAF62D43344798ADC /* HomeNotificationBannerView.swift */; };
@@ -603,6 +605,8 @@
 		49C46D393080C47C005A2FF5 /* NodeStartupPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeStartupPolicyTests.swift; sourceTree = "<group>"; };
 		49C46D3C3080C492005A2FF5 /* NodeStartupPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeStartupPolicy.swift; sourceTree = "<group>"; };
 		49C46D3E3080D63C005A2FF5 /* SendPreflight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendPreflight.swift; sourceTree = "<group>"; };
+		49D0DEC330C6601F00D127BB /* ChannelOpenSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelOpenSheet.swift; sourceTree = "<group>"; };
+		49D0DEC430C6601F00D127BB /* ChannelOpenSheetModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelOpenSheetModel.swift; sourceTree = "<group>"; };
 		49D213CA84EA308A42C9AB71 /* HomeSavingsSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeSavingsSectionView.swift; sourceTree = "<group>"; };
 		49D2229F078D1812443B9072 /* ActionButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionButton.swift; sourceTree = "<group>"; };
 		49D27DDAAF62D43344798ADC /* HomeNotificationBannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeNotificationBannerView.swift; sourceTree = "<group>"; };
@@ -1365,14 +1369,16 @@
 			isa = PBXGroup;
 			children = (
 				49D2229F078D1812443B9072 /* ActionButton.swift */,
+				49D0DEC330C6601F00D127BB /* ChannelOpenSheet.swift */,
+				49D0DEC430C6601F00D127BB /* ChannelOpenSheetModel.swift */,
 				494A935F3095FACC00CC0FF5 /* EmailPromptSheet.swift */,
 				840E14EF06B6DF0135F2BE70 /* FundWalletView.swift */,
 				49D2E016357DA1F64326A795 /* HomeActionButtonsView.swift */,
 				49DDD0093054000100B5A146 /* HomeBalanceSectionView.swift */,
-				49D27DDAAF62D43344798ADC /* HomeNotificationBannerView.swift */,
 				49F363010000000000000A /* HomeClosedChannelView.swift */,
-				49F36456000000000000A002 /* HomeOwnForceCloseView.swift */,
+				49D27DDAAF62D43344798ADC /* HomeNotificationBannerView.swift */,
 				68548C8CF74B01E2C4BE7B94 /* HomeOnchainRows.swift */,
+				49F36456000000000000A002 /* HomeOwnForceCloseView.swift */,
 				49D213CA84EA308A42C9AB71 /* HomeSavingsSectionView.swift */,
 				49DDD00B3054000100B5A146 /* HomeSyncStatusSectionView.swift */,
 				95055FDBC76859CB74803660 /* HomeView.swift */,
@@ -1761,6 +1767,8 @@
 				49206E053073A92D00217838 /* SendPaymentExecutor.swift in Sources */,
 				49206E063073A92D00217838 /* SendFlowModel.swift in Sources */,
 				49206E073073A92D00217838 /* SendFlowStep.swift in Sources */,
+				49D0DEC530C6601F00D127BB /* ChannelOpenSheet.swift in Sources */,
+				49D0DEC630C6601F00D127BB /* ChannelOpenSheetModel.swift in Sources */,
 				4981EF18309A7432000A1062 /* SharedDefaultsKey.swift in Sources */,
 				49206E083073A92D00217838 /* SlideToSendButton.swift in Sources */,
 				499DBE702FD2DACF003E89F9 /* OnchainTxidResolver.swift in Sources */,
