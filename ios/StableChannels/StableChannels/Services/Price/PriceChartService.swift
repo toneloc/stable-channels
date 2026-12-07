@@ -118,10 +118,6 @@ final class PriceChartService: PriceChartFetching, @unchecked Sendable {
             let candlesArray: [[Any]]? = (result["XXBTZUSD"] as? [[Any]]) ?? (result["XBTUSD"] as? [[Any]])
             guard let candles = candlesArray else { return [] }
 
-            let dateFormatter = DateFormatter()
-            dateFormatter.dateFormat = "yyyy-MM-dd"
-            dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-
             return candles.compactMap { candle -> (String, Double, Double, Double, Double, Double?)? in
                 guard candle.count >= 5 else { return nil }
                 let ts: Int64
@@ -135,7 +131,7 @@ final class PriceChartService: PriceChartFetching, @unchecked Sendable {
                     return nil
                 }
 
-                let date = dateFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+                let date = DailyPriceKey.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
 
                 func parseDouble(_ index: Int) -> Double? {
                     guard index < candle.count else { return nil }
@@ -199,13 +195,6 @@ final class PriceChartService: PriceChartFetching, @unchecked Sendable {
         backfillLock.unlock()
     }
 
-    private static let dailyDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        return formatter
-    }()
-
     /// Fetch hourly candles from Kraken and backfill price_history for smooth 1W/1M charts.
     func backfillHourlyPrices(priceRepo: PriceRepository) async {
         guard tryAcquireHourlyBackfill() else { return }
@@ -251,11 +240,12 @@ final class PriceChartService: PriceChartFetching, @unchecked Sendable {
         defer { releaseDailyBackfill() }
 
         // Determine how far back we need data — up to 720 days
-        let sevenTwentyDaysAgo = Int64(Date().timeIntervalSince1970) - 720 * 24 * 3600
+        let now = Date()
+        let sevenTwentyDaysAgo = Int64(now.timeIntervalSince1970) - 720 * 24 * 3600
         let since: Int64
 
-        if let latest = try? priceRepo.getLatestDailyPriceDate(),
-           let date = Self.dailyDateFormatter.date(from: latest) {
+        if let latest = try? priceRepo.getLatestDailyPriceDate(now: now),
+           let date = DailyPriceKey.date(from: latest) {
             let latestTs = Int64(date.timeIntervalSince1970)
             since = max(latestTs - 86400, sevenTwentyDaysAgo)
         } else {
