@@ -9,9 +9,11 @@ use sc_rest_client::ldk_server_grpc::api::{
 	GraphListChannelsResponse, GraphListNodesResponse, ListChannelsResponse,
 	ListForwardedPaymentsResponse, ListPaymentsResponse, ListPeersResponse,
 };
+use sc_rest_client::sc_protos::access::{allows, required, ListTokensResponse, Requirement};
 use sc_rest_client::sc_protos::revenue::{GetRevenueResponse, RevenueItem};
 use sc_rest_client::sc_protos::stable::{
-	GetPriceResponse, ListChannelLedgerEventsResponse, ListStableChannelsResponse, LogResponse,
+	GetPriceResponse, ListChannelLedgerEventsResponse, ListQueuedSplicesResponse,
+	ListStableChannelsResponse, LogResponse, QueuedSpliceInfo,
 };
 
 use crate::config::{ChainSourceConfig, ChainSourceType};
@@ -37,11 +39,13 @@ pub enum ActiveTab {
 	ForwardedPayments,
 	Lightning,
 	Onchain,
+	QueuedSplices,
 	StableChannels,
 	Tools,
 	NetworkGraph,
 	Logs,
 	Settings,
+	Access,
 }
 
 impl ActiveTab {
@@ -59,15 +63,15 @@ impl ActiveTab {
 				ActiveTab::ForwardedPayments,
 			],
 		),
-		("On-chain", &[ActiveTab::Onchain]),
+		("On-chain", &[ActiveTab::Onchain, ActiveTab::QueuedSplices]),
 		("Network", &[ActiveTab::NetworkGraph]),
-		("System", &[ActiveTab::Tools, ActiveTab::Logs, ActiveTab::Settings]),
+		("System", &[ActiveTab::Tools, ActiveTab::Logs, ActiveTab::Settings, ActiveTab::Access]),
 	];
 
 	pub fn label(self) -> &'static str {
 		match self {
 			ActiveTab::Overview => "Overview",
-			ActiveTab::NodeInfo => "Node Info",
+			ActiveTab::NodeInfo => "Node info",
 			ActiveTab::Balances => "Balances",
 			ActiveTab::Revenue => "Revenue",
 			ActiveTab::Channels => "Channels",
@@ -76,22 +80,24 @@ impl ActiveTab {
 			ActiveTab::ForwardedPayments => "Forwarded",
 			ActiveTab::Lightning => "Lightning",
 			ActiveTab::Onchain => "On-chain",
+			ActiveTab::QueuedSplices => "Queued splice-ins",
 			ActiveTab::StableChannels => "Stable",
 			ActiveTab::Tools => "Tools",
 			ActiveTab::NetworkGraph => "Graph",
 			ActiveTab::Logs => "Logs",
 			ActiveTab::Settings => "Settings",
+			ActiveTab::Access => "Access",
 		}
 	}
 
 	pub fn title(self) -> &'static str {
 		match self {
-			ActiveTab::NodeInfo => "Node Information",
-			ActiveTab::Lightning => "Lightning Payments",
+			ActiveTab::NodeInfo => "Node information",
+			ActiveTab::Lightning => "Lightning payments",
 			ActiveTab::Onchain => "On-chain",
-			ActiveTab::StableChannels => "Stable Channels",
-			ActiveTab::ForwardedPayments => "Forwarded Payments",
-			ActiveTab::NetworkGraph => "Network Graph",
+			ActiveTab::StableChannels => "Stable channels",
+			ActiveTab::ForwardedPayments => "Forwarded payments",
+			ActiveTab::NetworkGraph => "Network graph",
 			other => other.label(),
 		}
 	}
@@ -108,11 +114,13 @@ impl ActiveTab {
 			ActiveTab::ForwardedPayments => "Payments routed through this node and the fees earned",
 			ActiveTab::Lightning => "Send and receive over Lightning",
 			ActiveTab::Onchain => "Send, receive and review on-chain funds",
+			ActiveTab::QueuedSplices => "LSP splice-ins queued for the phone and where each got to",
 			ActiveTab::StableChannels => "USD-stabilized channels and their targets",
 			ActiveTab::Tools => "Message signing and router utilities",
 			ActiveTab::NetworkGraph => "Public channels and nodes known from gossip",
-			ActiveTab::Logs => "Audit trail, channel ledger and LDK server logs",
+			ActiveTab::Logs => "Audit log, channel history and LDK Server log",
 			ActiveTab::Settings => "Connection, display unit and appearance",
+			ActiveTab::Access => "Tokens that can log in here or call the LSP",
 		}
 	}
 
@@ -128,12 +136,19 @@ impl ActiveTab {
 			ActiveTab::ForwardedPayments => "forward",
 			ActiveTab::Lightning => "zap",
 			ActiveTab::Onchain => "cube",
+			ActiveTab::QueuedSplices => "merge",
 			ActiveTab::StableChannels => "shield",
 			ActiveTab::Tools => "wrench",
 			ActiveTab::NetworkGraph => "graph",
 			ActiveTab::Logs => "file",
 			ActiveTab::Settings => "sliders",
+			ActiveTab::Access => "key",
 		}
+	}
+
+	/// Whether the sidebar lists this tab: Queued splice-ins only while a splice-in is live, or while it is open so it never vanishes under the operator.
+	pub fn in_sidebar(self, active: ActiveTab, splice_in_live: bool) -> bool {
+		self != ActiveTab::QueuedSplices || splice_in_live || active == self
 	}
 }
 
@@ -463,6 +478,46 @@ pub struct RefundTradeFeeForm {
 	pub node_id: String,
 }
 
+/// A token just created: its hex is shown once and never logged (no Debug).
+#[derive(Clone)]
+pub struct CreatedToken {
+	pub name: String,
+	pub hex: String,
+}
+
+/// The token the revoke dialog is about.
+#[derive(Default, Clone)]
+pub struct RevokeTokenForm {
+	pub id: String,
+	pub name: String,
+	pub is_you: bool,
+	pub is_gui_token: bool,
+}
+
+/// When a new token stops working.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Expiry {
+	#[default]
+	Never,
+	/// This many days after the token is made.
+	Days(u32),
+	/// A local day from the calendar (none until one is picked) and a time on it.
+	At { day: Option<chrono::NaiveDate>, hour: u32, minute: u32 },
+}
+
+/// The Access page: the create form, the token just made, and the revoke target.
+#[derive(Default, Clone)]
+pub struct AccessForm {
+	pub name: String,
+	pub preset: String,
+	pub permissions: Vec<String>,
+	pub expiry: Expiry,
+	/// First day of the month the calendar shows.
+	pub calendar_month: Option<chrono::NaiveDate>,
+	pub created: Option<CreatedToken>,
+	pub revoke: RevokeTokenForm,
+}
+
 #[derive(Default, Clone)]
 pub struct Forms {
 	pub open_channel: OpenChannelForm,
@@ -488,6 +543,7 @@ pub struct Forms {
 	pub chain_source: ChainSourceForm,
 	pub refund_trade_fee: RefundTradeFeeForm,
 	pub release_stability_payment: ReleaseStabilityPaymentForm,
+	pub access: AccessForm,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -528,18 +584,85 @@ pub enum LogsTab {
 #[derive(Clone, Default)]
 pub struct Connection {
 	pub server_url: String,
-	pub api_key: String,
+	/// LDK Server token (hex) the GUI logs in with.
+	pub token: String,
 	pub tls_cert_path: String,
 	pub status: ConnectionStatus,
 	pub client: Option<Arc<LspRestClient>>,
 	pub config_file_path: Option<String>,
 	pub network: String,
 	pub chain_source: ChainSourceConfig,
+	/// Token name and permissions for tests, which have no daemon to log in to.
+	#[cfg(test)]
+	pub test_session: Option<(String, Vec<String>)>,
 }
 
 impl Connection {
 	pub fn new() -> Self {
 		Self { server_url: "localhost:3002".into(), ..Default::default() }
+	}
+
+	/// Permissions of the logged-in token, from its last Login or WhoAmI; none without a session.
+	pub fn permissions(&self) -> Vec<String> {
+		#[cfg(test)]
+		if let Some((_, permissions)) = &self.test_session {
+			return permissions.clone();
+		}
+		self.client.as_ref().map(|c| c.permissions()).unwrap_or_default()
+	}
+
+	/// Name of the logged-in token.
+	pub fn token_name(&self) -> String {
+		#[cfg(test)]
+		if let Some((name, _)) = &self.test_session {
+			return name.clone();
+		}
+		self.client.as_ref().map(|c| c.token_name()).unwrap_or_default()
+	}
+}
+
+#[cfg(test)]
+impl Connection {
+	/// A connected session with this token name and permissions, without a daemon.
+	pub fn signed_in(name: &str, permissions: &[&str]) -> Self {
+		let mut conn = Self::new();
+		conn.status = ConnectionStatus::Connected;
+		conn.test_session = Some((name.to_string(), permissions.iter().map(|p| p.to_string()).collect()));
+		conn
+	}
+}
+
+/// Permissions that move money, change channels or peers, manage tokens or sign as the node; a session with none is read-only.
+pub const WRITE_PERMISSIONS: [&str; 8] = [
+	"payments:send",
+	"onchain:send",
+	"channels:manage",
+	"channels:force_close",
+	"peers:manage",
+	"macaroons:manage",
+	"messages:sign",
+	"admin",
+];
+
+/// True when the session holds none of [`WRITE_PERMISSIONS`].
+pub fn is_read_only(permissions: &[String]) -> bool {
+	!permissions.iter().any(|p| WRITE_PERMISSIONS.contains(&p.as_str()))
+}
+
+/// Whether a session with `permissions` may call `route`; Login and routes missing from the table never are.
+pub fn route_allowed(permissions: &[String], route: &str) -> bool {
+	match required(route) {
+		Some(Requirement::Permission(permission)) => allows(permissions, permission),
+		Some(Requirement::AnySession) => true,
+		Some(Requirement::NoSession) | None => false,
+	}
+}
+
+/// The permission `route` needs, for the "needs …" notice (every GUI route has one; see the tests).
+pub fn permission_for(route: &str) -> &'static str {
+	match required(route) {
+		Some(Requirement::Permission(permission)) => permission,
+		_ => "admin",
 	}
 }
 
@@ -554,6 +677,7 @@ pub struct Nav {
 /// Cached daemon responses.
 #[derive(Clone, Default)]
 pub struct Data {
+	pub tokens: Option<ListTokensResponse>,
 	pub node_info: Option<GetNodeInfoResponse>,
 	pub balances: Option<GetBalancesResponse>,
 	pub channels: Option<ListChannelsResponse>,
@@ -564,6 +688,8 @@ pub struct Data {
 	pub forwarded_payments_page_token: Option<String>,
 	pub payment_details: Option<GetPaymentDetailsResponse>,
 	pub stable_channels: Option<ListStableChannelsResponse>,
+	/// Every channel's queued LSP splice-in and where it got to; None until the daemon answered.
+	pub queued_splices: Option<ListQueuedSplicesResponse>,
 	/// payment_id (hex) -> settlement classification, fetched alongside payments.
 	pub settlement_kinds: Option<HashMap<String, SettlementKind>>,
 	pub ldk_log: Option<LogResponse>,
@@ -675,6 +801,38 @@ impl Default for LogViewState {
 	}
 }
 
+/// An open Release confirmation on the Queued splice-ins card. It belongs to one call as the operator saw it: the channel, the request (`created_at`, which a re-queue changes), the call (`last_attempt_at`, which a new call or the node's answer changes) and the splice the node reported signed for it (`funding_txo`), so a tick cannot arm another row, a later call on the same channel, or a call the node signed after the operator checked it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct QueuedRelease {
+	pub user_channel_id: String,
+	pub created_at: i64,
+	pub last_attempt_at: i64,
+	pub funding_txo: String,
+	pub confirmed: bool,
+}
+
+impl QueuedRelease {
+	/// The confirmation for the call `row` has pending on the node, with its tick.
+	pub fn for_call(row: &QueuedSpliceInfo, confirmed: bool) -> Self {
+		Self {
+			user_channel_id: row.user_channel_id.clone(),
+			created_at: row.created_at,
+			last_attempt_at: row.last_attempt_at,
+			funding_txo: row.funding_txo.clone(),
+			confirmed,
+		}
+	}
+
+	/// Whether `row` still has this confirmation's call pending on the node. A status change or a repeat push is still the same call.
+	pub fn is_for(&self, row: &QueuedSpliceInfo) -> bool {
+		row.pending_on_node
+			&& row.user_channel_id == self.user_channel_id
+			&& row.created_at == self.created_at
+			&& row.last_attempt_at == self.last_attempt_at
+			&& row.funding_txo == self.funding_txo
+	}
+}
+
 /// Session-only UI state that must survive tab switches (filters, sorts, confirmations).
 #[derive(Clone, PartialEq)]
 pub struct ViewState {
@@ -694,6 +852,8 @@ pub struct ViewState {
 	pub force_close_confirm: bool,
 	pub splice_out_confirm: bool,
 	pub send_all_confirm: bool,
+	/// The queued splice-in whose Release confirmation is open, if any.
+	pub queued_release: Option<QueuedRelease>,
 	pub config_paste_text: String,
 	/// Payment type filter ("" = all).
 	pub payment_type: String,
@@ -704,6 +864,28 @@ pub struct ViewState {
 	pub stable_show_unpositioned: bool,
 	/// Overview activity widened from 24 h to 7 days by "Show more".
 	pub activity_extended: bool,
+}
+
+impl ViewState {
+	/// The row's Release: opens the confirmation for its pending call, unticked. Nothing is sent from here.
+	pub fn open_release(&mut self, row: &QueuedSpliceInfo) {
+		self.queued_release = Some(QueuedRelease::for_call(row, false));
+	}
+
+	/// The confirmation's tick, for the call `row` has pending now.
+	pub fn tick_release(&mut self, row: &QueuedSpliceInfo, confirmed: bool) {
+		self.queued_release = Some(QueuedRelease::for_call(row, confirmed));
+	}
+
+	/// "Keep waiting": closes the confirmation.
+	pub fn close_release(&mut self) {
+		self.queued_release = None;
+	}
+
+	/// Whether the open confirmation's call is no longer pending on the node in `rows`.
+	pub fn release_outlived(&self, rows: &[QueuedSpliceInfo]) -> bool {
+		self.queued_release.as_ref().is_some_and(|release| !rows.iter().any(|row| release.is_for(row)))
+	}
 }
 
 impl Default for ViewState {
@@ -723,6 +905,7 @@ impl Default for ViewState {
 			force_close_confirm: false,
 			splice_out_confirm: false,
 			send_all_confirm: false,
+			queued_release: None,
 			config_paste_text: String::new(),
 			payment_type: String::new(),
 			revenue_window: RevenueWindow::default(),
@@ -767,6 +950,8 @@ pub enum Op {
 	ExportPathfindingScores,
 	GetPrice,
 	ListStableChannels,
+	ListQueuedSplices,
+	CancelQueuedSplice,
 	EditStableChannel,
 	ReleaseStabilityPayment,
 	ListSettlementPayments,
@@ -786,6 +971,71 @@ pub enum Op {
 	PaymentsAll,
 	/// Exporting a table (native save dialog).
 	Export,
+	/// Logging in with the token (Connect).
+	Login,
+	ListTokens,
+	CreateToken,
+	RevokeToken,
+}
+
+impl Op {
+	/// True when it moves money or changes a channel, a stable channel or a token: its outcome is shown even after its session ended, so it is never sent twice.
+	pub fn must_report(self) -> bool {
+		match self {
+			Op::OnchainSend
+			| Op::Bolt11Send
+			| Op::Bolt12Send
+			| Op::SpontaneousSend
+			| Op::OpenChannel
+			| Op::CloseChannel
+			| Op::ForceCloseChannel
+			| Op::SpliceIn
+			| Op::CancelQueuedSplice
+			| Op::SpliceOut
+			| Op::UpdateChannelConfig
+			| Op::EditStableChannel
+			| Op::ReleaseStabilityPayment
+			| Op::RefundTradeFee
+			| Op::CreateToken
+			| Op::RevokeToken => true,
+			Op::NodeInfo
+			| Op::Balances
+			| Op::Channels
+			| Op::Payments
+			| Op::Peers
+			| Op::ForwardedPayments
+			| Op::PaymentDetails
+			| Op::OnchainReceive
+			| Op::Bolt11Receive
+			| Op::Bolt12Receive
+			| Op::ConnectPeer
+			| Op::DisconnectPeer
+			| Op::SignMessage
+			| Op::VerifySignature
+			| Op::GraphListChannels
+			| Op::GraphGetChannel
+			| Op::GraphListNodes
+			| Op::GraphGetNode
+			| Op::ExportPathfindingScores
+			| Op::GetPrice
+			| Op::ListStableChannels
+			| Op::ListQueuedSplices
+			| Op::ListSettlementPayments
+			| Op::GetRevenue
+			| Op::LdkLog
+			| Op::AuditLog
+			| Op::ChannelLedger
+			| Op::ChannelLedgerExport
+			| Op::ActivityFeed
+			| Op::RevenueWeek
+			| Op::FileDialog
+			| Op::Aliases
+			| Op::PaymentsAll
+			| Op::Export
+			| Op::Login
+			| Op::ListTokens => false,
+		}
+	}
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -820,6 +1070,8 @@ pub enum Dialog {
 	RefundTradeFee,
 	/// Operator's decision about a stability payment the node will not report on.
 	ReleaseStabilityPayment,
+	/// Confirm step before a token is revoked.
+	RevokeToken,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -911,6 +1163,18 @@ impl AppCtx {
 		self.conn.peek().client.clone()
 	}
 
+	/// For components: true when connected and the token may call `route` (subscribes to connection changes).
+	pub fn can(&self, route: &str) -> bool {
+		let conn = self.conn.read();
+		conn.status == ConnectionStatus::Connected && route_allowed(&conn.permissions(), route)
+	}
+
+	/// For actions: true when a client is logged in and its token may call `route`; a failed heartbeat does not stop it.
+	pub fn may_call(&self, route: &str) -> bool {
+		let conn = self.conn.peek();
+		conn.client.is_some() && route_allowed(&conn.permissions(), route)
+	}
+
 	pub fn unit(&self) -> DisplayUnit {
 		self.prefs.read().display_unit
 	}
@@ -953,5 +1217,100 @@ impl AppCtx {
 		let id = *self.status_seq.peek() + 1;
 		self.status_seq.set(id);
 		self.status.set(Some(StatusMessage { text, is_error, id }));
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::cell::RefCell;
+
+	use sc_rest_client::ldk_server_grpc::endpoints::*;
+	use sc_rest_client::ldk_server_grpc::permissions::{INVOICE_PERMISSIONS, READONLY_PERMISSIONS};
+	use sc_rest_client::sc_protos::access::{required, Requirement, LOGIN_PATH, WHO_AM_I_PATH};
+	use sc_rest_client::sc_protos::revenue::{GET_REVENUE_PATH, REFUND_TRADE_FEE_PATH};
+	use sc_rest_client::sc_protos::stable::*;
+
+	use super::*;
+
+	fn owned(permissions: &[&str]) -> Vec<String> {
+		permissions.iter().map(|p| p.to_string()).collect()
+	}
+
+	/// Every route the GUI calls; each must be in the shared table with a permission.
+	const GUI_ROUTES: [&str; 39] = [
+		GET_NODE_INFO_PATH, GET_BALANCES_PATH, LIST_CHANNELS_PATH, LIST_PAYMENTS_PATH, LIST_PEERS_PATH,
+		LIST_FORWARDED_PAYMENTS_PATH, GET_PAYMENT_DETAILS_PATH, ONCHAIN_RECEIVE_PATH, ONCHAIN_SEND_PATH,
+		BOLT11_RECEIVE_PATH, BOLT11_SEND_PATH, BOLT12_RECEIVE_PATH, BOLT12_SEND_PATH, OPEN_CHANNEL_PATH,
+		CLOSE_CHANNEL_PATH, FORCE_CLOSE_CHANNEL_PATH, SPLICE_IN_PATH, SPLICE_OUT_PATH, UPDATE_CHANNEL_CONFIG_PATH,
+		CONNECT_PEER_PATH, DISCONNECT_PEER_PATH, SPONTANEOUS_SEND_PATH, SIGN_MESSAGE_PATH, VERIFY_SIGNATURE_PATH,
+		GRAPH_LIST_CHANNELS_PATH, GRAPH_GET_CHANNEL_PATH, GRAPH_LIST_NODES_PATH, GRAPH_GET_NODE_PATH,
+		EXPORT_PATHFINDING_SCORES_PATH, GET_PRICE_PATH, LIST_STABLE_CHANNELS_PATH, EDIT_STABLE_CHANNEL_PATH,
+		RELEASE_STABILITY_PAYMENT_PATH, LIST_SETTLEMENT_PAYMENTS_PATH, GET_REVENUE_PATH, REFUND_TRADE_FEE_PATH,
+		LDK_LOG_PATH, AUDIT_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH,
+	];
+
+	#[test]
+	fn every_route_the_gui_calls_needs_a_permission() {
+		for route in GUI_ROUTES {
+			assert!(matches!(required(route), Some(Requirement::Permission(_))), "{route} has no permission in the table");
+			assert_eq!(Some(Requirement::Permission(permission_for(route))), required(route));
+		}
+	}
+
+	#[test]
+	fn a_route_needs_its_permission_or_admin() {
+		assert!(route_allowed(&owned(&["payments:read"]), LIST_PAYMENTS_PATH));
+		assert!(!route_allowed(&owned(&["node:read"]), LIST_PAYMENTS_PATH));
+		assert!(route_allowed(&owned(&["admin"]), BOLT11_SEND_PATH));
+		assert!(route_allowed(&owned(&[]), WHO_AM_I_PATH), "any session may ask who it is");
+		assert!(!route_allowed(&owned(&["admin"]), LOGIN_PATH), "Login is never a session call");
+		assert!(!route_allowed(&owned(&["admin"]), "NoSuchRoute"), "a route missing from the table is refused");
+	}
+
+	#[test]
+	fn read_only_means_no_permission_that_moves_money_or_changes_channels() {
+		assert!(is_read_only(&owned(&READONLY_PERMISSIONS)));
+		assert!(is_read_only(&owned(&INVOICE_PERMISSIONS)), "receiving moves nothing out");
+		let writes = [
+			"payments:send",
+			"onchain:send",
+			"channels:manage",
+			"channels:force_close",
+			"peers:manage",
+			"macaroons:manage",
+			"messages:sign",
+			"admin",
+		];
+		for write in writes {
+			assert!(!is_read_only(&owned(&["node:read", write])), "{write} is a write permission");
+		}
+	}
+
+	thread_local! {
+		static SEEN: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+	}
+
+	#[component]
+	fn CanProbe(status: ConnectionStatus) -> Element {
+		let ctx = use_context_provider(|| {
+			let mut conn = Connection::signed_in("t", &["payments:read"]);
+			conn.status = status.clone();
+			AppCtx::new(conn, Forms::default(), Nav::default(), Prefs::default(), false)
+		});
+		SEEN.with(|s| *s.borrow_mut() = vec![ctx.can(LIST_PAYMENTS_PATH), ctx.can(GET_NODE_INFO_PATH), ctx.can(WHO_AM_I_PATH)]);
+		rsx! {}
+	}
+
+	fn can_while(status: ConnectionStatus) -> Vec<bool> {
+		let mut dom = VirtualDom::new_with_props(CanProbe, CanProbeProps { status });
+		dom.rebuild_in_place();
+		SEEN.with(|s| s.borrow().clone())
+	}
+
+	#[test]
+	fn can_follows_the_permissions_only_while_connected() {
+		assert_eq!(can_while(ConnectionStatus::Connected), vec![true, false, true]);
+		assert_eq!(can_while(ConnectionStatus::Error("LSP unreachable".into())), vec![false, false, false]);
+		assert_eq!(can_while(ConnectionStatus::Disconnected), vec![false, false, false]);
 	}
 }

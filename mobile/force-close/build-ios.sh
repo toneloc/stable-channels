@@ -21,6 +21,8 @@ if [ -z "$APP_LDK" ] || [ "$APP_LDK" != "$OUR_LDK" ]; then
     echo "error: ldk-node $LDK_NODE_VERSION uses LDK '$APP_LDK', mobile/force-close uses '$OUR_LDK'" >&2
     exit 1
 fi
+# --check-ldk stops here: CI runs only this check when the framework comes from its cache.
+[ "${1:-}" = "--check-ldk" ] && exit 0
 
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
 export CARGO_PROFILE_RELEASE_LTO=true

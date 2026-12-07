@@ -693,6 +693,69 @@ final class NodeStartupCoordinatorTests: XCTestCase {
         XCTAssertEqual(appState.stableChannel.backingSats, 150_000)
     }
 
+    /// AppState opens the wallet database through the injected factory, and a failed open ends the
+    /// start before any node method runs.
+    func testStart_opensTheDatabaseThroughTheInjectedFactory() async {
+        NodeDirLock.shared.release()
+        var openedDirs: [URL] = []
+        let node = FakeNodeService()
+        let appState = AppState(
+            nodeService: node,
+            networkMonitor: MockNetworkMonitor(initialStatus: .online),
+            nodeStartup: heldRetries(),
+            chainSourceProbe: ChainSourceProbe(isReachable: { _ in true }, log: { _, _ in }),
+            makeDatabase: { dir in
+                openedDirs.append(dir)
+                throw TestError.database
+            }
+        )
+
+        await appState.start()
+
+        XCTAssertEqual(openedDirs, [node.dataDir], "The database opens in the node service's wallet folder")
+        XCTAssertEqual(appState.phase, .error("Database init failed: \(TestError.database.localizedDescription)"))
+        XCTAssertNil(node.databaseService)
+        XCTAssertFalse(NodeDirLock.shared.isHeld, "A failed database open hands the wallet dir back")
+    }
+
+    /// With a working database, AppState starts the injected node once on the probed provider and
+    /// reaches the wallet with no LDK node behind it.
+    func testStart_withAWorkingDatabase_startsTheFakeNodeAndReachesTheWallet() async throws {
+        NodeDirLock.shared.release()
+        let dataDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dataDir) }
+        // The started wallet writes a heartbeat to the app group; put the old one back.
+        let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
+        let lastActive = shared?.object(forKey: Constants.SharedDefaultsKey.mainAppLastActive)
+        defer { shared?.set(lastActive, forKey: Constants.SharedDefaultsKey.mainAppLastActive) }
+        let db = try DatabaseService(dataDir: dataDir)
+        let node = FakeNodeService()
+        let appState = AppState(
+            nodeService: node,
+            networkMonitor: MockNetworkMonitor(initialStatus: .online),
+            nodeStartup: heldRetries(),
+            chainSourceProbe: ChainSourceProbe(isReachable: { _ in true }, log: { _, _ in }),
+            makeDatabase: { _ in db }
+        )
+        defer { appState.stop() }
+
+        await appState.start()
+
+        XCTAssertEqual(node.startCalls, [
+            FakeNodeService.StartCall(
+                network: .bitcoin,
+                esploraURL: Constants.primaryChainURL,
+                mnemonic: "",
+                lspConfig: appState.activeLSP
+            )
+        ])
+        XCTAssertEqual(appState.phase, .wallet)
+        XCTAssertFalse(appState.isSyncing)
+        XCTAssertTrue(appState.hasCompletedInitialSync)
+        XCTAssertTrue(node.databaseService === db)
+    }
+
     /// A scheduled retry runs `retryConnection` with the syncing screen up; when that start fails
     /// again it must schedule the next retry instead of leaving the syncing screen up for good.
     func testFailedStartInsideARetry_schedulesTheNextRetry() async {
@@ -841,11 +904,11 @@ final class NodeStartupCoordinatorTests: XCTestCase {
     /// A restore that finds startup paused once it holds the wallet dir touches no wallet data,
     /// hands the dir back and reports the interruption.
     func testRestoreWhilePaused_deletesNothingAndThrowsInterrupted() async throws {
+        keepInstalledAppUntouched()
         NodeDirLock.shared.release()
-        let seed = try replaceSeedPhrase(with: Self.existingWords)
-        defer { restoreSeedPhrase(seed) }
+        let walletDir = try makeWalletDir(seedPhrase: Self.existingWords)
         let appState = AppState(
-            nodeService: FeeStallingNodeService(),
+            nodeService: FeeStallingNodeService(dataDir: walletDir),
             networkMonitor: MockNetworkMonitor(initialStatus: .online),
             nodeStartup: heldRetries()
         )
@@ -854,7 +917,7 @@ final class NodeStartupCoordinatorTests: XCTestCase {
 
         await assertRestoreInterrupted(appState)
 
-        XCTAssertEqual(try String(contentsOf: seed.url, encoding: .utf8), Self.existingWords)
+        XCTAssertEqual(try seedPhrase(in: walletDir), Self.existingWords)
         XCTAssertFalse(NodeDirLock.shared.isHeld, "The paused restore hands the wallet dir back")
         XCTAssertEqual(appState.phase, .wallet)
     }
@@ -862,16 +925,16 @@ final class NodeStartupCoordinatorTests: XCTestCase {
     /// A restore paused after the wipe keeps the restored words on disk, so the next start opens the
     /// restored wallet instead of creating a new empty one, and reports the interruption.
     func testRestorePausedAfterTheWipe_keepsTheRestoredSeedForTheNextStart() async throws {
+        keepInstalledAppUntouched()
         NodeDirLock.shared.release()
-        let seed = try replaceSeedPhrase(with: Self.existingWords)
-        defer { restoreSeedPhrase(seed) }
+        let walletDir = try makeWalletDir(seedPhrase: Self.existingWords)
         var appState: AppState?
         let coordinator = makeCoordinator(sleep: { duration in
             guard duration == Constants.nodeStartRetryDelay else { return }
             appState?.performBackgroundStop()
         })
         appState = AppState(
-            nodeService: FeeStallingNodeService(),
+            nodeService: FeeStallingNodeService(dataDir: walletDir),
             networkMonitor: MockNetworkMonitor(initialStatus: .online),
             nodeStartup: coordinator
         )
@@ -879,12 +942,83 @@ final class NodeStartupCoordinatorTests: XCTestCase {
 
         if let appState { await assertRestoreInterrupted(appState) }
 
-        XCTAssertEqual(try String(contentsOf: seed.url, encoding: .utf8), Self.restoredWords)
+        XCTAssertEqual(try seedPhrase(in: walletDir), Self.restoredWords)
         XCTAssertFalse(NodeDirLock.shared.isHeld, "No node runs, so the wallet dir is handed back")
         XCTAssertTrue(coordinator.isPaused, "Foreground, not the failed restore, ends the pause")
     }
 
+    /// Real words with a wrong checksum, even after "Continue Anyway", are rejected before the restore
+    /// wipes or writes anything, so the wallet stays as it was.
+    func testRestoreWithABadChecksum_leavesTheWalletUntouchedAndThrowsInvalidMnemonic() async throws {
+        keepInstalledAppUntouched()
+        NodeDirLock.shared.release()
+        let walletDir = try makeWalletDir(seedPhrase: Self.existingWords)
+        let walletBefore = try walletFiles(in: walletDir)
+        var appState: AppState?
+        let coordinator = makeCoordinator(sleep: { duration in
+            guard duration == Constants.nodeStartRetryDelay else { return }
+            appState?.performBackgroundStop()
+        })
+        appState = AppState(
+            nodeService: FeeStallingNodeService(dataDir: walletDir),
+            networkMonitor: MockNetworkMonitor(initialStatus: .online),
+            nodeStartup: coordinator
+        )
+        appState?.phase = .wallet
+
+        do {
+            try await appState?.restoreWalletFromMnemonic(Self.badChecksumWords, acknowledgeForceClose: true)
+            XCTFail("A phrase with a bad checksum must not restore")
+        } catch AppState.WalletRestoreError.invalidMnemonic {
+        } catch {
+            XCTFail("Expected .invalidMnemonic, got \(error)")
+        }
+
+        XCTAssertEqual(try walletFiles(in: walletDir), walletBefore, "The wallet folder must be untouched")
+        XCTAssertEqual(appState?.phase, .wallet)
+        coordinator.reset()
+    }
+
+    func testBIP39Check_acceptsValidPhrasesAndRejectsBadChecksumsCountsAndWords() {
+        let abandon = { (count: Int) in Array(repeating: "abandon", count: count).joined(separator: " ") }
+        XCTAssertTrue(MnemonicUtils.isValidBIP39(Self.restoredWords))
+        XCTAssertTrue(MnemonicUtils.isValidBIP39(Self.existingWords))
+        XCTAssertTrue(MnemonicUtils.isValidBIP39(abandon(23) + " art"))
+        XCTAssertFalse(MnemonicUtils.isValidBIP39(Self.badChecksumWords), "Bad checksum")
+        XCTAssertFalse(MnemonicUtils.isValidBIP39(abandon(23) + " about"), "Bad 24-word checksum")
+        XCTAssertFalse(MnemonicUtils.isValidBIP39(abandon(14) + " address"), "Valid BIP39, but not 12 or 24 words")
+        XCTAssertFalse(MnemonicUtils.isValidBIP39(abandon(11)), "Wrong word count")
+        XCTAssertFalse(MnemonicUtils.isValidBIP39(abandon(11) + " bitcoin"), "Not a BIP39 word")
+        XCTAssertTrue(MnemonicUtils.isValidBIP39(Self.restoredWords.replacingOccurrences(of: " ", with: "\n")))
+        XCTAssertTrue(MnemonicUtils.isValidBIP39(Self.restoredWords.replacingOccurrences(of: " ", with: " \t  ")))
+    }
+
+    /// A seed_phrase saved with a bad checksum fails start with an error instead of LDKNode aborting the
+    /// app, and leaves the wallet folder exactly as it was.
+    func testStartWithASavedBadChecksumPhrase_throwsAndLeavesTheWalletUntouched() async throws {
+        NodeDirLock.shared.release()
+        let walletDir = try makeWalletDir(seedPhrase: Self.badChecksumWords)
+        let walletBefore = try walletFiles(in: walletDir)
+        let service = NodeService(dataDir: walletDir)
+
+        do {
+            try await service.start(network: .signet, esploraURL: primary, mnemonic: "")
+            XCTFail("A saved phrase with a bad checksum must not start")
+        } catch NodeServiceError.invalidSeedPhrase {
+        } catch {
+            XCTFail("Expected .invalidSeedPhrase, got \(error)")
+        }
+
+        // Only the app's own wallet-dir lock, taken before the phrase is read, may appear.
+        var walletAfter = try walletFiles(in: walletDir)
+        walletAfter[NodeDirLock.lockFilename] = nil
+        XCTAssertEqual(walletAfter, walletBefore, "The wallet folder must be untouched")
+        XCTAssertNil(service.node, "No LDK node may be built")
+        XCTAssertFalse(service.isRunning)
+    }
+
     private static let existingWords = Array(repeating: "zoo", count: 11).joined(separator: " ") + " wrong"
+    private static let badChecksumWords = Array(repeating: "abandon", count: 12).joined(separator: " ")
     private static let restoredWords = Array(repeating: "abandon", count: 11).joined(separator: " ") + " about"
 
     private func assertRestoreInterrupted(_ appState: AppState) async {
@@ -897,18 +1031,62 @@ final class NodeStartupCoordinatorTests: XCTestCase {
         }
     }
 
-    /// Puts `words` in the app's seed file and returns what was there, for `restoreSeedPhrase`.
-    private func replaceSeedPhrase(with words: String) throws -> (url: URL, original: Data?) {
-        try FileManager.default.createDirectory(at: Constants.userDataDir, withIntermediateDirectories: true)
-        let url = Constants.userDataDir.appendingPathComponent("seed_phrase")
-        let original = try? Data(contentsOf: url)
-        try words.write(to: url, atomically: true, encoding: .utf8)
-        return (url, original)
+    /// A restore clears saved settings the installed app keeps in the app group and standard defaults, and must
+    /// not touch its wallet files: after the test, put those settings back exactly and check the files.
+    private func keepInstalledAppUntouched() {
+        let installedWallet = installedWalletFiles()
+        let group = Constants.appGroupIdentifier
+        let stores = [(UserDefaults(suiteName: group), group), (.standard, Bundle.main.bundleIdentifier ?? "")]
+        let saved = stores.map { $0.0?.persistentDomain(forName: $0.1) ?? [:] }
+        addTeardownBlock { [self] in
+            for ((store, domain), settings) in zip(stores, saved) {
+                guard let defaults = store else { continue }
+                let added = (defaults.persistentDomain(forName: domain) ?? [:]).keys.filter { settings[$0] == nil }
+                added.forEach(defaults.removeObject(forKey:))
+                settings.forEach { defaults.set($1, forKey: $0) }
+            }
+            XCTAssertEqual(installedWalletFiles(), installedWallet, "The installed app's wallet must be untouched")
+        }
     }
 
-    private func restoreSeedPhrase(_ saved: (url: URL, original: Data?)) {
-        try? FileManager.default.removeItem(at: saved.url)
-        if let original = saved.original { try? original.write(to: saved.url) }
+    /// Size and modification date of each file a restore wipes or writes in the installed app's wallet
+    /// folder; read-only, so it is safe to run on a device with a real wallet.
+    private func installedWalletFiles() -> [String: String] {
+        let names = ["keys_seed", "seed_phrase", "ldk_node_data.sqlite", DatabaseService.dbFilename]
+            .flatMap { [$0, "\($0)-wal", "\($0)-shm"] }
+        return names.reduce(into: [:]) { files, name in
+            let url = Constants.userDataDir.appendingPathComponent(name)
+            guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else {
+                return
+            }
+            files[name] = "\(values.fileSize ?? 0) \(values.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+        }
+    }
+
+    /// A fresh wallet folder holding `seedPhrase`, removed after the test.
+    private func makeWalletDir(seedPhrase: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("wallet-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        try seedPhrase.write(to: dir.appendingPathComponent("seed_phrase"), atomically: true, encoding: .utf8)
+        return dir
+    }
+
+    /// A node that stalls on fee estimation, on its own wallet folder: its start opens the wallet database
+    /// and backfills prices into it, so it must never use the installed one.
+    private func makeStallingNodeOnTempWallet() throws -> FeeStallingNodeService {
+        try FeeStallingNodeService(dataDir: makeWalletDir(seedPhrase: Self.restoredWords))
+    }
+
+    /// Name and contents of each file in a wallet folder.
+    private func walletFiles(in walletDir: URL) throws -> [String: Data] {
+        try FileManager.default.contentsOfDirectory(atPath: walletDir.path).reduce(into: [:]) { files, name in
+            files[name] = try Data(contentsOf: walletDir.appendingPathComponent(name))
+        }
+    }
+
+    private func seedPhrase(in walletDir: URL) throws -> String {
+        try String(contentsOf: walletDir.appendingPathComponent("seed_phrase"), encoding: .utf8)
     }
 
     /// LDK's start can't be cancelled: a start that finishes after background stop ran stops its
@@ -1026,15 +1204,16 @@ final class NodeStartupCoordinatorTests: XCTestCase {
 
     /// A launch that background paused between provider attempts hands the wallet dir back,
     /// so the suspended app never keeps it from the notification extension.
-    func testLaunchPausedBetweenAttempts_releasesTheWalletDir() async {
+    func testLaunchPausedBetweenAttempts_releasesTheWalletDir() async throws {
         NodeDirLock.shared.release()
+        let node = try makeStallingNodeOnTempWallet()
         var appState: AppState?
         let coordinator = makeCoordinator(sleep: { duration in
             guard duration == Constants.nodeStartRetryDelay else { return }
             appState?.performBackgroundStop()
         })
         appState = AppState(
-            nodeService: FeeStallingNodeService(),
+            nodeService: node,
             networkMonitor: MockNetworkMonitor(initialStatus: .online),
             nodeStartup: coordinator
         )
@@ -1067,8 +1246,117 @@ final class NodeStartupCoordinatorTests: XCTestCase {
         appState.nodeStartup.reset()
     }
 
-    func testBackgroundStopDuringLaunch_doesNotProduceTerminalError() async {
-        let node = FeeStallingNodeService()
+    /// The notification extension can still hold the wallet dir and settle a stability payment
+    /// while a foreground restart waits for it; the restart must reload the books after taking
+    /// the lock, so its save keeps that write instead of the pre-lock snapshot.
+    func testForegroundRestart_keepsBooksTheNSEWroteWhileWaitingForTheLock() async throws {
+        NodeDirLock.shared.release()
+        let dataDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dataDir) }
+        let db = try DatabaseService(dataDir: dataDir)
+        try db.channelRepo.saveChannel(
+            channelId: "channel",
+            userChannelId: "user-channel",
+            expectedUSD: 100,
+            backingSats: 100_000,
+            note: nil
+        )
+        try FileManager.default.createDirectory(at: Constants.userDataDir, withIntermediateDirectories: true)
+        let lockPath = Constants.userDataDir.appendingPathComponent(NodeDirLock.lockFilename).path
+        let extensionHolder = open(lockPath, O_CREAT | O_RDWR, 0o644)
+        XCTAssertGreaterThanOrEqual(extensionHolder, 0)
+        defer { close(extensionHolder) }
+        XCTAssertEqual(flock(extensionHolder, LOCK_EX | LOCK_NB), 0, "The extension holds the wallet dir")
+        let appState = AppState(
+            nodeService: LatePausedNodeService(),
+            networkMonitor: MockNetworkMonitor(initialStatus: .online),
+            nodeStartup: heldRetries()
+        )
+        appState.databaseService = db
+        appState.stableChannel.userChannelId = "user-channel"
+        appState.phase = .wallet
+
+        let restart = Task { await appState.restartNodeFromForeground() }
+        // Once the flow is in progress the restart is parked on the lock wait; then the extension
+        // settles a payment and lets go.
+        await waitUntilRestartIsWaitingForTheLock(appState)
+        try db.channelRepo.saveChannel(
+            channelId: "channel",
+            userChannelId: "user-channel",
+            expectedUSD: 150,
+            backingSats: 150_000,
+            note: nil
+        )
+        flock(extensionHolder, LOCK_UN)
+        await restart.value
+
+        let saved = try XCTUnwrap(db.channelRepo.loadChannel(userChannelId: "user-channel"))
+        XCTAssertEqual(saved.expectedUSD, 150, "The restart must not overwrite the extension's write")
+        XCTAssertEqual(saved.backingSats, 150_000)
+        XCTAssertEqual(appState.stableChannel.expectedUSD.amount, 150)
+        appState.nodeStartup.reset()
+    }
+
+    func testForegroundRestart_showsTheExtensionsBooksWhenTheLockWaitEnds() async throws {
+        NodeDirLock.shared.release()
+        let dataDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dataDir) }
+        let db = try DatabaseService(dataDir: dataDir)
+        try db.channelRepo.saveChannel(
+            channelId: "channel",
+            userChannelId: "user-channel",
+            expectedUSD: 100,
+            backingSats: 100_000,
+            note: nil
+        )
+        try FileManager.default.createDirectory(at: Constants.userDataDir, withIntermediateDirectories: true)
+        let lockPath = Constants.userDataDir.appendingPathComponent(NodeDirLock.lockFilename).path
+        let extensionHolder = open(lockPath, O_CREAT | O_RDWR, 0o644)
+        XCTAssertGreaterThanOrEqual(extensionHolder, 0)
+        defer {
+            flock(extensionHolder, LOCK_UN)
+            close(extensionHolder)
+        }
+        XCTAssertEqual(flock(extensionHolder, LOCK_EX | LOCK_NB), 0, "The extension holds the wallet dir")
+        let appState = AppState(
+            nodeService: LatePausedNodeService(),
+            networkMonitor: MockNetworkMonitor(initialStatus: .online),
+            nodeStartup: heldRetries()
+        )
+        appState.databaseService = db
+        appState.stableChannel.userChannelId = "user-channel"
+        appState.phase = .wallet
+
+        let restart = Task { await appState.restartNodeFromForeground() }
+        await waitUntilRestartIsWaitingForTheLock(appState)
+        try db.channelRepo.saveChannel(
+            channelId: "channel",
+            userChannelId: "user-channel",
+            expectedUSD: 150,
+            backingSats: 150_000,
+            note: nil
+        )
+        // The wait ends without the lock (here cancelled; a timeout takes the same path).
+        restart.cancel()
+        await restart.value
+
+        XCTAssertEqual(appState.stableChannel.expectedUSD.amount, 150, "The books on screen must not stay stale")
+        XCTAssertEqual(appState.stableChannel.backingSats, 150_000)
+        appState.nodeStartup.reset()
+    }
+
+    /// The restart sets its flow flag on the main actor and runs straight to the lock wait, so
+    /// seeing the flag set means it is parked there.
+    private func waitUntilRestartIsWaitingForTheLock(_ appState: AppState) async {
+        while await !(MainActor.run { appState.isNodeFlowInProgress }) {
+            await Task.yield()
+        }
+    }
+
+    func testBackgroundStopDuringLaunch_doesNotProduceTerminalError() async throws {
+        let node = try makeStallingNodeOnTempWallet()
         var appState: AppState?
         let coordinator = makeCoordinator(sleep: { duration in
             guard duration == Constants.nodeStartRetryDelay else { return }
@@ -1157,5 +1445,118 @@ private final class LeaseMirroringNodeService: PrimaryStallingNodeService {
             }
             throw error
         }
+    }
+}
+
+extension AppState {
+    /// The default node, for tests that drive its DEBUG overrides.
+    var concreteNodeService: NodeService {
+        guard let node = nodeService as? NodeService else { fatalError("AppState was built with a fake node") }
+        return node
+    }
+}
+
+/// A node service with no LDK node behind it: AppState must run on the protocol alone.
+private final class FakeNodeService: AppNodeService {
+    var node: Node? { nil }
+    var isRunning = false
+    var isStarting = false
+    var nodeId = ""
+    var activeNetwork: Network?
+    var channels: [ChannelDetails] = []
+    var savedMnemonic: String?
+    var databaseService: DatabaseService?
+    /// Never the installed app's wallet folder.
+    let dataDir = FileManager.default.temporaryDirectory.appendingPathComponent("fake-node-\(UUID().uuidString)")
+
+    func saveSeedPhrase(_: String) throws {}
+    func wipeWalletData() {}
+
+    struct StartCall: Equatable {
+        let network: Network
+        let esploraURL: String
+        let mnemonic: String
+        let lspConfig: LSPConfig
+    }
+
+    private(set) var startCalls: [StartCall] = []
+
+    func start(network: Network, esploraURL: String, mnemonic: String, lspConfig: LSPConfig) async throws {
+        startCalls.append(StartCall(network: network, esploraURL: esploraURL, mnemonic: mnemonic, lspConfig: lspConfig))
+        isRunning = true
+    }
+
+    func stop() {}
+    func syncWallets() throws {}
+    func clearSavedMnemonic() {}
+    func refreshChannels() {}
+    func balances() -> BalanceDetails? { nil }
+    func inboundOnchain() -> WalletInboundOnchain? { nil }
+    func spendableOnchainSats() -> UInt64 { 0 }
+    func lightningSyncAgeSecs() -> UInt64? { nil }
+    func newOnchainAddress() throws -> String { throw NodeServiceError.notRunning }
+    func signMessage(_: [UInt8]) throws -> String { throw NodeServiceError.notRunning }
+    func verifySignature(message _: [UInt8], signature _: String, pubkey _: PublicKey) -> Bool { false }
+    func connectAndOpenChannel(pubkey _: String, address _: String, amountSats _: UInt64) async throws {
+        throw NodeServiceError.notRunning
+    }
+
+    func requestChannelClose(
+        userChannelId _: UserChannelId,
+        counterpartyNodeId _: PublicKey,
+        fundingOutpointTxid _: String,
+        fundingOutpointVout _: UInt32,
+        balanceSats _: UInt64,
+        balanceUsd _: Double?,
+        btcPrice _: Double?,
+        counterparty _: String?,
+        force _: Bool
+    ) async throws {
+        throw NodeServiceError.notRunning
+    }
+
+    func spliceInWithAll(userChannelId _: UserChannelId, counterpartyNodeId _: PublicKey) throws {
+        throw NodeServiceError.notRunning
+    }
+
+    func spliceOut(
+        userChannelId _: UserChannelId,
+        counterpartyNodeId _: PublicKey,
+        address _: String,
+        amountSats _: UInt64
+    ) throws {
+        throw NodeServiceError.notRunning
+    }
+
+    func outboundPaymentStatus(paymentHash _: PaymentHash) -> PaymentStatus? { nil }
+    func sendPayment(invoice _: Bolt11Invoice) throws -> PaymentId { throw NodeServiceError.notRunning }
+    func sendPaymentUsingAmount(invoice _: Bolt11Invoice, amountMsat _: UInt64) throws -> PaymentId {
+        throw NodeServiceError.notRunning
+    }
+
+    func sendBolt12UsingAmount(offer _: Offer, amountMsat _: UInt64) throws -> PaymentId {
+        throw NodeServiceError.notRunning
+    }
+
+    func sendKeysendWithTLV(amountMsat _: UInt64, to _: PublicKey, tlvs _: [CustomTlvRecord]) throws -> PaymentId {
+        throw NodeServiceError.notRunning
+    }
+
+    func sendStabilityPayment(amountMsat _: UInt64, to _: PublicKey, tlvs _: [CustomTlvRecord]) throws -> PaymentId {
+        throw NodeServiceError.notRunning
+    }
+
+    func sendOnchain(address _: String, amountSats _: UInt64, feeRateSatVb _: Double?) throws -> Txid {
+        throw NodeServiceError.notRunning
+    }
+
+    func sendAllOnchain(address _: String, feeRateSatVb _: Double?) throws -> Txid { throw NodeServiceError.notRunning }
+    func receivePayment(amountMsat _: UInt64, description _: String) throws -> Bolt11Invoice {
+        throw NodeServiceError.notRunning
+    }
+
+    func receiveVariablePayment(description _: String) throws -> Bolt11Invoice { throw NodeServiceError.notRunning }
+    func receiveViaJitChannel(amountMsat _: UInt64, description _: String) throws -> Bolt11Invoice {
+        throw NodeServiceError.notRunning
     }
 }
