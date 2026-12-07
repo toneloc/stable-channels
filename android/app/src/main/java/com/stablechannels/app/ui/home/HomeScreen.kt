@@ -690,7 +690,7 @@ fun HomeScreen(
                             if (!hasReadyChannel) {
                                 Spacer(Modifier.height(4.dp))
                                 Text(
-                                    "Receive a payment over Lightning to activate your account.",
+                                    ChannelOpenMessages.ACTIVATE,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -711,7 +711,7 @@ fun HomeScreen(
                             } else if (!hasReadyChannel) {
                                 Spacer(Modifier.height(8.dp))
                                 Text(
-                                    "Receive a payment over Lightning to activate your account.",
+                                    ChannelOpenMessages.ACTIVATE,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
