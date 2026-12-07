@@ -91,7 +91,7 @@ struct HomeView: View {
                 await appState.userInitiatedRefresh()
             }
         }
-        .task(id: pendingOnchainReloadKey) { loadPendingOnchain() }
+        .task(id: HomeOnchainReloadKey(appState)) { loadPendingOnchain() }
         .task(id: appState.spendableOnchainSats) {
             await appState.channelOpenService.refreshFee(balanceSats: appState.spendableOnchainSats)
         }
@@ -247,24 +247,6 @@ struct HomeView: View {
     // MARK: - Onchain Account
 
     /// Pending onchain rows reload whenever a payment is saved or confirms, or the onchain balance moves.
-    private struct PendingOnchainReloadKey: Hashable {
-        let confirmationEpoch: Int
-        let paymentFlash: Bool
-        let onchainSats: UInt64
-        let spendableSats: UInt64
-        let spliceTxid: String?
-    }
-
-    private var pendingOnchainReloadKey: PendingOnchainReloadKey {
-        PendingOnchainReloadKey(
-            confirmationEpoch: appState.confirmationUpdateEpoch,
-            paymentFlash: appState.paymentFlash,
-            onchainSats: appState.onchainBalanceSats,
-            spendableSats: appState.spendableOnchainSats,
-            spliceTxid: appState.spliceTxid
-        )
-    }
-
     private func loadPendingOnchain() {
         (pendingOnchainReceives, pendingOnchainSends) = appState.paymentQueries.pendingOnchainActivity()
         pendingSpliceRow = appState.spliceTxid.flatMap(appState.paymentQueries.payment(txid:))
@@ -272,20 +254,8 @@ struct HomeView: View {
 
     private var onchainCard: HomeOnchainCard? {
         HomeOnchainRows.card(HomeOnchainRows.Inputs(
-            onchainBalanceSats: appState.onchainBalanceSats,
-            spendableOnchainSats: appState.spendableOnchainSats,
-            hasReadyChannel: appState.hasReadyChannel,
-            canMoveToChannel: appState.canMoveToChannel,
-            isSweeping: appState.isSweeping,
-            spliceTxid: appState.spliceTxid,
-            pendingSplice: appState.pendingSplice,
+            appState,
             spliceRow: pendingSpliceRow,
-            isChannelClosing: appState.isChannelClosing,
-            lastCloseTxid: appState.transactionLinkService.lastCloseTxid,
-            openDecision: appState.channelOpenService.decide(ChannelOpenWallet(appState)),
-            invoiceSecsLeft: appState.channelOpenService.invoiceSecsLeft(),
-            openProgress: appState.channelOpenService.progress,
-            lastReceiveTxid: appState.transactionLinkService.lastReceiveTxid,
             pendingReceives: pendingOnchainReceives,
             pendingSends: pendingOnchainSends
         ))

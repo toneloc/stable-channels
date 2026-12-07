@@ -872,6 +872,22 @@ final class ChannelOpenEventRoutingTests: XCTestCase {
         XCTAssertEqual(appState.statusMessage, ChannelOpenStep.refusedMessage)
     }
 
+    /// A channel with a row or a close record is recorded; a read that fails counts as recorded, so a real
+    /// close is never taken for an open's refusal.
+    func testRecordedIdsCountAReadErrorAsRecorded() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try DatabaseService(dataDir: dir)
+        try db.channelRepo.saveChannel(channelId: "c0", userChannelId: "old", expectedUSD: 0, backingSats: 0, note: nil)
+
+        XCTAssertEqual(db.channelRepo.recordedIds("old"), ["old"])
+        XCTAssertEqual(db.channelRepo.recordedIds("new"), [])
+
+        try db.rawSQL.execute("DROP TABLE channels", params: [])
+        XCTAssertEqual(db.channelRepo.recordedIds("new"), ["new"])
+    }
+
     /// The close of a channel the wallet has a row for is that channel's, even with the open's id unknown.
     func testACloseOfARecordedChannelIsNotTheOpensRefusal() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

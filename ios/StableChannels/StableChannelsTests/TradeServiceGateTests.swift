@@ -188,7 +188,7 @@ final class TradeServiceGateTests: XCTestCase {
     func testLspSideUnfundedCopy() {
         XCTAssertEqual(
             TradeValidationError.lspSideUnfunded.errorDescription,
-            "Your Target USD feature will become available once the provider adds funds (approximately 1 hour)."
+            "Your Target USD feature will become available once the provider adds funds."
         )
     }
 

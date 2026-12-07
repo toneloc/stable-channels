@@ -285,9 +285,11 @@ final class ChannelRepository {
     /// The channel's user id when the wallet has a row or a close record for it (close records carry the user
     /// channel id too); empty otherwise.
     func recordedIds(_ userChannelId: String) -> Set<String> {
-        let row = try? loadChannel(userChannelId: userChannelId)
-        return row != nil || isChannelClosed(channelId: userChannelId, userChannelId: userChannelId) ? [userChannelId] :
-            []
+        // A failed read counts as recorded: logging a refusal as a close is safer than dropping a real close.
+        let row: ChannelRecord?
+        do { row = try loadChannel(userChannelId: userChannelId) } catch { return [userChannelId] }
+        let closed = isChannelClosed(channelId: userChannelId, userChannelId: userChannelId)
+        return row != nil || closed ? [userChannelId] : []
     }
 
     /// True if a channel_close payment record already exists for this channel_id/user_channel_id — i.e. the

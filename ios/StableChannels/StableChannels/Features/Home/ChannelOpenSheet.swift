@@ -62,7 +62,7 @@ struct ChannelOpenSheet: View {
                             String(localized: "channel_open_ready_in", defaultValue: "Ready in"),
                             text: String(
                                 localized: "channel_open_ready_in_value",
-                                defaultValue: "Usually 1\u{2013}2 hours"
+                                defaultValue: "Usually under an hour"
                             )
                         )
                     }
