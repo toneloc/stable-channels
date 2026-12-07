@@ -20,7 +20,7 @@ struct ChannelOpenSheet: View {
         [
             String(
                 localized: "channel_open_note_all_funds",
-                defaultValue: "This uses all of your on-chain bitcoin. It can't be cancelled or sped up once sent."
+                defaultValue: "This uses all of your onchain bitcoin. It can't be cancelled or sped up once sent."
             ),
             String(
                 localized: "channel_open_note_close_app",

@@ -143,11 +143,11 @@ enum ChannelOpenStep: Equatable {
 
     static let refusedMessage = String(
         localized: "error_channel_open_refused",
-        defaultValue: "The provider can't open an account right now. Your bitcoin is still on-chain."
+        defaultValue: "The provider can't open an account right now. Your bitcoin is still onchain."
     )
     static let cancelledMessage = String(
         localized: "channel_open_cancelled",
-        defaultValue: "Opening the account was cancelled. Your bitcoin is still on-chain."
+        defaultValue: "Opening the account was cancelled. Your bitcoin is still onchain."
     )
 
     /// What to tell the user when the open ended with nothing moved, so there is no close to record; nil

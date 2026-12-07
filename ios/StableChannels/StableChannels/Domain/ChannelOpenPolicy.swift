@@ -1,6 +1,6 @@
 import Foundation
 
-/// When the wallet may open a channel from on-chain funds, or Move them into the one it has.
+/// When the wallet may open a channel from onchain funds, or Move them into the one it has.
 enum ChannelOpenPolicy {
     /// The least the channel may hold once the network fee is paid.
     static let minimumChannelSats: UInt64 = 10_000
@@ -205,13 +205,13 @@ extension ChannelOpenPolicy {
             let minimum = minimumChannelSats.satsFormatted
             return String(
                 localized: "channel_open_below_minimum",
-                defaultValue: "Opening an account from on-chain funds needs at least \(minimum) after the network fee."
+                defaultValue: "Opening an account from onchain funds needs at least \(minimum) after the network fee."
             )
         case .invoiceLive:
             let minutes = max((invoiceSecsLeft + 59) / 60, 1)
             return String(
                 localized: "channel_open_invoice_live",
-                defaultValue: "Opening an account from on-chain funds is available in about \(minutes) min, once your open Lightning invoice has expired."
+                defaultValue: "Opening an account from onchain funds is available in about \(minutes) min, once your open Lightning invoice has expired."
             )
         default:
             return nil

@@ -23,7 +23,7 @@ enum ChannelOpenFailure: Error, Equatable {
         case .insufficientFunds:
             String(
                 localized: "error_channel_open_balance_changed",
-                defaultValue: "Your on-chain balance changed. Check the amount and try again."
+                defaultValue: "Your onchain balance changed. Check the amount and try again."
             )
         case .lspUnreachable:
             String(

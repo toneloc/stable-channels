@@ -59,8 +59,8 @@ struct HomeSavingsSectionView: View {
 
             if card.showsActivationHint {
                 Text(String(
-                    localized: "hint_create_wallet",
-                    defaultValue: "Get your first payment over Lightning to activate your account"
+                    localized: "hint_activate_account",
+                    defaultValue: "To activate your account, receive a payment over Lightning or open it with confirmed onchain bitcoin."
                 ))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -102,7 +102,7 @@ struct HomeSavingsSectionView: View {
         } message: {
             Text(String(
                 localized: "channel_open_cancel_text",
-                defaultValue: "The account's transaction has not reached the network. Your bitcoin is still on-chain, and you can open an account again."
+                defaultValue: "The account's transaction has not reached the network. Your bitcoin is still onchain, and you can open an account again."
             ))
         }
     }

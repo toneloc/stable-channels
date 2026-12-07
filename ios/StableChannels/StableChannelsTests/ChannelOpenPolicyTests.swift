@@ -413,7 +413,7 @@ final class ChannelOpenLifecycleTests: XCTestCase {
     func testRefusedMessage() {
         XCTAssertEqual(
             ChannelOpenStep.refusedMessage,
-            "The provider can't open an account right now. Your bitcoin is still on-chain."
+            "The provider can't open an account right now. Your bitcoin is still onchain."
         )
     }
 
@@ -446,7 +446,7 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         XCTAssertEqual(ChannelOpenStep.refused.endedWithNothingMoved, ChannelOpenStep.refusedMessage)
         XCTAssertEqual(
             ChannelOpenStep.cancelled.endedWithNothingMoved,
-            "Opening the account was cancelled. Your bitcoin is still on-chain."
+            "Opening the account was cancelled. Your bitcoin is still onchain."
         )
         for step in [ChannelOpenStep.unrelated, .ready, .fundedClose, .save(open())] {
             XCTAssertNil(step.endedWithNothingMoved, "\(step)")
@@ -534,7 +534,7 @@ final class ChannelOpenCopyTests: XCTestCase {
     func testHomeExplainsOnlyTheBlocksTheUserCanWaitOut() {
         XCTAssertEqual(
             ChannelOpenPolicy.blockedNote(.belowMinimum, invoiceSecsLeft: 0),
-            "Opening an account from on-chain funds needs at least \(UInt64(10_000).satsFormatted) after the network fee."
+            "Opening an account from onchain funds needs at least \(UInt64(10_000).satsFormatted) after the network fee."
         )
         let others: [ChannelOpenPolicy.Reason] = [
             .noFunds, .opening, .waitingForConfirmation, .closing, .moveInFlight, .channelExists,
@@ -551,7 +551,7 @@ final class ChannelOpenCopyTests: XCTestCase {
         for (secs, minutes) in rows {
             XCTAssertEqual(
                 ChannelOpenPolicy.blockedNote(.invoiceLive, invoiceSecsLeft: secs),
-                "Opening an account from on-chain funds is available in about \(minutes) min, "
+                "Opening an account from onchain funds is available in about \(minutes) min, "
                     + "once your open Lightning invoice has expired.",
                 "\(secs)s"
             )
@@ -562,7 +562,7 @@ final class ChannelOpenCopyTests: XCTestCase {
         XCTAssertEqual(ChannelOpenFailure.lspUnreachable.message, "Couldn't reach the provider. Nothing was moved.")
         XCTAssertEqual(
             ChannelOpenFailure.insufficientFunds.message,
-            "Your on-chain balance changed. Check the amount and try again."
+            "Your onchain balance changed. Check the amount and try again."
         )
         XCTAssertEqual(ChannelOpenFailure.refused("why").message, "why")
     }
