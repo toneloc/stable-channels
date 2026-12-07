@@ -348,13 +348,16 @@ class NodeService(private val context: Context) {
         return n.spontaneousPayment().send(amountMsat.toULong(), toNodeId, null)
     }
 
+    /** Sends with [preimage], so the payment id is [KeysendPreimage.paymentId]. */
     fun sendKeysendWithTLV(
         amountMsat: Long,
         toNodeId: String,
         tlvs: List<CustomTlvRecord>,
+        preimage: KeysendPreimage,
     ): String {
         val n = node ?: throw NodeServiceError()
-        return n.spontaneousPayment().sendWithCustomTlvs(amountMsat.toULong(), toNodeId, null, tlvs)
+        return n.spontaneousPayment()
+            .sendWithPreimageAndCustomTlvs(amountMsat.toULong(), toNodeId, tlvs, preimage.hex, null)
     }
 
     /**
@@ -377,6 +380,7 @@ class NodeService(private val context: Context) {
         amountMsat: Long,
         toNodeId: String,
         tlvs: List<CustomTlvRecord>,
+        preimage: KeysendPreimage,
     ): String {
         val n = node ?: throw NodeServiceError()
         val ts = n.status().latestLightningWalletSyncTimestamp?.toLong()
@@ -384,7 +388,8 @@ class NodeService(private val context: Context) {
         if (!StabilityFreshness.isFresh(ts, now)) {
             throw StaleLightningSyncException(StabilityFreshness.syncAgeSecs(ts, now))
         }
-        return n.spontaneousPayment().sendWithCustomTlvs(amountMsat.toULong(), toNodeId, null, tlvs)
+        return n.spontaneousPayment()
+            .sendWithPreimageAndCustomTlvs(amountMsat.toULong(), toNodeId, tlvs, preimage.hex, null)
     }
 
     fun receivePayment(amountMsat: Long, description: String): Bolt11Invoice {

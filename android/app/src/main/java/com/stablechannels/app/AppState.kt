@@ -3039,16 +3039,33 @@ class AppState(private val context: Context) : ViewModel() {
                         false
                     }
                 recognizedTrade = recognizedTrade || marked
-
-                var eventAmountMsat: Long? = null
-                if (!recognizedTrade) {
-                    eventAmountMsat =
+                if (marked && pending == null) {
+                    // The row was saved with this fee id but the send never returned (the app
+                    // stopped), so it is not in the in-memory map yet.
+                    pending =
                         try {
-                            nodeService.node?.payment(paymentId)?.amountMsat?.toLong()
+                            db.unresolvedTradePayments()[paymentId]
                         } catch (_: Exception) {
                             null
                         }
-                    if (eventAmountMsat != null) {
+                }
+
+                var eventAmountMsat: Long? = null
+                if (!recognizedTrade) {
+                    val details =
+                        try {
+                            nodeService.node?.payment(paymentId)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    eventAmountMsat = details?.amountMsat?.toLong()
+                    // Only a trade row from an older build can lack its fee id, and that fee was
+                    // an outgoing keysend.
+                    if (
+                        eventAmountMsat != null &&
+                            details?.kind is PaymentKind.Spontaneous &&
+                            details.direction == PaymentDirection.OUTBOUND
+                    ) {
                         pending =
                             try {
                                 db.adoptUnattachedPreparedTrade(paymentId, eventAmountMsat)
@@ -3255,32 +3272,29 @@ class AppState(private val context: Context) : ViewModel() {
             } catch (_: Exception) {
                 null
             }
-        if (pending != null && pending.paymentId.isEmpty() && !paymentId.isNullOrEmpty()) {
-            // The previous sender died before persisting the payment ID. Adopt this event if
-            // its amount matches the marker's, then reconcile through the normal replay path.
-            val eventAmountMsat =
-                try {
-                    nodeService.node?.payment(paymentId)?.amountMsat?.toLong()
-                } catch (_: Exception) {
-                    null
-                }
-            if (eventAmountMsat != null && eventAmountMsat == pending.amountMsat) {
-                try {
-                    databaseService?.setPendingSendPaymentId(paymentId)
-                    pending = pending.copy(paymentId = paymentId)
-                    AuditService.log(
-                        "STABILITY_PAYMENT_MARKER_ADOPTED",
-                        mapOf(
-                            "payment_id" to paymentId,
-                            "amount_msat" to pending.amountMsat,
-                        ),
-                    )
-                } catch (e: Exception) {
-                    Log.w(
-                        "AppState",
-                        "Could not adopt payment id for pending send marker: ${e.message}",
-                    )
-                }
+        if (
+            pending != null &&
+                pending.paymentId.isEmpty() &&
+                !paymentId.isNullOrEmpty() &&
+                pending.plannedPaymentId == paymentId
+        ) {
+            // The sender stopped before saving that the keysend left. This event is that keysend:
+            // its id is the one saved before sending. Reconcile through the normal replay path.
+            try {
+                databaseService?.setPendingSendPaymentId(paymentId)
+                pending = pending.copy(paymentId = paymentId)
+                AuditService.log(
+                    "STABILITY_PAYMENT_MARKER_ADOPTED",
+                    mapOf(
+                        "payment_id" to paymentId,
+                        "amount_msat" to pending.amountMsat,
+                    ),
+                )
+            } catch (e: Exception) {
+                Log.w(
+                    "AppState",
+                    "Could not adopt payment id for pending send marker: ${e.message}",
+                )
             }
         }
         if (pending != null) {
@@ -4176,10 +4190,13 @@ class AppState(private val context: Context) : ViewModel() {
             }
 
             // Atomically claim the send. A denied claim means another sender (e.g. the
-            // background push service) already owns an in-flight send — skip this tick.
+            // background push service) already owns an in-flight send — skip this tick. The
+            // marker holds the keysend's id before it is sent, so recovery matches it exactly.
+            val preimage = KeysendPreimage.random()
             val claimed =
                 try {
-                    databaseService?.claimPendingSend(amountMsat, price) ?: false
+                    databaseService?.claimPendingSend(amountMsat, price, preimage.paymentId)
+                        ?: false
                 } catch (e: Exception) {
                     AuditService.log(
                         "STABILITY_PAYMENT_FAILED",
@@ -4257,7 +4274,7 @@ class AppState(private val context: Context) : ViewModel() {
                                 signedEnvelope.toByteArray(Charsets.UTF_8),
                             )
                         )
-                    nodeService.sendStabilityPayment(amountMsat, sc.counterparty, records)
+                    nodeService.sendStabilityPayment(amountMsat, sc.counterparty, records, preimage)
                 } catch (e: NodeService.StaleLightningSyncException) {
                     // The wrapper's send-boundary gate fired (sync went stale after the precheck
                     // above). Send never happened — release the claim and retry next tick.
@@ -4267,6 +4284,15 @@ class AppState(private val context: Context) : ViewModel() {
                     AuditService.log(
                         "STABILITY_SKIP",
                         mapOf("reason" to "stale_lightning_sync", "sync_age_secs" to e.syncAgeSecs),
+                    )
+                    return
+                } catch (e: NodeException.PersistenceFailed) {
+                    // LDK may have started the keysend before failing to save it. Keep the claim:
+                    // the keysend's success or failure event carries the planned id.
+                    FCMService.flagPendingPayment(context)
+                    AuditService.log(
+                        "STABILITY_PAYMENT_OUTCOME_UNKNOWN",
+                        mapOf("payment_id" to preimage.paymentId),
                     )
                     return
                 } catch (e: Exception) {
@@ -4291,8 +4317,8 @@ class AppState(private val context: Context) : ViewModel() {
                 }
             FCMService.getPrefs(context).edit().putLong("bg_last_stability_sent", now).commit()
             if (!guardSaved) {
-                // The payment left the device but the marker still has an empty id — the
-                // reconcile path resolves it against LDK's payment store.
+                // The payment left the device but the marker is not marked sent — the reconcile
+                // path looks its planned id up in LDK's payment store.
                 FCMService.flagPendingPayment(context)
                 AuditService.log(
                     "STABILITY_PAYMENT_PERSISTENCE_FAILED",
@@ -4362,7 +4388,7 @@ class AppState(private val context: Context) : ViewModel() {
         var pendingPaymentId = pending.paymentId
 
         if (pendingPaymentId.isEmpty()) {
-            // The previous sender died before persisting the payment ID. Resolve the outcome
+            // The previous sender stopped before saving that the keysend left. Resolve the outcome
             // against LDK's payment store instead of blocking forever.
             val node =
                 nodeService.node
@@ -4370,59 +4396,44 @@ class AppState(private val context: Context) : ViewModel() {
                         FCMService.flagPendingPayment(context)
                         return false
                     }
-            val now = System.currentTimeMillis() / 1000
-            val candidates =
+            val outcome =
                 try {
-                        node.listPayments()
-                    } catch (e: Exception) {
-                        Log.w("AppState", "listPayments failed during reconcile: ${e.message}")
-                        return false
-                    }
-                    .filter {
-                        it.direction == PaymentDirection.OUTBOUND &&
-                            it.kind is PaymentKind.Spontaneous &&
-                            it.amountMsat?.toLong() == pending.amountMsat &&
-                            it.latestUpdateTimestamp.toLong() >= pending.createdAt - 10
-                    }
-            val succeeded = candidates.firstOrNull { it.status == PaymentStatus.SUCCEEDED }
-            val stillPending = candidates.firstOrNull { it.status == PaymentStatus.PENDING }
-            val failed = candidates.firstOrNull { it.status == PaymentStatus.FAILED }
-            when {
-                succeeded != null -> {
-                    db.setPendingSendPaymentId(succeeded.id)
-                    pendingPaymentId = succeeded.id
+                    PendingStabilitySendRecovery.resolve(
+                        pending,
+                        now = System.currentTimeMillis() / 1000,
+                        payment = node::payment,
+                        payments = node::listPayments,
+                        isRecorded = { db.paymentRecorded(it) || db.tradePaymentExists(it) },
+                    )
+                } catch (e: Exception) {
+                    Log.w("AppState", "Payment lookup failed during reconcile: ${e.message}")
+                    return false
+                }
+            when (outcome) {
+                is UnconfirmedStabilitySend.Sent -> {
+                    db.setPendingSendPaymentId(outcome.paymentId)
+                    pendingPaymentId = outcome.paymentId
                     AuditService.log(
                         "STABILITY_PAYMENT_MARKER_ADOPTED",
                         mapOf(
-                            "payment_id" to succeeded.id,
+                            "payment_id" to outcome.paymentId,
                             "amount_msat" to pending.amountMsat,
                         ),
                     )
                 }
-                stillPending != null -> return false // in flight — wait
-                failed != null -> {
+                UnconfirmedStabilitySend.Wait -> return false
+                is UnconfirmedStabilitySend.NotSent -> {
                     db.clearPendingSend()
                     AuditService.log(
                         "STABILITY_PAYMENT_RECONCILE_CLEARED",
-                        mapOf(
-                            "reason" to "send_failed",
-                            "payment_id" to failed.id,
-                        ),
+                        buildMap {
+                            put("reason", outcome.reason)
+                            put("amount_msat", pending.amountMsat)
+                            outcome.paymentId?.let { put("payment_id", it) }
+                        },
                     )
                     return true
                 }
-                now - pending.createdAt > 120 -> {
-                    db.clearPendingSend()
-                    AuditService.log(
-                        "STABILITY_PAYMENT_RECONCILE_CLEARED",
-                        mapOf(
-                            "reason" to "send_never_left_device",
-                            "amount_msat" to pending.amountMsat,
-                        ),
-                    )
-                    return true
-                }
-                else -> return false // young marker — another process may be mid-send
             }
         }
 

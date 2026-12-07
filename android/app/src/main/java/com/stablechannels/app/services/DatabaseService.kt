@@ -49,13 +49,15 @@ private object SpliceTxidAssignmentAbortedException : Exception()
 
 /**
  * Durable marker for an in-flight outgoing stability payment (single row, id = 1). An empty
- * paymentId means the keysend outcome is not yet known.
+ * paymentId means the keysend outcome is not yet known. plannedPaymentId is the id the keysend
+ * gets, saved before it is sent; it is null on a marker saved by an older build.
  */
 data class PendingStabilitySend(
     val paymentId: String,
     val amountMsat: Long,
     val price: Double,
     val createdAt: Long,
+    val plannedPaymentId: String? = null,
 )
 
 class DatabaseService(context: Context) :
@@ -94,6 +96,39 @@ class DatabaseService(context: Context) :
          */
         internal const val MERGED_RECEIVE_WINDOW_SECS = 600L
         internal const val PRICE_HISTORY_RETENTION_SECONDS = 90 * 86400L
+
+        /**
+         * IF NOT EXISTS, and the column added on open, so either process (main app or background
+         * service) can set it up, including on databases created before either existed.
+         */
+        internal fun createPendingStabilitySendTable(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS pending_stability_send (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    payment_id TEXT NOT NULL,
+                    amount_msat INTEGER NOT NULL,
+                    price REAL NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    planned_payment_id TEXT
+                )
+            """
+            )
+            if (pendingSendHasPlannedIdColumn(db)) return
+            try {
+                db.execSQL("ALTER TABLE pending_stability_send ADD COLUMN planned_payment_id TEXT")
+            } catch (e: SQLiteException) {
+                // Another open of this database added it first.
+                if (!pendingSendHasPlannedIdColumn(db)) throw e
+            }
+        }
+
+        private fun pendingSendHasPlannedIdColumn(db: SQLiteDatabase): Boolean =
+            db.rawQuery("PRAGMA table_info(pending_stability_send)", null).use { c ->
+                var found = false
+                while (!found && c.moveToNext()) found = c.getString(1) == "planned_payment_id"
+                found
+            }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -297,20 +332,6 @@ class DatabaseService(context: Context) :
             while (!found && c.moveToNext()) found = c.getString(1) == "old_backing_sats"
             found
         }
-
-    private fun createPendingStabilitySendTable(db: SQLiteDatabase) {
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS pending_stability_send (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                payment_id TEXT NOT NULL,
-                amount_msat INTEGER NOT NULL,
-                price REAL NOT NULL,
-                created_at INTEGER NOT NULL
-            )
-        """
-        )
-    }
 
     /**
      * Applied inbound STABILITY_PAYMENT_V1 settlement ids — replay guard so a signed settlement can
@@ -719,7 +740,11 @@ class DatabaseService(context: Context) :
         writableDatabase.update("trades", cv, "id = ?", arrayOf(tradeId.toString()))
     }
 
-    fun recordPreparedTrade(trade: PreparedTrade): Long {
+    /**
+     * [tradePaymentId] is the id the fee keysend will get, saved before it is sent so its events
+     * and the signed result match by id. Null only stands for a row saved by an older build.
+     */
+    fun recordPreparedTrade(trade: PreparedTrade, tradePaymentId: String?): Long {
         val db = writableDatabase
         db.execSQL("BEGIN IMMEDIATE")
         try {
@@ -752,6 +777,10 @@ class DatabaseService(context: Context) :
                     put("fee_msat", trade.feeMsat)
                     put("expires_at", trade.expiresAt)
                     put("created_at", trade.createdAt)
+                    if (tradePaymentId != null) {
+                        require(TradeProtocol.isCanonicalIdentifier(tradePaymentId))
+                        put("trade_payment_id", tradePaymentId)
+                    }
                 }
             val id = db.insertOrThrow("trades", null, cv)
             db.execSQL("COMMIT")
@@ -764,20 +793,28 @@ class DatabaseService(context: Context) :
         }
     }
 
+    /**
+     * Records that the fee keysend left. The row's saved id must match; a success event that
+     * already moved the row past 'prepared' keeps its status.
+     */
     fun attachTradePaymentId(tradeDbId: Long, paymentId: String): Boolean {
         if (!TradeProtocol.isCanonicalIdentifier(paymentId)) return false
-        val cv =
-            ContentValues().apply {
-                put("payment_id", paymentId)
-                put("trade_payment_id", paymentId)
-                put("status", "sent")
-            }
-        return writableDatabase.update(
-            "trades",
-            cv,
-            "id = ? AND status = 'prepared'",
-            arrayOf(tradeDbId.toString()),
-        ) == 1
+        writableDatabase.execSQL(
+            """
+            UPDATE trades
+            SET payment_id = ?1, trade_payment_id = ?1,
+                status = CASE status WHEN 'prepared' THEN 'sent' ELSE status END
+            WHERE id = ?2 AND (trade_payment_id = ?1 OR (trade_payment_id IS NULL AND status = 'prepared'))
+            """
+                .trimIndent(),
+            arrayOf<Any>(paymentId, tradeDbId),
+        )
+        return readableDatabase
+            .rawQuery(
+                "SELECT 1 FROM trades WHERE id = ? AND trade_payment_id = ?",
+                arrayOf(tradeDbId.toString(), paymentId),
+            )
+            .use { it.moveToFirst() }
     }
 
     fun markTradeFeePaid(paymentId: String): Boolean {
@@ -822,6 +859,11 @@ class DatabaseService(context: Context) :
             )
             .use { it.moveToFirst() }
 
+    /**
+     * A prepared trade with no saved fee id. Only an older build saves one, since the id is now
+     * saved before the fee is sent; the adopt and fail helpers below match these rows by amount and
+     * skip payments already booked as something else.
+     */
     fun hasUnattachedPreparedTrade(): Boolean =
         readableDatabase
             .rawQuery(
@@ -843,11 +885,16 @@ class DatabaseService(context: Context) :
                     SELECT id, new_expected_usd, quote_price, action
                     FROM trades
                     WHERE trade_payment_id IS NULL AND status = 'prepared'
-                      AND fee_msat = ? AND created_at >= ?
+                      AND fee_msat = ?1 AND created_at >= ?2
+                      AND NOT EXISTS (SELECT 1 FROM payments WHERE payment_id = ?3)
+                      AND NOT EXISTS (
+                        SELECT 1 FROM pending_stability_send
+                        WHERE planned_payment_id = ?3 OR payment_id = ?3
+                      )
                     ORDER BY id DESC LIMIT 2
                     """
                         .trimIndent(),
-                    arrayOf(amountMsat.toString(), cutoff.toString()),
+                    arrayOf(amountMsat.toString(), cutoff.toString(), paymentId),
                 )
                 .use { cursor ->
                     while (cursor.moveToNext()) {
@@ -917,11 +964,16 @@ class DatabaseService(context: Context) :
                     SELECT id, new_expected_usd, quote_price, action
                     FROM trades
                     WHERE trade_payment_id IS NULL AND status = 'prepared'
-                      AND fee_msat = ? AND created_at >= ?
+                      AND fee_msat = ?1 AND created_at >= ?2
+                      AND NOT EXISTS (SELECT 1 FROM payments WHERE payment_id = ?3)
+                      AND NOT EXISTS (
+                        SELECT 1 FROM pending_stability_send
+                        WHERE planned_payment_id = ?3 OR payment_id = ?3
+                      )
                     ORDER BY id DESC LIMIT 2
                     """
                         .trimIndent(),
-                    arrayOf(amountMsat.toString(), cutoff.toString()),
+                    arrayOf(amountMsat.toString(), cutoff.toString(), paymentId),
                 )
                 .use { cursor ->
                     while (cursor.moveToNext()) {
@@ -1022,6 +1074,8 @@ class DatabaseService(context: Context) :
                 FROM trades
                 WHERE status IN ('rejected','send_failed')
                   AND trade_payment_id IS NOT NULL
+                  -- payment_id is set once the fee left; a send refused at once was shown then.
+                  AND payment_id IS NOT NULL
                   AND resolved_at IS NOT NULL AND resolved_at >= ?
                 ORDER BY resolved_at DESC, id DESC
                 LIMIT 1
@@ -1054,6 +1108,9 @@ class DatabaseService(context: Context) :
     fun markTradePaymentFailed(paymentId: String, reasonCode: String?): Boolean {
         val values =
             ContentValues().apply {
+                // Set here too, so the next launch's failure notice includes a fee that left
+                // before LDK could save it (see mostRecentTradeFailure).
+                put("payment_id", paymentId)
                 put("status", "send_failed")
                 put("outcome", "send_failed")
                 put("reason_code", reasonCode)
@@ -1781,9 +1838,10 @@ class DatabaseService(context: Context) :
     /**
      * Atomically claim the right to send an outgoing stability payment. Returns false when a marker
      * already exists (another sender owns the send). BEGIN IMMEDIATE makes the check-and-insert a
-     * single atomic step across processes.
+     * single atomic step across processes. [plannedPaymentId] is the id the keysend will get, so a
+     * sender that stops before saving the outcome leaves an exact id to recover by.
      */
-    fun claimPendingSend(amountMsat: Long, price: Double): Boolean {
+    fun claimPendingSend(amountMsat: Long, price: Double, plannedPaymentId: String): Boolean {
         val db = writableDatabase
         db.execSQL("BEGIN IMMEDIATE")
         try {
@@ -1794,8 +1852,13 @@ class DatabaseService(context: Context) :
                 return false
             }
             db.execSQL(
-                "INSERT INTO pending_stability_send (id, payment_id, amount_msat, price, created_at) VALUES (1, '', ?, ?, ?)",
-                arrayOf<Any?>(amountMsat, price, System.currentTimeMillis() / 1000),
+                "INSERT INTO pending_stability_send (id, payment_id, amount_msat, price, created_at, planned_payment_id) VALUES (1, '', ?, ?, ?, ?)",
+                arrayOf<Any?>(
+                    amountMsat,
+                    price,
+                    System.currentTimeMillis() / 1000,
+                    plannedPaymentId,
+                ),
             )
             db.execSQL("COMMIT")
             return true
@@ -1817,7 +1880,7 @@ class DatabaseService(context: Context) :
     fun loadPendingSend(): PendingStabilitySend? {
         val cursor =
             readableDatabase.rawQuery(
-                "SELECT payment_id, amount_msat, price, created_at FROM pending_stability_send WHERE id = 1",
+                "SELECT payment_id, amount_msat, price, created_at, planned_payment_id FROM pending_stability_send WHERE id = 1",
                 null,
             )
         return cursor.use {
@@ -1827,6 +1890,7 @@ class DatabaseService(context: Context) :
                     amountMsat = it.getLong(1),
                     price = it.getDouble(2),
                     createdAt = it.getLong(3),
+                    plannedPaymentId = it.getStringOrNull(4),
                 )
             } else null
         }
@@ -2093,6 +2157,11 @@ class DatabaseService(context: Context) :
             }
         writableDatabase.update("payments", cv, "payment_id = ?", arrayOf(paymentId))
     }
+
+    fun paymentRecorded(paymentId: String): Boolean =
+        readableDatabase
+            .rawQuery("SELECT 1 FROM payments WHERE payment_id = ? LIMIT 1", arrayOf(paymentId))
+            .use { it.moveToFirst() }
 
     fun isOutgoingStabilityPayment(paymentId: String): Boolean {
         val cursor =
