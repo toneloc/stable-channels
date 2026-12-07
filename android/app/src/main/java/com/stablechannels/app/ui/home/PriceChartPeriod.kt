@@ -1,5 +1,7 @@
 package com.stablechannels.app.ui.home
 
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Calendar
 
 /** Time periods available for price chart display. */
@@ -15,6 +17,14 @@ enum class ChartPeriod(val label: String, val days: Int, val usesHourly: Boolean
     YEAR_5("5Y", 1825, false),
     YEAR_10("10Y", 3650, false),
     ALL("ALL", 99999, false);
+
+    fun historyCutoff(now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()): Long {
+        if (this == YTD) {
+            val localDate = now.atZone(zone).toLocalDate()
+            return localDate.withDayOfYear(1).atStartOfDay(zone).toEpochSecond()
+        }
+        return now.epochSecond - days.toLong() * 86_400
+    }
 
     fun effectiveDays(): Int {
         if (this == YTD) {

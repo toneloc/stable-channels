@@ -143,6 +143,34 @@ final class PriceChartAlgorithmsTests: XCTestCase {
         )
     }
 
+    func testYtdDoesNotIncludePreviousYearWhenFallingBackToHourly() throws {
+        let iso = ISO8601DateFormatter()
+        let now = try XCTUnwrap(iso.date(from: "2027-01-01T12:00:00Z"))
+        let start = Int64(try XCTUnwrap(iso.date(from: "2027-01-01T00:00:00Z")).timeIntervalSince1970)
+        let daily = [makeRecord(start - 86_400, 50_000), makeRecord(start, 60_000)]
+        let hourly = [
+            makeRecord(start - 14_400, 55_000),
+            makeRecord(start, 60_000),
+            makeRecord(start + 39_600, 61_000)
+        ]
+        let result = PriceHistoryService.selectHistory(
+            for: .ytd, hourlyPrices: hourly, dailyPrices: daily,
+            now: now, timeZone: try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        )
+        XCTAssertEqual(result.map(\.timestamp), hourly.dropFirst().map(\.timestamp))
+    }
+
+    func testYtdUsesLocalNewYearAndRollingDayStillUsesElapsedTime() throws {
+        let iso = ISO8601DateFormatter()
+        let now = try XCTUnwrap(iso.date(from: "2027-01-01T08:30:00Z"))
+        let start = try XCTUnwrap(iso.date(from: "2027-01-01T08:00:00Z"))
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        XCTAssertEqual(ChartPeriod.ytd.historyCutoff(now: now, timeZone: zone), start)
+        XCTAssertEqual(
+            ChartPeriod.day.historyCutoff(now: now, timeZone: zone), now.addingTimeInterval(-86_400)
+        )
+    }
+
     func testDailyDateParsing() {
         // Epoch 0: 1970-01-01
         XCTAssertEqual(PriceHistoryService.parseDailyDateToTimestamp("1970-01-01"), 0)

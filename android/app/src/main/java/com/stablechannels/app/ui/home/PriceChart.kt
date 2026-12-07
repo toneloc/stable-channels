@@ -84,9 +84,7 @@ fun PriceChart(
     LaunchedEffect(chartPeriod, dataLoaded, hourlyPrices, allDailyPrices) {
         if (!dataLoaded) return@LaunchedEffect
         selectedPoint = null
-        val cutoffMs =
-            System.currentTimeMillis() - chartPeriod.effectiveDays().toLong() * 86400 * 1000
-        val cutoffSec = cutoffMs / 1000
+        val cutoffSec = chartPeriod.historyCutoff()
         val raw =
             PriceChartAlgorithms.sliceHistory(
                 chartPeriod,

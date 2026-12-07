@@ -33,6 +33,15 @@ enum ChartPeriod: String, CaseIterable, Sendable {
         }
     }
 
+    func historyCutoff(now: Date = Date(), timeZone: TimeZone = .current) -> Date {
+        if self == .ytd {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            return calendar.dateInterval(of: .year, for: now)?.start ?? now
+        }
+        return now.addingTimeInterval(-Double(days) * 86400)
+    }
+
     var usesHourly: Bool {
         switch self {
         case .day, .week, .month: return true

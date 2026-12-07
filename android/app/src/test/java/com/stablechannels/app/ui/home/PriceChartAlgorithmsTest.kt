@@ -1,6 +1,8 @@
 package com.stablechannels.app.ui.home
 
 import com.stablechannels.app.models.PriceRecord
+import java.time.Instant
+import java.time.ZoneId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -96,6 +98,40 @@ class PriceChartAlgorithmsTest {
         val monotonicSampled = PriceChartAlgorithms.lttbDownsample(monotonicRecords, 10)
         assertEquals(10, monotonicSampled.size)
         assertTrue(monotonicSampled.zipWithNext().all { it.first.timestamp < it.second.timestamp })
+    }
+
+    @Test
+    fun testYtdDoesNotIncludePreviousYearWhenFallingBackToHourly() {
+        val now = Instant.parse("2027-01-01T12:00:00Z")
+        val start = Instant.parse("2027-01-01T00:00:00Z").epochSecond
+        val daily = listOf(makeRecord(start - 86_400, 50_000.0), makeRecord(start, 60_000.0))
+        val hourly =
+            listOf(
+                makeRecord(start - 14_400, 55_000.0),
+                makeRecord(start, 60_000.0),
+                makeRecord(start + 39_600, 61_000.0),
+            )
+        val period = ChartPeriod.YTD
+        assertEquals(
+            hourly.drop(1),
+            PriceChartAlgorithms.sliceHistory(
+                period,
+                hourly,
+                daily,
+                period.historyCutoff(now, ZoneId.of("UTC")),
+            ),
+        )
+    }
+
+    @Test
+    fun testYtdUsesLocalNewYearAndRollingDayStillUsesElapsedTime() {
+        val now = Instant.parse("2027-01-01T08:30:00Z")
+        val zone = ZoneId.of("America/Los_Angeles")
+        assertEquals(
+            Instant.parse("2027-01-01T08:00:00Z").epochSecond,
+            ChartPeriod.YTD.historyCutoff(now, zone),
+        )
+        assertEquals(now.epochSecond - 86_400, ChartPeriod.DAY_1.historyCutoff(now, zone))
     }
 
     @Test

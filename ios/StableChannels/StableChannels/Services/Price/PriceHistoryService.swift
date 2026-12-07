@@ -19,7 +19,17 @@ actor PriceHistoryService: PriceHistoryProviding {
     func fetchPriceHistory(for period: ChartPeriod, force: Bool = false) async -> [PriceRecord] {
         ensureLoaded(force: force)
 
-        let cutoff = Date().addingTimeInterval(-Double(period.days) * 86400)
+        return Self.selectHistory(for: period, hourlyPrices: hourlyPrices, dailyPrices: allDailyPrices)
+    }
+
+    static func selectHistory(
+        for period: ChartPeriod,
+        hourlyPrices: [PriceRecord],
+        dailyPrices: [PriceRecord],
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> [PriceRecord] {
+        let cutoff = period.historyCutoff(now: now, timeZone: timeZone)
 
         if period.usesHourly {
             let startIdx = PriceChartAlgorithms.lowerBound(in: hourlyPrices, cutoff: cutoff)
@@ -27,16 +37,16 @@ actor PriceHistoryService: PriceHistoryProviding {
             if hourlySlice.count >= 2 {
                 return PriceChartAlgorithms.lttbDownsample(hourlySlice, targetCount: 200)
             } else {
-                let dailyStartIdx = PriceChartAlgorithms.lowerBound(in: allDailyPrices, cutoff: cutoff)
-                let dailySlice = allDailyPrices[dailyStartIdx...]
+                let dailyStartIdx = PriceChartAlgorithms.lowerBound(in: dailyPrices, cutoff: cutoff)
+                let dailySlice = dailyPrices[dailyStartIdx...]
                 return PriceChartAlgorithms.lttbDownsample(
                     dailySlice.count >= 2 ? dailySlice : hourlySlice,
                     targetCount: 200
                 )
             }
         } else {
-            let startIdx = PriceChartAlgorithms.lowerBound(in: allDailyPrices, cutoff: cutoff)
-            let dailySlice = allDailyPrices[startIdx...]
+            let startIdx = PriceChartAlgorithms.lowerBound(in: dailyPrices, cutoff: cutoff)
+            let dailySlice = dailyPrices[startIdx...]
             if dailySlice.count >= 2 {
                 return PriceChartAlgorithms.lttbDownsample(dailySlice, targetCount: 200)
             } else {
