@@ -65,6 +65,26 @@ class PriceChartAlgorithmsTest {
     }
 
     @Test
+    fun testLttbKeepsPenultimatePeakAtProductionSampleSize() {
+        for (count in 201..512) {
+            val records =
+                List(count) { i ->
+                    makeRecord(
+                        1_700_000_000L + i * 3600L,
+                        if (i == count - 2) 90_000.0 else 60_000.0,
+                    )
+                }
+
+            val sampled = PriceChartAlgorithms.lttbDownsample(records, 200)
+
+            assertEquals("sample count for $count records", 200, sampled.size)
+            assertEquals(records.first(), sampled.first())
+            assertEquals("penultimate peak for $count records", records[count - 2], sampled[198])
+            assertEquals(records.last(), sampled.last())
+        }
+    }
+
+    @Test
     fun testLttbEdgeCases() {
         val records =
             (0..9).map { i ->

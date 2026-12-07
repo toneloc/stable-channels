@@ -5,7 +5,6 @@ import androidx.compose.ui.graphics.Path
 import com.stablechannels.app.models.PriceRecord
 import com.stablechannels.app.util.lowerBound
 import kotlin.math.abs
-import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
@@ -46,32 +45,33 @@ object PriceChartAlgorithms {
         val sampled = ArrayList<PriceRecord>(targetCount)
         sampled.add(records[0])
 
-        val bucketSize = (records.size - 2).toDouble() / (targetCount - 2).toDouble()
+        val interiorCount = records.size - 2
+        val bucketCount = targetCount - 2
+        // Exact floor(i * interiorCount / bucketCount); the last bucket after
+        // the interior points contains only the final endpoint.
+        fun boundary(i: Int): Int =
+            if (i > bucketCount) records.size
+            else 1 + (i.toLong() * interiorCount / bucketCount).toInt()
+
         var a = 0
 
-        for (i in 0 until (targetCount - 2)) {
+        for (i in 0 until bucketCount) {
             // Bucket C average
             var avgX = 0.0
             var avgY = 0.0
-            val nextBucketStart = (floor((i + 1) * bucketSize) + 1).toInt()
-            val nextBucketEnd = min((floor((i + 2) * bucketSize) + 1).toInt(), records.size)
-            val nextBucketCount = (nextBucketEnd - nextBucketStart).toDouble()
-
-            if (nextBucketCount > 0) {
-                for (j in nextBucketStart until nextBucketEnd) {
-                    avgX += records[j].timestamp.toDouble()
-                    avgY += records[j].price
-                }
-                avgX /= nextBucketCount
-                avgY /= nextBucketCount
-            } else if (nextBucketStart < records.size) {
-                avgX = records[nextBucketStart].timestamp.toDouble()
-                avgY = records[nextBucketStart].price
+            val nextBucketStart = boundary(i + 1)
+            val nextBucketEnd = boundary(i + 2)
+            for (j in nextBucketStart until nextBucketEnd) {
+                avgX += records[j].timestamp.toDouble()
+                avgY += records[j].price
             }
+            val nextBucketCount = (nextBucketEnd - nextBucketStart).toDouble()
+            avgX /= nextBucketCount
+            avgY /= nextBucketCount
 
             // Bucket B
-            val currentBucketStart = (floor(i * bucketSize) + 1).toInt()
-            val currentBucketEnd = min((floor((i + 1) * bucketSize) + 1).toInt(), records.size)
+            val currentBucketStart = boundary(i)
+            val currentBucketEnd = nextBucketStart
 
             val pointA = records[a]
             val pointAX = pointA.timestamp.toDouble()

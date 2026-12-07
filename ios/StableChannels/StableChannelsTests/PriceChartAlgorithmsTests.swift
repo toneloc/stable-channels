@@ -66,6 +66,22 @@ final class PriceChartAlgorithmsTests: XCTestCase {
         XCTAssertTrue(sampled.contains { $0.price == 99999 }, "LTTB should preserve local extrema peak")
     }
 
+    func testLttbKeepsPenultimatePeakAtProductionSampleSize() {
+        for count in 201...512 {
+            let records = (0...count).map { i in
+                makeRecord(1_700_000_000 + Int64(i) * 3600, i == count - 1 ? 90_000 : 60_000)
+            }
+            // The production history service may pass an ArraySlice.
+            let slice = records.dropFirst()
+            let sampled = PriceChartAlgorithms.lttbDownsample(slice, targetCount: 200)
+
+            XCTAssertEqual(sampled.count, 200)
+            XCTAssertEqual(sampled.first?.timestamp, slice.first?.timestamp)
+            XCTAssertEqual(sampled.dropLast().last?.timestamp, records[count - 1].timestamp, "\(count) records")
+            XCTAssertEqual(sampled.last?.timestamp, slice.last?.timestamp)
+        }
+    }
+
     func testLttbEdgeCases() {
         let records = (0..<10).map { i in
             makeRecord(Int64(i * 100), 50000.0 + Double(i * 100))

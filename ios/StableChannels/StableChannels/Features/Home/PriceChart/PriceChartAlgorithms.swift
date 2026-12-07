@@ -63,21 +63,27 @@ enum PriceChartAlgorithms {
         // Always include the first point
         sampled.append(records[start])
 
-        let count = records.count
-        let bucketSize = Double(count - 2) / Double(targetCount - 2)
+        let interiorCount = records.count - 2
+        let bucketCount = targetCount - 2
+        // Exact floor(i * interiorCount / bucketCount); the last bucket after
+        // the interior points contains only the final endpoint.
+        func boundary(_ index: Int) -> Int {
+            guard index <= bucketCount else { return records.endIndex }
+            let offset = bucketCount.dividingFullWidth(
+                index.multipliedFullWidth(by: interiorCount)
+            ).quotient
+            return start + 1 + offset
+        }
+
         var aIndex = start
 
-        for i in 0..<(targetCount - 2) {
+        for i in 0..<bucketCount {
+            let currentBucketStart = boundary(i)
+            let currentBucketEnd = boundary(i + 1)
             let (avgX, avgY) = nextBucketAverage(
                 records: records,
-                start: start,
-                bucketIndex: i,
-                bucketSize: bucketSize
+                range: currentBucketEnd..<boundary(i + 2)
             )
-
-            // Current bucket range (bucket B)
-            let currentBucketStart = start + Int(floor(Double(i) * bucketSize)) + 1
-            let currentBucketEnd = min(start + Int(floor(Double(i + 1) * bucketSize)) + 1, records.endIndex)
 
             let pointA = records[aIndex]
             let pointAX = Double(pointA.timestamp)
@@ -116,27 +122,16 @@ enum PriceChartAlgorithms {
 
     private static func nextBucketAverage<C: RandomAccessCollection>(
         records: C,
-        start: Int,
-        bucketIndex: Int,
-        bucketSize: Double
+        range: Range<Int>
     ) -> (x: Double, y: Double) where C.Element == PriceRecord, C.Index == Int {
-        let nextBucketStart = start + Int(floor(Double(bucketIndex + 1) * bucketSize)) + 1
-        let nextBucketEnd = min(start + Int(floor(Double(bucketIndex + 2) * bucketSize)) + 1, records.endIndex)
-        let nextBucketCount = Double(nextBucketEnd - nextBucketStart)
-
-        if nextBucketCount > 0 {
-            var sumX = 0.0
-            var sumY = 0.0
-            for j in nextBucketStart..<nextBucketEnd {
-                let r = records[j]
-                sumX += Double(r.timestamp)
-                sumY += r.price
-            }
-            return (sumX / nextBucketCount, sumY / nextBucketCount)
-        } else if nextBucketStart < records.endIndex {
-            let r = records[nextBucketStart]
-            return (Double(r.timestamp), r.price)
+        var sumX = 0.0
+        var sumY = 0.0
+        for j in range {
+            let r = records[j]
+            sumX += Double(r.timestamp)
+            sumY += r.price
         }
-        return (0.0, 0.0)
+        let count = Double(range.count)
+        return (sumX / count, sumY / count)
     }
 }
