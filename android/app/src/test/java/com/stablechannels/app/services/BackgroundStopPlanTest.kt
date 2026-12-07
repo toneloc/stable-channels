@@ -45,6 +45,20 @@ class BackgroundStopPlanTest {
     }
 
     @Test
+    fun `a channel open that is still starting comes first, ahead of everything else in flight`() {
+        assertEquals(
+            BackgroundStopPlan(LONG_BACKGROUND_GRACE_MS, LdkBackgroundService.REASON_CHANNEL_OPEN),
+            backgroundStopPlan(
+                isWaitingForPayment = true,
+                isPickingMedia = true,
+                negotiatingSplice = true,
+                holdingForLspSplice = true,
+                startingChannelOpen = true,
+            ),
+        )
+    }
+
+    @Test
     fun `the app's own move wins the notification text over an LSP splice`() {
         assertEquals(
             BackgroundStopPlan(LONG_BACKGROUND_GRACE_MS, LdkBackgroundService.REASON_SPLICE),

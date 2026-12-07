@@ -135,6 +135,16 @@ object ChannelOpenPolicy {
             serversKnowFunding == false
 
     /**
+     * Whether Home offers Cancel for [open]: while its funding has not reached the network, and not
+     * a second time once the running node was asked to close the channel. That close is under way
+     * then, and a second cancel would find the channel gone and say the funding reached the
+     * network. [cancelAsked] holds for one run of the node only, so an open that is still there
+     * after a restart can be given up again.
+     */
+    fun offersCancel(open: PendingChannelOpen, cancelAsked: Boolean): Boolean =
+        open.fundingUnseen && !cancelAsked
+
+    /**
      * Whether the node's figure for the open's channel is left out of the Lightning balance. While
      * the funding has not reached the network the coins are still on-chain, and the node counts
      * them in the channel as well. Only on the wallet's own answer that it has no record of the

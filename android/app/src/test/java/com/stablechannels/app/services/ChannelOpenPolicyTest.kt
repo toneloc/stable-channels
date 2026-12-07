@@ -268,6 +268,25 @@ class ChannelOpenPolicyTest {
     }
 
     @Test
+    fun `Cancel is offered while the funding is unseen, and not again once this node was asked`() {
+        val unseen = PendingChannelOpen(1, 100_000, "42", "ab".repeat(32), 2, walletSynced = true)
+        assertTrue(ChannelOpenPolicy.offersCancel(unseen, cancelAsked = false))
+        assertFalse(ChannelOpenPolicy.offersCancel(unseen, cancelAsked = true))
+        // A cancel saved by a node that no longer runs does not hide it: the open can be given
+        // up again after a restart.
+        assertTrue(
+            ChannelOpenPolicy.offersCancel(
+                unseen.copy(cancelRequested = true, cancelChannelId = "cd".repeat(32)),
+                cancelAsked = false,
+            )
+        )
+        // Nothing to give up before the funding is sent, while it may still arrive, or once seen.
+        assertFalse(ChannelOpenPolicy.offersCancel(PendingChannelOpen(1, 100_000, "42"), false))
+        assertFalse(ChannelOpenPolicy.offersCancel(unseen.copy(walletSynced = false), false))
+        assertFalse(ChannelOpenPolicy.offersCancel(unseen.copy(fundingSeen = true), false))
+    }
+
+    @Test
     fun `a failed start drops the saved open only while no funding was sent`() {
         val unsent = PendingChannelOpen(startedAtMs = 1, amountSats = 100_000)
         assertTrue(ChannelOpenPolicy.canDropAfterFailedStart(unsent))
@@ -338,6 +357,13 @@ class ChannelOpenPolicyTest {
         assertEquals(122L, ChannelOpenFee.estimateSats(1.0, 1))
         assertEquals(427L, ChannelOpenFee.estimateSats(3.5, 1))
         assertEquals(475L, ChannelOpenFee.estimateSats(2.5, 2))
+    }
+
+    @Test
+    fun `a fee that is not a whole number of sats is rounded up`() {
+        // 1.1 sat/vB over 122 vbytes is 134.2 sats, and 1.01 over 190 is 191.9.
+        assertEquals(135L, ChannelOpenFee.estimateSats(1.1, 1))
+        assertEquals(192L, ChannelOpenFee.estimateSats(1.01, 2))
     }
 
     @Test
