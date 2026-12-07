@@ -29,9 +29,6 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.stablechannels.app.models.PriceRecord
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 @Composable
 fun PriceChartGraph(
@@ -194,13 +191,6 @@ fun PriceChartGraph(
     Spacer(Modifier.height(4.dp))
 
     // X-axis time labels
-    val xFmt =
-        when {
-            chartPeriod == ChartPeriod.DAY_1 -> SimpleDateFormat("ha", Locale.US)
-            chartPeriod.effectiveDays() <= 90 -> SimpleDateFormat("MMM d", Locale.US)
-            chartPeriod.effectiveDays() <= 365 -> SimpleDateFormat("MMM", Locale.US)
-            else -> SimpleDateFormat("yyyy", Locale.US)
-        }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -209,7 +199,7 @@ fun PriceChartGraph(
         for (i in listOf(0, step, step * 2, step * 3, priceHistory.size - 1).distinct()) {
             if (i < priceHistory.size) {
                 Text(
-                    xFmt.format(Date(priceHistory[i].timestamp * 1000)),
+                    PriceChartDateLabels.axis(priceHistory[i], chartPeriod),
                     fontSize = 9.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

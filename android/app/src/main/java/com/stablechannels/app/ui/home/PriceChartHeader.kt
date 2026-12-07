@@ -30,9 +30,6 @@ import androidx.compose.ui.unit.sp
 import com.stablechannels.app.models.PriceRecord
 import com.stablechannels.app.util.percentFormatted
 import com.stablechannels.app.util.usdFormatted
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 @Composable
 fun PriceChartHeader(
@@ -79,13 +76,7 @@ fun PriceChartHeader(
             )
             val subText =
                 if (selectedPoint != null) {
-                    val dateFmt =
-                        if (chartPeriod == ChartPeriod.DAY_1) {
-                            SimpleDateFormat("h:mm a", Locale.US)
-                        } else {
-                            SimpleDateFormat("MMM d, yyyy", Locale.US)
-                        }
-                    dateFmt.format(Date(selectedPoint.timestamp * 1000))
+                    PriceChartDateLabels.selected(selectedPoint, chartPeriod)
                 } else {
                     chartPeriod.label
                 }
