@@ -526,6 +526,8 @@ pub struct UserApp {
     chart_last_update: std::time::Instant,
     intraday_prices: Vec<(i64, f64)>, // (timestamp, price) for 1D chart
     last_price_record: std::time::Instant,
+    // Unix time the app started; payments recorded since then without a fresh price are priced at the next one.
+    started_unix: i64,
 
     // Syncing state
     is_syncing: bool,
@@ -896,6 +898,10 @@ impl UserApp {
             last_price_record: std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(300))
                 .unwrap_or_else(std::time::Instant::now),
+            started_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
             is_syncing: true, // Always start syncing until we have price AND balance data
             pending_trade_payments: HashMap::new(),
             pending_payments: HashMap::new(),
@@ -961,9 +967,7 @@ impl UserApp {
                             txid,
                             amount_sats,
                         } => {
-                            let price = stable_channels::price_feeds::get_cached_price();
-                            let amount_usd = (price > 0.0)
-                                .then(|| amount_sats as f64 / SATS_IN_BTC as f64 * price);
+                            let (amount_usd, price) = history_valuation(amount_sats * 1000);
                             // Atomic txid-dedup + insert; the balance-delta path can race
                             // this without producing a second row.
                             let recorded = ws_db
@@ -972,7 +976,7 @@ impl UserApp {
                                     &address,
                                     amount_sats * 1000,
                                     amount_usd,
-                                    (price > 0.0).then_some(price),
+                                    price,
                                 )
                                 .unwrap_or(false);
                             if recorded {
@@ -999,6 +1003,7 @@ impl UserApp {
         let db = self.db.clone();
         let splice_flag = Arc::clone(&self.auto_splice_in_progress);
         let splice_onchain_start = Arc::clone(&self.auto_splice_onchain_at_start);
+        let started_unix = self.started_unix;
         let pending_splice = Arc::clone(&self.pending_splice);
 
         std::thread::spawn(move || {
@@ -1021,6 +1026,8 @@ impl UserApp {
             // Ticks a balance rise has gone unexplained by any txid; bounds the deferral
             // before the anonymous-aggregate fallback records it.
             let mut unaccounted_delta_ticks: u8 = 0;
+            // History rows recorded after this moment without a fresh price are priced at the next one.
+            let mut priced_since = started_unix;
 
             loop {
                 // Refresh the shared price state outside the channel lock. This preserves the
@@ -1029,6 +1036,18 @@ impl UserApp {
                 let price = stable_channels::price_feeds::refresh_cached_price()
                     .ok()
                     .filter(|price| *price > 0.0);
+                if let Some(price) = price {
+                    let now = current_unix_time();
+                    match db.fill_unpriced_payments(price, priced_since) {
+                        Ok(filled) => {
+                            if filled > 0 {
+                                audit_event("UNPRICED_PAYMENTS_PRICED", json!({ "rows": filled, "price": price }));
+                            }
+                            priced_since = now;
+                        }
+                        Err(e) => audit_event("UNPRICED_PAYMENTS_PRICE_FAILED", json!({ "error": e.to_string() })),
+                    }
+                }
 
                 // Automatic stability payments require a freshly validated consensus price.
                 // The last trusted cached price remains available to the UI during an outage.
@@ -1685,16 +1704,7 @@ impl UserApp {
                     };
                     match result {
                         Ok(payment_id) => {
-                            let (amount_usd, btc_price_opt) = {
-                                let sc = self.stable_channel.lock().unwrap();
-                                let price = sc.latest_price;
-                                let usd = if price > 0.0 && amount_msat > 0 {
-                                    Some(amount_msat as f64 / 1000.0 / SATS_IN_BTC as f64 * price)
-                                } else {
-                                    None
-                                };
-                                (usd, if price > 0.0 { Some(price) } else { None })
-                            };
+                            let (amount_usd, btc_price_opt) = history_valuation(amount_msat);
                             let payment_id_str = format!("{payment_id}");
                             if let Ok(db_id) = self.db.record_payment(
                                 Some(&payment_id_str),
@@ -1765,16 +1775,7 @@ impl UserApp {
                         None,
                     ) {
                         Ok(payment_id) => {
-                            let (amount_usd, btc_price_opt) = {
-                                let sc = self.stable_channel.lock().unwrap();
-                                let price = sc.latest_price;
-                                let usd = if price > 0.0 && amount_msat > 0 {
-                                    Some(amount_msat as f64 / 1000.0 / SATS_IN_BTC as f64 * price)
-                                } else {
-                                    None
-                                };
-                                (usd, if price > 0.0 { Some(price) } else { None })
-                            };
+                            let (amount_usd, btc_price_opt) = history_valuation(amount_msat);
                             let payment_id_str = format!("{payment_id}");
                             if let Ok(db_id) = self.db.record_payment(
                                 Some(&payment_id_str),
@@ -1932,16 +1933,7 @@ impl UserApp {
                                     });
                                     // Record pending withdrawal in payment history immediately
                                     let amount_msat = amount_sats * 1000;
-                                    let (amount_usd, btc_price_opt) = {
-                                        let sc = self.stable_channel.lock().unwrap();
-                                        let price = sc.latest_price;
-                                        let usd = if price > 0.0 {
-                                            Some(amount_sats as f64 / SATS_IN_BTC as f64 * price)
-                                        } else {
-                                            None
-                                        };
-                                        (usd, if price > 0.0 { Some(price) } else { None })
-                                    };
+                                    let (amount_usd, btc_price_opt) = history_valuation(amount_msat);
                                     let _ = self.db.record_payment(
                                         None,
                                         "splice_out",
@@ -2010,19 +2002,7 @@ impl UserApp {
                                 Ok(txid) => {
                                     // Record onchain send in payment history
                                     let amount_msat = amount_sats * 1000;
-                                    let (amount_usd, btc_price_opt) = {
-                                        let sc = self.stable_channel.lock().unwrap();
-                                        let price = sc.latest_price;
-                                        let usd = if price > 0.0 && amount_msat > 0 {
-                                            Some(
-                                                amount_msat as f64 / 1000.0 / SATS_IN_BTC as f64
-                                                    * price,
-                                            )
-                                        } else {
-                                            None
-                                        };
-                                        (usd, if price > 0.0 { Some(price) } else { None })
-                                    };
+                                    let (amount_usd, btc_price_opt) = history_valuation(amount_msat);
                                     let txid_str = txid.to_string();
                                     let _ = self.db.record_payment(
                                         Some(&txid_str),
@@ -2138,11 +2118,12 @@ impl UserApp {
         let current_price = get_cached_price_no_fetch();
         if current_price > 0.0 {
             self.btc_price = current_price;
-            // Record price for 1D chart (every 30s for granular intraday data)
-            if self.last_price_record.elapsed() >= Duration::from_secs(30) {
-                let _ = self.db.record_price(current_price, Some("cached"));
-                self.last_price_record = std::time::Instant::now();
-            }
+        }
+        // The 1D chart records every 30s, and only a fresh price, so a pause doesn't draw the old one as current.
+        let fresh_price = get_fresh_cached_price_no_fetch();
+        if fresh_price > 0.0 && self.last_price_record.elapsed() >= Duration::from_secs(30) {
+            let _ = self.db.record_price(fresh_price, Some("cached"));
+            self.last_price_record = std::time::Instant::now();
         }
 
         let balances = self.node.list_balances();
@@ -2274,17 +2255,7 @@ impl UserApp {
             return;
         }
         let splice_amount = spendable;
-        let btc_price = {
-            let sc = self.stable_channel.lock().unwrap();
-            if sc.latest_price > 0.0 {
-                Some(sc.latest_price)
-            } else if self.btc_price > 0.0 {
-                Some(self.btc_price)
-            } else {
-                None
-            }
-        };
-        let amount_usd = btc_price.map(|p| splice_amount as f64 / 100_000_000.0 * p);
+        let (amount_usd, btc_price) = history_valuation(splice_amount * 1000);
 
         audit_event(
             "SWEEP_TO_CHANNEL",
@@ -2947,7 +2918,7 @@ impl UserApp {
                 sc.stable_receiver_btc.sats.saturating_sub(backing_after),
             )
         };
-        let amount_usd = (price > 0.0).then(|| amount_sats as f64 / SATS_IN_BTC as f64 * price);
+        let (amount_usd, history_price) = history_valuation(amount_msat);
         let persist = |backing_sats_before, backing_sats_after, native_sats_after| {
             self.db
                 .record_signed_stability_payment_and_update_allocation(
@@ -2955,7 +2926,7 @@ impl UserApp {
                     &payload.settlement_id,
                     amount_msat,
                     amount_usd,
-                    (price > 0.0).then_some(price),
+                    history_price,
                     &user_channel_id,
                     backing_sats_before,
                     backing_sats_after,
@@ -3079,6 +3050,8 @@ impl UserApp {
                 "backing_sats_after": backing_after,
                 "native_sats_after": native_after,
                 "is_new": persisted.is_new,
+                // The price the allocation used; the history row may carry a later one.
+                "price": price,
             }),
         );
         SignedStabilityHandling::Applied
@@ -3093,16 +3066,14 @@ impl UserApp {
         if amount_msat < 1000 {
             return;
         }
-        let price = self.stable_channel.lock().unwrap().latest_price;
-        let amount_usd =
-            (price > 0.0).then(|| amount_msat as f64 / 1000.0 / SATS_IN_BTC as f64 * price);
+        let (amount_usd, price) = history_valuation(amount_msat);
         match self.db.record_payment_and_maybe_update_backing(
             Some(payment_hash),
             "lightning",
             "received",
             amount_msat,
             amount_usd,
-            (price > 0.0).then_some(price),
+            price,
             "completed",
             None,
             None,
@@ -4172,16 +4143,7 @@ impl UserApp {
                                 }),
                             );
                         } else {
-                            let (amount_usd, btc_price) = {
-                                let sc = self.stable_channel.lock().unwrap();
-                                let price = sc.latest_price;
-                                let usd = if price > 0.0 {
-                                    Some((amount_msat as f64 / 1000.0 / 100_000_000.0) * price)
-                                } else {
-                                    None
-                                };
-                                (usd, if price > 0.0 { Some(price) } else { None })
-                            };
+                            let (amount_usd, btc_price) = history_valuation(amount_msat);
                             // Desktop backing changes only through authenticated stability
                             // metadata. A legacy marker is retained for migration diagnostics but
                             // its settled value is ordinary Lightning.
@@ -11848,6 +11810,18 @@ pub fn run() {
     }
 }
 
+/// A history row's USD value and price, only at a fresh price; the price loop fills an unpriced row at the next one.
+fn history_valuation(amount_msat: u64) -> (Option<f64>, Option<f64>) {
+    valuation_at_price(amount_msat, get_fresh_cached_price_no_fetch())
+}
+
+fn valuation_at_price(amount_msat: u64, price: f64) -> (Option<f64>, Option<f64>) {
+    if !(price > 0.0 && price.is_finite()) {
+        return (None, None);
+    }
+    (Some(amount_msat as f64 / 1000.0 / SATS_IN_BTC as f64 * price), Some(price))
+}
+
 /// Parse a user-entered USD trade amount into its exact cent representation. Trades are quoted
 /// and validated in cents, so values with more than two decimal places are intentionally rejected.
 fn parse_trade_usd_cents(input: &str) -> Option<u64> {
@@ -12313,8 +12287,9 @@ mod tests {
         local_sync_backing_sats, local_trade_backing_sats, max_sell_trade_usd_cents,
         parse_incoming_sync, parse_trade_rejection, parse_trade_usd_cents,
         restrict_secret_file_permissions, sats_for_usd_cents, splice_in_overlap_sats,
-        splice_reconcile_action, local_trade_fee_sats, min_trade_usd, write_secret_file,
-        IncomingSync, LocalTradeAllocationError, PendingSplice, SpliceReconcileAction, UserApp,
+        splice_reconcile_action, local_trade_fee_sats, min_trade_usd, valuation_at_price,
+        write_secret_file, IncomingSync, LocalTradeAllocationError, PendingSplice,
+        SpliceReconcileAction, UserApp,
     };
     use stable_channels::db::PendingTradeRow;
 
@@ -12757,6 +12732,15 @@ mod tests {
             splice_reconcile_action(Some("out"), true, true),
             SpliceReconcileAction::AlreadyReconciled
         );
+    }
+
+    #[test]
+    fn a_history_row_takes_no_price_without_a_fresh_one() {
+        // 1,000,000 sats at $72,000.
+        assert_eq!(valuation_at_price(1_000_000_000, 72_000.0), (Some(720.0), Some(72_000.0)));
+        for no_price in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(valuation_at_price(1_000_000_000, no_price), (None, None), "{no_price}");
+        }
     }
 
     #[test]
