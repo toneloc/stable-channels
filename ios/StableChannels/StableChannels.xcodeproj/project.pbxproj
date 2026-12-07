@@ -219,6 +219,8 @@
 		49C46D3F3080D63C005A2FF5 /* SendPreflight.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C46D3E3080D63C005A2FF5 /* SendPreflight.swift */; };
 		49D0DEC530C6601F00D127BB /* ChannelOpenSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D0DEC330C6601F00D127BB /* ChannelOpenSheet.swift */; };
 		49D0DEC630C6601F00D127BB /* ChannelOpenSheetModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D0DEC430C6601F00D127BB /* ChannelOpenSheetModel.swift */; };
+		49D0DEC930C6674100D127BB /* ChannelOpenOutcome.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D0DEC730C6674100D127BB /* ChannelOpenOutcome.swift */; };
+		49D0DECA30C6674100D127BB /* ChannelOpenPorts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D0DEC830C6674100D127BB /* ChannelOpenPorts.swift */; };
 		49D113F42257E24445B49506 /* HomeActionButtonsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D2E016357DA1F64326A795 /* HomeActionButtonsView.swift */; };
 		49D13059527F63344795B77C /* HomeSavingsSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D213CA84EA308A42C9AB71 /* HomeSavingsSectionView.swift */; };
 		49D14393B7D122254E3EBBD4 /* HomeNotificationBannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D27DDAAF62D43344798ADC /* HomeNotificationBannerView.swift */; };
@@ -607,6 +609,8 @@
 		49C46D3E3080D63C005A2FF5 /* SendPreflight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendPreflight.swift; sourceTree = "<group>"; };
 		49D0DEC330C6601F00D127BB /* ChannelOpenSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelOpenSheet.swift; sourceTree = "<group>"; };
 		49D0DEC430C6601F00D127BB /* ChannelOpenSheetModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelOpenSheetModel.swift; sourceTree = "<group>"; };
+		49D0DEC730C6674100D127BB /* ChannelOpenOutcome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelOpenOutcome.swift; sourceTree = "<group>"; };
+		49D0DEC830C6674100D127BB /* ChannelOpenPorts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelOpenPorts.swift; sourceTree = "<group>"; };
 		49D213CA84EA308A42C9AB71 /* HomeSavingsSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeSavingsSectionView.swift; sourceTree = "<group>"; };
 		49D2229F078D1812443B9072 /* ActionButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionButton.swift; sourceTree = "<group>"; };
 		49D27DDAAF62D43344798ADC /* HomeNotificationBannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeNotificationBannerView.swift; sourceTree = "<group>"; };
@@ -965,6 +969,8 @@
 		498CE38D30B758F0009D89F5 /* ChannelOpen */ = {
 			isa = PBXGroup;
 			children = (
+				49D0DEC730C6674100D127BB /* ChannelOpenOutcome.swift */,
+				49D0DEC830C6674100D127BB /* ChannelOpenPorts.swift */,
 				498CE38C30B758F0009D89F5 /* ChannelOpenService.swift */,
 			);
 			path = ChannelOpen;
@@ -1864,6 +1870,8 @@
 				49E456812FCC596F00B0CA85 /* QRCodeUtility.swift in Sources */,
 				494A93623095FCAF00CC0FF5 /* EmailPromptPolicy.swift in Sources */,
 				49206E123073C27600217838 /* AddressVisualChunkView.swift in Sources */,
+				49D0DEC930C6674100D127BB /* ChannelOpenOutcome.swift in Sources */,
+				49D0DECA30C6674100D127BB /* ChannelOpenPorts.swift in Sources */,
 				49206E133073C27600217838 /* SendConfirmStepView.swift in Sources */,
 				49206E143073C27600217838 /* SendRecipientStepView.swift in Sources */,
 				49305EA630AACE1500537257 /* LdkDbMaintenance.swift in Sources */,
