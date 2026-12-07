@@ -1886,9 +1886,7 @@ impl StableChannelManager {
             .stable_channels
             .iter()
             .filter(|sc| {
-                self.startup_sync_pending.contains(&sc.user_channel_id)
-                    && !self.pending_splices.contains_key(&sc.user_channel_id)
-                    && !self.pending_book_updates.contains_key(&sc.user_channel_id)
+                self.startup_sync_pending.contains(&sc.user_channel_id) && !self.sync_held(sc.user_channel_id)
             })
             .map(|sc| {
                 (
@@ -1912,7 +1910,7 @@ impl StableChannelManager {
         };
         let usable: std::collections::HashSet<u128> = channels
             .iter()
-            .filter(|c| c.is_usable && c.next_outbound_htlc_minimum_msat <= 1 && c.next_outbound_htlc_limit_msat >= 1)
+            .filter(|c| carries_sync(c))
             .filter_map(|c| parse_user_channel_id(&c.user_channel_id))
             .collect();
         // A usable channel that cannot carry the 1 msat keysend silently blocks every SYNC: say so once per reason, not every minute.
@@ -1947,28 +1945,30 @@ impl StableChannelManager {
             if !usable.contains(&uid) {
                 continue;
             }
-            // Rebuild the correction from committed books, never from the failed payload or
-            // an in-memory allocation whose database save may have failed.
-            let record = match self.db.load_channel(&uid.to_string()) {
-                Ok(Some(record))
-                    if record.channel_id == channel_id && live_sats >= record.backing_sats => record,
-                Ok(_) => continue,
-                Err(error) => {
-                    tracing::error!("[stable] failed to load SYNC books for {}: {}", uid, error);
-                    continue;
-                }
-            };
-            // send_sync_message clears the queued retry only after recording its replacement.
-            self.send_sync_message(
-                ldk,
-                uid,
-                &channel_id,
-                record.expected_usd,
-                record.backing_sats,
-                &counterparty,
-            )
-            .await;
+            self.send_saved_sync(ldk, uid, &channel_id, live_sats, &counterparty).await;
         }
+    }
+
+    /// A splice or an unsaved book update holds a channel's SYNC until its books settle.
+    fn sync_held(&self, uid: u128) -> bool {
+        self.pending_splices.contains_key(&uid) || self.pending_book_updates.contains_key(&uid)
+    }
+
+    /// Sends a queued channel's SYNC from its saved books; one whose live balance is under the saved backing keeps waiting.
+    async fn send_saved_sync(&mut self, ldk: &dyn LdkServerCalls, uid: u128, channel_id: &str, live_sats: u64, counterparty: &str) {
+        // Rebuild the correction from committed books, never from the failed payload or
+        // an in-memory allocation whose database save may have failed.
+        let record = match self.db.load_channel(&uid.to_string()) {
+            Ok(Some(record))
+                if record.channel_id == channel_id && live_sats >= record.backing_sats => record,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::error!("[stable] failed to load SYNC books for {}: {}", uid, error);
+                return;
+            }
+        };
+        // send_sync_message clears the queued retry only after recording its replacement.
+        self.send_sync_message(ldk, uid, channel_id, record.expected_usd, record.backing_sats, counterparty).await;
     }
 
     /// Queue a failed channel's retry once its backoff has elapsed. Past the attempt cap the
@@ -3949,7 +3949,6 @@ impl StableChannelManager {
     }
 
     /// Sets `handled` to Retry, deciding nothing, when LDK Server didn't answer a read the decision needs.
-    #[allow(clippy::too_many_arguments)]
     async fn decide_trade(
         &mut self,
         raw: &str,
@@ -4232,10 +4231,16 @@ impl StableChannelManager {
             ) else {
                 reject_correlated!(TradeRejectionReason::InvalidFee);
             };
-            if received_msat.abs_diff(expected_fee_msat) > TRADE_FEE_TOLERANCE_MSAT
-                || (new_expected != 0.0 && received_msat < MIN_TRADE_FEE_MSAT)
-            {
+            if received_msat.abs_diff(expected_fee_msat) > TRADE_FEE_TOLERANCE_MSAT {
                 reject_correlated!(TradeRejectionReason::InvalidFee);
+            }
+            if new_expected != 0.0 && received_msat < MIN_TRADE_FEE_MSAT {
+                // Under a sat of fee at the wallet's own quote, the trade is too small rather than underpaid.
+                reject_correlated!(if expected_fee_msat < MIN_TRADE_FEE_MSAT {
+                    TradeRejectionReason::InvalidAmount
+                } else {
+                    TradeRejectionReason::InvalidFee
+                });
             }
             let quote_deviation_percent =
                 ((quote_price - btc_price) / btc_price * 100.0).abs();
@@ -4374,7 +4379,7 @@ impl StableChannelManager {
         }
     }
 
-    /// Refuses a signed trade without a trade id and sends the peer the LSP's books, so a wallet that applied it goes back.
+    /// Refuses a signed trade without a trade id and queues a SYNC of the LSP's books, so a wallet that applied it goes back.
     async fn refuse_old_format_trade(
         &mut self,
         ldk: &dyn LdkServerCalls,
@@ -4396,21 +4401,25 @@ impl StableChannelManager {
         let Some(uid) = parse_user_channel_id(&chan.user_channel_id) else {
             return;
         };
-        let Some((expected_usd, backing_sats)) = self
+        let Some(live_sats) = self
             .stable_channels
             .iter()
             .find(|sc| sc.user_channel_id == uid)
-            .map(|sc| (sc.expected_usd.0, sc.backing_sats))
+            .map(|sc| sc.stable_receiver_btc.sats)
         else {
             return;
         };
-        if !self
-            .send_sync_message(ldk, uid, &chan.channel_id, expected_usd, backing_sats, &chan.counterparty_node_id)
-            .await
-        {
-            self.startup_sync_pending.insert(uid);
+        // Queued like any SYNC: a held or unusable channel waits for the retry queue, and only saved books are sent.
+        self.startup_sync_pending.insert(uid);
+        if !self.sync_held(uid) && carries_sync(chan) {
+            self.send_saved_sync(ldk, uid, &chan.channel_id, live_sats, &chan.counterparty_node_id).await;
         }
     }
+}
+
+/// A channel the LSP can send the 1 msat SYNC keysend over.
+fn carries_sync(c: &Channel) -> bool {
+    c.is_usable && c.next_outbound_htlc_minimum_msat <= 1 && c.next_outbound_htlc_limit_msat >= 1
 }
 
 /// A ready channel seen for the first time: a $0 target with all its sats native.
@@ -10824,6 +10833,8 @@ pub(crate) mod tests {
         assert_eq!(refused.len(), 2);
         // The record carries what the operator needs to return the fee by hand.
         assert_eq!(refused[0].1["channel_id"], CHANNEL_ID_HEX);
+        assert_eq!(refused[0].1["user_channel_id"], USER_CHANNEL_ID_DECIMAL);
+        assert!(stable_channels::ledger::records_channel_state("TRADE_LEGACY_REFUSED"), "kept in the channel ledger");
         assert_eq!(refused[0].1["payment_id"], payment_ids[0].as_str());
         assert_eq!(refused[0].1["amount_msat"], fee);
         assert_eq!(refused[0].1["counterparty_node_id"], COUNTERPARTY_HEX);
@@ -10866,6 +10877,77 @@ pub(crate) mod tests {
         stable_channels::audit::disable_test_capture();
         assert!(rows.iter().any(|(name, _)| name == "TRADE_LEGACY_REFUSED"));
         assert!(fake.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_old_format_trade_on_a_held_channel_gets_its_sync_once_the_hold_clears() {
+        for hold in ["splice", "book update", "unusable channel"] {
+            let mut mgr = make_manager();
+            let (fake, _, fee) = trade_request(&mut mgr);
+            let uid = mgr.stable_channels[0].user_channel_id;
+            let unusable = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 300_000, 100_000, false)]);
+            match hold {
+                "splice" => {
+                    mgr.pending_splices.insert(uid, None);
+                },
+                "book update" => {
+                    mgr.pending_book_updates.insert(uid, PendingBookUpdate {
+                        channel_id: CHANNEL_ID_HEX.to_owned(),
+                        proposed: mgr.stable_channels[0].clone(),
+                        context: "test",
+                        audits: Vec::new(),
+                        needs_sync: false,
+                    });
+                },
+                _ => {},
+            }
+            let refused_over = if hold == "unusable channel" { &unusable } else { &fake };
+            let envelope = legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None);
+            mgr.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), refused_over, 100_000.0).await;
+            assert!(fake.sends.lock().unwrap().is_empty(), "held by {hold}");
+            assert!(unusable.sends.lock().unwrap().is_empty(), "held by {hold}");
+            mgr.pending_splices.clear();
+            mgr.pending_book_updates.clear();
+            mgr.retry_startup_sync(&fake).await;
+            assert_eq!(fake.sends.lock().unwrap().len(), 1, "sent once the {hold} clears");
+            assert_eq!(sent_sync_payload(&fake, 0)["expected_usd"], 50.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_format_refusal_sends_saved_books_and_retries_a_failed_send() {
+        let envelope = legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None);
+        for send_fails_first in [false, true] {
+            let mut mgr = make_manager();
+            let (fake, _, fee) = trade_request(&mut mgr);
+            let uid = mgr.stable_channels[0].user_channel_id;
+            // A target only in memory, whose save never happened, is not what the wallet is told.
+            mgr.stable_channels[0].expected_usd = USD(70.0);
+            if send_fails_first {
+                let failing = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 300_000, 100_000, true)])
+                    .with_send_failure();
+                mgr.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), &failing, 100_000.0).await;
+                assert!(fake.sends.lock().unwrap().is_empty());
+                // The refused send is kept as a failed attempt, which the SYNC retry queue picks up.
+                mgr.retry_startup_sync(&fake).await;
+            } else {
+                mgr.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), &fake, 100_000.0).await;
+            }
+            assert_eq!(fake.sends.lock().unwrap().len(), 1, "send_fails_first={send_fails_first}");
+            assert_eq!(sent_sync_payload(&fake, 0)["expected_usd"], 50.0, "send_fails_first={send_fails_first}");
+            assert!(!mgr.startup_sync_pending.contains(&uid));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trade_while_the_lsp_has_no_price_is_refused_as_an_invalid_quote() {
+        let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
+        let envelope = correlated_trade_envelope_at(&fresh_hex_id(), 60.0, Some(100_000.0), test_unix_now());
+        let fee = expected_trade_fee_msat(50.0, 60.0, 100_000.0).unwrap();
+        assert_eq!(
+            correlated_rejection_reason(&mut manager, &fake, &envelope, &fresh_hex_id(), fee, 0.0).await,
+            TradeRejectionReason::InvalidQuote
+        );
     }
 
     #[tokio::test]
@@ -11314,17 +11396,18 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_trade_that_pays_less_than_a_sat_is_refused() {
         // Each change is at least 100 sats at the LSP's $100,000; the first two pay 1 msat.
+        // At the second's 0.4%-high quote it is 99.6 sats, under a sat of fee there: too small, not underpaid.
         for (target, quote, paid, refused) in [
-            (50.10099, 100_000.0, 1, true),
-            (49.9, 100_400.0, 1, true),
-            (49.9, 100_400.0, 1_000, false),
+            (50.10099, 100_000.0, 1, Some(TradeRejectionReason::InvalidFee)),
+            (49.9, 100_400.0, 1, Some(TradeRejectionReason::InvalidAmount)),
+            (49.9, 100_400.0, 1_000, None),
         ] {
             let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
             let envelope = correlated_trade_envelope_at(&fresh_hex_id(), target, Some(quote), test_unix_now());
-            if refused {
+            if let Some(reason) = refused {
                 assert_eq!(
                     correlated_rejection_reason(&mut manager, &fake, &envelope, &fresh_hex_id(), paid, 100_000.0).await,
-                    TradeRejectionReason::InvalidFee,
+                    reason,
                     "{target}"
                 );
             } else {

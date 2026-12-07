@@ -358,8 +358,10 @@ controlled test cases are green.
   stale/duplicate syncs and allocation divergence.
 - Release Android and iOS with the same protocol behavior before tightening the server.
 - Watch result-delivery retries, rejection rates, sync-version conflicts and unresolved trade age.
-- Remove legacy trade tolerance only in a separate change after deployed-version telemetry shows
-  legacy use is no longer significant.
+- Done in #570: the LSP refuses a trade without `trade_id` (audit `TRADE_LEGACY_REFUSED`, which
+  replaces the hardened-versus-legacy counter) and sends the wallet a SYNC of its books. The
+  maintainers set the cut-off by release instead of waiting for telemetry: every Android, iOS and
+  desktop build from the `v0.9.6` tag (2026-09-02) sends `trade_id`.
 - Signed mobile stability settlement and legacy `[1]` removal remain a separate follow-up.
 
 ## Commit sequence

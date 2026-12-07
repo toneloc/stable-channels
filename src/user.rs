@@ -278,6 +278,30 @@ enum LocalTradeAllocationError {
     TargetExceedsCapacity,
     SettlementRequired,
     UnsafeAllocation,
+    TooSmall,
+}
+
+/// The trade's fee, refusing what the LSP refuses: any trade but a full exit whose fee rounds down to nothing.
+fn local_trade_fee_sats(
+    current_expected_usd: f64,
+    new_expected_usd: f64,
+    price: f64,
+) -> Result<u64, LocalTradeAllocationError> {
+    let fee_sats =
+        stable_channels::stabilization::trade_fee_sats(current_expected_usd, new_expected_usd, price)
+            .ok_or(LocalTradeAllocationError::FeeUnavailable)?;
+    if fee_sats == 0 && new_expected_usd != 0.0 {
+        return Err(LocalTradeAllocationError::TooSmall);
+    }
+    Ok(fee_sats)
+}
+
+/// The smallest whole-cent order the LSP accepts buying or selling: a sell moves the target by the order less its fee, and the LSP's price can be this one ÷ (1 − the quote band).
+fn min_trade_usd(price: f64) -> f64 {
+    let usd = 100.0 * price / SATS_IN_BTC as f64 / (1.0 - MAX_TRADE_QUOTE_DEVIATION_PERCENT / 100.0)
+        / (1.0 - STABLE_CHANNEL_TRADE_FEE_RATE);
+    // The next cent strictly above, with room for rounding, so an order that lands exactly on 100 sats can't fall short.
+    ((usd * 100.0 + 1e-6).floor() + 1.0) / 100.0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2424,12 +2448,8 @@ impl UserApp {
                     .ok_or(LocalTradeAllocationError::LiveBalanceUnavailable)
                     .and_then(|snapshot| {
                         // Derive the fee from the signed target under the same state lock.
-                        let fee_sats = stable_channels::stabilization::trade_fee_sats(
-                            sc.expected_usd.0,
-                            new_expected_usd,
-                            trade_price,
-                        )
-                        .ok_or(LocalTradeAllocationError::FeeUnavailable)?;
+                        let fee_sats =
+                            local_trade_fee_sats(sc.expected_usd.0, new_expected_usd, trade_price)?;
                         // Trade-entry only. Settlements and accepted syncs are uncapped.
                         if (trade_action == "sell" || new_expected_usd > sc.expected_usd.0)
                             && !snapshot.accepts(floor_usd_cents(amount_usd))
@@ -2510,6 +2530,12 @@ impl UserApp {
                         "This trade cannot preserve the current stability allocation safely."
                             .to_string()
                     }
+                    LocalTradeAllocationError::TooSmall => format!(
+                        "This trade is too small. Trade at least {}{}.",
+                        Self::format_price(min_trade_usd(trade_price)),
+                        // Buying BTC lowers the stable balance, so emptying it is always allowed.
+                        if trade_action == "buy" { ", or your whole stable balance" } else { "" }
+                    ),
                 };
                 self.status_message = self.trade_error.clone();
                 audit_event(
@@ -12287,10 +12313,42 @@ mod tests {
         local_sync_backing_sats, local_trade_backing_sats, max_sell_trade_usd_cents,
         parse_incoming_sync, parse_trade_rejection, parse_trade_usd_cents,
         restrict_secret_file_permissions, sats_for_usd_cents, splice_in_overlap_sats,
-        splice_reconcile_action, write_secret_file, IncomingSync, LocalTradeAllocationError,
-        PendingSplice, SpliceReconcileAction, UserApp,
+        splice_reconcile_action, local_trade_fee_sats, min_trade_usd, write_secret_file,
+        IncomingSync, LocalTradeAllocationError, PendingSplice, SpliceReconcileAction, UserApp,
     };
     use stable_channels::db::PendingTradeRow;
+
+    #[test]
+    fn a_trade_whose_fee_rounds_to_nothing_is_not_sent_unless_it_exits() {
+        // At $100,000 a $0.09 change is 90 sats (no fee), $0.11 is 110 sats (1 sat); a full exit always goes.
+        for (from, to, fee) in [
+            (50.0, 50.09, Err(LocalTradeAllocationError::TooSmall)),
+            (50.0, 49.91, Err(LocalTradeAllocationError::TooSmall)),
+            (50.0, 50.11, Ok(1)),
+            (0.05, 0.0, Ok(0)),
+        ] {
+            let target = crate::stable::normalize_trade_expected_usd(to);
+            assert_eq!(local_trade_fee_sats(from, target, 100_000.0), fee, "{from} -> {to}");
+        }
+        assert_eq!(local_trade_fee_sats(50.0, 60.0, 0.0), Err(LocalTradeAllocationError::FeeUnavailable));
+    }
+
+    #[test]
+    fn the_too_small_message_names_an_order_the_lsp_accepts() {
+        assert_eq!(min_trade_usd(100_000.0), 0.11);
+        // 98,506 and 108,357 sit just under a cent step; at 256,113 the order lands on 100 sats exactly.
+        for price in [60_000.0, 98_506.0, 99_000.0, 99_500.0, 100_000.0, 100_400.0, 108_357.0, 123_456.0, 198_000.0, 256_113.0] {
+            let order = min_trade_usd(price);
+            // A buy moves the target by the whole order, a sell by the order less its 1% fee; the LSP's price can be the wallet's ÷ 0.995.
+            for change in [order, order * 0.99] {
+                for target in [50.0 + change, 50.0 - change] {
+                    let target = crate::stable::normalize_trade_expected_usd(target);
+                    assert!(local_trade_fee_sats(50.0, target, price).is_ok(), "{price}");
+                    assert!((target - 50.0).abs() / (price / 0.995) * 100_000_000.0 > 100.0, "{price}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn trade_usd_input_is_exactly_cent_denominated() {
