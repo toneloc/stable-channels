@@ -6,7 +6,6 @@ import com.stablechannels.app.models.PriceRecord
 import com.stablechannels.app.util.lowerBound
 import kotlin.math.abs
 import kotlin.math.floor
-import kotlin.math.max
 import kotlin.math.min
 
 /** Mathematical and sampling helpers for price chart rendering. */
@@ -111,18 +110,8 @@ object PriceChartAlgorithms {
         path.moveTo(points[0].x, points[0].y)
 
         if (points.size >= 4) {
-            for (i in 0 until points.size - 1) {
-                val p0 = points[max(i - 1, 0)]
-                val p1 = points[i]
-                val p2 = points[min(i + 1, points.size - 1)]
-                val p3 = points[min(i + 2, points.size - 1)]
-
-                val cp1x = p1.x + (p2.x - p0.x) / 4f
-                val cp1y = p1.y + (p2.y - p0.y) / 4f
-                val cp2x = p2.x - (p3.x - p1.x) / 4f
-                val cp2y = p2.y - (p3.y - p1.y) / 4f
-
-                path.cubicTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y)
+            forEachSplineSegment(points) { _, end, control1, control2 ->
+                path.cubicTo(control1.x, control1.y, control2.x, control2.y, end.x, end.y)
             }
         } else {
             for (i in 1 until points.size) {
@@ -130,6 +119,45 @@ object PriceChartAlgorithms {
             }
         }
         return path
+    }
+
+    /**
+     * Give neighboring segments the same slope at each sample. At a plateau or turning point the
+     * slope is zero. Otherwise limit its magnitude to the smaller adjacent secant, so both Bezier
+     * controls stay ordered between the segment endpoints.
+     */
+    internal fun forEachSplineSegment(
+        points: List<Offset>,
+        draw: (Offset, Offset, Offset, Offset) -> Unit,
+    ) {
+        if (points.size < 2) return
+        var secant = segmentSlope(points[0], points[1])
+        var startSlope = secant
+        for (i in 0 until points.lastIndex) {
+            val start = points[i]
+            val end = points[i + 1]
+            val nextSecant =
+                if (i + 2 <= points.lastIndex) segmentSlope(end, points[i + 2]) else secant
+            val endSlope =
+                when {
+                    secant > 0f && nextSecant > 0f -> min(secant, nextSecant)
+                    secant < 0f && nextSecant < 0f -> maxOf(secant, nextSecant)
+                    else -> 0f
+                }
+
+            val third = (end.x - start.x) / 3f
+            val control1 = Offset(start.x + third, start.y + third * startSlope)
+            val control2 = Offset(end.x - third, end.y - third * endSlope)
+            draw(start, end, control1, control2)
+
+            startSlope = endSlope
+            secant = nextSecant
+        }
+    }
+
+    private fun segmentSlope(start: Offset, end: Offset): Float {
+        val dx = end.x - start.x
+        return if (dx > 0f) (end.y - start.y) / dx else 0f
     }
 
     /** Build closed area path below the spline line for gradient fill. */

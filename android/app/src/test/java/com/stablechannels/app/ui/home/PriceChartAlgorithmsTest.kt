@@ -1,5 +1,6 @@
 package com.stablechannels.app.ui.home
 
+import androidx.compose.ui.geometry.Offset
 import com.stablechannels.app.models.PriceRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -96,6 +97,70 @@ class PriceChartAlgorithmsTest {
         val monotonicSampled = PriceChartAlgorithms.lttbDownsample(monotonicRecords, 10)
         assertEquals(10, monotonicSampled.size)
         assertTrue(monotonicSampled.zipWithNext().all { it.first.timestamp < it.second.timestamp })
+    }
+
+    @Test
+    fun testSplineKeepsFlatRunsFlatAcrossPriceJump() {
+        val points =
+            listOf(60_000f, 60_000f, 80_000f, 80_000f).mapIndexed { x, y ->
+                Offset(x.toFloat(), y)
+            }
+
+        val flats = mutableListOf<Float>()
+        PriceChartAlgorithms.forEachSplineSegment(points) { start, end, first, second ->
+            if (start.y == end.y) {
+                flats.add(start.y)
+                assertEquals(start.y, first.y, 0f)
+                assertEquals(end.y, second.y, 0f)
+            }
+        }
+        assertEquals(listOf(60_000f, 80_000f), flats)
+    }
+
+    @Test
+    fun testSplineControlPolygonFollowsEachInterval() {
+        val series =
+            listOf(
+                listOf(50f, 90f, 55f, 75f, 72f, 35f),
+                listOf(10f, 80f, 81f, 82f, 180f, 300f),
+                listOf(300f, 180f, 82f, 81f, 80f, 10f),
+            )
+        val xs = listOf(0f, 1f, 1.25f, 4f, 10f, 11f)
+        for (values in series) {
+            val points = xs.zip(values, ::Offset)
+            var segmentCount = 0
+            PriceChartAlgorithms.forEachSplineSegment(points) { start, end, first, second ->
+                assertEquals(points[segmentCount], start)
+                assertEquals(points[segmentCount + 1], end)
+                assertTrue(start.x < first.x && first.x <= second.x && second.x < end.x)
+                val ys = listOf(start.y, first.y, second.y, end.y)
+                assertTrue(
+                    ys.zipWithNext().all { (a, b) -> if (start.y <= end.y) a <= b else a >= b }
+                )
+                segmentCount++
+            }
+            assertEquals(points.lastIndex, segmentCount)
+        }
+    }
+
+    @Test
+    fun testSplineSharesTangentAtInteriorKnotsAndIsFlatAtTurningPoints() {
+        val points =
+            listOf(
+                Offset(0f, 0f),
+                Offset(1f, 2f),
+                Offset(3f, 6f),
+                Offset(4f, 2f),
+            )
+        var previousSlope: Float? = null
+        PriceChartAlgorithms.forEachSplineSegment(points) { start, end, first, second ->
+            val outgoing = (first.y - start.y) / (first.x - start.x)
+            previousSlope?.let { assertEquals(it, outgoing, 0.0001f) }
+            val incoming = (end.y - second.y) / (end.x - second.x)
+            if (end == points[1]) assertEquals(2f, incoming, 0.0001f)
+            if (end == points[2]) assertEquals(0f, incoming, 0.0001f)
+            previousSlope = incoming
+        }
     }
 
     @Test
