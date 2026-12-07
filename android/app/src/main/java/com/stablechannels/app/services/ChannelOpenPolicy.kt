@@ -17,7 +17,10 @@ sealed interface ChannelOpenOffer {
     enum class Reason {
         /** The node is down, or a close, a move or an on-chain send is still under way. */
         BUSY,
-        /** Some on-chain funds are unconfirmed; the funding transaction would spend them too. */
+        /**
+         * Some on-chain funds are unconfirmed, or the newest deposit has too few confirmations; the
+         * funding transaction would spend them too.
+         */
         DEPOSIT_CONFIRMING,
         /** The balance is under the smallest channel, so it is under it after the fee too. */
         BELOW_MINIMUM,
@@ -37,6 +40,11 @@ data class ChannelOpenInputs(
     val hasClosedChannelFunds: Boolean,
     val isSpliceInFlight: Boolean,
     val openInvoiceSecsLeft: Long,
+    /**
+     * Confirmations of the wallet's newest confirmed deposit; null when it has none, where the
+     * balance came another way (a closed channel's funds).
+     */
+    val newestDepositConfirmations: Int? = null,
 )
 
 /** What the on-chain wallet knows of an open's funding transaction once it was sent. */
@@ -173,12 +181,25 @@ object ChannelOpenPolicy {
                     blocked(ChannelOpenOffer.Reason.DEPOSIT_CONFIRMING)
                 spendableOnchainSats < Constants.MIN_CHANNEL_OPEN_SATS ->
                     blocked(ChannelOpenOffer.Reason.BELOW_MINIMUM)
+                // A deposit that is only just confirmed can still be undone by a reorg or a
+                // double spend, and the funding transaction would go with it.
+                newestDepositConfirmations != null &&
+                    newestDepositConfirmations < Constants.MIN_CHANNEL_OPEN_DEPOSIT_CONFIRMATIONS ->
+                    blocked(ChannelOpenOffer.Reason.DEPOSIT_CONFIRMING)
                 openInvoiceSecsLeft > 0L -> blocked(ChannelOpenOffer.Reason.INVOICE_OPEN)
                 else -> ChannelOpenOffer.Available(spendableOnchainSats)
             }
         }
 
     private fun blocked(reason: ChannelOpenOffer.Reason) = ChannelOpenOffer.Blocked(reason)
+
+    /**
+     * Confirmations of the newest of the deposits confirmed at [confirmedHeights], with the chain
+     * tip at [tipHeight]; null without a confirmed deposit. Older deposits have more, so the newest
+     * one decides. An unconfirmed deposit is not asked about here: the balance shows it.
+     */
+    fun newestDepositConfirmations(confirmedHeights: List<Int>, tipHeight: Int): Int? =
+        confirmedHeights.maxOrNull()?.let { (tipHeight - it + 1).coerceAtLeast(0) }
 
     /**
      * Seconds until a first-payment invoice made at [createdAtMs] expires; 0 when there is none.
@@ -322,6 +343,10 @@ object ChannelOpenMessages {
     const val FEE_HIGH =
         "Network fees are currently high relative to your balance. You may want to wait for " +
             "lower fees."
+
+    fun depositConfirming(): String =
+        "Opening an account from onchain funds needs " +
+            "${Constants.MIN_CHANNEL_OPEN_DEPOSIT_CONFIRMATIONS} confirmations of your deposit."
 
     fun belowMinimum(): String =
         "Opening an account from onchain funds needs at least " +

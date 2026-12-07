@@ -871,6 +871,10 @@ class AppState(private val context: Context) : ViewModel() {
         )
     val spendableOnchainSats: StateFlow<Long> = _spendableOnchainSats
 
+    /** See [ChannelOpenInputs.newestDepositConfirmations]; set on each balance refresh. */
+    private val _newestDepositConfirmations = MutableStateFlow<Int?>(null)
+    val newestDepositConfirmations: StateFlow<Int?> = _newestDepositConfirmations
+
     private val _closedChannelFunds = MutableStateFlow<ClosedChannelFunds?>(null)
     val closedChannelFunds: StateFlow<ClosedChannelFunds?> = _closedChannelFunds
     @Volatile private var ldkClosedChannelFunds: ClosedChannelFunds? = null
@@ -4787,8 +4791,38 @@ class AppState(private val context: Context) : ViewModel() {
                 hasClosedChannelFunds = _closedChannelFunds.value != null,
                 isSpliceInFlight = isSweeping || pendingSplice != null,
                 openInvoiceSecsLeft = firstPaymentInvoiceSecsLeft(),
+                newestDepositConfirmations = _newestDepositConfirmations.value,
             )
         )
+
+    /**
+     * Confirmations of the wallet's newest confirmed deposit, as the node tells it; null when it
+     * lists none. A node that cannot be asked counts as a deposit with none, which holds the open
+     * back until it can.
+     */
+    private fun readNewestDepositConfirmations(): Int? =
+        try {
+            val node = nodeService.node ?: return null
+            val heights =
+                node
+                    .listPayments()
+                    .filter {
+                        it.direction == PaymentDirection.INBOUND &&
+                            it.status != PaymentStatus.FAILED
+                    }
+                    .mapNotNull {
+                        ((it.kind as? PaymentKind.Onchain)?.status as? ConfirmationStatus.Confirmed)
+                            ?.height
+                            ?.toInt()
+                    }
+            ChannelOpenPolicy.newestDepositConfirmations(
+                heights,
+                node.status().currentBestBlock.height.toInt(),
+            )
+        } catch (e: Exception) {
+            Log.w("AppState", "Deposit confirmations unreadable: ${e.message}")
+            0
+        }
 
     /** A history that cannot be read counts as a send under way, which blocks the open. */
     private fun pendingOnchainSendCount(): Int =
@@ -5957,6 +5991,15 @@ class AppState(private val context: Context) : ViewModel() {
         _canMoveToChannel.value =
             nodeService.channels.any { isMoveTarget(it.isChannelReady, it.confirmations) }
         _spendableOnchainSats.value = spendable
+        // Only a wallet that could open an account from this balance is asked.
+        _newestDepositConfirmations.value =
+            if (
+                onchain > 0L && nodeService.channels.isEmpty() && _pendingChannelOpen.value == null
+            ) {
+                readNewestDepositConfirmations()
+            } else {
+                null
+            }
         ldkClosedChannelFunds =
             ClosedChannelFunds.from(
                 lightningBalances = balances.lightningBalances,

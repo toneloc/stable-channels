@@ -79,6 +79,7 @@ fun HomeScreen(
     val hasReadyChannel by appState.hasReadyChannel.collectAsState()
     val canMoveToChannel by appState.canMoveToChannel.collectAsState()
     val spendableOnchainSats by appState.spendableOnchainSats.collectAsState()
+    val newestDepositConfirmations by appState.newestDepositConfirmations.collectAsState()
     val isSyncing by appState.isSyncing.collectAsState()
     val isFlashing by appState.paymentFlash.collectAsState()
     val confirmationUpdateEpoch by appState.confirmationUpdateEpoch.collectAsState()
@@ -121,6 +122,7 @@ fun HomeScreen(
             invoiceSecsLeft,
             onchainSats,
             spendableOnchainSats,
+            newestDepositConfirmations,
             lightningSats,
             pendingOnchainSends,
             isChannelClosing,
@@ -694,6 +696,15 @@ fun HomeScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                channelOpenBlockedNote(channelOpenOffer, invoiceSecsLeft)?.let {
+                                    note ->
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        note,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         } else {
                             // 4. Confirmed deposit and no channel to move it into yet: none, or
@@ -941,6 +952,7 @@ fun HomeScreen(
 /** Why the on-chain balance cannot open a channel yet, when the user can do something about it. */
 private fun channelOpenBlockedNote(offer: ChannelOpenOffer, invoiceSecsLeft: Long): String? =
     when ((offer as? ChannelOpenOffer.Blocked)?.reason) {
+        ChannelOpenOffer.Reason.DEPOSIT_CONFIRMING -> ChannelOpenMessages.depositConfirming()
         ChannelOpenOffer.Reason.BELOW_MINIMUM -> ChannelOpenMessages.belowMinimum()
         ChannelOpenOffer.Reason.INVOICE_OPEN -> ChannelOpenMessages.invoiceOpen(invoiceSecsLeft)
         else -> null

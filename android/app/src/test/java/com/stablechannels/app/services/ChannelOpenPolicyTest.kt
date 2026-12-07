@@ -55,6 +55,56 @@ class ChannelOpenPolicyTest {
     }
 
     @Test
+    fun `a deposit with fewer than three confirmations blocks the open, three do not`() {
+        for (confirmations in 0..2) {
+            assertEquals(
+                "$confirmations",
+                blocked(ChannelOpenOffer.Reason.DEPOSIT_CONFIRMING),
+                ChannelOpenPolicy.offer(ready.copy(newestDepositConfirmations = confirmations)),
+            )
+        }
+        for (confirmations in listOf(3, 4, 6, 500)) {
+            assertEquals(
+                "$confirmations",
+                ChannelOpenOffer.Available(100_000),
+                ChannelOpenPolicy.offer(ready.copy(newestDepositConfirmations = confirmations)),
+            )
+        }
+        // No deposit the node lists: the balance came another way, and its own rules decide.
+        assertEquals(
+            ChannelOpenOffer.Available(100_000),
+            ChannelOpenPolicy.offer(ready.copy(newestDepositConfirmations = null)),
+        )
+    }
+
+    @Test
+    fun `a balance that is too small says so before its confirmations are counted`() {
+        val small = Constants.MIN_CHANNEL_OPEN_SATS - 1
+        assertEquals(
+            blocked(ChannelOpenOffer.Reason.BELOW_MINIMUM),
+            ChannelOpenPolicy.offer(
+                ready.copy(
+                    totalOnchainSats = small,
+                    spendableOnchainSats = small,
+                    newestDepositConfirmations = 1,
+                )
+            ),
+        )
+    }
+
+    @Test
+    fun `the newest confirmed deposit decides the confirmations`() {
+        // Mined in the tip's own block is one confirmation.
+        assertEquals(1, ChannelOpenPolicy.newestDepositConfirmations(listOf(100), 100))
+        assertEquals(3, ChannelOpenPolicy.newestDepositConfirmations(listOf(98), 100))
+        // An old deposit does not make a new one count for more.
+        assertEquals(2, ChannelOpenPolicy.newestDepositConfirmations(listOf(40, 99, 60), 100))
+        assertNull(ChannelOpenPolicy.newestDepositConfirmations(emptyList(), 100))
+        // A tip the node has not caught up to yet counts as none.
+        assertEquals(0, ChannelOpenPolicy.newestDepositConfirmations(listOf(105), 100))
+    }
+
+    @Test
     fun `a balance under the minimum is blocked, the minimum itself is not`() {
         val min = Constants.MIN_CHANNEL_OPEN_SATS
         assertEquals(
