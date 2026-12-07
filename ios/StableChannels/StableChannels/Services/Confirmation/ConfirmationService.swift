@@ -15,6 +15,10 @@ final class ConfirmationService {
         self.calculator = calculator
     }
 
+    func sendAmounts(for txid: String, paysTo address: String) async -> OnchainSendAmounts? {
+        await provider.sendAmounts(for: txid, paysTo: address)
+    }
+
     func resolve(
         payment: PaymentRecord,
         currentBlockHeight: UInt32,

@@ -26,6 +26,12 @@ final class MockTxConfirmationProvider: TxConfirmationProvider, BlockHeightProvi
         return try await status(for: txid).map { ReceiveTxCheck(paysToAddress: paysToAddress, status: $0) }
     }
 
+    var amountsByTxid: [String: OnchainSendAmounts] = [:]
+
+    func sendAmounts(for txid: String, paysTo _: String) async -> OnchainSendAmounts? {
+        amountsByTxid[txid]
+    }
+
     func status(for txid: String) async throws -> EsploraLookup<TxStatus> {
         // Snapshot the answer before any gate so a blocked lookup returns the state it started with.
         let height = heightMap[txid]
@@ -287,6 +293,41 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
         db = nil
         try? FileManager.default.removeItem(at: dataDir)
         try super.tearDownWithError()
+    }
+
+    func testSendAllAmountCanResolveAfterConfirmationWithoutRewritingOtherSends() async throws {
+        let txid = String(repeating: "a", count: 64)
+        let normal = String(repeating: "b", count: 64)
+        for (id, msat) in [(txid, UInt64(0)), (normal, 42_000_000)] {
+            try db.paymentRepo.recordOutgoingPending(
+                paymentId: id, paymentType: "onchain", amountMsat: msat,
+                amountUSD: nil, btcPrice: 100_000, address: "bc1qrecipient", txid: id
+            )
+            let row = try XCTUnwrap(db.paymentRepo.payment(paymentId: id))
+            try db.paymentRepo.updateConfirmations(
+                paymentId: row.id, paymentType: row.paymentType, txBlockHeight: 100, currentBlockHeight: 105
+            )
+        }
+        blockHeightService.setHeightSilently(105)
+        await pollingService.pollOnce() // explorer cannot return the full transaction yet
+        let unresolved = try XCTUnwrap(db.paymentRepo.payment(paymentId: txid))
+        XCTAssertTrue(unresolved.isSettled)
+        XCTAssertTrue(unresolved.isAwaitingOnchainAmounts)
+        XCTAssertNil(unresolved.amountUSD)
+
+        mockProvider.amountsByTxid[txid] = .init(recipientSats: 98_600, feeSats: 1_400)
+        mockProvider.amountsByTxid[normal] = .init(recipientSats: 1, feeSats: 1)
+        await pollingService.pollOnce()
+
+        let receipt = try XCTUnwrap(db.paymentRepo.payment(paymentId: txid))
+        XCTAssertEqual(receipt.amountSats, 98_600)
+        XCTAssertEqual(receipt.feeMsat, 1_400_000)
+        XCTAssertEqual(try XCTUnwrap(receipt.amountUSD), 98.6, accuracy: 0.0001)
+        XCTAssertTrue(receipt.isSettled)
+        XCTAssertEqual(receipt.confirmations, 6)
+        XCTAssertFalse(receipt.isAwaitingOnchainAmounts)
+        XCTAssertEqual(db.paymentRepo.payment(paymentId: normal)?.amountSats, 42_000)
+        XCTAssertFalse(try db.paymentRepo.applyOnchainSendAmounts(.init(recipientSats: 1, feeSats: 1), to: unresolved))
     }
 
     func testRemovedSendFailsOnlyWhenTheExplorerNoLongerKnowsIt() async throws {

@@ -271,7 +271,10 @@ struct PaymentRowView: View {
             Spacer()
 
             VStack(alignment: .trailing, spacing: 2) {
-                if let usd = payment.displayUSD(fallbackPrice: displayPrice) {
+                if payment.isAwaitingOnchainAmounts {
+                    Text(String(localized: "payment_amount_unavailable", defaultValue: "Amount unavailable"))
+                        .fontWeight(.medium)
+                } else if let usd = payment.displayUSD(fallbackPrice: displayPrice) {
                     Text(usd.usdFormatted)
                         .fontWeight(.medium)
                 } else {

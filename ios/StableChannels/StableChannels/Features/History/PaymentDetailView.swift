@@ -62,7 +62,9 @@ struct PaymentDetailView: View {
                 row(String(localized: "label_type", defaultValue: "Type"), paymentTypeLabel)
                 row(
                     String(localized: "label_amount", defaultValue: "Amount"),
-                    "\(payment.amountSats.btcSpacedFormatted) BTC"
+                    payment.isAwaitingOnchainAmounts
+                        ? String(localized: "payment_amount_unavailable", defaultValue: "Amount unavailable")
+                        : "\(payment.amountSats.btcSpacedFormatted) BTC"
                 )
                 if let usd = displayUSD {
                     row(String(localized: "label_usd_value", defaultValue: "USD Value"), usd.usdFormatted)
@@ -161,7 +163,7 @@ struct PaymentDetailView: View {
     }
 
     private var displayUSD: Double? {
-        guard let payment else { return nil }
+        guard let payment, !payment.isAwaitingOnchainAmounts else { return nil }
         if let amountUSD = payment.amountUSD {
             return amountUSD
         }

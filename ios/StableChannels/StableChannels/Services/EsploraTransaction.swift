@@ -42,3 +42,35 @@ enum EsploraTransaction {
         return OnchainAmount.total(of: values) ?? 0
     }
 }
+
+/// Display/accounting amounts for an already-broadcast Send All transaction.
+struct OnchainSendAmounts: Equatable, Sendable {
+    let recipientSats: UInt64
+    let feeSats: UInt64
+}
+
+extension EsploraTransaction {
+    /// Use the signed transaction's destination outputs and input/output sums. A wallet's
+    /// net outflow cannot tell us the recipient amount when it pays its own address.
+    static func sendAmounts(json: Data, txid: String, address: String) -> OnchainSendAmounts? {
+        guard let tx = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+              let actualTxid = tx["txid"] as? String, actualTxid.caseInsensitiveCompare(txid) == .orderedSame,
+              let outputs = tx["vout"] as? [[String: Any]], !outputs.isEmpty,
+              let paying = outputsPaying(tx, address: address), !paying.isEmpty,
+              let inputs = tx["vin"] as? [[String: Any]], !inputs.isEmpty,
+              let allOutputSats = sumSats(outputs.map { $0["value"] }),
+              let paidSats = sumSats(paying.map { $0["value"] }), paidSats > 0,
+              let inputSats = sumSats(inputs.map { ($0["prevout"] as? [String: Any])?["value"] }),
+              inputSats >= allOutputSats else { return nil }
+
+        let fee = inputSats - allOutputSats
+        guard OnchainAmount.outputSats(json: tx["fee"]) == fee else { return nil }
+        return OnchainSendAmounts(recipientSats: paidSats, feeSats: fee)
+    }
+
+    private static func sumSats(_ values: [Any?]) -> UInt64? {
+        let sats = values.compactMap { OnchainAmount.outputSats(json: $0) }
+        guard sats.count == values.count else { return nil }
+        return OnchainAmount.total(ofOutputSats: sats)
+    }
+}

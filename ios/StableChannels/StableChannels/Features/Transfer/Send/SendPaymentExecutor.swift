@@ -15,7 +15,7 @@ enum SendPaymentOutcome: Equatable, Sendable {
 
 /// Output result from a successfully dispatched payment.
 struct SendPaymentResult: Equatable, Sendable {
-    let sentAmountSats: UInt64
+    let sentAmountSats: UInt64?
     let outcome: SendPaymentOutcome
 
     var paymentId: String? {
@@ -235,14 +235,18 @@ struct SendPaymentExecutor {
         recordPayment(
             id: txid,
             type: "onchain",
-            msat: onchainSats * 1000,
+            msat: 0,
             price: price,
             address: address,
             txid: txid,
             appState: appState
         )
+        // Keep the pre-fee deduction for wallet balance tracking, not as a receipt amount.
         appState.onchainSendBroadcasted(amountSats: onchainSats, isSendAll: true, txid: txid)
-        return SendPaymentResult(sentAmountSats: onchainSats, outcome: .onchain(txid: txid))
+        if let polling = appState.confirmationPollingService {
+            Task { await polling.refreshSendAllReceipt(txid: txid) }
+        }
+        return SendPaymentResult(sentAmountSats: nil, outcome: .onchain(txid: txid))
     }
 
     private static func recordPayment(

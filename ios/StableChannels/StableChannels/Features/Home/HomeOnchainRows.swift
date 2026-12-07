@@ -190,7 +190,7 @@ enum HomeOnchainRows {
         HomeOnchainRow(
             kind: .sending,
             txid: nonEmpty(payment.txid),
-            amountSats: payment.amountSats,
+            amountSats: payment.isAwaitingOnchainAmounts ? nil : payment.amountSats,
             sign: .outgoing,
             confirmations: Int(payment.confirmations),
             requiredConfirmations: ConfirmationPolicy.requiredConfirmations(for: payment.paymentType)

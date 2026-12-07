@@ -47,6 +47,19 @@ final class HomeOnchainRowsTests: XCTestCase {
 
     // MARK: Sends
 
+    func testSendAllAwaitingExactAmountDoesNotRenderZero() throws {
+        let send = PaymentRecord(
+            id: 1, paymentId: "sweep-tx", paymentType: "onchain", direction: "sent",
+            amountMsat: 0, amountUSD: nil, btcPrice: 100_000, counterparty: nil, status: "pending",
+            createdAt: 0, feeMsat: 0, txid: "sweep-tx", address: "bc1qrecipient",
+            confirmations: 0, txBlockHeight: nil
+        )
+        let card = try XCTUnwrap(HomeOnchainRows.card(.init(pendingSends: [send])))
+        let row = try XCTUnwrap(card.sendRows.first)
+        XCTAssertNil(row.amountSats)
+        XCTAssertEqual(row.caption, .progress(confirmations: 0, required: 6))
+    }
+
     func testOneSendingRowPerPendingSend() throws {
         let card = try XCTUnwrap(HomeOnchainRows.card(.init(
             onchainBalanceSats: 1000,

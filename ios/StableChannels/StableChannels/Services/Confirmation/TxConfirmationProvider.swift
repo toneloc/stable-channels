@@ -17,6 +17,11 @@ struct ReceiveTxCheck: Equatable, Sendable {
 protocol TxConfirmationProvider: Sendable {
     func status(for txid: String) async throws -> EsploraLookup<TxStatus>
     func receiveCheck(for txid: String, paysTo address: String) async throws -> EsploraLookup<ReceiveTxCheck>
+    func sendAmounts(for txid: String, paysTo address: String) async -> OnchainSendAmounts?
+}
+
+extension TxConfirmationProvider {
+    func sendAmounts(for txid: String, paysTo address: String) async -> OnchainSendAmounts? { nil }
 }
 
 /// Whether the block explorer still knows a transaction, in its mempool or in a block.

@@ -77,21 +77,46 @@ struct SendSuccessStepView: View {
         }
     }
 
+    private var sendAllReceipt: PaymentRecord? {
+        guard model.sentAmountSats == nil, let txid = model.successTxid else { return nil }
+        // The poller updates receipt fields independently of confirmation status.
+        _ = appState.confirmationUpdateEpoch
+        guard let payment = appState.paymentQueries.payment(paymentId: txid),
+              payment.txid == txid, payment.paymentType == "onchain", !payment.isIncoming,
+              payment.amountMsat > 0 else { return nil }
+        return payment
+    }
+
     private var amountSection: some View {
         VStack(spacing: 6) {
             Text(verbatim: successTitle)
                 .font(.title2.weight(.bold))
 
-            let sats = model.sentAmountSats
-            let price = appState.accountingBTCPrice
-            if price > 0 {
-                let usd = BitcoinUnits.usd(sats: sats, price: price)
-                Text(usd.usdFormatted)
-                    .font(.system(size: 28, weight: .bold, design: .rounded))
+            let receipt = sendAllReceipt
+            if let sats = model.sentAmountSats ?? receipt?.amountSats {
+                let price = appState.accountingBTCPrice
+                let usd = receipt?.amountUSD
+                    ?? (price > 0 ? BitcoinUnits.usd(sats: sats, price: price) : nil)
+                if let usd {
+                    Text(usd.usdFormatted)
+                        .font(.system(size: 28, weight: .bold, design: .rounded))
+                }
+                Text(verbatim: "\(sats.btcSpacedFormatted) BTC")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                if let feeMsat = receipt?.feeMsat, feeMsat > 0 {
+                    Text(String(
+                        localized: "send_receipt_network_fee",
+                        defaultValue: "Network fee: \((feeMsat / 1000).btcSpacedFormatted) BTC"
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(String(localized: "send_receipt_awaiting_amounts", defaultValue: "Waiting for the amount and fee"))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
-            Text(verbatim: "\(sats.btcSpacedFormatted) BTC")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
 
             if let note = statusNote {
                 Text(verbatim: note)

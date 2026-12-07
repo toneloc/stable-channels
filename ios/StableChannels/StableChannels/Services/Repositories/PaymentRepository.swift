@@ -168,16 +168,18 @@ final class PaymentRepository {
         address: String?,
         txid: String?
     ) throws {
+        // Send All has a txid at broadcast time, but no known receipt amount or USD value yet.
+        let storedUSD = paymentType == "onchain" && amountMsat == 0 ? nil : amountUSD
         if let existing = payment(paymentId: paymentId), existing.isSettled || existing.isFailed {
             try backfillPaymentDetails(
-                paymentId: paymentId, amountMsat: amountMsat, amountUSD: amountUSD, btcPrice: btcPrice,
+                paymentId: paymentId, amountMsat: amountMsat, amountUSD: storedUSD, btcPrice: btcPrice,
                 counterparty: nil, address: address, txid: txid
             )
             return
         }
         _ = try recordPayment(
             paymentId: paymentId, paymentType: paymentType, direction: "sent", amountMsat: amountMsat,
-            amountUSD: amountUSD, btcPrice: btcPrice, counterparty: nil, status: "pending",
+            amountUSD: storedUSD, btcPrice: btcPrice, counterparty: nil, status: "pending",
             txid: txid, address: address
         )
     }
@@ -459,6 +461,47 @@ final class PaymentRepository {
         """
         let rows = (try? rawSQL.query(sql, params: [.text(direction), .integer(Int64(limit))])) ?? []
         return rows.map { paymentRecord(from: $0) }
+    }
+
+    /// Send All rows can still need amounts after confirming (for example during an explorer outage).
+    func onchainSendsMissingAmounts() throws -> [PaymentRecord] {
+        let rows = try rawSQL.query(
+            """
+            SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price,
+            counterparty, status, created_at, fee_msat, txid, address, confirmations, tx_block_height
+            FROM payments
+            WHERE payment_type = 'onchain' AND direction = 'sent' AND status != 'failed'
+              AND amount_msat = 0 AND txid != '' AND payment_id = txid AND address != ''
+            ORDER BY created_at DESC, id DESC LIMIT ?
+            """,
+            params: [.integer(Int64(Self.pendingOnchainSendsLimit))]
+        )
+        return rows.map { paymentRecord(from: $0) }
+    }
+
+    /// Update the recipient amount, fee and fiat value together, and only for the same unresolved
+    /// send. Never rewrite a known amount or change confirmation/failure state.
+    func applyOnchainSendAmounts(_ amounts: OnchainSendAmounts, to payment: PaymentRecord) throws -> Bool {
+        guard payment.isAwaitingOnchainAmounts,
+              let txid = payment.txid, let address = payment.address,
+              let recipient = Int64(exactly: amounts.recipientSats), recipient > 0,
+              let fee = Int64(exactly: amounts.feeSats),
+              let amountMsat = OnchainAmount.msats(fromSats: recipient),
+              let feeMsat = OnchainAmount.msats(fromSats: fee),
+              OnchainAmount.total(of: [recipient, fee]) != nil else { return false }
+        let amountUSD = payment.btcPrice.flatMap { OnchainAmount.usd(msats: amountMsat, price: $0) }
+        return try rawSQL.executeReturningChanges(
+            """
+            UPDATE payments SET amount_msat = ?, fee_msat = ?, amount_usd = ?
+            WHERE id = ? AND txid = ? AND address = ? AND payment_id = txid
+              AND payment_type = 'onchain' AND direction = 'sent' AND status != 'failed'
+              AND amount_msat = 0
+            """,
+            params: [
+                .integer(Int64(amountMsat)), .integer(Int64(feeMsat)), amountUSD.map { .real($0) } ?? .null,
+                .integer(payment.id), .text(txid), .text(address)
+            ]
+        ) > 0
     }
 
     /// Rows the confirmation poller advances. Splices are deliberately NOT here.

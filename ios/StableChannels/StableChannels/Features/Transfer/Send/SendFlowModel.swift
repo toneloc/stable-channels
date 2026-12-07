@@ -40,7 +40,7 @@ final class SendFlowModel {
     var errorMessage: String?
     var successPaymentId: String?
     var successTxid: String?
-    var sentAmountSats: UInt64 = 0
+    var sentAmountSats: UInt64?
     var isPendingSettlement: Bool = false
     var feeRateSatVb: Double?
     var recommendedFees: RecommendedFees?
@@ -485,7 +485,7 @@ final class SendFlowModel {
         errorMessage = nil
         successPaymentId = nil
         successTxid = nil
-        sentAmountSats = 0
+        sentAmountSats = nil
         isPendingSettlement = false
         isSending = false
         isFetchingLNURL = false

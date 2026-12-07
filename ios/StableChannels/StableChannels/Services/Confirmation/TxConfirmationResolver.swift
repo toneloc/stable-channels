@@ -77,6 +77,23 @@ struct TxConfirmationResolver: TxConfirmationProvider, TxPresenceProviding {
         return result
     }
 
+    func sendAmounts(for txid: String, paysTo address: String) async -> OnchainSendAmounts? {
+        guard ResilientEsploraClient.isValidTxid(txid),
+              !PaymentDestinationClassifier.normalizeAddress(address).isEmpty else { return nil }
+        // Later polls retry this lookup; do not delay confirmation checks with backoff.
+        let singlePass = ResilientEsploraClient(
+            urlSession: client.urlSession,
+            config: .singlePass(
+                chainURLs: client.config.chainURLs,
+                maxBodyBytes: ResilientEsploraClient.Config.fullTransactionMaxBodyBytes
+            )
+        )
+        return await singlePass.lookup(
+            endpointBuilder: { ["\(ResilientEsploraClient.trimSlash($0))/tx/\(txid)"] },
+            resultParser: { EsploraTransaction.sendAmounts(json: $0, txid: txid, address: address) }
+        ).value
+    }
+
     /// One request per explorer, no retries. Esplora answers 404 for a txid it does not know; the
     /// transaction is gone only when every explorer answered that, since one may lag the others.
     func isKnown(txid: String) async -> Bool? {

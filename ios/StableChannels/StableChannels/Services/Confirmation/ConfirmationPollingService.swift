@@ -171,6 +171,7 @@ final class ConfirmationPollingService {
         var anyUpdated = completeOrFailStalePlaceholders()
         let currentHeight = blockHeightService.currentHeight
         guard currentHeight > 0 else {
+            if await refreshOnchainSendAmounts() { anyUpdated = true }
             if anyUpdated { onUpdate?() }
             return
         }
@@ -198,6 +199,7 @@ final class ConfirmationPollingService {
             }
         }
         await retryRemovalChecks()
+        if await refreshOnchainSendAmounts() { anyUpdated = true }
 
         if anyUpdated {
             onUpdate?()
@@ -303,8 +305,40 @@ final class ConfirmationPollingService {
             }
         }
 
+        if await refreshOnchainSendAmounts() { anyUpdated = true }
         try Task.checkCancellation()
         return .completed(failedLookups: failedLookups)
+    }
+
+    /// Start the receipt lookup without blocking the send or running unrelated confirmation checks.
+    func refreshSendAllReceipt(txid: String) async {
+        guard let payment = databaseService.paymentRepo.payment(paymentId: txid) else { return }
+        do {
+            if try await refreshOnchainSendAmounts(for: payment) { onUpdate?() }
+        } catch {
+            logger.error("Failed to update onchain send amounts: \(error.localizedDescription)")
+        }
+    }
+
+    private func refreshOnchainSendAmounts() async -> Bool {
+        var updated = false
+        do {
+            for payment in try databaseService.paymentRepo.onchainSendsMissingAmounts() {
+                guard !Task.isCancelled else { break }
+                if try await refreshOnchainSendAmounts(for: payment) { updated = true }
+            }
+        } catch {
+            logger.error("Failed to update onchain send amounts: \(error.localizedDescription)")
+        }
+        return updated
+    }
+
+    private func refreshOnchainSendAmounts(for payment: PaymentRecord) async throws -> Bool {
+        guard payment.isAwaitingOnchainAmounts, !payment.isFailed,
+              let txid = payment.txid, let address = payment.address,
+              let amounts = await confirmationService.sendAmounts(for: txid, paysTo: address),
+              !Task.isCancelled else { return false }
+        return try databaseService.paymentRepo.applyOnchainSendAmounts(amounts, to: payment)
     }
 
     private func finishPass() {
@@ -407,6 +441,7 @@ final class ConfirmationPollingService {
             logger.error("Failed to load recently confirmed payments: \(error.localizedDescription)")
         }
 
+        if await refreshOnchainSendAmounts() { anyUpdated = true }
         guard !Task.isCancelled else { return }
         if anyUpdated {
             onUpdate?()

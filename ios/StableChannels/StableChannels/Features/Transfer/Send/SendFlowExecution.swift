@@ -56,7 +56,7 @@ extension SendFlowModel {
             switch result.outcome {
             case .onchain(let txid):
                 // Already broadcast into the mempool.
-                showSuccess(sentSats: sendsAll ? sats : result.sentAmountSats, txid: txid, isPending: false)
+                showSuccess(sentSats: result.sentAmountSats, txid: txid, isPending: false)
 
             case .spliceOut:
                 // The splice confirms on-chain; there is no payment to await and no txid until
@@ -76,7 +76,7 @@ extension SendFlowModel {
                     timeoutSeconds: timeout,
                     appState: appState
                 )
-                applySettlement(outcome, sentSats: result.sentAmountSats, paymentId: pid, appState: appState)
+                applySettlement(outcome, sentSats: result.sentAmountSats ?? sats, paymentId: pid, appState: appState)
             }
         }
     }
@@ -282,7 +282,7 @@ extension SendFlowModel {
         }
     }
 
-    func showSuccess(sentSats: UInt64, paymentId: String? = nil, txid: String? = nil, isPending: Bool) {
+    func showSuccess(sentSats: UInt64?, paymentId: String? = nil, txid: String? = nil, isPending: Bool) {
         sentAmountSats = sentSats
         successPaymentId = paymentId
         successTxid = txid

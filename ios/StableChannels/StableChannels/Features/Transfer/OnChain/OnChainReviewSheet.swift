@@ -150,7 +150,7 @@ struct OnChainReviewSheet: View {
             }
             // A splice-out has no txid until negotiation completes, so its receipt stays pending.
             model.showSuccess(
-                sentSats: sendAll ? sats : result.sentAmountSats,
+                sentSats: result.sentAmountSats,
                 txid: result.txid,
                 isPending: result.txid == nil
             )

@@ -132,6 +132,12 @@ struct PaymentRecord: Codable, Equatable, Identifiable {
         amountMsat / 1000
     }
 
+    /// A newly broadcast Send All row uses zero as an unresolved amount, not as a receipt.
+    var isAwaitingOnchainAmounts: Bool {
+        guard let txid, !txid.isEmpty, let address, !address.isEmpty else { return false }
+        return paymentType == "onchain" && direction == "sent" && amountMsat == 0 && paymentId == txid
+    }
+
     var isIncoming: Bool {
         direction == "received"
     }

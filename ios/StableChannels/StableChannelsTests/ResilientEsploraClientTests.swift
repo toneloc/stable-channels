@@ -782,6 +782,33 @@ final class ResilientEsploraClientTests: XCTestCase {
      "status":{"confirmed":true,"block_height":100}}
     """
 
+    func testSendAmountsSeparatesRecipientFromChangeAndChecksPrevoutFee() async throws {
+        let body = """
+        {"txid":"\(validTxid)","fee":1400,
+         "vin":[{"prevout":{"value":80000}},{"prevout":{"value":40000}}],
+         "vout":[{"scriptpubkey_address":"bc1qmine","value":98600},
+                 {"scriptpubkey_address":"bc1qchange","value":20000}]}
+        """
+        MockURLProtocol.requestHandler = { req in
+            let transaction = req.url?.host == "primary.local"
+                ? body.replacingOccurrences(of: "\"fee\":1400", with: "\"fee\":1")
+                : body
+            return self.statusResponse(200, body: transaction)
+        }
+        let receipt = await makeResolver().sendAmounts(for: validTxid, paysTo: "BC1QMINE")
+        XCTAssertEqual(receipt, OnchainSendAmounts(recipientSats: 98_600, feeSats: 1_400))
+        XCTAssertEqual(MockURLProtocol.callCount, 2)
+        XCTAssertTrue(MockURLProtocol.seenURLs.allSatisfy { $0.path == "/api/tx/\(validTxid)" })
+
+        XCTAssertNil(EsploraTransaction.sendAmounts(
+            json: Data(body.utf8), txid: String(repeating: "f", count: 64), address: "bc1qmine"
+        ))
+        let booleanValue = body.replacingOccurrences(of: "\"value\":98600", with: "\"value\":true")
+        XCTAssertNil(EsploraTransaction.sendAmounts(
+            json: Data(booleanValue.utf8), txid: validTxid, address: "bc1qmine"
+        ))
+    }
+
     func testReceiveCheck_singleRequestAnswersAddressAndStatus() async throws {
         MockURLProtocol.requestHandler = { _ in self.statusResponse(200, body: Self.txBody) }
 
