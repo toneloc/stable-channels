@@ -282,6 +282,8 @@
 		49E6F92730C8552B00E2F83A /* LogFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F92630C8552B00E2F83A /* LogFile.swift */; };
 		49E6F92830C8553100E2F83A /* LogFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F92630C8552B00E2F83A /* LogFile.swift */; };
 		49E6F92A30C8554200E2F83A /* LogThrottle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F92930C8554200E2F83A /* LogThrottle.swift */; };
+		49E6F92C30C87A7800E2F83A /* BackupImportServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F92B30C87A7800E2F83A /* BackupImportServiceTests.swift */; };
+		49E6F92E30C87A8700E2F83A /* BackupImportService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F92D30C87A8700E2F83A /* BackupImportService.swift */; };
 		49F0B0DE2FC0EF3A003A3B89 /* BackupSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49F0B0D72FC0EF3A003A3B89 /* BackupSettingsView.swift */; };
 		49F0B0DF2FC0EF3A003A3B89 /* ChannelSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49F0B0D82FC0EF3A003A3B89 /* ChannelSettingsView.swift */; };
 		49F0B0E02FC0EF3A003A3B89 /* NodeSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49F0B0DA2FC0EF3A003A3B89 /* NodeSettingsView.swift */; };
@@ -664,6 +666,8 @@
 		49E6F93330C8980800E2F83A /* ExplorerBroadcast.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorerBroadcast.swift; sourceTree = "<group>"; };
 		49E6F92630C8552B00E2F83A /* LogFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogFile.swift; sourceTree = "<group>"; };
 		49E6F92930C8554200E2F83A /* LogThrottle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogThrottle.swift; sourceTree = "<group>"; };
+		49E6F92B30C87A7800E2F83A /* BackupImportServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupImportServiceTests.swift; sourceTree = "<group>"; };
+		49E6F92D30C87A8700E2F83A /* BackupImportService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupImportService.swift; sourceTree = "<group>"; };
 		49F0B0D52FC0EF3A003A3B89 /* AboutSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutSettingsView.swift; sourceTree = "<group>"; };
 		49F0B0D62FC0EF3A003A3B89 /* AppearanceSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsView.swift; sourceTree = "<group>"; };
 		49F0B0D72FC0EF3A003A3B89 /* BackupSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupSettingsView.swift; sourceTree = "<group>"; };
@@ -1190,6 +1194,7 @@
 			children = (
 				CC3C25041B1DA315BD7CD2E7 /* AuditService.swift */,
 				49E4D8A02FED848F002AF338 /* BackupError.swift */,
+				49E6F92D30C87A8700E2F83A /* BackupImportService.swift */,
 				49E4D8A22FED84B7002AF338 /* BackupServiceProtocol.swift */,
 				4981EF14309A7424000A1062 /* ChainSourceProbe.swift */,
 				4981EF11309A6DC1000A1062 /* ChainURLStore.swift */,
@@ -1382,6 +1387,7 @@
 			isa = PBXGroup;
 			children = (
 				4993591430712D1500D6B50E /* AddressVisualChunkerTests.swift */,
+				49E6F92B30C87A7800E2F83A /* BackupImportServiceTests.swift */,
 				49DDD0213054000100B5A146 /* BalanceBarStateTests.swift */,
 				49DDD0233054000100B5A146 /* BalanceBarTradeCalculatorTests.swift */,
 				4993591530712D1500D6B50E /* Base58CheckTests.swift */,
@@ -1609,6 +1615,7 @@
 				D2000000000000000000004D /* PaymentFeeEstimatorTests.swift in Sources */,
 				49D4DB092FD02F4E0074ACD2 /* CloseTxidResolverTests.swift in Sources */,
 				490A1339304F147D005CDA39 /* SpliceBroadcastCheckerTests.swift in Sources */,
+				49E6F92C30C87A7800E2F83A /* BackupImportServiceTests.swift in Sources */,
 				49F363020000000000000B /* ClosedChannelFundsTests.swift in Sources */,
 				49F36400000000000000B005 /* ToRemoteRecoveryTests.swift in Sources */,
 				49F36456000000000000B003 /* OwnForceCloseTests.swift in Sources */,
@@ -1676,6 +1683,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				D2000000000000000000001B /* LNURLModels.swift in Sources */,
+				49E6F92E30C87A8700E2F83A /* BackupImportService.swift in Sources */,
 				D2000000000000000000001D /* SecureEndpointValidator.swift in Sources */,
 				D2000000000000000000001F /* SecureHTTPTransport.swift in Sources */,
 				49D9974F3074F6090024B3A7 /* NetworkStatus.swift in Sources */,
