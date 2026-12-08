@@ -6,7 +6,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,6 +29,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -145,10 +147,8 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
     var attemptStartedAtNanos by remember { mutableLongStateOf(0L) }
     var error by remember { mutableStateOf<String?>(null) }
     var showScanner by remember { mutableStateOf(false) }
-    var isExtractingQR by remember { mutableStateOf(false) }
-    // Bumped by each photo import and each typed or scanned To value. An import fills the field
-    // only if it is still the latest, so a slow one can't overwrite a newer value.
-    var photoImportId by remember { mutableIntStateOf(0) }
+    var photoImport by remember { mutableStateOf(PhotoImportState()) }
+    val isExtractingQR = photoImport.loading
     var feeRateSatVb by remember { mutableStateOf<Long?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -312,8 +312,7 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
 
     // Typing or scanning drops any photo import that is still running.
     fun setInputFromUser(value: String) {
-        photoImportId++
-        isExtractingQR = false
+        photoImport = photoImport.replace()
         input = value
     }
 
@@ -324,14 +323,12 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
             appState.isPickingMedia = false
             if (uri == null) return@rememberLauncherForActivityResult
 
-            val importId = ++photoImportId
-            isExtractingQR = true
+            photoImport = photoImport.begin()
+            val importId = photoImport.id
             scope.launch {
                 // An import replaced while it ran shows no message.
-                fun showToast(message: String) {
-                    if (importId == photoImportId) {
-                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                    }
+                fun showPhotoError(message: String) {
+                    photoImport = photoImport.fail(importId, message)
                 }
                 try {
                     val bitmap =
@@ -340,7 +337,7 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
                         }
                     if (bitmap == null) {
                         Log.w(TAG, "Could not decode a bitmap from picked image URI: $uri")
-                        showToast("Could not read the selected image")
+                        showPhotoError("Could not read the selected image")
                         return@launch
                     }
 
@@ -356,11 +353,11 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
                             scanner.process(inputImage).await()
                         } catch (e: Exception) {
                             Log.w(TAG, "QR barcode scan failed: ${e.message}", e)
-                            showToast("No QR code was found in that image")
+                            showPhotoError("No QR code was found in that image")
                             return@launch
                         }
                     // The user typed, scanned or picked another photo while this one was decoding.
-                    if (importId != photoImportId) return@launch
+                    if (importId != photoImport.id) return@launch
 
                     val rawValues = barcodes.mapNotNull { it.rawValue }.filter { it.isNotBlank() }
                     // Find first valid payment string
@@ -373,18 +370,18 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
                         validPayload != null -> input = validPayload
                         // A bitcoin: URI with a req- condition the wallet can't meet.
                         rawValues.any { QRCodeUtils.stripUriPrefix(it).isEmpty() } ->
-                            showToast("This wallet can't pay this QR code")
+                            showPhotoError("This wallet can't pay this QR code")
                         barcodes.isNotEmpty() ->
-                            showToast(
+                            showPhotoError(
                                 "QR code found, but it's not a Lightning invoice or Bitcoin address"
                             )
-                        else -> showToast("No QR code was found in that image")
+                        else -> showPhotoError("No QR code was found in that image")
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to read image for QR extraction: ${e.message}", e)
-                    showToast("Could not read the selected image")
+                    showPhotoError("Could not read the selected image")
                 } finally {
-                    if (importId == photoImportId) isExtractingQR = false
+                    photoImport = photoImport.finish(importId)
                 }
             }
         }
@@ -592,6 +589,17 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
                         autoCorrectEnabled = false,
                     ),
             )
+
+            photoImport.error?.let { message ->
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = message,
+                    modifier =
+                        Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
 
             // Color-coded input type indicator (Task 7.5)
             if (inputType != InputType.UNKNOWN) {
