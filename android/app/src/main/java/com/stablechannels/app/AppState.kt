@@ -180,7 +180,8 @@ class AppState(private val context: Context) : ViewModel() {
             return when (paymentType) {
                 "splice_in",
                 "splice_out" -> 1
-                else -> 6
+                "onchain" -> Constants.ONCHAIN_PAYMENT_CONFIRMATIONS
+                else -> Constants.CHANNEL_CLOSE_CONFIRMATIONS
             }
         }
 

@@ -1135,6 +1135,37 @@ class TradeDatabaseServiceTest {
     }
 
     @Test
+    fun confirmationPollerFollowsEachKindToItsOwnTarget() {
+        // An onchain payment is final at 3 confirmations and a channel close at 6. A row that
+        // reached its target must not be asked about again on every pass.
+        val service = DatabaseService(context)
+        fun row(id: String, type: String, confirmations: Int): Long {
+            val rowId =
+                service.recordPayment(
+                    paymentId = id,
+                    paymentType = type,
+                    direction = "received",
+                    amountMsat = 15_000_000,
+                    amountUSD = 15.0,
+                    btcPrice = 100_000.0,
+                    txid = id.padEnd(64, '0'),
+                    status = "pending",
+                )
+            service.updatePaymentConfirmationState(rowId, confirmations, "pending")
+            return rowId
+        }
+        row("onchain-2", "onchain", 2)
+        row("onchain-3", "onchain", 3)
+        row("close-3", "channel_close", 3)
+        row("close-5", "channel_close", 5)
+        row("close-6", "channel_close", 6)
+
+        val offered = service.getPaymentsNeedingConfirmation().mapNotNull { it.paymentId }.toSet()
+        assertEquals(setOf("onchain-2", "close-3", "close-5"), offered)
+        service.close()
+    }
+
+    @Test
     fun repairDefersWhileAStabilitySendIsStillUnreconciled() {
         // (1) A stability keysend that SUCCEEDED but whose backing debit is not recorded yet
         // leaves the channel looking like an overflow. Repairing there would take the same sats
