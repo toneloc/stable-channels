@@ -999,9 +999,9 @@ impl UserApp {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            // Ticks a balance rise has gone unexplained by any txid; bounds the deferral
+            // When a balance rise first went unexplained by any txid; bounds the deferral
             // before the anonymous-aggregate fallback records it.
-            let mut unaccounted_delta_ticks: u8 = 0;
+            let mut unexplained_since: Option<std::time::Instant> = None;
             // History rows recorded after this moment without a fresh price are priced at the next one.
             let mut priced_since = started_unix;
 
@@ -1215,12 +1215,12 @@ impl UserApp {
                                 "ONCHAIN_DEPOSIT_DEFERRED",
                                 json!({
                                     "amount_sats": deposit_sats,
-                                    "ticks_waited": unaccounted_delta_ticks,
+                                    "secs_waited": unexplained_since.map_or(0, |since| since.elapsed().as_secs()),
                                     "reason": "database_error",
                                 }),
                             );
                         } else if covered {
-                            unaccounted_delta_ticks = 0;
+                            unexplained_since = None;
                             audit_event(
                                 "ONCHAIN_DEPOSIT_DETECTED",
                                 json!({
@@ -1231,21 +1231,20 @@ impl UserApp {
                                 }),
                             );
                             prev_onchain_sats = current_onchain;
-                        } else if unaccounted_delta_ticks < 3 {
+                        } else if !record_unexplained_deposit_now(&mut unexplained_since, std::time::Instant::now()) {
                             // Nothing names this delta yet. Hold the watermark and retry:
                             // LDK's payment list usually surfaces the entry within a tick,
                             // at which point it records per-txid instead of as an
                             // anonymous aggregate.
-                            unaccounted_delta_ticks += 1;
                             audit_event(
                                 "ONCHAIN_DEPOSIT_DEFERRED",
                                 json!({
                                     "amount_sats": deposit_sats,
-                                    "ticks_waited": unaccounted_delta_ticks,
+                                    "secs_waited": unexplained_since.map_or(0, |since| since.elapsed().as_secs()),
                                 }),
                             );
                         } else {
-                            // Bounded fallback (~3 ticks): a balance rise LDK never names
+                            // Bounded fallback (ANONYMOUS_DEPOSIT_GRACE_SECS): a balance rise LDK never names
                             // as a payment still gets recorded — txid-less and completed
                             // (pre-websocket behavior). It cannot be RBF-tracked without
                             // an identity.
@@ -1264,7 +1263,7 @@ impl UserApp {
                                 None,
                             ) {
                                 Ok(_) => {
-                                    unaccounted_delta_ticks = 0;
+                                    unexplained_since = None;
                                     audit_event(
                                         "ONCHAIN_DEPOSIT_DETECTED",
                                         json!({
@@ -1284,7 +1283,7 @@ impl UserApp {
                             }
                         }
                     } else {
-                        unaccounted_delta_ticks = 0;
+                        unexplained_since = None;
                         prev_onchain_sats = current_onchain;
                     }
                 }
@@ -11796,6 +11795,18 @@ fn valuation_at_price(amount_msat: u64, price: f64) -> (Option<f64>, Option<f64>
     (Some(amount_msat as f64 / 1000.0 / SATS_IN_BTC as f64 * price), Some(price))
 }
 
+/// How long a balance rise no txid explains waits before it is recorded as one anonymous deposit.
+const ANONYMOUS_DEPOSIT_GRACE_SECS: u64 = 3 * BALANCE_UPDATE_INTERVAL_SECS;
+
+/// One loop tick's call on a balance rise no txid explains: its wait starts at the first tick that sees it and is counted in time, not ticks, since the loop ticks faster while its first price waits to be confirmed.
+fn record_unexplained_deposit_now(
+    unexplained_since: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    let since = *unexplained_since.get_or_insert(now);
+    now.saturating_duration_since(since) >= Duration::from_secs(ANONYMOUS_DEPOSIT_GRACE_SECS)
+}
+
 /// Parse a user-entered USD trade amount into its exact cent representation. Trades are quoted
 /// and validated in cents, so values with more than two decimal places are intentionally rejected.
 fn parse_trade_usd_cents(input: &str) -> Option<u64> {
@@ -12674,6 +12685,27 @@ mod tests {
             splice_reconcile_action(Some("out"), true, true),
             SpliceReconcileAction::AlreadyReconciled
         );
+    }
+
+    #[test]
+    fn an_unexplained_deposit_waits_90_seconds_however_fast_the_loop_ticks() {
+        let start = std::time::Instant::now();
+        let at = |secs| start + std::time::Duration::from_secs(secs);
+        let mut since = None;
+        // Five-second ticks before the first price must not cut the wait short, and a later tick must not restart it.
+        for secs in [0, 5, 10, 15, 45, 75, 89] {
+            assert!(!super::record_unexplained_deposit_now(&mut since, at(secs)), "{secs}");
+        }
+        assert_eq!(since, Some(start));
+        assert!(super::record_unexplained_deposit_now(&mut since, at(90)));
+        // A rise first seen at 30 s waits until 120 s.
+        let mut since = None;
+        assert!(!super::record_unexplained_deposit_now(&mut since, at(30)));
+        assert!(!super::record_unexplained_deposit_now(&mut since, at(119)));
+        assert!(super::record_unexplained_deposit_now(&mut since, at(120)));
+        // A clock reading earlier than the start counts as no wait.
+        let mut since = Some(at(5));
+        assert!(!super::record_unexplained_deposit_now(&mut since, start));
     }
 
     #[test]
