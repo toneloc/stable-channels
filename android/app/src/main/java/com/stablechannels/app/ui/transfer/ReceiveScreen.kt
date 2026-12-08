@@ -267,7 +267,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        ChannelOpenMessages.ACTIVATE_ON_RECEIVE,
+                        ChannelOpenMessages.ACTIVATE,
                         modifier = Modifier.padding(12.dp),
                         style = MaterialTheme.typography.bodySmall,
                     )
