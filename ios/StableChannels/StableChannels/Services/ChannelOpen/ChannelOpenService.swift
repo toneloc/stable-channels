@@ -18,6 +18,8 @@ final class ChannelOpenService {
     private var cancelInFlight = false
     /// The on-chain wallet lists the saved open's funding, so its balance no longer counts the coins it spent.
     private var walletListsFunding = false
+    /// Read on each reconcile, which runs once the node is up; before that `open` cannot reach the node anyway.
+    private var newestDepositConfirmations: Int?
     /// When the saved open was read: only a wallet sync after it can show an unreadable open has no channel.
     private let loadedAt = Date()
     /// The network fee of an open with the whole balance; nil until first estimated.
@@ -130,6 +132,7 @@ final class ChannelOpenService {
         openChannel = pendingOpen.flatMap { open in listedChannels.first { open.owns($0, lspPubkey: lspPubkey) } }
         fundingSight = pendingOpen.flatMap(sight)
         walletListsFunding = fundingInWallet()
+        newestDepositConfirmations = opener.newestDepositConfirmations()
     }
 
     /// Read live: whether the wallet lists the saved open's funding.
@@ -156,7 +159,8 @@ final class ChannelOpenService {
             totalOnchainSats: wallet.totalOnchainSats,
             spendableOnchainSats: wallet.spendableOnchainSats,
             invoiceSecsLeft: invoiceSecsLeft(now: now),
-            feeSats: quotedFeeSats
+            feeSats: quotedFeeSats,
+            newestDepositConfirmations: newestDepositConfirmations
         ))
     }
 

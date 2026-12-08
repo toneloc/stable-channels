@@ -10,6 +10,8 @@ protocol ChannelOpening: AnyObject {
     func lastOnchainSyncEndedAt() -> Date?
     /// The amounts of the wallet's on-chain deposits, newest first.
     func depositSatsNewestFirst() -> [UInt64]
+    /// Confirmations of the wallet's newest confirmed on-chain deposit; nil without one or while the node is down.
+    func newestDepositConfirmations() -> Int?
     func closeChannel(userChannelId: String, counterpartyNodeId: String) throws
 }
 

@@ -27,6 +27,17 @@ enum ChannelOpenPolicy {
         let invoiceSecsLeft: UInt64
         /// The estimated network fee of the funding transaction; nil while unknown.
         let feeSats: UInt64?
+        /// Confirmations of the newest confirmed deposit; nil when the balance has no deposit behind it.
+        var newestDepositConfirmations: Int?
+    }
+
+    /// Confirmations the newest deposit needs before the balance can open a channel.
+    static let minDepositConfirmations = 3
+
+    /// Confirmations of the newest deposit confirmed at `confirmedHeights`, with the chain tip at
+    /// `tipHeight`; nil without a confirmed deposit. Older deposits have more, so the newest decides.
+    static func newestDepositConfirmations(confirmedHeights: [UInt32], tipHeight: UInt32) -> Int? {
+        confirmedHeights.max().map { $0 > tipHeight ? 0 : Int(tipHeight - $0) + 1 }
     }
 
     static func decide(_ inputs: Inputs) -> Decision {
@@ -62,6 +73,10 @@ enum ChannelOpenPolicy {
         }
         // The funding transaction would spend the unconfirmed coins too.
         if inputs.spendableOnchainSats != inputs.totalOnchainSats {
+            return .none(.depositConfirming)
+        }
+        // A deposit only just confirmed can still be undone by a reorg or a double spend.
+        if let confirmations = inputs.newestDepositConfirmations, confirmations < minDepositConfirmations {
             return .none(.depositConfirming)
         }
         if inputs.invoiceSecsLeft > 0 {

@@ -501,6 +501,20 @@ class NodeService: AppNodeService {
         node?.status().latestOnchainWalletSyncTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) }
     }
 
+    func newestDepositConfirmations() -> Int? {
+        guard let node else { return nil }
+        let heights: [UInt32] = node.listPayments().compactMap { payment in
+            guard payment.direction == .inbound, payment.status != .failed,
+                  case let .onchain(_, status) = payment.kind,
+                  case let .confirmed(_, height, _) = status else { return nil }
+            return height
+        }
+        return ChannelOpenPolicy.newestDepositConfirmations(
+            confirmedHeights: heights,
+            tipHeight: node.status().currentBestBlock.height
+        )
+    }
+
     func depositSatsNewestFirst() -> [UInt64] {
         (node?.listPayments() ?? [])
             .filter { payment in

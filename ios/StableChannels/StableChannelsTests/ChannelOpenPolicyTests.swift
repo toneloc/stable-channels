@@ -11,7 +11,8 @@ final class ChannelOpenPolicyTests: XCTestCase {
         totalOnchainSats: UInt64 = 50_000,
         spendableOnchainSats: UInt64 = 50_000,
         invoiceSecsLeft: UInt64 = 0,
-        feeSats: UInt64? = 500
+        feeSats: UInt64? = 500,
+        newestDepositConfirmations: Int? = nil
     ) -> ChannelOpenPolicy.Inputs {
         ChannelOpenPolicy.Inputs(
             presence: presence,
@@ -22,12 +23,35 @@ final class ChannelOpenPolicyTests: XCTestCase {
             totalOnchainSats: totalOnchainSats,
             spendableOnchainSats: spendableOnchainSats,
             invoiceSecsLeft: invoiceSecsLeft,
-            feeSats: feeSats
+            feeSats: feeSats,
+            newestDepositConfirmations: newestDepositConfirmations
         )
     }
 
     private func decide(_ inputs: ChannelOpenPolicy.Inputs) -> ChannelOpenPolicy.Decision {
         ChannelOpenPolicy.decide(inputs)
+    }
+
+    /// A deposit only just confirmed can still be undone, and the funding would go with it.
+    func testTheNewestDepositNeedsThreeConfirmations() {
+        XCTAssertEqual(decide(inputs(newestDepositConfirmations: 2)), .none(.depositConfirming))
+        XCTAssertEqual(
+            decide(inputs(newestDepositConfirmations: 3)),
+            .offerOpen(ChannelOpenQuote(amountSats: 50_000, feeSats: 500))
+        )
+        XCTAssertEqual(
+            decide(inputs(newestDepositConfirmations: nil)),
+            .offerOpen(ChannelOpenQuote(amountSats: 50_000, feeSats: 500))
+        )
+    }
+
+    /// The newest deposit decides; none confirmed gives nil, and a height past the tip counts as none.
+    func testNewestDepositConfirmationsFromHeights() {
+        let count = ChannelOpenPolicy.newestDepositConfirmations
+        XCTAssertNil(count([], 100))
+        XCTAssertEqual(count([100], 100), 1)
+        XCTAssertEqual(count([90, 98], 100), 3)
+        XCTAssertEqual(count([101], 100), 0)
     }
 
     func testChannelStatesDecideOpenOrMove() {

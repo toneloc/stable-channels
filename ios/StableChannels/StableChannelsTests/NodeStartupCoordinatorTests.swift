@@ -1504,6 +1504,7 @@ private final class FakeNodeService: AppNodeService {
     func listsOnchainTx(_: String) -> Bool { false }
     func lastOnchainSyncEndedAt() -> Date? { nil }
     func depositSatsNewestFirst() -> [UInt64] { [] }
+    func newestDepositConfirmations() -> Int? { nil }
     func closeChannel(userChannelId _: String, counterpartyNodeId _: String) throws {
         throw NodeServiceError.notRunning
     }

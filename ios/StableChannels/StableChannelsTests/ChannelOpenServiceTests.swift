@@ -59,6 +59,12 @@ private final class FakeOpener: ChannelOpening {
         deposits
     }
 
+    var depositConfirmations: Int?
+
+    func newestDepositConfirmations() -> Int? {
+        depositConfirmations
+    }
+
     func closeChannel(userChannelId: String, counterpartyNodeId _: String) throws {
         closeCalls.append(userChannelId)
         if let closeError { throw closeError }
@@ -818,6 +824,27 @@ final class ChannelOpenServiceTests: XCTestCase {
             ChannelOpenCancelOutcome.failed.message,
             "Opening could not be cancelled right now. Try again later."
         )
+    }
+
+    /// Each reconcile reads the newest deposit's confirmations from the node for the open rule.
+    func testTheOpenWaitsForThreeDepositConfirmations() async {
+        let opener = FakeOpener()
+        opener.depositConfirmations = 2
+        let service = service(opener)
+        await service.refreshFee(balanceSats: 50_000)
+        let wallet = ChannelOpenWallet(
+            presence: .none, isChannelClosing: false, isMovePending: false, isOnchainSendInFlight: false,
+            totalOnchainSats: 50_000, spendableOnchainSats: 50_000
+        )
+
+        service.reconcile(listedChannels: [], lspPubkey: lsp.pubkey)
+        XCTAssertEqual(service.decide(wallet, now: now), .none(.depositConfirming))
+
+        opener.depositConfirmations = 3
+        service.reconcile(listedChannels: [], lspPubkey: lsp.pubkey)
+        guard case .offerOpen = service.decide(wallet, now: now) else {
+            return XCTFail("three confirmations should offer the open")
+        }
     }
 
     /// AppState hands the rule the on-chain send it is still waiting on.
