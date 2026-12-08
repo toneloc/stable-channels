@@ -410,27 +410,24 @@ actor ToRemoteRecovery {
         return missing && emptyIfMissing ? [Any]() : nil
     }
 
-    /// Returns the txid, or the last error when no explorer accepted the transaction.
-    private nonisolated func broadcast(_ hex: String) async -> String {
-        var error = "unreachable"
-        for base in chainURLs {
-            guard let url = url(base, "/tx") else { continue }
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
-            request.httpBody = Data(hex.utf8)
-            request.timeoutInterval = 10
-            do {
-                let (data, response) = try await session.data(for: request)
-                let text = String(decoding: data, as: UTF8.self)
-                if let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) {
-                    return text.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                error = "\((response as? HTTPURLResponse)?.statusCode ?? 0) \(text.prefix(200))"
-            } catch let failure {
-                error = failure.localizedDescription
+    /// Returns the txid of the first explorer that accepts the transaction, or an error when none does.
+    nonisolated func broadcast(_ hex: String) async -> String {
+        let session = session
+        return await withTaskGroup(of: ExplorerBroadcast.Outcome?.self) { group in
+            for base in chainURLs {
+                group.addTask { await ExplorerBroadcast.post(session: session, base: base, hex: hex) }
             }
+            var error = "unreachable"
+            for await outcome in group {
+                switch outcome {
+                case let .accepted(txid):
+                    group.cancelAll()
+                    return txid
+                case let .rejected(reason): error = reason
+                case nil: break
+                }
+            }
+            return "error: \(error)"
         }
-        return "error: \(error)"
     }
 }
