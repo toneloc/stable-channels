@@ -385,6 +385,7 @@ struct ReceiveView: View {
                     amountMsat: sats * 1000,
                     description: "Stable Channels payment"
                 )
+                appState.channelOpenService.noteFirstPaymentInvoice()
             case .unavailable(let reason):
                 errorMessage = ReceiveRoutePolicy.message(reason, price: appState.priceService.accountingPrice)
                 return

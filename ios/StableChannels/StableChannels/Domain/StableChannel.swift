@@ -165,6 +165,11 @@ struct ChannelSnapshot: Equatable {
     let channelValueSats: UInt64
     var confirmations: UInt32?
     var inboundCapacityMsat: UInt64 = 0
+    var isOutbound = false
+    /// Nil until the funding transaction is known.
+    var fundingTxid: String?
+    /// A shutdown was sent or received: the channel is closing.
+    var isClosing = false
 }
 
 extension ChannelSnapshot {

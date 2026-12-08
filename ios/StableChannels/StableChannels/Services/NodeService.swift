@@ -169,7 +169,7 @@ protocol NodeServiceProtocol {
 }
 
 /// The node as AppState and the views reading `appState.nodeService` use it.
-protocol AppNodeService: NodeServiceProtocol, EmailRequestSigning, AnyObject {
+protocol AppNodeService: NodeServiceProtocol, EmailRequestSigning, ChannelOpening, AnyObject {
     var isStarting: Bool { get }
     /// The wallet folder the node, its seed and its database live in.
     var dataDir: URL { get }
@@ -185,7 +185,6 @@ protocol AppNodeService: NodeServiceProtocol, EmailRequestSigning, AnyObject {
     func newOnchainAddress() throws -> String
     func signMessage(_ message: [UInt8]) throws -> String
     func verifySignature(message: [UInt8], signature: String, pubkey: PublicKey) -> Bool
-    func connectAndOpenChannel(pubkey: String, address: String, amountSats: UInt64) async throws
     func requestChannelClose(
         userChannelId: UserChannelId,
         counterpartyNodeId: PublicKey,
@@ -470,21 +469,24 @@ class NodeService: AppNodeService {
         node.map { WalletInboundOnchain($0.listPayments()) }
     }
 
-    func connectAndOpenChannel(
-        pubkey: String,
-        address: String,
-        amountSats: UInt64
-    ) async throws {
+    func connectAndOpenChannelWithAll(pubkey: String, address: String) async throws -> String {
         guard let node else { throw NodeServiceError.notRunning }
-        try node.connect(nodeId: pubkey, address: address, persist: true)
-        _ = try node.openChannel(
-            nodeId: pubkey,
-            address: address,
-            channelAmountSats: amountSats,
-            pushToCounterpartyMsat: nil,
-            channelConfig: nil
-        )
+        // connect() blocks on TCP + Noise XK handshake; keep it off the caller's actor.
+        let userChannelId = try await Task.detached(priority: .userInitiated) {
+            do {
+                try node.connect(nodeId: pubkey, address: address, persist: true)
+                return try node.open0reserveChannelWithAll(
+                    nodeId: pubkey,
+                    address: address,
+                    pushToCounterpartyMsat: nil,
+                    channelConfig: nil
+                )
+            } catch let error as NodeError {
+                throw ChannelOpenFailure(error) ?? error
+            }
+        }.value
         refreshChannels()
+        return userChannelId
     }
 
     func closeChannel(userChannelId: UserChannelId, counterpartyNodeId: PublicKey) throws {
@@ -961,7 +963,70 @@ extension ChannelSnapshot {
             unspendablePunishmentReserve: details.unspendablePunishmentReserve,
             channelValueSats: details.channelValueSats,
             confirmations: details.confirmations,
-            inboundCapacityMsat: details.inboundCapacityMsat
+            inboundCapacityMsat: details.inboundCapacityMsat,
+            isOutbound: details.isOutbound,
+            fundingTxid: details.fundingTxo.map { "\($0.txid)" },
+            isClosing: details.channelShutdownState.map { $0 != .notShuttingDown } ?? false
         )
+    }
+}
+
+extension ChannelOpenFailure {
+    /// The LDK errors the open use case acts on; nil keeps any other error as it is.
+    init?(_ error: NodeError) {
+        switch error {
+        case .InsufficientFunds: self = .insufficientFunds
+        case .ConnectionFailed: self = .lspUnreachable
+        default: return nil
+        }
+    }
+}
+
+extension ClosureReason {
+    /// How a close reason is written to the audit log.
+    static func auditData(_ reason: ClosureReason?) -> [String: Any] {
+        guard let reason else { return ["kind": "UNKNOWN"] }
+        switch reason {
+        case .counterpartyForceClosed(let peerMsg):
+            return ["kind": "COUNTERPARTY_FORCE_CLOSED", "peer_msg": peerMsg]
+        case .holderForceClosed(let broadcastedLatestTxn, let message):
+            var d: [String: Any] = ["kind": "HOLDER_FORCE_CLOSED", "message": message]
+            if let broadcastedLatestTxn { d["broadcasted_latest_txn"] = broadcastedLatestTxn }
+            return d
+        case .legacyCooperativeClosure:
+            return ["kind": "LEGACY_COOPERATIVE_CLOSURE"]
+        case .counterpartyInitiatedCooperativeClosure:
+            return ["kind": "COUNTERPARTY_INITIATED_COOPERATIVE_CLOSURE"]
+        case .locallyInitiatedCooperativeClosure:
+            return ["kind": "LOCALLY_INITIATED_COOPERATIVE_CLOSURE"]
+        case .commitmentTxConfirmed:
+            return ["kind": "COMMITMENT_TX_CONFIRMED"]
+        case .fundingTimedOut:
+            return ["kind": "FUNDING_TIMED_OUT"]
+        case .processingError(let err):
+            return ["kind": "PROCESSING_ERROR", "err": err]
+        case .disconnectedPeer:
+            return ["kind": "DISCONNECTED_PEER"]
+        case .outdatedChannelManager:
+            return ["kind": "OUTDATED_CHANNEL_MANAGER"]
+        case .counterpartyCoopClosedUnfundedChannel:
+            return ["kind": "COUNTERPARTY_COOP_CLOSED_UNFUNDED_CHANNEL"]
+        case .locallyCoopClosedUnfundedChannel:
+            return ["kind": "LOCALLY_COOP_CLOSED_UNFUNDED_CHANNEL"]
+        case .fundingBatchClosure:
+            return ["kind": "FUNDING_BATCH_CLOSURE"]
+        case .htlCsTimedOut(let paymentHash):
+            var d: [String: Any] = ["kind": "HTLCS_TIMED_OUT"]
+            if let paymentHash { d["payment_hash"] = paymentHash }
+            return d
+        case .peerFeerateTooLow(let peerFeerateSatPerKw, let requiredFeerateSatPerKw):
+            return [
+                "kind": "PEER_FEERATE_TOO_LOW",
+                "peer_feerate_sat_per_kw": Int(peerFeerateSatPerKw),
+                "required_feerate_sat_per_kw": Int(requiredFeerateSatPerKw)
+            ]
+        @unknown default:
+            return ["kind": "OTHER"]
+        }
     }
 }

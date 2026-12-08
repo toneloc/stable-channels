@@ -112,7 +112,9 @@ class AppState {
     let priceService = PriceService()
     let priceChartService: any PriceChartFetching = PriceChartService.shared
     var priceHistoryProvider: any PriceHistoryProviding
-    let feeRateService = FeeRateService()
+    let feeRateService: FeeRateService
+    /// The open of an account from on-chain funds, saved across restarts.
+    let channelOpenService: ChannelOpenService
     var databaseService: DatabaseService?
     var tradeService: TradeService?
     let blockHeightService = BlockHeightService(
@@ -177,10 +179,14 @@ class AppState {
         seedAccessDefaults: UserDefaults = .standard,
         nodeStartup: NodeStartupCoordinator? = nil,
         chainSourceProbe: ChainSourceProbe = .live,
-        makeDatabase: @escaping (URL) throws -> DatabaseService = { try DatabaseService(dataDir: $0) }
+        makeDatabase: @escaping (URL) throws -> DatabaseService = { try DatabaseService(dataDir: $0) },
+        channelOpenStore: any ChannelOpenStore = UserDefaultsChannelOpenStore()
     ) {
         self.seedAccessDefaults = seedAccessDefaults
         self.nodeService = nodeService
+        let feeRateService = FeeRateService()
+        self.feeRateService = feeRateService
+        channelOpenService = ChannelOpenService(opener: nodeService, store: channelOpenStore, feeRates: feeRateService)
         self.spliceBroadcastChecker = spliceBroadcastChecker
         self.verifyTradeSignature = verifyTradeSignature
         self.priceHistoryProvider = PriceHistoryService(databaseService: nil)
@@ -258,7 +264,7 @@ class AppState {
     var paymentFlash: Bool = false
     var lastReceivedPaymentHash: String?
     var isChannelClosing: Bool = false
-    var isOpeningChannel: Bool = false
+    var isOpeningChannel: Bool { channelOpenService.pendingOpen != nil }
     var isSyncing: Bool = false
     var hasCompletedInitialSync: Bool = false
     var isOfflineBlocked: Bool {
@@ -347,7 +353,7 @@ class AppState {
     }
 
     var channelPresence: ChannelPresence {
-        .of(channelSnapshots)
+        ChannelPresence.of(channelSnapshots).withSavedOpen(isOpeningChannel)
     }
 
     var lspLiquidity: LspLiquidity {
@@ -964,7 +970,7 @@ class AppState {
         statusMessage = ""
         paymentFlash = false
         isChannelClosing = false
-        isOpeningChannel = false
+        channelOpenService.reset()
         isSweeping = false
         spliceTxid = nil
         spliceConfirmationTask?.cancel()
@@ -1977,6 +1983,7 @@ class AppState {
             fundingTxid = "\(fundingTxo.txid)"
             refreshBalances()
             updateStableBalances()
+            _ = routeToChannelOpen(.pending(fundingTxid: "\(fundingTxo.txid)"), userChannelId, counterpartyNodeId)
 
             AuditService.log("CHANNEL_PENDING", data: [
                 "channel_id": channelId,
@@ -1993,6 +2000,7 @@ class AppState {
             )
 
             stableChannel.channelId = channelId
+            _ = routeToChannelOpen(.ready, userChannelId, nil)
             refreshBalances()
             updateStableBalances()
             saveChannelToDB()
@@ -2066,6 +2074,12 @@ class AppState {
             )
 
         case .channelClosed(let channelId, let userChannelId, let counterpartyNodeId, let reason):
+            // A refused open never held funds: no close to record or recover.
+            guard routeToChannelOpen(.closed, userChannelId, counterpartyNodeId) != .refused else {
+                refreshBalances()
+                statusMessage = ChannelOpenStep.refusedMessage
+                return
+            }
             handleChannelClosed(
                 channelId: channelId,
                 userChannelId: userChannelId,
@@ -2822,50 +2836,16 @@ class AppState {
         runOwnForceClose()
     }
 
-    private func closureReasonData(_ reason: ClosureReason?) -> [String: Any] {
-        guard let reason else { return ["kind": "UNKNOWN"] }
-        switch reason {
-        case .counterpartyForceClosed(let peerMsg):
-            return ["kind": "COUNTERPARTY_FORCE_CLOSED", "peer_msg": peerMsg]
-        case .holderForceClosed(let broadcastedLatestTxn, let message):
-            var d: [String: Any] = ["kind": "HOLDER_FORCE_CLOSED", "message": message]
-            if let broadcastedLatestTxn { d["broadcasted_latest_txn"] = broadcastedLatestTxn }
-            return d
-        case .legacyCooperativeClosure:
-            return ["kind": "LEGACY_COOPERATIVE_CLOSURE"]
-        case .counterpartyInitiatedCooperativeClosure:
-            return ["kind": "COUNTERPARTY_INITIATED_COOPERATIVE_CLOSURE"]
-        case .locallyInitiatedCooperativeClosure:
-            return ["kind": "LOCALLY_INITIATED_COOPERATIVE_CLOSURE"]
-        case .commitmentTxConfirmed:
-            return ["kind": "COMMITMENT_TX_CONFIRMED"]
-        case .fundingTimedOut:
-            return ["kind": "FUNDING_TIMED_OUT"]
-        case .processingError(let err):
-            return ["kind": "PROCESSING_ERROR", "err": err]
-        case .disconnectedPeer:
-            return ["kind": "DISCONNECTED_PEER"]
-        case .outdatedChannelManager:
-            return ["kind": "OUTDATED_CHANNEL_MANAGER"]
-        case .counterpartyCoopClosedUnfundedChannel:
-            return ["kind": "COUNTERPARTY_COOP_CLOSED_UNFUNDED_CHANNEL"]
-        case .locallyCoopClosedUnfundedChannel:
-            return ["kind": "LOCALLY_COOP_CLOSED_UNFUNDED_CHANNEL"]
-        case .fundingBatchClosure:
-            return ["kind": "FUNDING_BATCH_CLOSURE"]
-        case .htlCsTimedOut(let paymentHash):
-            var d: [String: Any] = ["kind": "HTLCS_TIMED_OUT"]
-            if let paymentHash { d["payment_hash"] = paymentHash }
-            return d
-        case .peerFeerateTooLow(let peerFeerateSatPerKw, let requiredFeerateSatPerKw):
-            return [
-                "kind": "PEER_FEERATE_TOO_LOW",
-                "peer_feerate_sat_per_kw": Int(peerFeerateSatPerKw),
-                "required_feerate_sat_per_kw": Int(requiredFeerateSatPerKw)
-            ]
-        @unknown default:
-            return ["kind": "OTHER"]
-        }
+    /// What a channel event is to the saved open; the routing lives in `ChannelOpenService.handle`.
+    private func routeToChannelOpen(
+        _ kind: ChannelOpenEvent.Kind,
+        _ userChannelId: UserChannelId,
+        _ counterpartyNodeId: PublicKey?
+    ) -> ChannelOpenStep {
+        channelOpenService.handle(
+            kind, userChannelId: userChannelId, counterparty: counterpartyNodeId, listedChannels: channelSnapshots,
+            knownChannelIds: [stableChannel.userChannelId], lspPubkey: activeLSP.pubkey
+        )
     }
 
     private func handleChannelClosed(
@@ -2884,7 +2864,7 @@ class AppState {
         var data: [String: Any] = [
             "channel_id": "\(channelId)",
             "user_channel_id": "\(userChannelId)",
-            "reason": closureReasonData(reason),
+            "reason": ClosureReason.auditData(reason),
             "balance_sats": "\(balanceSats)"
         ]
         if let counterpartyNodeId {
@@ -4279,43 +4259,6 @@ class AppState {
 
     // MARK: - Sweep to Channel
 
-    /// Sweep all on-chain funds into the Lightning channel (user-initiated splice-in).
-    func openChannelWithOnchainFunds() {
-        guard !isOpeningChannel else { return }
-        let spendable = nodeService.spendableOnchainSats()
-        guard spendable > 10_000 else {
-            statusMessage = "Not enough onchain funds"
-            return
-        }
-
-        isOpeningChannel = true
-        statusMessage = "Opening channel..."
-
-        Task {
-            do {
-                ensureLSPConnected()
-                // Reserve some sats for fees
-                let channelSats = spendable - 5_000
-                try await nodeService.connectAndOpenChannel(
-                    pubkey: activeLSP.pubkey,
-                    address: activeLSP.address,
-                    amountSats: channelSats
-                )
-                await MainActor.run {
-                    refreshBalances()
-                    statusMessage = "Channel opening..."
-                }
-            } catch {
-                await MainActor.run {
-                    statusMessage = "Open channel failed: \(error.localizedDescription)"
-                }
-            }
-            await MainActor.run {
-                isOpeningChannel = false
-            }
-        }
-    }
-
     /// The channel Move splices into: ready, with its funding confirmed. A zero-conf channel is ready
     /// before its funding reaches the chain, and a splice of it could then never be broadcast (#467).
     nonisolated static func moveChannel(in channels: [ChannelDetails]) -> ChannelDetails? {
@@ -4435,6 +4378,7 @@ class AppState {
             performBackgroundStop()
             throw CancellationError()
         }
+        channelOpenService.reconcile(listedChannels: channelSnapshots, lspPubkey: activeLSP.pubkey)
     }
 
     // MARK: - Balance Refresh
@@ -4580,6 +4524,7 @@ class AppState {
     func refreshBalances() {
         nodeService.refreshChannels()
         guard let balances = nodeService.balances() else { return }
+        channelOpenService.reconcile(listedChannels: channelSnapshots, lspPubkey: activeLSP.pubkey)
         // Read right after the balance so deposit detection compares the two. They are separate
         // reads: a wallet sync landing between them can put a txid in the baseline without its
         // sats, and that one deposit may then be recorded twice. Balances are unaffected.
