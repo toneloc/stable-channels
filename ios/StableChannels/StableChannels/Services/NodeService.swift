@@ -470,24 +470,40 @@ class NodeService: AppNodeService {
         node.map { WalletInboundOnchain($0.listPayments()) }
     }
 
-    func connectAndOpenChannelWithAll(pubkey: String, address: String) async throws -> String {
+    func connect(pubkey: String, address: String) async throws {
         guard let node else { throw NodeServiceError.notRunning }
         // connect() blocks on TCP + Noise XK handshake; keep it off the caller's actor.
+        try await Task.detached(priority: .userInitiated) {
+            try NodeService.typingOpenErrors { try node.connect(nodeId: pubkey, address: address, persist: true) }
+        }.value
+    }
+
+    func openChannelWithAll(pubkey: String, address: String) async throws -> String {
+        guard let node else { throw NodeServiceError.notRunning }
         let userChannelId = try await Task.detached(priority: .userInitiated) {
-            do {
-                try node.connect(nodeId: pubkey, address: address, persist: true)
-                return try node.open0reserveChannelWithAll(
+            try NodeService.typingOpenErrors {
+                try node.open0reserveChannelWithAll(
                     nodeId: pubkey,
                     address: address,
                     pushToCounterpartyMsat: nil,
                     channelConfig: nil
                 )
-            } catch let error as NodeError {
-                throw ChannelOpenFailure(error) ?? error
             }
         }.value
         refreshChannels()
         return userChannelId
+    }
+
+    private static func typingOpenErrors<T>(_ body: () throws -> T) throws -> T {
+        do { return try body() } catch let error as NodeError { throw ChannelOpenFailure(error) ?? error }
+    }
+
+    func syncOnchainAndListChannels() async throws -> [ChannelSnapshot] {
+        guard let node else { throw NodeServiceError.notRunning }
+        // A full wallet sync blocks on the chain server; keep it off the caller's actor.
+        try await Task.detached(priority: .userInitiated) { try node.syncWallets() }.value
+        refreshChannels()
+        return channels.map(ChannelSnapshot.init)
     }
 
     func listsOnchainTx(_ txid: String) -> Bool {

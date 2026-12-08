@@ -1,4 +1,5 @@
 import Foundation
+import LDKNode
 
 /// An open from on-chain funds, saved before the node is asked so it survives a restart.
 struct PendingChannelOpen: Codable, Equatable {
@@ -20,6 +21,22 @@ struct PendingChannelOpen: Codable, Equatable {
     /// The user gave up an open whose funding never reached the network. Saved before the node is asked
     /// to close its channel; the funding stays saved until that close arrives.
     var cancelRequested = false
+    /// The channel a cancel closes, so its amount can be left out of the balance once the cancel ends the open.
+    var cancelChannelId: String?
+    /// When the channel became ready while the wallet did not list the funding yet.
+    var readyAt: Date?
+
+    /// The channel is ready, but until the wallet lists the funding its balance still holds the coins the funding
+    /// spent. A wallet sync that ended after the ready also ends it, so a missing row never holds sends forever.
+    func afterReady(fundingInWallet: Bool, lastSyncEndedAt: Date?, now: Date) -> ChannelOpenStep {
+        if fundingInWallet { return .ready }
+        guard let readyAt else {
+            var kept = self
+            kept.readyAt = now
+            return .save(kept)
+        }
+        return lastSyncEndedAt.map { $0 > readyAt } == true ? .ready : .unrelated
+    }
 
     /// The close of the open's channel after its funding was sent. A cancel whose funding the wallet lists
     /// came too late: the funding reached the network, so the close is a real one.
@@ -90,6 +107,8 @@ extension PendingChannelOpen {
         fundingTxid = try container.decodeIfPresent(String.self, forKey: .fundingTxid)
         fundedAt = try container.decodeIfPresent(Date.self, forKey: .fundedAt)
         cancelRequested = try container.decodeIfPresent(Bool.self, forKey: .cancelRequested) ?? false
+        cancelChannelId = try container.decodeIfPresent(String.self, forKey: .cancelChannelId)
+        readyAt = try container.decodeIfPresent(Date.self, forKey: .readyAt)
     }
 }
 
@@ -102,6 +121,18 @@ struct ChannelOpenProgress: Equatable {
     let requiredConfirmations: Int?
     /// The funding never reached the network, so the user can give the open up.
     let canCancel: Bool
+
+    /// Nil without an open, and once its channel is ready though the open is kept until the wallet lists its funding.
+    static func of(_ open: PendingChannelOpen?, channel: ChannelSnapshot?, canCancel: Bool) -> ChannelOpenProgress? {
+        guard let open, open.readyAt == nil else { return nil }
+        return ChannelOpenProgress(
+            amountSats: open.amountSats > 0 ? open.amountSats : nil,
+            fundingTxid: open.fundingTxid?.isEmpty == false ? open.fundingTxid : nil,
+            confirmations: channel?.confirmations.map(Int.init),
+            requiredConfirmations: channel?.confirmationsRequired.map(Int.init),
+            canCancel: canCancel
+        )
+    }
 }
 
 /// A node channel event as the saved open sees it.
@@ -115,10 +146,18 @@ struct ChannelOpenEvent: Equatable {
     let counterpartyNodeId: String?
     /// Nil when the node no longer lists the channel.
     let isOutbound: Bool?
+    /// The close's reason shows the channel was funded, though the open never saw its funding.
+    var closeProvesFunding = false
+
+    /// A commitment on chain, or a cooperative close, which LDK reports apart for an unfunded channel.
+    static func provesFunding(_ reason: ClosureReason?) -> Bool {
+        if case .commitmentTxConfirmed = reason { return true }
+        return ClosedChannelFunds.isCooperative(reason)
+    }
 }
 
 /// The channel of an open that ended with nothing moved, so its close event is never taken for a channel close.
-struct EndedOpen: Equatable {
+struct EndedOpen: Codable, Equatable {
     let userChannelId: String
     let wasCancelled: Bool
 }

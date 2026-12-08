@@ -95,8 +95,11 @@ struct HomeSavingsSectionView: View {
                 String(localized: "channel_open_cancel_confirm", defaultValue: "Cancel opening"),
                 role: .destructive
             ) {
-                if let message = appState.channelOpenService.cancel().message {
-                    appState.statusMessage = message
+                Task {
+                    let outcome = await appState.channelOpenService.cancel(chainURLs: appState.chainLookupURLs)
+                    // The cancel synced the wallet, so the open and balances are read again.
+                    appState.refreshBalances()
+                    if let message = outcome.message { appState.statusMessage = message }
                 }
             }
         } message: {

@@ -380,7 +380,7 @@ class AppState {
                 || !stableChannel.userChannelId.isEmpty
                 || hasReadyChannel,
             isChannelClosing: isChannelClosing,
-            isOpeningChannel: channelOpenService.onchainHoldsFunding(nodeListsChannel: !nodeService.channels.isEmpty),
+            isOpeningChannel: channelOpenService.onchainHoldsFunding(listedChannels: channelSnapshots),
             isSweeping: isSweeping
         )
     }
@@ -2095,9 +2095,9 @@ class AppState {
                 ackToken: ackToken
             )
 
-        case .channelClosed(let channelId, let userChannelId, let counterpartyNodeId, let reason):
+        case .channelClosed(let channelId, let userChannelId, let counterparty, let reason):
             // An open that ended with nothing moved: no close to record or recover, only its channel to forget.
-            if let message = routeToChannelOpen(.closed, userChannelId, counterpartyNodeId).endedWithNothingMoved {
+            if let message = routeToChannelOpen(.closed, userChannelId, counterparty, reason).endedWithNothingMoved {
                 rememberCooperativeClose(channelId, reason)
                 if stableChannel.userChannelId == userChannelId {
                     stableChannel.forgetChannel()
@@ -2110,7 +2110,7 @@ class AppState {
             handleChannelClosed(
                 channelId: channelId,
                 userChannelId: userChannelId,
-                counterpartyNodeId: counterpartyNodeId,
+                counterpartyNodeId: counterparty,
                 reason: reason
             )
 
@@ -2865,15 +2865,14 @@ class AppState {
 
     /// What a channel event is to the saved open; a channel the wallet recorded is never its refusal.
     private func routeToChannelOpen(
-        _ kind: ChannelOpenEvent.Kind,
-        _ userChannelId: UserChannelId,
-        _ counterpartyNodeId: PublicKey?
+        _ kind: ChannelOpenEvent.Kind, _ userChannelId: UserChannelId,
+        _ counterpartyNodeId: PublicKey?, _ reason: ClosureReason? = nil
     ) -> ChannelOpenStep {
         channelOpenService.handle(
             kind, userChannelId: userChannelId, counterparty: counterpartyNodeId, listedChannels: channelSnapshots,
             knownChannelIds: Set([stableChannel.userChannelId])
                 .union(databaseService?.channelRepo.recordedIds(userChannelId) ?? []),
-            lspPubkey: activeLSP.pubkey
+            lspPubkey: activeLSP.pubkey, closeReason: reason
         )
     }
 
@@ -4217,7 +4216,7 @@ class AppState {
         depositBaseline.advance(to: currentOnchain, wallet: walletInbound.txids)
     }
 
-    private var chainLookupURLs: [String] {
+    var chainLookupURLs: [String] {
         Constants.chainLookupURLs(preferred: chainURL)
     }
 
@@ -4557,8 +4556,9 @@ class AppState {
 
     func refreshBalances() {
         nodeService.refreshChannels()
-        guard let balances = nodeService.balances() else { return }
+        // Before the balances: a wallet sync landing between the two then shows the opening rule, never a double count.
         channelOpenService.reconcile(listedChannels: channelSnapshots, lspPubkey: activeLSP.pubkey)
+        guard let balances = nodeService.balances() else { return }
         // Read right after the balance so deposit detection compares the two. They are separate
         // reads: a wallet sync landing between them can put a txid in the baseline without its
         // sats, and that one deposit may then be recorded twice. Balances are unaffected.
@@ -4568,7 +4568,7 @@ class AppState {
         }
         let rawOnchain = balances.totalOnchainBalanceSats
         let rawSpendable = balances.spendableOnchainBalanceSats
-        let lightning = balances.totalLightningBalanceSats
+        let lightning = channelOpenService.cancelledOpens.lightningSats(balances)
 
         // Reconcile database channels: LDK is the source of truth for channel existence.
         // Stale database rows from closed channels can cause incorrect aggregate Stable USD balances.
@@ -4651,7 +4651,7 @@ class AppState {
             coopClosedChannelIds: Set(
                 UserDefaults(suiteName: Constants.appGroupIdentifier)?
                     .stringArray(forKey: Self.coopClosedChannelIdsKey) ?? []
-            ),
+            ).union(channelOpenService.cancelledOpens.channelIds),
             currentHeight: nodeService.node?.status().currentBestBlock.height ?? 0
         )
         runToRemoteRecovery(ldkHandlesClose: ClosedChannelFunds.ldkHandlesClose(
