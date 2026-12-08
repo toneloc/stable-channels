@@ -269,7 +269,14 @@ final class ToRemoteRecoveryTests: XCTestCase {
         let found = await recovery.state.found
         XCTAssertEqual(
             found,
-            [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45, fundingTxid: funding)]
+            [ToRemoteRecovery.Output(
+                txid: close,
+                vout: 3,
+                valueSats: 94467,
+                keyIndex: 45,
+                fundingTxid: funding,
+                fundingVout: 0
+            )]
         )
     }
 
@@ -284,7 +291,14 @@ final class ToRemoteRecoveryTests: XCTestCase {
         let state = await recovery.state
         XCTAssertEqual(
             state.found,
-            [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45, fundingTxid: funding)]
+            [ToRemoteRecovery.Output(
+                txid: close,
+                vout: 3,
+                valueSats: 94467,
+                keyIndex: 45,
+                fundingTxid: funding,
+                fundingVout: 0
+            )]
         )
         XCTAssertEqual(state.fundingTxid, funding)
         XCTAssertNil(state.checkedFundingTxid)
@@ -309,7 +323,14 @@ final class ToRemoteRecoveryTests: XCTestCase {
         let found = await recovery.state.found
         XCTAssertEqual(
             found,
-            [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45, fundingTxid: funding)]
+            [ToRemoteRecovery.Output(
+                txid: close,
+                vout: 3,
+                valueSats: 94467,
+                keyIndex: 45,
+                fundingTxid: funding,
+                fundingVout: 0
+            )]
         )
     }
 
@@ -326,7 +347,14 @@ final class ToRemoteRecoveryTests: XCTestCase {
             let found = await recovery.state.found
             XCTAssertEqual(
                 found,
-                [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45, fundingTxid: funding)],
+                [ToRemoteRecovery.Output(
+                    txid: close,
+                    vout: 3,
+                    valueSats: 94467,
+                    keyIndex: 45,
+                    fundingTxid: funding,
+                    fundingVout: 0
+                )],
                 "value \(bad)"
             )
         }
@@ -352,7 +380,14 @@ final class ToRemoteRecoveryTests: XCTestCase {
         let found = await recovery.state.found
         XCTAssertEqual(
             found,
-            [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45, fundingTxid: funding)]
+            [ToRemoteRecovery.Output(
+                txid: close,
+                vout: 3,
+                valueSats: 94467,
+                keyIndex: 45,
+                fundingTxid: funding,
+                fundingVout: 0
+            )]
         )
     }
 
@@ -364,7 +399,14 @@ final class ToRemoteRecoveryTests: XCTestCase {
         let found = await recovery.state.found
         XCTAssertEqual(
             found,
-            [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45, fundingTxid: funding)]
+            [ToRemoteRecovery.Output(
+                txid: close,
+                vout: 3,
+                valueSats: 94467,
+                keyIndex: 45,
+                fundingTxid: funding,
+                fundingVout: 0
+            )]
         )
         let pending = await recovery.pendingSats
         XCTAssertEqual(pending, 94467)
@@ -675,14 +717,13 @@ final class ToRemoteRecoveryTests: XCTestCase {
         XCTAssertEqual(ToRemoteMockURLProtocol.posted, [atFloor.hex])
     }
 
-    func testWithoutAVoutTheChannelOutputIsFoundByItsWitness() async {
+    func testWithoutAVoutTheChannelOutputIsTheP2WSHOne() async {
         // Output 0 is the LSP's change, still unspent; output 1 is the channel, closed by coop.
         ToRemoteMockURLProtocol.routes["/api/tx/\(funding)"] =
             "{\"vout\":[\(lspOutput),{\"scriptpubkey\":\"\(p2wsh)\",\"value\":200000}]}"
         ToRemoteMockURLProtocol.routes["/api/tx/\(funding)/outspends"] =
             "[{\"spent\":false},{\"spent\":true,\"txid\":\"\(close)\",\"vin\":0,\"status\":{\"confirmed\":true}}]"
-        ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] =
-            "{\"vin\":[{\"txid\":\"\(funding)\",\"vout\":1,\"witness\":[\"\",\"30\",\"30\",\"\(multisig)\"]}],\"vout\":[\(lspOutput)]}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] = "{\"vout\":[\(lspOutput)]}"
         let recovery = recovery()
         await recovery.start(fundingTxid: funding, fundingVout: nil)
         await runNow(recovery)
@@ -691,11 +732,13 @@ final class ToRemoteRecoveryTests: XCTestCase {
         XCTAssertEqual(state.checkedFundingTxid, funding)
     }
 
-    func testWithoutAVoutAnUnrelatedSpendDoesNotEndTheCheck() async {
+    func testWithoutAVoutASpendOfAnOutputThatIsNotAChannelDoesNotEndTheCheck() async {
+        // Output 0 is our channel, still open; output 1 is the opener's change.
+        ToRemoteMockURLProtocol.routes["/api/tx/\(funding)"] =
+            "{\"vout\":[{\"scriptpubkey\":\"\(p2wsh)\",\"value\":200000},\(lspOutput)]}"
         ToRemoteMockURLProtocol.routes["/api/tx/\(funding)/outspends"] =
             "[{\"spent\":false},{\"spent\":true,\"txid\":\"\(close)\",\"vin\":0,\"status\":{\"confirmed\":true}}]"
-        ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] =
-            "{\"vin\":[{\"txid\":\"\(funding)\",\"vout\":1,\"witness\":[\"30\",\"02aa\"]}],\"vout\":[\(lspOutput)]}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] = "{\"vout\":[\(lspOutput)]}"
         let recovery = recovery()
         await recovery.start(fundingTxid: funding, fundingVout: nil)
         await runNow(recovery)
@@ -730,7 +773,14 @@ final class ToRemoteRecoveryTests: XCTestCase {
         XCTAssertEqual(state.fundingTxid, funding)
         XCTAssertEqual(
             state.found,
-            [ToRemoteRecovery.Output(txid: close, vout: 1, valueSats: 94467, keyIndex: 45, fundingTxid: funding)]
+            [ToRemoteRecovery.Output(
+                txid: close,
+                vout: 1,
+                valueSats: 94467,
+                keyIndex: 45,
+                fundingTxid: funding,
+                fundingVout: 1
+            )]
         )
 
         // Once our channel's output closes too, it ends.
@@ -910,6 +960,105 @@ final class ToRemoteRecoveryTests: XCTestCase {
         XCTAssertEqual(addressRequests.count, 1)
     }
 
+    private let otherClose = String(repeating: "cc", count: 32)
+    /// The other channel's close confirmed; an explorer that hasn't seen ours.
+    private var onlyTheOtherChannelSpent: String {
+        "[{\"spent\":false},{\"spent\":true,\"txid\":\"\(otherClose)\",\"vin\":0,\"status\":{\"confirmed\":true}}]"
+    }
+
+    /// A funding tx with two channel outputs: ours at 0 and another channel's at 1.
+    private func twoChannelsOursUnconfirmed() {
+        ToRemoteMockURLProtocol.routes["/api/tx/\(funding)"] =
+            "{\"vout\":[{\"scriptpubkey\":\"\(p2wsh)\",\"value\":200000},{\"scriptpubkey\":\"\(p2wsh)\",\"value\":50000}]}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(funding)/outspends"] =
+            "[{\"spent\":true,\"txid\":\"\(close)\",\"vin\":0,\"status\":{\"confirmed\":false}},{\"spent\":false}]"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] =
+            "{\"vout\":[\(lspOutput),{\"scriptpubkey\":\"\(ours)\",\"value\":94467}]}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)/outspends"] = "[{\"spent\":false},{\"spent\":false}]"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(otherClose)"] = "{\"vout\":[\(lspOutput)]}"
+    }
+
+    func testWithoutAVoutAnotherChannelsCloseDoesNotDropWhatWasFound() async {
+        twoChannelsOursUnconfirmed()
+        var recovery = recovery()
+        await recovery.start(fundingTxid: funding, fundingVout: nil)
+        await runNow(recovery)
+        var pending = await recovery.pendingSats
+        XCTAssertEqual(pending, 94467)
+
+        ToRemoteMockURLProtocol.routes["/api/tx/\(funding)/outspends"] = onlyTheOtherChannelSpent
+        recovery = later(by: ToRemoteRecovery.backoffSeconds(1))
+        await runNow(recovery)
+        pending = await recovery.pendingSats
+        XCTAssertEqual(pending, 94467)
+
+        // Another commitment replaces our close while the other channel's output is unspent: what the replaced close
+        // paid is dropped.
+        let replacement = String(repeating: "bb", count: 32)
+        ToRemoteMockURLProtocol.routes["/api/tx/\(funding)/outspends"] =
+            "[{\"spent\":true,\"txid\":\"\(replacement)\",\"vin\":0,\"status\":{\"confirmed\":false}},{\"spent\":false}]"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(replacement)"] = "{\"vout\":[{\"scriptpubkey\":\"\(ours)\",\"value\":94000}]}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(replacement)/outspends"] = "[{\"spent\":false}]"
+        recovery = later(by: ToRemoteRecovery.backoffSeconds(2))
+        await runNow(recovery)
+        pending = await recovery.pendingSats
+        XCTAssertEqual(pending, 94000)
+    }
+
+    func testAOneTimeCheckWithoutAVoutIsNotEndedByAnotherChannelsClose() async {
+        twoChannelsOursUnconfirmed()
+        var recovery = recovery()
+        await recovery.startAfterRestore(fundingTxid: funding, repeats: false)
+        await runNow(recovery)
+
+        ToRemoteMockURLProtocol.routes["/api/tx/\(funding)/outspends"] = onlyTheOtherChannelSpent
+        recovery = later(by: ToRemoteRecovery.backoffSeconds(1))
+        await runNow(recovery)
+        var fundingTxid = await recovery.state.fundingTxid
+        var pending = await recovery.pendingSats
+        XCTAssertEqual(fundingTxid, funding)
+        XCTAssertEqual(pending, 94467)
+
+        // Both closes confirm: it ends, and our output is still to sweep.
+        ToRemoteMockURLProtocol.routes["/api/tx/\(funding)/outspends"] =
+            "[{\"spent\":true,\"txid\":\"\(close)\",\"vin\":0,\"status\":{\"confirmed\":true}},{\"spent\":true,\"txid\":\"\(otherClose)\",\"vin\":0,\"status\":{\"confirmed\":true}}]"
+        recovery = later(by: ToRemoteRecovery.backoffSeconds(2))
+        await runNow(recovery)
+        fundingTxid = await recovery.state.fundingTxid
+        pending = await recovery.pendingSats
+        XCTAssertNil(fundingTxid)
+        XCTAssertEqual(pending, 94467)
+    }
+
+    func testACheckThatEndsAfterItsSweepConfirmedForgetsTheSweepAddress() async {
+        // Our close is confirmed, but the other channel's output is unspent, so the check goes on while our output is
+        // tracked.
+        twoChannelsOursUnconfirmed()
+        ToRemoteMockURLProtocol.routes["/api/tx/\(funding)/outspends"] =
+            "[{\"spent\":true,\"txid\":\"\(close)\",\"vin\":0,\"status\":{\"confirmed\":true}},{\"spent\":false}]"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)/outspend/1"] = "{\"spent\":false}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)/status"] = "{\"confirmed\":true}"
+        var recovery = recovery()
+        await recovery.startAfterRestore(fundingTxid: funding, repeats: false)
+        await runNow(recovery)
+        recovery = later(by: ToRemoteRecovery.settleIntervalSeconds)
+        await runNow(recovery)
+        var destination = await recovery.state.destination
+        XCTAssertEqual(ToRemoteMockURLProtocol.posted.count, 1)
+        XCTAssertEqual(destination, address)
+
+        let sweep =
+            "{\"spent\":true,\"txid\":\"\(String(repeating: "ee", count: 32))\",\"vin\":0,\"status\":{\"confirmed\":true}}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)/outspend/1"] = sweep
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)/outspends"] = "[{\"spent\":false},\(sweep)]"
+        recovery = later(by: ToRemoteRecovery.backoffSeconds(2))
+        await runNow(recovery)
+        let active = await recovery.state.active
+        destination = await recovery.state.destination
+        XCTAssertFalse(active)
+        XCTAssertNil(destination)
+    }
+
     func testAnotherChannelsCloseKeepsAnEarlierChannelsOutput() async {
         closePaysUs(confirmed: false)
         let recovery = recovery()
@@ -952,7 +1101,14 @@ final class ToRemoteRecoveryTests: XCTestCase {
         var state = await recovery.state
         XCTAssertEqual(
             state.found,
-            [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45, fundingTxid: funding)]
+            [ToRemoteRecovery.Output(
+                txid: close,
+                vout: 3,
+                valueSats: 94467,
+                keyIndex: 45,
+                fundingTxid: funding,
+                fundingVout: 0
+            )]
         )
         // It could still be replaced by another commitment, so the funding output is watched.
         XCTAssertEqual(state.fundingTxid, funding)
@@ -966,7 +1122,14 @@ final class ToRemoteRecoveryTests: XCTestCase {
         XCTAssertEqual(state.checkedFundingTxid, funding)
         XCTAssertEqual(
             state.found,
-            [ToRemoteRecovery.Output(txid: close, vout: 3, valueSats: 94467, keyIndex: 45, fundingTxid: funding)]
+            [ToRemoteRecovery.Output(
+                txid: close,
+                vout: 3,
+                valueSats: 94467,
+                keyIndex: 45,
+                fundingTxid: funding,
+                fundingVout: 0
+            )]
         )
     }
 
@@ -998,7 +1161,14 @@ final class ToRemoteRecoveryTests: XCTestCase {
         let pending = await recovery.pendingSats
         XCTAssertEqual(
             found,
-            [ToRemoteRecovery.Output(txid: replacement, vout: 0, valueSats: 94000, keyIndex: 45, fundingTxid: funding)]
+            [ToRemoteRecovery.Output(
+                txid: replacement,
+                vout: 0,
+                valueSats: 94000,
+                keyIndex: 45,
+                fundingTxid: funding,
+                fundingVout: 0
+            )]
         )
         XCTAssertEqual(pending, 94000)
 

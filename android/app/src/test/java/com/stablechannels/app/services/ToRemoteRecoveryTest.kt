@@ -172,7 +172,16 @@ class ToRemoteRecoveryTest {
         recovery.start(funding, 0)
         recovery.runNow()
         assertEquals(
-            listOf(ToRemoteRecovery.Output(close, 3, 94_467, 45, fundingTxid = funding)),
+            listOf(
+                ToRemoteRecovery.Output(
+                    close,
+                    3,
+                    94_467,
+                    45,
+                    fundingTxid = funding,
+                    fundingVout = 0,
+                )
+            ),
             recovery.state.found,
         )
         assertEquals(94_467, recovery.pendingSats)
@@ -549,15 +558,13 @@ class ToRemoteRecoveryTest {
     }
 
     @Test
-    fun withoutAVoutTheChannelOutputIsFoundByItsWitness() {
-        val multisig = "5221" + "02".padEnd(66, '1') + "21" + "03".padEnd(66, '2') + "52ae"
+    fun withoutAVoutTheChannelOutputIsTheP2wshOne() {
         // Output 0 is the LSP's change, still unspent; output 1 is the channel, closed by coop.
         routes["/tx/$funding"] =
             """{"vout":[$lspOutput,{"scriptpubkey":"$p2wsh","value":200000}]}"""
         routes["/tx/$funding/outspends"] =
             """[{"spent":false},{"spent":true,"txid":"$close","vin":0,"status":{"confirmed":true}}]"""
-        routes["/tx/$close"] =
-            """{"vin":[{"txid":"$funding","vout":1,"witness":["","30","30","$multisig"]}],"vout":[$lspOutput]}"""
+        routes["/tx/$close"] = """{"vout":[$lspOutput]}"""
         val recovery = recovery()
         recovery.start(funding, null)
         recovery.runNow()
@@ -591,7 +598,16 @@ class ToRemoteRecoveryTest {
         recovery.runNow()
         assertEquals(funding, recovery.state.fundingTxid)
         assertEquals(
-            listOf(ToRemoteRecovery.Output(close, 1, 94_467, 45, fundingTxid = funding)),
+            listOf(
+                ToRemoteRecovery.Output(
+                    close,
+                    1,
+                    94_467,
+                    45,
+                    fundingTxid = funding,
+                    fundingVout = 1,
+                )
+            ),
             recovery.state.found,
         )
 
@@ -763,6 +779,96 @@ class ToRemoteRecoveryTest {
         assertEquals(1, addressRequests)
     }
 
+    private val otherClose = "cc".repeat(32)
+    /** The other channel's close confirmed; an explorer that hasn't seen ours. */
+    private val onlyTheOtherChannelSpent =
+        """[{"spent":false},{"spent":true,"txid":"$otherClose","vin":0,"status":{"confirmed":true}}]"""
+
+    /** A funding tx with two channel outputs: ours at 0 and another channel's at 1. */
+    private fun twoChannelsOursUnconfirmed() {
+        routes["/tx/$funding"] =
+            """{"vout":[{"scriptpubkey":"$p2wsh","value":200000},{"scriptpubkey":"$p2wsh","value":50000}]}"""
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$close","vin":0,"status":{"confirmed":false}},{"spent":false}]"""
+        routes["/tx/$close"] = """{"vout":[$lspOutput,{"scriptpubkey":"$ours","value":94467}]}"""
+        routes["/tx/$close/outspends"] = """[{"spent":false},{"spent":false}]"""
+        routes["/tx/$otherClose"] = """{"vout":[$lspOutput]}"""
+    }
+
+    @Test
+    fun withoutAVoutAnotherChannelsCloseDoesNotDropWhatWasFound() {
+        twoChannelsOursUnconfirmed()
+        val recovery = recovery()
+        recovery.start(funding, null)
+        recovery.runNow()
+        assertEquals(94_467, recovery.pendingSats)
+
+        routes["/tx/$funding/outspends"] = onlyTheOtherChannelSpent
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertEquals(94_467, recovery.pendingSats)
+
+        // Another commitment replaces our close while the other channel's output is unspent:
+        // what the replaced close paid is dropped.
+        val replacement = "bb".repeat(32)
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$replacement","vin":0,"status":{"confirmed":false}},{"spent":false}]"""
+        routes["/tx/$replacement"] = """{"vout":[{"scriptpubkey":"$ours","value":94000}]}"""
+        routes["/tx/$replacement/outspends"] = """[{"spent":false}]"""
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertEquals(94_000L, recovery.pendingSats)
+    }
+
+    @Test
+    fun aOneTimeCheckWithoutAVoutIsNotEndedByAnotherChannelsClose() {
+        twoChannelsOursUnconfirmed()
+        val recovery = recovery()
+        recovery.startAfterRestore(funding, null, repeat = false)
+        recovery.runNow()
+
+        routes["/tx/$funding/outspends"] = onlyTheOtherChannelSpent
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertEquals(funding, recovery.state.fundingTxid)
+        assertEquals(94_467, recovery.pendingSats)
+
+        // Both closes confirm: it ends, and our output is still to sweep.
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$close","vin":0,"status":{"confirmed":true}},{"spent":true,"txid":"$otherClose","vin":0,"status":{"confirmed":true}}]"""
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertNull(recovery.state.fundingTxid)
+        assertEquals(94_467, recovery.pendingSats)
+    }
+
+    @Test
+    fun aCheckThatEndsAfterItsSweepConfirmedForgetsTheSweepAddress() {
+        // Our close is confirmed, but the other channel's output is unspent, so the check goes on
+        // while our output is tracked.
+        twoChannelsOursUnconfirmed()
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$close","vin":0,"status":{"confirmed":true}},{"spent":false}]"""
+        routes["/tx/$close/outspend/1"] = """{"spent":false}"""
+        routes["/tx/$close/status"] = """{"confirmed":true}"""
+        val recovery = recovery()
+        recovery.startAfterRestore(funding, null, repeat = false)
+        recovery.runNow()
+        afterSettleInterval()
+        recovery.runNow()
+        assertEquals(1, posted.size)
+        assertEquals(address, recovery.state.destination)
+
+        val sweep =
+            """{"spent":true,"txid":"${"ee".repeat(32)}","vin":0,"status":{"confirmed":true}}"""
+        routes["/tx/$close/outspend/1"] = sweep
+        routes["/tx/$close/outspends"] = """[{"spent":false},$sweep]"""
+        clock = maxOf(clock + ToRemoteRecovery.SETTLE_INTERVAL_MS, recovery.state.nextAt)
+        recovery.runNow()
+        assertFalse(recovery.state.active)
+        assertNull(recovery.state.destination)
+    }
+
     @Test
     fun anotherFundingSearchKeepsAnEarlierChannelsOutput() {
         closePaysUs(confirmed = false)
@@ -798,7 +904,16 @@ class ToRemoteRecoveryTest {
         assertNull(recovery.state.fundingTxid)
         assertEquals(funding, recovery.state.checkedFundingTxid)
         assertEquals(
-            listOf(ToRemoteRecovery.Output(close, 3, 94_467, 45, fundingTxid = funding)),
+            listOf(
+                ToRemoteRecovery.Output(
+                    close,
+                    3,
+                    94_467,
+                    45,
+                    fundingTxid = funding,
+                    fundingVout = 0,
+                )
+            ),
             recovery.state.found,
         )
     }
@@ -829,11 +944,13 @@ class ToRemoteRecoveryTest {
     }
 
     @Test
-    fun withoutAVoutAnUnrelatedSpendDoesNotEndTheCheck() {
+    fun withoutAVoutASpendOfAnOutputThatIsNotAChannelDoesNotEndTheCheck() {
+        // Output 0 is our channel, still open; output 1 is the opener's change.
+        routes["/tx/$funding"] =
+            """{"vout":[{"scriptpubkey":"$p2wsh","value":200000},$lspOutput]}"""
         routes["/tx/$funding/outspends"] =
-            """[{"spent":false},{"spent":true,"txid":"$close","vin":0}]"""
-        routes["/tx/$close"] =
-            """{"vin":[{"txid":"$funding","vout":1,"witness":["30","02aa"]}],"vout":[$lspOutput]}"""
+            """[{"spent":false},{"spent":true,"txid":"$close","vin":0,"status":{"confirmed":true}}]"""
+        routes["/tx/$close"] = """{"vout":[$lspOutput]}"""
         val recovery = recovery()
         recovery.start(funding, null)
         recovery.runNow()

@@ -23,6 +23,8 @@ actor ToRemoteRecovery {
         var swept: Bool?
         /// The funding txid whose search found it; nil when saved by an older build.
         var fundingTxid: String?
+        /// The funding output its close spends; nil when saved by an older build.
+        var fundingVout: UInt32?
     }
 
     struct State: Codable, Equatable {
@@ -197,12 +199,13 @@ actor ToRemoteRecovery {
         let newOutputs = (result?.outputs ?? []).filter { output in
             !s.found.contains { $0.txid == output.txid && $0.vout == output.vout }
         }
-        // An output this search found in a close that no longer spends our channel's output was replaced by another
-        // commitment, so it will never confirm. A reply that shows no spender of our channel's output (an explorer
-        // that hasn't seen the close) says nothing about it.
+        // An output this search found in a close that no longer spends the funding output it spent was replaced by
+        // another commitment, so it will never confirm. A reply that shows that funding output unspent (an explorer
+        // that hasn't seen the close) says nothing.
         let stillSpent: (Output) -> Bool = { output in
-            guard let result, !result.channelCloses.isEmpty, output.fundingTxid == fundingTxid else { return true }
-            return result.closes.contains(output.txid)
+            guard output.fundingTxid == fundingTxid, let index = output.fundingVout,
+                  let spender = result?.spenders[Int(index)] else { return true }
+            return spender == output.txid
         }
         // A one-time check doesn't end on a close still waiting to confirm, nor while an output this search found is
         // still tracked.
@@ -223,6 +226,8 @@ actor ToRemoteRecovery {
             if ends, possible {
                 current.fundingTxid = nil
                 current.checkedFundingTxid = fundingTxid
+                // Nothing left to sweep: the next recovery gets a fresh address.
+                if current.found.isEmpty { current.destination = nil }
             }
             current.attempts += 1
             current.nextAt = time + (daily ? Self.maxBackoffSeconds : Self.backoffSeconds(current.attempts))
@@ -236,24 +241,24 @@ actor ToRemoteRecovery {
         if !state.active { log("TO_REMOTE_RECOVERY_END", ["found": result?.paid == true]) }
     }
 
-    /// What spends the funding output now: the outputs paying our keys, the closes seen, and whether our channel's
-    /// close is confirmed. Only then does the search end, as an unconfirmed close can still be replaced by another
-    /// commitment. With no saved vout our channel's output is one of the funding tx's P2WSH outputs, and there may be
-    /// others (another channel opened in the same tx, or an output added to end this search), so it counts as closed
-    /// once every one of them is. Nil when the explorer can't be reached. Outputs already swept and confirmed are
-    /// left out.
+    /// What spends the funding output now: the outputs paying our keys, the spender of each funding output looked at,
+    /// and whether our channel's close is confirmed. Only then does the search end, as an unconfirmed close can still
+    /// be replaced by another commitment. With no saved vout our channel's output is one of the funding tx's P2WSH
+    /// outputs, and there may be others (another channel opened in the same tx, or an output added to end this
+    /// search), so it counts as closed once every one of them is. Nil when the explorer can't be reached. Outputs
+    /// already swept and confirmed are left out.
     private func findByFunding(_ txid: String, vout: UInt32?, keys: ToRemoteKeys) async -> FundingSpend? {
         // A funding tx no explorer knows is not spent. That is an answer, unlike no reply.
         guard let spends = await getJSON("/tx/\(txid)/outspends", emptyIfMissing: true) as? [Any] else { return nil }
         let indices = vout.map { [Int($0)] } ?? Array(spends.indices)
-        var closes: Set<String> = []
+        var spenders: [Int: String] = [:]
         var found: [Output] = []
         var dropped = false
         var paid = false
         for index in indices {
             // A spend without its txid is no answer for this output.
             guard index < spends.count, let closeTxid = Self.spentBy(spends[index]) else { continue }
-            closes.insert(closeTxid)
+            spenders[index] = closeTxid
             guard let close = await getJSON("/tx/\(closeTxid)") as? [String: Any] else { return nil }
             let outputs = close["vout"] as? [[String: Any]] ?? []
             let matched = outputs.enumerated().compactMap { n, out -> Output? in
@@ -268,7 +273,8 @@ actor ToRemoteRecovery {
                     vout: UInt32(n),
                     valueSats: value,
                     keyIndex: key.index,
-                    fundingTxid: txid
+                    fundingTxid: txid,
+                    fundingVout: UInt32(index)
                 )
             }
             if matched.isEmpty { continue }
@@ -283,7 +289,7 @@ actor ToRemoteRecovery {
         let channelOutputs: [Int]?
         if let vout {
             channelOutputs = [Int(vout)]
-        } else if closes.isEmpty {
+        } else if spenders.isEmpty {
             channelOutputs = []
         } else {
             channelOutputs = await p2wshOutputs(txid)
@@ -295,8 +301,7 @@ actor ToRemoteRecovery {
         let pending = channelOutputs == nil || spent && !closed
         return FundingSpend(
             outputs: found,
-            closes: closes,
-            channelCloses: Set(channelSpends.compactMap { Self.spentBy($0) }),
+            spenders: spenders,
             closed: closed,
             pending: pending,
             paid: paid,
@@ -306,10 +311,8 @@ actor ToRemoteRecovery {
 
     private struct FundingSpend {
         let outputs: [Output]
-        /// The txids spending the funding outputs looked at.
-        let closes: Set<String>
-        /// The txids spending what may be our channel's output.
-        let channelCloses: Set<String>
+        /// What spends each funding output looked at, by its index.
+        let spenders: [Int: String]
         /// Our channel's close is confirmed.
         let closed: Bool
         /// Our channel's close may be in the mempool, so it could still be replaced.
