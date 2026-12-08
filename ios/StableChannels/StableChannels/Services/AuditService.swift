@@ -22,7 +22,7 @@ enum AuditService {
 
     static func log(_ event: String, data: [String: Any]) {
         onLog?(event, data)
-        guard let path = logPath else { return }
+        guard let path = logPath, !path.isEmpty else { return }
         let entry: [String: Any] = [
             "ts": timestampFormatter.string(from: Date()),
             "event": event,

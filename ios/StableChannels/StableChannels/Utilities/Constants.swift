@@ -179,16 +179,20 @@ enum SeedConstants {
 }
 
 extension Constants {
-    /// URLs for the logs the app already writes today (audit log and LDK node log),
-    /// filtered to those that currently exist on disk. Used by the Logs & Diagnostics export UI.
-    static func exportableLogURLs() -> [URL] {
-        let fileManager = FileManager.default
-        let candidates = [
-            URL(fileURLWithPath: LogFile
-                .rotatedPath(for: userDataDir.appendingPathComponent("audit_log.txt").path)),
-            userDataDir.appendingPathComponent("audit_log.txt"),
-            userDataDir.appendingPathComponent("ldk-node.log")
-        ]
-        return candidates.filter { fileManager.fileExists(atPath: $0.path) }
+    /// Size at which the LDK node log rotates at the next node start.
+    static let ldkLogMaxBytes: UInt64 = 10 * 1024 * 1024
+
+    /// The logs the app and the notification extension write, each with its rotated copy, filtered to
+    /// those on disk. The extension writes to the app group folder, not `userDataDir`.
+    static func exportableLogURLs(
+        userDir: URL = userDataDir,
+        groupDir: URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier)
+    ) -> [URL] {
+        let current = [
+            userDir.appendingPathComponent("audit_log.txt"),
+            userDir.appendingPathComponent("ldk-node.log")
+        ] + (groupDir.map { [$0.appendingPathComponent("nse_debug.log")] } ?? [])
+        let withRotated = current.flatMap { [URL(fileURLWithPath: LogFile.rotatedPath(for: $0.path)), $0] }
+        return withRotated.filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 }

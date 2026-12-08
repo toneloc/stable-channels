@@ -14,7 +14,7 @@ enum LogFile {
         defer { lock.unlock() }
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        rotateIfFull(path, maxBytes: maxBytes)
+        rotateLocked(path, maxBytes: maxBytes)
         if let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()
@@ -35,6 +35,13 @@ enum LogFile {
 
     /// Moves the file at `path` aside once it holds `maxBytes` or more, so the next write starts a fresh file.
     static func rotateIfFull(_ path: String, maxBytes: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        rotateLocked(path, maxBytes: maxBytes)
+    }
+
+    /// Callers hold `lock`.
+    private static func rotateLocked(_ path: String, maxBytes: UInt64) {
         let fileManager = FileManager.default
         guard let size = (try? fileManager.attributesOfItem(atPath: path))?[.size] as? UInt64,
               size >= maxBytes else { return }

@@ -99,7 +99,7 @@ Both the main app and NSE access the same data through the App Group container:
 ├── audit_log.txt          # App audit events
 ├── stablechannels.db      # SQLite: channels, trades, payments, price history
 ├── ldk_node_data.sqlite   # LDK internal data
-└── nse_debug.log          # NSE-specific debug log
+└── (app group root) nse_debug.log  # NSE debug log, rotated at 1 MB
 ```
 
 **Shared UserDefaults** (`UserDefaults(suiteName: "group.com.stablechannels.app")`):

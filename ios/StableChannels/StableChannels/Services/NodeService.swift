@@ -320,6 +320,8 @@ class NodeService: AppNodeService {
         let builder = Builder.fromConfig(config: config)
 
         let logPath = dataDir.appendingPathComponent("ldk-node.log").path
+        // LDK appends with no limit; rotating at each start keeps the log to about two sessions.
+        LogFile.rotateIfFull(logPath, maxBytes: Constants.ldkLogMaxBytes)
         builder.setFilesystemLogger(logFilePath: logPath, maxLogLevel: .debug)
 
         builder.setChainSourceEsplora(serverUrl: esploraURL, config: Constants.esploraSyncConfig)
