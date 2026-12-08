@@ -134,6 +134,8 @@ class ToRemoteRecovery(
                 attempts = 0,
                 nextAt = 0,
                 generation = it.generation + 1,
+                // Once nothing is left to sweep, an earlier recovery's address is not reused.
+                destination = if (it.found.isEmpty()) null else it.destination,
             )
         }
         log("TO_REMOTE_RECOVERY_START", mapOf("funding_txid" to fundingTxid, "repeat" to repeat))

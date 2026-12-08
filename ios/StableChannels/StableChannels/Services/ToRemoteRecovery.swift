@@ -138,6 +138,8 @@ actor ToRemoteRecovery {
             $0.attempts = 0
             $0.nextAt = 0
             $0.generation += 1
+            // Once nothing is left to sweep, an earlier recovery's address is not reused.
+            if $0.found.isEmpty { $0.destination = nil }
         }
         log("TO_REMOTE_RECOVERY_START", ["funding_txid": fundingTxid, "repeats": repeats])
     }
@@ -214,9 +216,10 @@ actor ToRemoteRecovery {
             $0.closed || s.oneTime == true && time >= s.until && !$0.pending && !waits
         } ?? false
         // A hostile explorer could list enough outputs to overflow a sum, or give one of ours a value that can't be
-        // real. Real outputs never pass the supply. Such a reply is not an answer, so the search goes on.
-        let sumPossible = OnchainAmount.total(ofOutputSats: (s.found.filter(stillSpent) + newOutputs).map(\.valueSats))
-            != nil
+        // real. Real outputs never pass the supply. Such a reply is not an answer, so the search goes on. The check
+        // covers what is saved: a reply that dropped a value drops no found output.
+        let kept = result?.dropped == true ? s.found : s.found.filter(stillSpent)
+        let sumPossible = OnchainAmount.total(ofOutputSats: (kept + newOutputs).map(\.valueSats)) != nil
         let possible = sumPossible && result?.dropped != true
         let added = sumPossible ? newOutputs : []
         update { current in

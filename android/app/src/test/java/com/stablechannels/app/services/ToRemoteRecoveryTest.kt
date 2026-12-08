@@ -870,6 +870,33 @@ class ToRemoteRecoveryTest {
     }
 
     @Test
+    fun aNewChannelsRecoveryGetsAFreshSweepAddress() {
+        // Our sweep confirms while the search goes on, as the other channel's output is unspent.
+        twoChannelsOursUnconfirmed()
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$close","vin":0,"status":{"confirmed":true}},{"spent":false}]"""
+        routes["/tx/$close/outspend/1"] = """{"spent":false}"""
+        routes["/tx/$close/status"] = """{"confirmed":true}"""
+        val recovery = recovery()
+        recovery.start(funding, null)
+        recovery.runNow()
+        afterSettleInterval()
+        recovery.runNow()
+        val sweep =
+            """{"spent":true,"txid":"${"ee".repeat(32)}","vin":0,"status":{"confirmed":true}}"""
+        routes["/tx/$close/outspend/1"] = sweep
+        routes["/tx/$close/outspends"] = """[{"spent":false},$sweep]"""
+        clock = maxOf(clock + ToRemoteRecovery.SETTLE_INTERVAL_MS, recovery.state.nextAt)
+        recovery.runNow()
+        assertEquals(funding, recovery.state.fundingTxid)
+        assertTrue(recovery.state.found.isEmpty())
+        assertEquals(address, recovery.state.destination)
+
+        recovery.start("dd".repeat(32), 0)
+        assertNull(recovery.state.destination)
+    }
+
+    @Test
     fun anotherFundingSearchKeepsAnEarlierChannelsOutput() {
         closePaysUs(confirmed = false)
         val recovery = recovery()
