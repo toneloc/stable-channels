@@ -144,7 +144,6 @@ network errors.
 - Xcode 16.0+
 - iOS 17.0+ deployment target
 - Apple Developer account with Push Notifications capability
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (for regenerating the Xcode project)
 - Rust, for the force close library
 
 ### Open in Xcode
@@ -160,22 +159,19 @@ changes in `mobile/force-close`.
 
 Select a device or simulator and build (Cmd+B) / run (Cmd+R).
 
-### Regenerate Xcode Project
+### Project and package inputs
 
-If you modify `project.yml` (targets, settings, dependencies):
+Build the checked-in `StableChannels.xcodeproj`, which is also what iOS CI uses.
+Do not run XcodeGen over it as part of setup: `project.yml` does not currently
+describe all of its dependencies. For example, the checked-in project links
+`libsecp256k1` from `swift-secp256k1`, which the YAML does not declare.
 
-```bash
-cd ios/StableChannels
-xcodegen generate
-```
-
-Then open the regenerated `.xcodeproj`.
-
-### Resolve Package Dependencies
-
-After cloning or after a DerivedData wipe:
-
-Xcode menu: File > Packages > Resolve Package Versions
+If packages need to be resolved, open that project in Xcode and choose
+File > Packages > Resolve Package Versions. For Xcode dependency updates,
+review the changes to
+[`Package.resolved`](StableChannels.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved)
+inside the project workspace. The adjacent root `Package.resolved` belongs to
+`Package.swift` and does not control the Xcode project build.
 
 ### Troubleshooting: "Executable not codesigned"
 
@@ -251,9 +247,9 @@ Send a real APNs push to a physical device:
 
 Requires `AuthKey_*.p8`, device token, and correct Team ID / Key ID configured in the script.
 
-## Project Configuration (project.yml)
+## Xcode Project Configuration
 
-The Xcode project is generated from `project.yml` using XcodeGen. Key settings:
+Key settings in the checked-in project:
 
 | Setting | Value |
 |---------|-------|
