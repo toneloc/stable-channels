@@ -184,7 +184,7 @@ extension Constants {
     static func exportableLogURLs() -> [URL] {
         let fileManager = FileManager.default
         let candidates = [
-            URL(fileURLWithPath: AuditService
+            URL(fileURLWithPath: LogFile
                 .rotatedPath(for: userDataDir.appendingPathComponent("audit_log.txt").path)),
             userDataDir.appendingPathComponent("audit_log.txt"),
             userDataDir.appendingPathComponent("ldk-node.log")

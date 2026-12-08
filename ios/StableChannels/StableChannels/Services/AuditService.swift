@@ -9,14 +9,12 @@ enum AuditService {
     /// log never uses much more than twice this on disk, however many events arrive.
     static var maxFileBytes: UInt64 = 5 * 1024 * 1024
 
-    /// Where the previous log goes when `path` rotates: `audit_log.txt` -> `audit_log.1.txt`.
-    static func rotatedPath(for path: String) -> String {
-        let url = URL(fileURLWithPath: path)
-        let ext = url.pathExtension
-        let base = url.deletingPathExtension().lastPathComponent
-        let name = ext.isEmpty ? "\(base).1" : "\(base).1.\(ext)"
-        return url.deletingLastPathComponent().appendingPathComponent(name).path
-    }
+    /// Formatting is thread safe, so one formatter serves every line.
+    private static let timestampFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
 
     static func setLogPath(_ path: String) {
         logPath = path
@@ -25,44 +23,19 @@ enum AuditService {
     static func log(_ event: String, data: [String: Any]) {
         onLog?(event, data)
         guard let path = logPath else { return }
-
-        let url = URL(fileURLWithPath: path)
-        if let parent = url.deletingLastPathComponent() as URL? {
-            try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        }
-
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-
-        let logEntry: [String: Any] = [
-            "ts": formatter.string(from: Date()),
+        let entry: [String: Any] = [
+            "ts": timestampFormatter.string(from: Date()),
             "event": event,
-            "data": data
+            "data": jsonSafe(data)
         ]
-
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: logEntry),
-              let jsonStr = String(data: jsonData, encoding: .utf8) else {
-            return
-        }
-
-        let line = jsonStr + "\n"
-        rotateIfFull(path)
-        if let fileHandle = FileHandle(forWritingAtPath: path) {
-            fileHandle.seekToEndOfFile()
-            fileHandle.write(line.data(using: .utf8) ?? Data())
-            fileHandle.closeFile()
-        } else {
-            try? line.write(toFile: path, atomically: true, encoding: .utf8)
-        }
+        guard let json = try? JSONSerialization.data(withJSONObject: entry),
+              let text = String(data: json, encoding: .utf8) else { return }
+        LogFile.append(text + "\n", to: path, maxBytes: maxFileBytes)
     }
 
-    /// Moves a full log aside, replacing the previous rotation, so writes start a fresh file.
-    private static func rotateIfFull(_ path: String) {
-        let fileManager = FileManager.default
-        guard let size = (try? fileManager.attributesOfItem(atPath: path))?[.size] as? UInt64,
-              size >= maxFileBytes else { return }
-        let rotated = rotatedPath(for: path)
-        try? fileManager.removeItem(atPath: rotated)
-        try? fileManager.moveItem(atPath: path, toPath: rotated)
+    /// `JSONSerialization` raises, and the app crashes, on a value it cannot encode such as a `Date`;
+    /// such values are logged as text.
+    static func jsonSafe(_ data: [String: Any]) -> [String: Any] {
+        data.mapValues { JSONSerialization.isValidJSONObject(["value": $0]) ? $0 : String(describing: $0) }
     }
 }
