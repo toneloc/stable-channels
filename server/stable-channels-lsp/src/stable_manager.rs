@@ -503,6 +503,21 @@ struct SpliceWeighing {
     queued: ForwardCursor,
 }
 
+/// Whether `handle_payment_received` would take these records to the correlated trade path: no signed stability record, and a trade request with a trade id within the handler's size limit.
+pub(crate) fn carries_correlated_trade_request(custom_records: &[CustomTlvRecord]) -> bool {
+    if custom_records.iter().any(|record| record.type_num == SIGNED_STABILITY_TLV_TYPE) {
+        return false;
+    }
+    custom_records
+        .iter()
+        .find(|record| record.type_num == stable_channels::constants::STABLE_CHANNEL_TLV_TYPE)
+        .filter(|record| record.value.len() <= crate::messages::MAX_TLV_VALUE_BYTES)
+        .and_then(|record| std::str::from_utf8(record.value.as_ref()).ok())
+        .and_then(crate::messages::parse_envelope)
+        .and_then(|envelope| crate::messages::parse_trade_payload(&envelope.payload))
+        .is_some_and(|payload| payload.kind == stable_channels::constants::TRADE_MESSAGE_TYPE && payload.trade_id.is_some())
+}
+
 /// A top-up with no outcome for longer than this is reported; it still waits for its outcome.
 const STABILITY_TOP_UP_STALE_SECS: i64 = 3600;
 /// Fourteen days, well past a top-up's own expiry (about four days of blocks) even when blocks are slow: one sent longer ago can no longer be in flight, and only then may it be released as not arrived or despite a failing lookup.
@@ -2384,9 +2399,7 @@ impl StableChannelManager {
             .stable_channels
             .iter()
             .filter(|sc| {
-                self.startup_sync_pending.contains(&sc.user_channel_id)
-                    && !self.pending_splices.contains_key(&sc.user_channel_id)
-                    && !self.pending_book_updates.contains_key(&sc.user_channel_id)
+                self.startup_sync_pending.contains(&sc.user_channel_id) && !self.sync_held(sc.user_channel_id)
             })
             .map(|sc| {
                 (
@@ -2409,7 +2422,7 @@ impl StableChannelManager {
         };
         let usable: std::collections::HashSet<u128> = channels
             .iter()
-            .filter(|c| c.is_usable && c.next_outbound_htlc_minimum_msat <= 1 && c.next_outbound_htlc_limit_msat >= 1)
+            .filter(|c| carries_sync(c))
             .filter_map(|c| parse_user_channel_id(&c.user_channel_id))
             .collect();
         // The wallet takes a SYNC's backing only up to its balance without its payments in flight, as this listing shows it.
@@ -2449,28 +2462,30 @@ impl StableChannelManager {
             let Some(&live_sats) = live_sats.get(&uid).filter(|_| usable.contains(&uid)) else {
                 continue;
             };
-            // Rebuild the correction from committed books, never from the failed payload or
-            // an in-memory allocation whose database save may have failed.
-            let record = match self.db.load_channel(&uid.to_string()) {
-                Ok(Some(record))
-                    if record.channel_id == channel_id && live_sats >= record.backing_sats => record,
-                Ok(_) => continue,
-                Err(error) => {
-                    tracing::error!("[stable] failed to load SYNC books for {}: {}", uid, error);
-                    continue;
-                }
-            };
-            // send_sync_message clears the queued retry only after recording its replacement.
-            self.send_sync_message(
-                ldk,
-                uid,
-                &channel_id,
-                record.expected_usd,
-                record.backing_sats,
-                &counterparty,
-            )
-            .await;
+            self.send_saved_sync(ldk, uid, &channel_id, live_sats, &counterparty).await;
         }
+    }
+
+    /// A splice or an unsaved book update holds a channel's SYNC until its books settle.
+    fn sync_held(&self, uid: u128) -> bool {
+        self.pending_splices.contains_key(&uid) || self.pending_book_updates.contains_key(&uid)
+    }
+
+    /// Sends a queued channel's SYNC from its saved books; one whose live balance is under the saved backing keeps waiting.
+    async fn send_saved_sync(&mut self, ldk: &dyn LdkServerCalls, uid: u128, channel_id: &str, live_sats: u64, counterparty: &str) {
+        // Rebuild the correction from committed books, never from the failed payload or
+        // an in-memory allocation whose database save may have failed.
+        let record = match self.db.load_channel(&uid.to_string()) {
+            Ok(Some(record))
+                if record.channel_id == channel_id && live_sats >= record.backing_sats => record,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::error!("[stable] failed to load SYNC books for {}: {}", uid, error);
+                return;
+            }
+        };
+        // send_sync_message clears the queued retry only after recording its replacement.
+        self.send_sync_message(ldk, uid, channel_id, record.expected_usd, record.backing_sats, counterparty).await;
     }
 
     /// Queue a failed channel's retry once its backoff has elapsed. Past the attempt cap the
@@ -5116,7 +5131,8 @@ impl StableChannelManager {
         usd_deducted.is_some()
     }
 
-    /// On a forward, book the spend out of the user first and cut it from the books, or from the live balance on a channel without books; then book the receiving side, unless LDK reports no fee for it.
+    /// As `handle_payment_forwarded_at`, for a forward dated when it's handled.
+    #[cfg(test)]
     pub async fn handle_payment_forwarded(
         &mut self,
         prev_user_channel_id: String,
@@ -5128,6 +5144,30 @@ impl StableChannelManager {
         outbound_amount_forwarded_msat: u64,
         fee_msat: Option<u64>,
         skimmed_fee_msat: Option<u64>,
+        counted_by_ldk: bool,
+        ldk: &dyn LdkServerCalls,
+        btc_price: f64,
+    ) {
+        self.handle_payment_forwarded_at(
+            prev_user_channel_id, next_user_channel_id, prev_channel_id, next_channel_id, prev_node_id, next_node_id,
+            outbound_amount_forwarded_msat, fee_msat, skimmed_fee_msat, None, counted_by_ldk, ldk, btc_price,
+        )
+        .await
+    }
+
+    /// On a forward, book the spend out of the user first and cut it from the books, or from the live balance on a channel without books; then book the receiving side, unless LDK reports no fee for it. `received_ms`, when known, is when the daemon received it, and dates its ledger row.
+    pub async fn handle_payment_forwarded_at(
+        &mut self,
+        prev_user_channel_id: String,
+        next_user_channel_id: Option<String>,
+        prev_channel_id: String,
+        next_channel_id: String,
+        prev_node_id: String,
+        next_node_id: String,
+        outbound_amount_forwarded_msat: u64,
+        fee_msat: Option<u64>,
+        skimmed_fee_msat: Option<u64>,
+        received_ms: Option<i64>,
         counted_by_ldk: bool,
         ldk: &dyn LdkServerCalls,
         btc_price: f64,
@@ -5150,6 +5190,7 @@ impl StableChannelManager {
             outbound_amount_forwarded_msat,
             fee_msat,
             skimmed_fee_msat,
+            received_ms,
             booked == Some(BookOutcome::NotAnchored),
             ldk,
             btc_price,
@@ -5167,7 +5208,7 @@ impl StableChannelManager {
         }
     }
 
-    /// Records a forward, and with `from_live` reconciles a spend out of a stable channel from the live balance: native BTC first, overflow reduces `expected_usd`.
+    /// Records a forward, and with `from_live` reconciles a spend out of a stable channel from the live balance: native BTC first, overflow reduces `expected_usd`. `received_ms`, when known, dates its ledger row.
     async fn deduct_forwarded_spend(
         &mut self,
         prev_user_channel_id: String,
@@ -5179,6 +5220,7 @@ impl StableChannelManager {
         outbound_amount_forwarded_msat: u64,
         fee_msat: u64,
         skimmed_fee_msat: Option<u64>,
+        received_ms: Option<i64>,
         from_live: bool,
         ldk: &dyn LdkServerCalls,
         btc_price: f64,
@@ -5187,7 +5229,7 @@ impl StableChannelManager {
         let total_sats = total_msat / 1000;
         // A fractional sat still comes off the floored live balance, so the books charge it. The charge never exceeds what that balance shows.
         let spend_sats = total_msat.div_ceil(1000);
-        let forward_detail = serde_json::json!({
+        let mut forward_detail = serde_json::json!({
             "prev_user_channel_id": prev_user_channel_id,
             "next_user_channel_id": next_user_channel_id,
             "prev_channel_id": prev_channel_id,
@@ -5199,6 +5241,10 @@ impl StableChannelManager {
             "skimmed_fee_msat": skimmed_fee_msat,
             "total_sats": total_sats,
         });
+        if let Some(at) = received_ms {
+            // A saved forward handled after a restart keeps the time it arrived, so it pairs with LDK Server's record of it.
+            forward_detail["occurred_at_ms"] = at.into();
+        }
         let draft = stable_channels::ledger::LedgerEventDraft::from_audit_event(
             "PAYMENT_FORWARDED",
             forward_detail,
@@ -5854,10 +5900,10 @@ impl StableChannelManager {
             {
                 reject_correlated!(TradeRejectionReason::InvalidQuote);
             }
-            // Measured at the LSP's price, never the quote; a full exit is always allowed.
+            // Measured at the LSP's price, never the quote, less a millisat since f64 puts 100.1 - 100.0 under 0.1; a full exit is always allowed.
             if new_expected != 0.0
                 && (new_expected - current.expected_usd.0).abs() / btc_price * 100_000_000.0
-                    < MIN_TRADE_CHANGE_SATS
+                    < MIN_TRADE_CHANGE_SATS - 0.001
             {
                 reject_correlated!(TradeRejectionReason::InvalidAmount);
             }
@@ -5868,10 +5914,16 @@ impl StableChannelManager {
             ) else {
                 reject_correlated!(TradeRejectionReason::InvalidFee);
             };
-            if received_msat.abs_diff(expected_fee_msat) > TRADE_FEE_TOLERANCE_MSAT
-                || (new_expected != 0.0 && received_msat < MIN_TRADE_FEE_MSAT)
-            {
+            if received_msat.abs_diff(expected_fee_msat) > TRADE_FEE_TOLERANCE_MSAT {
                 reject_correlated!(TradeRejectionReason::InvalidFee);
+            }
+            if new_expected != 0.0 && received_msat < MIN_TRADE_FEE_MSAT {
+                // Under a sat of fee at the wallet's own quote, the trade is too small rather than underpaid.
+                reject_correlated!(if expected_fee_msat < MIN_TRADE_FEE_MSAT {
+                    TradeRejectionReason::InvalidAmount
+                } else {
+                    TradeRejectionReason::InvalidFee
+                });
             }
             let quote_deviation_percent =
                 ((quote_price - btc_price) / btc_price * 100.0).abs();
@@ -6028,7 +6080,7 @@ impl StableChannelManager {
         }
     }
 
-    /// Refuses a signed trade without a trade id and sends the peer the LSP's books, so a wallet that applied it goes back.
+    /// Refuses a signed trade without a trade id and queues a SYNC of the LSP's books, so a wallet that applied it goes back.
     async fn refuse_old_format_trade(
         &mut self,
         ldk: &dyn LdkServerCalls,
@@ -6053,24 +6105,22 @@ impl StableChannelManager {
             self.refuse_trade_fee(Some(fee), &chan.channel_id, &chan.user_channel_id, &chan.counterparty_node_id, request_hash, "legacy_format", Some(&draft));
         }
         stable_channels::audit::audit_event("TRADE_LEGACY_REFUSED", record);
-        let Some(uid) = parse_user_channel_id(&chan.user_channel_id) else {
+        let Some(uid) = parse_user_channel_id(&chan.user_channel_id).filter(|uid| self.stable_channels.iter().any(|sc| sc.user_channel_id == *uid)) else {
             return;
         };
-        let Some((expected_usd, backing_sats)) = self
-            .stable_channels
-            .iter()
-            .find(|sc| sc.user_channel_id == uid)
-            .map(|sc| (sc.expected_usd.0, sc.backing_sats))
-        else {
-            return;
-        };
-        if !self
-            .send_sync_message(ldk, uid, &chan.channel_id, expected_usd, backing_sats, &chan.counterparty_node_id)
-            .await
-        {
-            self.startup_sync_pending.insert(uid);
+        // The wallet takes a SYNC's backing only up to its balance without its payments in flight, as this listing shows it.
+        let live_sats = channel_peer_balances(chan).1;
+        // Queued like any SYNC: a held or unusable channel waits for the retry queue, and only saved books are sent.
+        self.startup_sync_pending.insert(uid);
+        if !self.sync_held(uid) && carries_sync(chan) {
+            self.send_saved_sync(ldk, uid, &chan.channel_id, live_sats, &chan.counterparty_node_id).await;
         }
     }
+}
+
+/// A channel the LSP can send the 1 msat SYNC keysend over.
+fn carries_sync(c: &Channel) -> bool {
+    c.is_usable && c.next_outbound_htlc_minimum_msat <= 1 && c.next_outbound_htlc_limit_msat >= 1
 }
 
 /// A ready channel seen for the first time: a $0 target with all its sats native.
@@ -6236,6 +6286,8 @@ pub(crate) mod tests {
         pub tracking_mode_fails: bool,
         /// How many more payment lookups fail before they work again.
         pub payment_lookup_failures: AtomicUsize,
+        /// Runs once inside the next payment lookup that fails: something that happens before its caller hears of the failure.
+        pub failed_lookup_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Whether listing channels fails, as it does when the node is down.
         pub list_channels_fails: std::sync::atomic::AtomicBool,
         pub payments_page_size: StdMutex<Option<usize>>,
@@ -6281,6 +6333,10 @@ pub(crate) mod tests {
         pub payment_lookup_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Channel listings and per-channel totals reads, in the order they were asked for.
         pub calls: StdMutex<Vec<&'static str>>,
+        /// When the node last synced its on-chain wallet; by default later than any test's clock.
+        pub onchain_synced_at: StdMutex<Option<u64>>,
+        /// Whether reading the node's info fails.
+        pub node_info_fails: std::sync::atomic::AtomicBool,
     }
 
     /// Use up one of a counter's remaining failures; false once none are left.
@@ -6311,6 +6367,7 @@ pub(crate) mod tests {
                 tracking_mode: StdMutex::new(0),
                 tracking_mode_fails: false,
                 payment_lookup_failures: AtomicUsize::new(0),
+                failed_lookup_hook: StdMutex::new(None),
                 list_channels_fails: std::sync::atomic::AtomicBool::new(false),
                 payments_page_size: StdMutex::new(None),
                 lightning_balances: StdMutex::new(Vec::new()),
@@ -6334,6 +6391,8 @@ pub(crate) mod tests {
                 balances_hook: StdMutex::new(None),
                 payment_lookup_hook: StdMutex::new(None),
                 calls: StdMutex::new(Vec::new()),
+                onchain_synced_at: StdMutex::new(Some(i64::MAX as u64)),
+                node_info_fails: std::sync::atomic::AtomicBool::new(false),
             }
         }
         pub fn like_ldk_node(mut self) -> Self {
@@ -6421,6 +6480,15 @@ pub(crate) mod tests {
         async fn splice_out(&self, req: SpliceOutRequest) -> Result<SpliceOutResponse, LdkServerError> {
             self.splice_outs.lock().unwrap().push(req);
             Ok(SpliceOutResponse::default())
+        }
+        async fn get_node_info(&self, _req: GetNodeInfoRequest) -> Result<GetNodeInfoResponse, LdkServerError> {
+            if self.node_info_fails.load(Ordering::SeqCst) {
+                return Err(LdkServerError::new(LdkServerErrorCode::InternalServerError, "node unavailable"));
+            }
+            Ok(GetNodeInfoResponse {
+                latest_onchain_wallet_sync_timestamp: *self.onchain_synced_at.lock().unwrap(),
+                ..Default::default()
+            })
         }
         async fn spontaneous_send(
             &self,
@@ -6557,6 +6625,10 @@ pub(crate) mod tests {
             }
             if self.payment_lookup_failures.load(Ordering::SeqCst) > 0 {
                 self.payment_lookup_failures.fetch_sub(1, Ordering::SeqCst);
+                let hook = self.failed_lookup_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
                 return Err(LdkServerError::new(self.failure_code.lock().unwrap().clone(), "payment lookup unavailable"));
             }
             Ok(GetPaymentDetailsResponse {
@@ -7353,6 +7425,20 @@ pub(crate) mod tests {
             100_000.0,
         ).await;
         assert_eq!(mgr.stable_channels.len(), 1);
+    }
+
+    #[test]
+    fn only_a_request_with_a_trade_id_counts_as_correlated() {
+        let tlv = |type_num: u64, value: String| CustomTlvRecord { type_num, value: value.into_bytes().into() };
+        let stable = stable_channels::constants::STABLE_CHANNEL_TLV_TYPE;
+        let correlated = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &"b".repeat(64), 60.0, 100_000.0);
+        assert!(carries_correlated_trade_request(&[tlv(stable, correlated.clone())]));
+        assert!(!carries_correlated_trade_request(&[tlv(stable, legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None))]), "a legacy request");
+        assert!(!carries_correlated_trade_request(&[tlv(SIGNED_STABILITY_TLV_TYPE, "{}".into()), tlv(stable, correlated.clone())]), "a signed stability record is handled first");
+        assert!(!carries_correlated_trade_request(&[]));
+        // Still valid JSON, but past the size the handler accepts, so the handler would refuse it.
+        let oversize = format!("{correlated}{}", " ".repeat(crate::messages::MAX_TLV_VALUE_BYTES));
+        assert!(!carries_correlated_trade_request(&[tlv(stable, oversize)]), "an oversize request");
     }
 
     #[tokio::test]
@@ -11183,7 +11269,7 @@ pub(crate) mod tests {
             Event::PaymentFailed(PaymentFailed { payment_id: payment_id.into(), payment, reason: None })
         };
         let db = mgr.db.clone();
-        crate::event_loop::dispatch_event(Some(event), mgr, &db, fake, 80_000.0).await
+        crate::event_loop::dispatch_event(Some(event), mgr, &db, fake, 80_000.0, None).await
     }
 
     fn sent_sync_payload(fake: &FakeLdkServer, index: usize) -> serde_json::Value {
@@ -12217,6 +12303,8 @@ pub(crate) mod tests {
         assert_eq!(refused.len(), 2);
         // The record carries what the operator needs to return the fee by hand.
         assert_eq!(refused[0].1["channel_id"], CHANNEL_ID_HEX);
+        assert_eq!(refused[0].1["user_channel_id"], USER_CHANNEL_ID_DECIMAL);
+        assert!(stable_channels::ledger::records_channel_state("TRADE_LEGACY_REFUSED"), "kept in the channel ledger");
         assert_eq!(refused[0].1["payment_id"], payment_ids[0].as_str());
         assert_eq!(refused[0].1["amount_msat"], fee);
         assert_eq!(refused[0].1["counterparty_node_id"], COUNTERPARTY_HEX);
@@ -12259,6 +12347,78 @@ pub(crate) mod tests {
         stable_channels::audit::disable_test_capture();
         assert!(rows.iter().any(|(name, _)| name == "TRADE_LEGACY_REFUSED"));
         assert!(fake.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_old_format_trade_on_a_held_channel_gets_its_sync_once_the_hold_clears() {
+        for hold in ["splice", "book update", "unusable channel"] {
+            let mut mgr = make_manager();
+            let (fake, _, fee) = trade_request(&mut mgr);
+            let uid = mgr.stable_channels[0].user_channel_id;
+            let unusable = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 300_000, 100_000, false)]);
+            match hold {
+                "splice" => {
+                    mgr.pending_splices.insert(uid, None);
+                },
+                "book update" => {
+                    mgr.pending_book_updates.insert(uid, PendingBookUpdate {
+                        channel_id: CHANNEL_ID_HEX.to_owned(),
+                        proposed: mgr.stable_channels[0].clone(),
+                        context: "test",
+                        audits: Vec::new(),
+                        needs_sync: false,
+                        clears_uncut: None,
+                    });
+                },
+                _ => {},
+            }
+            let refused_over = if hold == "unusable channel" { &unusable } else { &fake };
+            let envelope = legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None);
+            mgr.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), refused_over, 100_000.0).await;
+            assert!(fake.sends.lock().unwrap().is_empty(), "held by {hold}");
+            assert!(unusable.sends.lock().unwrap().is_empty(), "held by {hold}");
+            mgr.pending_splices.clear();
+            mgr.pending_book_updates.clear();
+            mgr.retry_startup_sync(&fake).await;
+            assert_eq!(fake.sends.lock().unwrap().len(), 1, "sent once the {hold} clears");
+            assert_eq!(sent_sync_payload(&fake, 0)["expected_usd"], 50.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_format_refusal_sends_saved_books_and_retries_a_failed_send() {
+        let envelope = legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None);
+        for send_fails_first in [false, true] {
+            let mut mgr = make_manager();
+            let (fake, _, fee) = trade_request(&mut mgr);
+            let uid = mgr.stable_channels[0].user_channel_id;
+            // A target only in memory, whose save never happened, is not what the wallet is told.
+            mgr.stable_channels[0].expected_usd = USD(70.0);
+            if send_fails_first {
+                let failing = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 300_000, 100_000, true)])
+                    .with_send_failure();
+                mgr.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), &failing, 100_000.0).await;
+                assert!(fake.sends.lock().unwrap().is_empty());
+                // The refused send is kept as a failed attempt, which the SYNC retry queue picks up.
+                mgr.retry_startup_sync(&fake).await;
+            } else {
+                mgr.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), &fake, 100_000.0).await;
+            }
+            assert_eq!(fake.sends.lock().unwrap().len(), 1, "send_fails_first={send_fails_first}");
+            assert_eq!(sent_sync_payload(&fake, 0)["expected_usd"], 50.0, "send_fails_first={send_fails_first}");
+            assert!(!mgr.startup_sync_pending.contains(&uid));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trade_while_the_lsp_has_no_price_is_refused_as_an_invalid_quote() {
+        let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
+        let envelope = correlated_trade_envelope_at(&fresh_hex_id(), 60.0, Some(100_000.0), test_unix_now());
+        let fee = expected_trade_fee_msat(50.0, 60.0, 100_000.0).unwrap();
+        assert_eq!(
+            correlated_rejection_reason(&mut manager, &fake, &envelope, &fresh_hex_id(), fee, 0.0).await,
+            TradeRejectionReason::InvalidQuote
+        );
     }
 
     #[tokio::test]
@@ -12657,19 +12817,32 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_trade_changing_the_target_by_less_than_100_sats_is_refused() {
-        // At the LSP's $100,000: $0.0998 is 99.8 sats (100.2 at the wallet's 0.4%-low quote, which must not count), $0.09 is 90, $0.11 is 110.
-        for (target, refused) in [(50.0998, true), (49.91, true), (50.11, false), (49.89, false)] {
-            let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
+        // At the LSP's $100,000: $0.0998 is 99.8 sats (100.2 at the wallet's 0.4%-low quote, which must not count), $0.09999 is 99.99, $0.09 is 90, $0.11 is 110.
+        // $0.10 is exactly 100 sats, though f64 puts both 100.1 - 100.0 and 10.0 - 9.9 just under it.
+        for (start, target) in [(100.0, 100.1), (10.0, 9.9)] {
+            assert!((target - start as f64).abs() / 100_000.0 * 100_000_000.0 < 100.0);
+        }
+        for (start, target, refused) in [
+            (50.0, 50.0998, true),
+            (50.0, 50.09999, true),
+            (50.0, 49.91, true),
+            (50.0, 50.11, false),
+            (50.0, 49.89, false),
+            (100.0, 100.1, false),
+            (10.0, 9.9, false),
+        ] {
+            let backing_sats = (start * 1_000.0) as u64;
+            let (mut manager, fake) = correlated_rejection_context(start, backing_sats, backing_sats + 50_000);
             let envelope = correlated_trade_envelope_at(&fresh_hex_id(), target, Some(99_600.0), test_unix_now());
-            let fee = expected_trade_fee_msat(50.0, target, 99_600.0).unwrap();
+            let fee = expected_trade_fee_msat(start, target, 99_600.0).unwrap();
             if refused {
                 assert_eq!(
                     correlated_rejection_reason(&mut manager, &fake, &envelope, &fresh_hex_id(), fee, 100_000.0).await,
                     TradeRejectionReason::InvalidAmount,
                     "{target}"
                 );
-                assert_eq!(manager.stable_channels[0].expected_usd.0, 50.0);
-                assert_eq!(manager.stable_channels[0].backing_sats, 50_000);
+                assert_eq!(manager.stable_channels[0].expected_usd.0, start);
+                assert_eq!(manager.stable_channels[0].backing_sats, backing_sats);
             } else {
                 manager.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), &fake, 100_000.0).await;
                 assert!((manager.stable_channels[0].expected_usd.0 - target).abs() < 1e-9, "{target}");
@@ -12707,17 +12880,18 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_trade_that_pays_less_than_a_sat_is_refused() {
         // Each change is at least 100 sats at the LSP's $100,000; the first two pay 1 msat.
+        // At the second's 0.4%-high quote it is 99.6 sats, under a sat of fee there: too small, not underpaid.
         for (target, quote, paid, refused) in [
-            (50.10099, 100_000.0, 1, true),
-            (49.9, 100_400.0, 1, true),
-            (49.9, 100_400.0, 1_000, false),
+            (50.10099, 100_000.0, 1, Some(TradeRejectionReason::InvalidFee)),
+            (49.9, 100_400.0, 1, Some(TradeRejectionReason::InvalidAmount)),
+            (49.9, 100_400.0, 1_000, None),
         ] {
             let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
             let envelope = correlated_trade_envelope_at(&fresh_hex_id(), target, Some(quote), test_unix_now());
-            if refused {
+            if let Some(reason) = refused {
                 assert_eq!(
                     correlated_rejection_reason(&mut manager, &fake, &envelope, &fresh_hex_id(), paid, 100_000.0).await,
-                    TradeRejectionReason::InvalidFee,
+                    reason,
                     "{target}"
                 );
             } else {
@@ -14042,7 +14216,7 @@ pub(crate) mod tests {
             counterparty_node_id: COUNTERPARTY_HEX.into(),
         });
         for event in [negotiated.clone(), negotiated, failed] {
-            let outcome = crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0).await;
+            let outcome = crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;
             assert_eq!(outcome, crate::event_loop::DispatchOutcome::Continue);
         }
         let events = ledger_for(&db, USER_CHANNEL_ID_DECIMAL);
@@ -14080,7 +14254,7 @@ pub(crate) mod tests {
                 }),
                 reason,
             });
-            crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0).await;
+            crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;
         }
         let row = |id: &str| ledger_for(&db, id).into_iter().find(|e| e.event_type == "PAYMENT_FAILED").unwrap();
         assert_eq!(row("route-miss").detail["reason"], "ROUTE_NOT_FOUND");
@@ -14106,7 +14280,7 @@ pub(crate) mod tests {
             former_temporary_channel_id: Some("7e3a8b".into()),
             ..Default::default()
         });
-        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0).await;
+        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;
         let row = ledger_for(&db, USER_CHANNEL_ID_DECIMAL)
             .into_iter()
             .find(|e| e.event_type == "CHANNEL_PENDING")
@@ -14236,7 +14410,7 @@ pub(crate) mod tests {
             outbound_amount_forwarded_msat: 90_000,
             ..Default::default()
         });
-        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0).await;
+        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;
         crate::backfill::backfill_forwards(&fake, &db, None).await;
         let live_row = ledger_for(&db, "live-prev").into_iter().find(|e| e.event_type == "PAYMENT_FORWARDED").unwrap();
         assert_eq!(live_row.detail["skimmed_fee_msat"], 2_500u64);
@@ -14972,7 +15146,7 @@ pub(crate) mod tests {
             let db = mgr.db.clone();
             for _ in 0..2 {
                 std::thread::sleep(std::time::Duration::from_millis(3));
-                assert_eq!(crate::event_loop::dispatch_event(Some(event.clone()), &mut mgr, &db, &fake, 100_000.0).await, crate::event_loop::DispatchOutcome::Continue);
+                assert_eq!(crate::event_loop::dispatch_event(Some(event.clone()), &mut mgr, &db, &fake, 100_000.0, None).await, crate::event_loop::DispatchOutcome::Continue);
             }
             assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000, "neither copy is booked");
             assert!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").is_empty());
@@ -15199,7 +15373,7 @@ pub(crate) mod tests {
                 Event::PaymentFailed(PaymentFailed { payment_id: payment_id.into(), payment, reason: None })
             };
             let db = mgr.db.clone();
-            assert_eq!(crate::event_loop::dispatch_event(Some(event), mgr, &db, fake, 100_000.0).await, crate::event_loop::DispatchOutcome::Continue);
+            assert_eq!(crate::event_loop::dispatch_event(Some(event), mgr, &db, fake, 100_000.0, None).await, crate::event_loop::DispatchOutcome::Continue);
         }
 
         /// A rejected trade whose fee the operator refunds; returns the refund's payment id.
@@ -15782,7 +15956,7 @@ pub(crate) mod tests {
                 address: None,
                 splice_amount_sats: 20_000,
             };
-            let response = crate::handlers::channels::splice_out_noted(&mgr.db, &fake, request, StableChannelManager::unix_time_secs()).await;
+            let response = crate::handlers::channels::splice_out_noted(&mgr.db, &fake, &fake, request, StableChannelManager::unix_time_secs()).await;
             assert_eq!(response.status(), axum::http::StatusCode::OK);
             assert_eq!(fake.splice_outs.lock().unwrap().len(), 1);
             assert!(mgr.db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().is_some(), "the route notes the splice before making it");
@@ -15994,7 +16168,7 @@ pub(crate) mod tests {
                 counterparty_node_id: COUNTERPARTY_HEX.into(),
                 new_funding_txo: funding.clone(),
             });
-            assert_eq!(crate::event_loop::dispatch_event(Some(negotiated), &mut mgr, &db, &fake, 100_000.0).await, crate::event_loop::DispatchOutcome::Continue);
+            assert_eq!(crate::event_loop::dispatch_event(Some(negotiated), &mut mgr, &db, &fake, 100_000.0, None).await, crate::event_loop::DispatchOutcome::Continue);
             spliced(&fake, 80_000, 50_000_000, SPLICE_OUT_TXID);
             splice_locked(&mut mgr, &fake, &funding).await;
 

@@ -168,8 +168,57 @@ protocol NodeServiceProtocol {
     func syncWallets() throws
 }
 
+/// The node as AppState and the views reading `appState.nodeService` use it.
+protocol AppNodeService: NodeServiceProtocol, EmailRequestSigning, AnyObject {
+    var isStarting: Bool { get }
+    /// The wallet folder the node, its seed and its database live in.
+    var dataDir: URL { get }
+    func saveSeedPhrase(_ words: String) throws
+    func wipeWalletData()
+    var databaseService: DatabaseService? { get set }
+    func clearSavedMnemonic()
+    func refreshChannels()
+    func balances() -> BalanceDetails?
+    func inboundOnchain() -> WalletInboundOnchain?
+    func spendableOnchainSats() -> UInt64
+    func lightningSyncAgeSecs() -> UInt64?
+    func newOnchainAddress() throws -> String
+    func signMessage(_ message: [UInt8]) throws -> String
+    func verifySignature(message: [UInt8], signature: String, pubkey: PublicKey) -> Bool
+    func connectAndOpenChannel(pubkey: String, address: String, amountSats: UInt64) async throws
+    func requestChannelClose(
+        userChannelId: UserChannelId,
+        counterpartyNodeId: PublicKey,
+        fundingOutpointTxid: String,
+        fundingOutpointVout: UInt32,
+        balanceSats: UInt64,
+        balanceUsd: Double?,
+        btcPrice: Double?,
+        counterparty: String?,
+        force: Bool
+    ) async throws
+    func spliceInWithAll(userChannelId: UserChannelId, counterpartyNodeId: PublicKey) throws
+    func spliceOut(
+        userChannelId: UserChannelId,
+        counterpartyNodeId: PublicKey,
+        address: String,
+        amountSats: UInt64
+    ) throws
+    func outboundPaymentStatus(paymentHash: PaymentHash) -> PaymentStatus?
+    func sendPayment(invoice: Bolt11Invoice) throws -> PaymentId
+    func sendPaymentUsingAmount(invoice: Bolt11Invoice, amountMsat: UInt64) throws -> PaymentId
+    func sendBolt12UsingAmount(offer: Offer, amountMsat: UInt64) throws -> PaymentId
+    func sendKeysendWithTLV(amountMsat: UInt64, to nodeId: PublicKey, tlvs: [CustomTlvRecord]) throws -> PaymentId
+    func sendStabilityPayment(amountMsat: UInt64, to nodeId: PublicKey, tlvs: [CustomTlvRecord]) throws -> PaymentId
+    func sendOnchain(address: String, amountSats: UInt64, feeRateSatVb: Double?) throws -> Txid
+    func sendAllOnchain(address: String, feeRateSatVb: Double?) throws -> Txid
+    func receivePayment(amountMsat: UInt64, description: String) throws -> Bolt11Invoice
+    func receiveVariablePayment(description: String) throws -> Bolt11Invoice
+    func receiveViaJitChannel(amountMsat: UInt64, description: String) throws -> Bolt11Invoice
+}
+
 @Observable
-class NodeService: NodeServiceProtocol {
+class NodeService: AppNodeService {
     static let shared = NodeService()
 
     private(set) var node: Node?
@@ -198,11 +247,14 @@ class NodeService: NodeServiceProtocol {
     private var eventTask: Task<Void, Never>?
 
     weak var databaseService: DatabaseService?
+    /// The wallet folder: seed files, LDK storage and its log.
+    let dataDir: URL
 
-    init() {
+    init(dataDir: URL = Constants.userDataDir) {
+        self.dataDir = dataDir
         // Pre-load saved mnemonic from disk so it's available immediately,
         // even before start() completes (avoids race with early UI display)
-        let path = Constants.userDataDir.appendingPathComponent("seed_phrase")
+        let path = dataDir.appendingPathComponent("seed_phrase")
         if let words = try? String(contentsOfFile: path.path, encoding: .utf8) {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
@@ -221,7 +273,7 @@ class NodeService: NodeServiceProtocol {
         // Cross-process exclusivity: never open the wallet dir while another
         // process (the NSE) has a node on it. No-op if already held.
         let lease = await NodeDirLock.shared.acquireReportingTimeout(
-            dataDir: Constants.userDataDir,
+            dataDir: dataDir,
             timeout: Constants.nodeDirLockTimeoutSecs,
             caller: "NodeService.start",
             log: AuditService.log
@@ -252,13 +304,11 @@ class NodeService: NodeServiceProtocol {
             }
         }
 
-        let dataDir = Constants.userDataDir.path
-
         // Ensure data directory exists
-        try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
 
         var config = defaultConfig()
-        config.storageDirPath = dataDir
+        config.storageDirPath = dataDir.path
         config.network = network
         config.trustedPeers0conf = [lspConfig.pubkey]
 
@@ -270,7 +320,7 @@ class NodeService: NodeServiceProtocol {
 
         let builder = Builder.fromConfig(config: config)
 
-        let logPath = Constants.userDataDir.appendingPathComponent("ldk-node.log").path
+        let logPath = dataDir.appendingPathComponent("ldk-node.log").path
         builder.setFilesystemLogger(logFilePath: logPath, maxLogLevel: .debug)
 
         builder.setChainSourceEsplora(serverUrl: esploraURL, config: Constants.esploraSyncConfig)
@@ -293,8 +343,8 @@ class NodeService: NodeServiceProtocol {
             token: lspConfig.token
         )
 
-        let seedPhrasePath = Constants.userDataDir.appendingPathComponent("seed_phrase")
-        let keySeedPath = Constants.userDataDir.appendingPathComponent("keys_seed")
+        let seedPhrasePath = dataDir.appendingPathComponent("seed_phrase")
+        let keySeedPath = dataDir.appendingPathComponent("keys_seed")
 
         // Determine which mnemonic to use
         let words: String
@@ -308,17 +358,19 @@ class NodeService: NodeServiceProtocol {
             words = saved.trimmingCharacters(in: .whitespacesAndNewlines)
         } else if !FileManager.default.fileExists(atPath: keySeedPath.path) {
             // Truly new wallet — no seed_phrase, no keys_seed
-            Self.wipeWalletData()
+            wipeWalletData()
             words = generateEntropyMnemonic(wordCount: nil)
         } else {
             // Pre-upgrade wallet with only keys_seed, no mnemonic available
             words = ""
         }
+        // LDKNode aborts the app on a phrase it rejects; fail start so the error screen shows instead.
+        guard words.isEmpty || MnemonicUtils.isValidBIP39(words) else { throw NodeServiceError.invalidSeedPhrase }
 
         // Save mnemonic to file and derive node entropy (now passed to build()).
         let nodeEntropy: NodeEntropy
         if !words.isEmpty {
-            try Self.saveSeedPhrase(words)
+            try saveSeedPhrase(words)
             self.savedMnemonic = words
             nodeEntropy = NodeEntropy.fromBip39Mnemonic(mnemonic: words, passphrase: nil)
         } else {
@@ -779,15 +831,15 @@ class NodeService: NodeServiceProtocol {
     }
 
     /// Writes the wallet's seed words, which every later start of the app or the notification extension opens.
-    static func saveSeedPhrase(_ words: String) throws {
-        let path = Constants.userDataDir.appendingPathComponent("seed_phrase")
+    func saveSeedPhrase(_ words: String) throws {
+        let path = dataDir.appendingPathComponent("seed_phrase")
         try words.write(to: path, atomically: true, encoding: .utf8)
     }
 
     /// Wipe all wallet data files (keys_seed, SQLite + journals, seed_phrase)
     /// so a fresh wallet can be created without descriptor conflicts.
-    static func wipeWalletData() {
-        let dir = Constants.userDataDir
+    func wipeWalletData() {
+        let dir = dataDir
         let filesToDelete = [
             "keys_seed",
             "seed_phrase",
@@ -807,6 +859,7 @@ enum NodeServiceError: LocalizedError {
     case dataDirLocked
     case staleLightningSync
     case invalidFeeRate
+    case invalidSeedPhrase
 
     var errorDescription: String? {
         switch self {
@@ -814,6 +867,8 @@ enum NodeServiceError: LocalizedError {
         case .alreadyRunning: return "Node is already running"
         case .dataDirLocked: return "Wallet is busy in another process. Please try again."
         case .staleLightningSync: return "Lightning wallet chain sync is too old to safely pay"
+        case .invalidSeedPhrase:
+            return "The saved seed phrase is not valid. Restore your wallet from your seed phrase."
         case .invalidFeeRate:
             return "Fee rate must be between \(Int(Constants.minAllowedFeeRateSatVb)) and \(Int(Constants.maxAllowedFeeRateSatVb)) sat/vB"
         }
@@ -904,7 +959,9 @@ extension ChannelSnapshot {
             isChannelReady: details.isChannelReady,
             outboundCapacityMsat: details.outboundCapacityMsat,
             unspendablePunishmentReserve: details.unspendablePunishmentReserve,
-            channelValueSats: details.channelValueSats
+            channelValueSats: details.channelValueSats,
+            confirmations: details.confirmations,
+            inboundCapacityMsat: details.inboundCapacityMsat
         )
     }
 }

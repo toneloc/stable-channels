@@ -23,6 +23,8 @@ const MOVE_WINDOW_SECS: u64 = 600;
 const STEADY_RUN_SECS: u64 = 300;
 const STEADY_RUN_BAND_RATIO: f64 = 0.01;
 const STEADY_RUN_MAX_GAP_SECS: u64 = 120;
+const FIRST_PRICE_REFRESH_SECS: u64 = 5;
+const MAX_EARLY_REFRESHES: u8 = 3;
 const MIN_AGREEING_PEG_FEEDS: usize = 3;
 const MIN_AGREEING_EXCHANGE_PEG_FEEDS: usize = 2;
 const MAX_USDT_PEG_DEVIATION_FROM_DOLLAR: f64 = 0.005;
@@ -51,6 +53,8 @@ pub struct PriceCache {
     paused: bool,
     /// Far answers that agree with each other while paused.
     steady_run: Option<SteadyRun>,
+    /// Refreshes brought forward to confirm a first answer since this cache was emptied.
+    early_refreshes: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,6 +119,7 @@ impl PriceCache {
             accepted: VecDeque::new(),
             paused: false,
             steady_run: None,
+            early_refreshes: 0,
         }
     }
 
@@ -217,6 +222,19 @@ impl PriceCache {
         self.paused
     }
 
+    fn refresh_wait_secs(&mut self, now: Instant, interval_secs: u64) -> u64 {
+        // Before a first price, only an answer the next one can still confirm is worth refreshing sooner for.
+        let first_answer_waiting = self.price <= 0.0
+            && self.candidate.is_some_and(|(_, at)| {
+                now.saturating_duration_since(at) <= Duration::from_secs(MAX_CANDIDATE_AGE_SECS)
+            });
+        if !first_answer_waiting || interval_secs <= FIRST_PRICE_REFRESH_SECS || self.early_refreshes >= MAX_EARLY_REFRESHES {
+            return interval_secs;
+        }
+        self.early_refreshes += 1;
+        FIRST_PRICE_REFRESH_SECS
+    }
+
     fn begin_refresh(&mut self) -> Result<(), String> {
         if self.updating {
             return Err("price refresh already in progress".to_string());
@@ -251,6 +269,12 @@ pub fn get_fresh_cached_price_no_fetch() -> f64 {
 pub fn set_cached_price(price: f64) {
     let mut cache = PRICE_CACHE.lock().unwrap();
     cache.seed(price, Instant::now());
+}
+
+/// How long a loop that refreshes the price every `interval_secs` waits next: less, at most 3 times per start, while a first answer waits to be confirmed.
+pub fn next_refresh_wait(interval_secs: u64) -> Duration {
+    let mut cache = PRICE_CACHE.lock().unwrap();
+    Duration::from_secs(cache.refresh_wait_secs(Instant::now(), interval_secs))
 }
 
 /// Force one network refresh. Unlike `get_cached_price`, this never returns an old value as a
@@ -574,10 +598,18 @@ fn get_latest_price_classified(agent: &Agent) -> Result<f64, PriceRefreshError> 
         .filter(|(name, _)| peg_names.contains(name))
         .cloned()
         .collect();
-    let peg = validate_usdt_peg(&peg_prices)?;
+    usdt_fallback_consensus(&usdt_prices, &peg_prices)
+}
+
+/// The USDT feeds' consensus in USD: the peg must hold, then the same agreement rule as the USD feeds.
+fn usdt_fallback_consensus(
+    usdt_prices: &[(String, f64)],
+    peg_prices: &[(String, f64)],
+) -> Result<f64, PriceRefreshError> {
+    let peg = validate_usdt_peg(peg_prices)?;
     let normalized_prices: Vec<(String, f64)> = usdt_prices
-        .into_iter()
-        .map(|(name, price)| (name, price * peg))
+        .iter()
+        .map(|(name, price)| (name.clone(), price * peg))
         .collect();
     let price = validate_price_consensus(&normalized_prices)?;
     println!(
@@ -806,14 +838,23 @@ mod tests {
 
     #[test]
     fn consensus_needs_three_feeds_near_the_final_price() {
-        // A stale quote and an outlier leave only two feeds near the recomputed median.
+        // Three feeds agree with the first median, but dropping the outlier moves it so only two are near it.
         let prices = vec![
-            ("Gemini".to_string(), 55_000.0),
-            ("Coinbase".to_string(), 60_000.0),
-            ("Bitstamp".to_string(), 64_000.0),
-            ("Kraken".to_string(), 65_000.0),
+            ("Gemini".to_string(), 50_000.0),
+            ("Coinbase".to_string(), 59_500.0),
+            ("Bitstamp".to_string(), 60_600.0),
+            ("Kraken".to_string(), 60_640.0),
         ];
-        assert!(validate_price_consensus(&prices).is_err());
+        let err = validate_price_consensus(&prices).unwrap_err();
+        assert!(err.message.contains("near the median; got 2"), "{err}");
+    }
+
+    #[test]
+    fn prices_outside_the_plausible_range_are_refused() {
+        for price in [999.0, 10_000_001.0] {
+            let prices: Vec<(String, f64)> = (0..3).map(|i| (format!("f{i}"), price)).collect();
+            assert!(validate_price_consensus(&prices).is_err(), "{price}");
+        }
     }
 
     #[test]
@@ -847,7 +888,7 @@ mod tests {
 
     #[test]
     fn half_of_the_answers_cannot_pull_the_price_past_the_band() {
-        for wrong in [59_500.0, 59_000.0, 58_000.0, 57_000.0, 54_000.0] {
+        for wrong in [59_500.0, 59_000.0, 58_700.0, 58_500.0, 58_000.0, 57_000.0, 54_000.0] {
             let prices = vec![
                 ("h1".to_string(), 60_000.0),
                 ("h2".to_string(), 60_000.0),
@@ -987,7 +1028,7 @@ mod tests {
         assert!(!cache.updating);
         assert!(!cache.is_paused());
         assert_eq!(cache.accounting_price(at(t0, 5)), Some(65_000.0));
-        assert_eq!(cache.accounting_price(at(t0, MAX_TRUSTED_PRICE_AGE_SECS + 1)), None);
+        assert_eq!(cache.accounting_price(at(t0, 61)), None);
     }
 
     #[test]
@@ -1060,6 +1101,69 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_withholds_the_old_price_while_it_is_still_fresh() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(60_000.0, t0);
+        assert_eq!(cache.admit(Ok(70_000.0), at(t0, 15)).unwrap_err().kind, PriceRefreshErrorKind::LargeMove);
+        assert!(cache.is_paused());
+        // The old price is 15 s old and nothing newer was kept, so only the pause holds it back.
+        assert_eq!(cache.accounting_price(at(t0, 15)), None);
+    }
+
+    #[test]
+    fn an_empty_cache_gives_no_price() {
+        let t0 = Instant::now();
+        assert_eq!(PriceCache::empty(t0).accounting_price(t0), None);
+    }
+
+    #[test]
+    fn a_waiting_answer_over_half_a_percent_away_withholds_the_price() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(60_000.0, t0);
+        // 0.55% away: too far to confirm, and the market may have moved, so the seeded price is not used.
+        assert_eq!(cache.admit(Ok(60_330.0), at(t0, 15)).unwrap_err().kind, PriceRefreshErrorKind::Unconfirmed);
+        assert_eq!(cache.accounting_price(at(t0, 15)), None);
+    }
+
+    #[test]
+    fn a_move_just_over_ten_percent_pauses() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(60_000.0, t0);
+        assert_eq!(cache.admit(Ok(66_300.0), at(t0, 15)).unwrap_err().kind, PriceRefreshErrorKind::LargeMove);
+    }
+
+    #[test]
+    fn the_move_window_is_ten_minutes() {
+        let t0 = Instant::now();
+        for (secs, kind) in [(599, PriceRefreshErrorKind::LargeMove), (601, PriceRefreshErrorKind::Unconfirmed)] {
+            let mut cache = PriceCache::empty(t0);
+            cache.seed(60_000.0, t0);
+            assert!(cache.admit(Ok(65_000.0), at(t0, 240)).is_err());
+            assert_eq!(cache.admit(Ok(65_000.0), at(t0, 255)), Ok(65_000.0));
+            // 16.7% from 60,000 but 7.7% from 65,000: a pause only while 60,000 is in the window.
+            assert_eq!(cache.admit(Ok(70_000.0), at(t0, secs)).unwrap_err().kind, kind, "at {secs}s");
+        }
+    }
+
+    #[test]
+    fn a_near_answer_during_a_pause_restarts_the_steady_run() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(50_000.0, t0);
+        for secs in (15..=150).step_by(15) {
+            assert!(cache.admit(Ok(66_000.0), at(t0, secs)).is_err());
+        }
+        assert!(cache.admit(Ok(50_100.0), at(t0, 165)).is_err());
+        for secs in (180..480).step_by(15) {
+            assert!(cache.admit(Ok(66_000.0), at(t0, secs)).is_err(), "at {secs}s");
+        }
+        assert_eq!(cache.admit(Ok(66_000.0), at(t0, 480)), Ok(66_000.0));
+    }
+
+    #[test]
     fn the_pause_does_not_expire_with_the_price_age() {
         let t0 = Instant::now();
         let mut cache = PriceCache::empty(t0);
@@ -1083,6 +1187,7 @@ mod tests {
                 "at {secs}s"
             );
         }
+        assert!(cache.admit(Ok(66_000.0), at(t0, 314)).is_err(), "299 s into the run");
         assert_eq!(cache.admit(Ok(66_100.0), at(t0, 315)), Ok(66_100.0));
         assert!(!cache.is_paused());
         assert_eq!(cache.accounting_price(at(t0, 315)), Some(66_100.0));
@@ -1098,11 +1203,11 @@ mod tests {
         for secs in (15..=150).step_by(15) {
             assert!(jump.admit(Ok(66_000.0), at(t0, secs)).is_err());
         }
-        // 1.5% off the run's first answer starts a new run at 165 s.
+        // 1.2% off the run's first answer starts a new run at 165 s.
         for secs in (165..465).step_by(15) {
-            assert!(jump.admit(Ok(67_000.0), at(t0, secs)).is_err(), "at {secs}s");
+            assert!(jump.admit(Ok(66_800.0), at(t0, secs)).is_err(), "at {secs}s");
         }
-        assert_eq!(jump.admit(Ok(67_000.0), at(t0, 465)), Ok(67_000.0));
+        assert_eq!(jump.admit(Ok(66_800.0), at(t0, 465)), Ok(66_800.0));
 
         let mut gap = PriceCache::empty(t0);
         gap.seed(50_000.0, t0);
@@ -1137,6 +1242,91 @@ mod tests {
             assert!(cache.is_paused(), "at {secs}s");
         }
         assert_eq!(cache.admit(Ok(66_000.0), at(t0, 315)), Ok(66_000.0));
+    }
+
+    #[test]
+    fn a_loop_refreshes_sooner_only_while_a_first_answer_waits() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        assert_eq!(cache.refresh_wait_secs(at(t0, 5), 30), 30, "no answer yet: as on main");
+        assert!(cache.admit(Err(PriceRefreshError::transient("offline")), at(t0, 10)).is_err());
+        assert_eq!(cache.refresh_wait_secs(at(t0, 15), 30), 30, "feeds failing: as on main");
+        assert!(cache.admit(Ok(60_000.0), at(t0, 20)).is_err());
+        assert_eq!(cache.refresh_wait_secs(at(t0, 25), 30), 5, "the next answer is what confirms it");
+        assert_eq!(cache.refresh_wait_secs(at(t0, 25), 3), 3, "never longer than the loop's own interval");
+        assert_eq!(cache.refresh_wait_secs(at(t0, 140), 30), 5, "an answer 120 s old can still be confirmed");
+        assert_eq!(cache.refresh_wait_secs(at(t0, 141), 30), 30, "an answer over 120 s old can't be confirmed");
+        assert_eq!(cache.admit(Ok(60_100.0), at(t0, 30)), Ok(60_100.0));
+        assert_eq!(cache.refresh_wait_secs(at(t0, 35), 30), 30, "a price is accepted");
+        assert!(cache.admit(Ok(60_600.0), at(t0, 60)).is_err());
+        assert_eq!(cache.refresh_wait_secs(at(t0, 65), 30), 30, "later answers wait at the loop's own pace");
+    }
+
+    #[test]
+    fn early_refreshes_stop_after_three_per_start() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        // Answers 0.67% apart never confirm each other.
+        let mut waits = Vec::new();
+        for (i, price) in [60_000.0, 60_400.0, 60_000.0, 60_400.0, 60_000.0].iter().enumerate() {
+            let secs = 10 * i as u64;
+            assert!(cache.admit(Ok(*price), at(t0, secs)).is_err());
+            waits.push(cache.refresh_wait_secs(at(t0, secs + 1), 30));
+        }
+        assert_eq!(waits, vec![5, 5, 5, 30, 30]);
+    }
+
+    #[test]
+    fn the_usdt_fallback_needs_the_same_agreement() {
+        let peg = vec![("a".to_string(), 0.9990), ("b".to_string(), 0.9991), ("c".to_string(), 0.9989)];
+        let named = |prices: &[f64]| -> Vec<(String, f64)> {
+            prices.iter().enumerate().map(|(i, p)| (format!("u{i}"), *p)).collect()
+        };
+        // Two of three near each other are not enough, as for the USD feeds.
+        assert!(usdt_fallback_consensus(&named(&[60_000.0, 60_100.0, 66_000.0]), &peg).is_err());
+        let price = usdt_fallback_consensus(&named(&[60_000.0, 60_100.0, 60_050.0]), &peg).unwrap();
+        assert!((price - 60_050.0 * 0.9990).abs() < 0.01, "{price}");
+        assert!(usdt_fallback_consensus(&named(&[60_000.0, 60_100.0, 60_050.0]), &peg[..2]).is_err());
+    }
+
+    #[test]
+    fn seeding_forgets_earlier_prices_and_a_pause() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(60_000.0, t0);
+        assert!(cache.admit(Ok(70_000.0), at(t0, 15)).is_err());
+        assert!(cache.is_paused());
+        cache.seed(70_000.0, at(t0, 30));
+        assert!(!cache.is_paused());
+        // 60,000 no longer counts: an answer near the new price is confirmed, not a big move.
+        assert_eq!(cache.admit(Ok(70_100.0), at(t0, 45)), Ok(70_100.0));
+    }
+
+    #[test]
+    fn two_feeds_near_the_first_median_are_not_enough() {
+        // Only two answers sit within 1% of the first median (60,000), though three sit within 1% of their midpoint.
+        let prices: Vec<(String, f64)> = [54_000.0, 54_600.0, 60_000.0, 60_540.0, 60_840.0]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (format!("f{i}"), *p))
+            .collect();
+        let result = validate_price_consensus(&prices);
+        assert!(result.is_err(), "accepted {result:?}");
+    }
+
+    #[test]
+    fn a_run_that_drifts_does_not_end_a_pause() {
+        let t0 = Instant::now();
+        let mut cache = PriceCache::empty(t0);
+        cache.seed(50_000.0, t0);
+        let mut price = 66_000.0;
+        // Each answer is 0.5% above the last: within 1% of the one before, but soon over 1% from the run's first.
+        for secs in (15..=615).step_by(15) {
+            let result = cache.admit(Ok(price), at(t0, secs));
+            assert!(result.is_err(), "a run that drifted to {price:.0} was accepted at {secs}s");
+            price *= 1.005;
+        }
+        assert!(cache.is_paused());
     }
 
     // Integration test (requires network)

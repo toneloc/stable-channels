@@ -2,6 +2,7 @@
 
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::Extension;
 use axum::response::Response;
 
 use ldk_server_client::ldk_server_grpc::api::{
@@ -11,37 +12,38 @@ use ldk_server_client::ldk_server_grpc::api::{
 
 use ldk_server_client::ldk_server_grpc::error::ErrorCode;
 
+use crate::access::sessions::Caller;
 use crate::handlers::{decode_body, error_response, map_grpc_error, ok_response};
 use crate::state::AppState;
 
-pub async fn open_channel(State(state): State<AppState>, body: Bytes) -> Response {
+pub async fn open_channel(Extension(caller): Extension<Caller>, body: Bytes) -> Response {
     let req: OpenChannelRequest = match decode_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match state.ldk_server.open_channel(req).await {
+    match caller.ldk.open_channel(req).await {
         Ok(resp) => ok_response(resp),
         Err(e) => map_grpc_error(e),
     }
 }
 
-pub async fn close_channel(State(state): State<AppState>, body: Bytes) -> Response {
+pub async fn close_channel(Extension(caller): Extension<Caller>, body: Bytes) -> Response {
     let req: CloseChannelRequest = match decode_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match state.ldk_server.close_channel(req).await {
+    match caller.ldk.close_channel(req).await {
         Ok(resp) => ok_response(resp),
         Err(e) => map_grpc_error(e),
     }
 }
 
-pub async fn force_close_channel(State(state): State<AppState>, body: Bytes) -> Response {
+pub async fn force_close_channel(Extension(caller): Extension<Caller>, body: Bytes) -> Response {
     let req: ForceCloseChannelRequest = match decode_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match state.ldk_server.force_close_channel(req).await {
+    match caller.ldk.force_close_channel(req).await {
         Ok(resp) => ok_response(resp),
         Err(e) => map_grpc_error(e),
     }
@@ -77,18 +79,19 @@ pub(crate) async fn splice_in_noted(
     }
 }
 
-pub async fn splice_out(State(state): State<AppState>, body: Bytes) -> Response {
+pub async fn splice_out(State(state): State<AppState>, Extension(caller): Extension<Caller>, body: Bytes) -> Response {
     let req: SpliceOutRequest = match decode_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    splice_out_noted(&state.db, state.ldk_server.as_ref(), req, crate::revenue::now_secs()).await
+    splice_out_noted(&state.db, state.ldk_server.as_ref(), caller.ldk.as_ref(), req, crate::revenue::now_secs()).await
 }
 
-/// The operator's splice-out, noted before it is made as a splice-in by hand is, so its lock is taken for the LSP's whatever events reach the daemon; a queued splice-in that holds the channel refuses it.
+/// The operator's splice-out, noted before it is made as a splice-in by hand is, so its lock is taken for the LSP's whatever events reach the daemon; a queued splice-in that holds the channel refuses it. The daemon's `ldk` reads the channel; the splice goes out with the `caller`'s token.
 pub(crate) async fn splice_out_noted(
     db: &stable_channels::db::Database,
     ldk: &dyn crate::stable_manager::LdkServerCalls,
+    caller: &dyn crate::stable_manager::LdkServerCalls,
     req: SpliceOutRequest,
     now: i64,
 ) -> Response {
@@ -97,7 +100,7 @@ pub(crate) async fn splice_out_noted(
         Ok(replaced_a_note) => replaced_a_note,
         Err(message) => return error_response(ErrorCode::InvalidRequestError, format!("the splice-out was not made: {message}")),
     };
-    match ldk.splice_out(req).await {
+    match caller.splice_out(req).await {
         Ok(resp) => ok_response(resp),
         Err(e) => {
             crate::queued_splice::after_manual_splice_failed(db, &user_channel_id, replaced_a_note, &e);
@@ -106,12 +109,12 @@ pub(crate) async fn splice_out_noted(
     }
 }
 
-pub async fn update_channel_config(State(state): State<AppState>, body: Bytes) -> Response {
+pub async fn update_channel_config(Extension(caller): Extension<Caller>, body: Bytes) -> Response {
     let req: UpdateChannelConfigRequest = match decode_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match state.ldk_server.update_channel_config(req).await {
+    match caller.ldk.update_channel_config(req).await {
         Ok(resp) => ok_response(resp),
         Err(e) => map_grpc_error(e),
     }
