@@ -77,7 +77,7 @@ class WalletErrorMessagesTest {
         )
         assertTrue(
             WalletErrorMessages.operation(NodeException.LiquidityRequestFailed("raw"), "fallback")
-                .contains("receiving capacity")
+                .contains("at least 5,000 sats")
         )
         assertEquals(
             "fallback",

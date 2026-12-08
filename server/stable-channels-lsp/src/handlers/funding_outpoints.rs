@@ -838,7 +838,7 @@ mod tests {
                 funding_txo: Some(format!("{TX_OPEN}:{n}")),
                 ..Default::default()
             };
-            crate::event_loop::dispatch_event(Some(EventVariant::ChannelStateChanged(event)), &mut mgr, &db, &ldk, 100_000.0).await;
+            crate::event_loop::dispatch_event(Some(EventVariant::ChannelStateChanged(event)), &mut mgr, &db, &ldk, 100_000.0, None).await;
         }
         let held_back = |found: &[FundingOutpoint]| found.iter().any(|f| f.funding_vout == Some(NEVER_USABLE_RECORDS_PER_PEER));
         assert!(!held_back(&collect_funding_outpoints(&db, &[], ALICE).unwrap()), "the limit held the last opening back");

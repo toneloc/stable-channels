@@ -43,7 +43,7 @@ object WalletErrorMessages {
             is NodeException.LiquiditySourceUnavailable ->
                 "The Lightning provider is unavailable. Check your connection and try again later."
             is NodeException.LiquidityRequestFailed ->
-                "The provider could not arrange receiving capacity. Try a smaller amount or try again later."
+                "We couldn't set up receiving for this amount. First deposits must be at least 5,000 sats. Try a larger amount, or try again later."
             is NodeException.LiquidityFeeTooHigh ->
                 "The provider's channel opening fee exceeds the allowed limit. Try again later."
             is NodeException.InvalidInvoice ->

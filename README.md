@@ -15,21 +15,28 @@ The Stable Channels Wallet lets users maintain a portion of their bitcoin as a s
 </p>
 
 ### Downloads
-- iOS — version 0.9 is in App Store review; link coming soon
+- iOS — in App Store review; link coming soon. The App Store build configuration currently does not include the stability feature.
+- [Android (Google Play)](https://play.google.com/store/apps/details?id=com.stablechannels.app) — recommended on Android
+- [Android APK](https://github.com/toneloc/stable-channels/releases/latest/download/stable-channels-android.apk) — debug build without push notifications; see the note below
 - [macOS](https://github.com/toneloc/stable-channels/releases/latest/download/Stable-Channels-mac.zip)
 - [Windows](https://github.com/toneloc/stable-channels/releases/latest/download/stable-channels.exe)
-- [Android APK](https://github.com/toneloc/stable-channels/releases/latest/download/stable-channels-android.apk)
 - [Linux (AppImage)](https://github.com/toneloc/stable-channels/releases/latest) — download the `.AppImage` for your architecture (x86_64 or aarch64)
 
-These links always point to the newest release. All releases: [Releases](https://github.com/toneloc/stable-channels/releases)
+The GitHub links point to the latest GitHub release, which can lag behind the store versions. All releases: [Releases](https://github.com/toneloc/stable-channels/releases)
+
+*Note on the APK: it is a debug-signed build with no Firebase push notifications. Push is what triggers stability payments while the app is in the background or closed, so with the APK your balance is only stabilized while the app is open. Use the Google Play version for background stabilization.*
 
 ### Overview
 
-Stable Channels ships as an iOS app, an Android app, and a desktop wallet (macOS, Windows, Linux). Every app runs a full Lightning node on the device and lets users stabilize the bitcoin that they send to themselves during onboarding. 
+Stable Channels ships as an Android app and a desktop wallet (macOS, Windows, Linux). An iOS app is in App Store review. Every app runs a full Lightning node on the device.
 
-The LSP/Server keeps the user stable by overcollateralizing the Stable Channel by 100% at the time of channel creation. Each user (the stability receiver and the LSP/stability provider) puts in the same amount of bitcoin, and the stability mechanism is activated. 
+Users fund the wallet by paying a Lightning invoice during onboarding, which opens a channel with the LSP. A new channel starts with no stable balance. The user then chooses how much of their bitcoin to stabilize by making a trade in the app, and can change that amount later with another trade. Each trade pays a 1% fee to the LSP, and up to 99% of the balance can be stabilized; a small bitcoin reserve stays in the channel.
 
-The stability mechanism works like this: each node refreshes a multi-exchange BTC/USD price consensus every 15 seconds. Six direct USD markets are preferred; a geographically diverse BTC/USDT fallback is used only when at least three independent USDT/USD sources confirm that USDT remains within 0.5% of its dollar peg. At least three agreeing prices are required, outliers are excluded, and stale or suspicious prices can remain visible but cannot move money. Based on an accepted price, the nodes adjust the channel balance with their counterparty to keep the stability receiver's balance at a fixed dollar value (e.g., $100,000 of bitcoin).
+The LSP/Server keeps the user stable by overcollateralizing the Stable Channel by 100% at the time of channel creation. Each user (the stability receiver and the LSP/stability provider) puts in the same amount of bitcoin. 
+
+The stability mechanism works like this: each node refreshes a multi-exchange BTC/USD price consensus every 15 seconds. Six direct USD markets are preferred; a geographically diverse BTC/USDT fallback is used only when at least three independent USDT/USD sources confirm that USDT remains within 0.5% of its dollar peg. At least three agreeing prices are required, outliers are excluded, and stale or suspicious prices can remain visible but cannot move money.
+
+Every 60 seconds, each node compares the dollar value of the stabilized bitcoin with the target, using an accepted price. If the difference is at least 0.1% of the target and at least $0.25, the nodes adjust the channel balance with their counterparty to bring the stability receiver's balance back to its fixed dollar value (e.g., $100,000 of bitcoin). Stability payments on a channel are at least 120 seconds apart. When a mobile app is in the background, the LSP triggers the payment with a push notification.
 
 <p align="center">
   <img src="./photos/sc.gif" alt="Stable Channels Architecture" width="700"/>
@@ -43,6 +50,7 @@ Links with examples:
 - **Basic example:** [Twitter thread](https://x.com/tonklaus/status/1729567459579945017)
 - **In-depth discussion:** [Delving Bitcoin](https://delvingbitcoin.org/t/stable-channels-peer-to-peer-dollar-balances-on-lightning)
 - **Podcast discussion:** [Stephan Livera Podcast — Episode 591](https://stephanlivera.com/episode/591/)
+- **Settlement details:** [stability_logic.md](./stability_logic.md)
 - **Project website:** [StableChannels.com](https://www.stablechannels.com)
 
 ### Run the User Desktop Wallet 
@@ -56,16 +64,16 @@ You can check out the latest builds for macOS, Windows, or Linux here - https://
 cargo run --locked --bin stable-channels user
 ```
 
-This will start the app on mainnet. Pay the invoice and you are good to go.
+This will start the app on mainnet. Pay the invoice to open your channel, then make a trade to choose how much to stabilize.
 
 Always build with `--locked` so cargo uses the exact dependency versions pinned in the committed `Cargo.lock` instead of re-resolving them. Treat any `Cargo.lock` change as a reviewed change — never update dependencies to versions published the same day (see the 2026-08-20 arrayref supply-chain attack, RUSTSEC-2026-0260).
 
 #### Backups and logs
 
 Logs and backup/key files can be found in these directories:
-- Linux   - `~/.local/share/StableChannels`
-- Mac     - `~/Library/Application\ Support/StableChannels`
-- Windows - `%APPDATA%\StableChannels`
+- Linux   - `~/.local/share/StableChannels/user`
+- Mac     - `~/Library/Application\ Support/StableChannels/user`
+- Windows - `%APPDATA%\StableChannels\user`
 
 <sub><sup>*actual directory might differ depending on user's system</sup></sub>
 
@@ -81,7 +89,11 @@ cargo run --locked --bin stable-channels user
 
 ```
 
-More instructions on running the LSP backend are forthcoming.
+The LSP backend lives in its own workspace and is under active development:
+- [server/README.md](./server/README.md) — architecture, auth model, and how to run the LSP daemon and operator GUI
+- [umbrel/README.md](./umbrel/README.md) — running the LSP as an Umbrel app
+
+The mobile apps have their own guides: [android/README.md](./android/README.md) and [ios/StableChannels/README.md](./ios/StableChannels/README.md).
 
 ### Contributing
 
@@ -95,7 +107,7 @@ This points git at `.githooks/` so the pre-commit checks (secret scanning, `carg
 
 ### Stable Channels Process
 
-When the accepted price of bitcoin changes:
+When the accepted price of bitcoin changes by more than the threshold:
 
 - **(a) Goes up:**
   - **User/Stable Receiver loses bitcoin.**
@@ -107,10 +119,10 @@ When the accepted price of bitcoin changes:
     - More bitcoin is needed to maintain the dollar value.
     - The LSP/Stable Provider pays the User/Stable Receiver.
   
-- **(c) Stays the same:**
+- **(c) Stays the same, or moves less than the threshold:**
   - **No action required.**
 
-*Note: Stable Channels are currently non-routing channels. Work is ongoing to add routing and payment capabilities.*
+*Note: Stable Channels are currently non-routing channels. The wallet can send and receive Lightning and on-chain payments, but it does not forward payments for other nodes.*
 
 ## Technical tips
 
@@ -122,7 +134,7 @@ Windows - `winget install StrawberryPerl.StrawberryPerl`. Windows also requires 
 
 ## Payout Examples (entry = $100,000/BTC)
 
-Each side puts in 1 BTC at $100,000.
+Each side puts in 1 BTC at $100,000. The figures below exclude the 1% trade fee.
 
 Abbreviations:
 - SR = Stable Receiver (targeting $100,000)

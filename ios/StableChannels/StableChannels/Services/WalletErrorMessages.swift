@@ -55,6 +55,10 @@ enum WalletErrorMessages {
                 return "The wallet is still starting. Wait for it to connect and try again."
             case .ConnectionFailed:
                 return "The Lightning provider is unavailable. Check your connection and try again later."
+            case .LiquidityRequestFailed:
+                // The LSP refuses JIT amounts below its minimum (5,000 sats): the payment would open
+                // a channel too small for Lightning's 1,000-sat reserve.
+                return "We couldn't set up receiving for this amount. First deposits must be at least 5,000 sats. Try a larger amount, or try again later."
             case .InvoiceCreationFailed, .InvoiceRequestCreationFailed, .OfferCreationFailed:
                 return "The wallet could not create an invoice or offer. Check your connection and try again."
             case .PaymentSendingFailed:

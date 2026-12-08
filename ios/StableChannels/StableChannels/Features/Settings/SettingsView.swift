@@ -26,14 +26,16 @@ struct SettingsView: View {
                 // MARK: - Wallet
 
                 Section {
-                    NavigationLink {
-                        StablePositionView()
-                    } label: {
-                        rowLabel(
-                            icon: "banknote.fill",
-                            color: .green,
-                            text: String(localized: "link_stable_position", defaultValue: "Stable Position")
-                        )
+                    if StabilitySurface.current.showsStablePosition {
+                        NavigationLink {
+                            StablePositionView()
+                        } label: {
+                            rowLabel(
+                                icon: "banknote.fill",
+                                color: .green,
+                                text: String(localized: "link_stable_position", defaultValue: "Stable Position")
+                            )
+                        }
                     }
                     NavigationLink {
                         ChannelSettingsView()
@@ -154,6 +156,28 @@ struct SettingsView: View {
                 // MARK: - Support
 
                 Section {
+                    NavigationLink {
+                        EmailSettingsView(service: EmailSubmissionService(signer: appState.nodeService))
+                    } label: {
+                        rowLabel(
+                            icon: "envelope.fill",
+                            color: .blue,
+                            text: String(localized: "link_email", defaultValue: "Email")
+                        )
+                    }
+                    Button {
+                        let subject = "Stable Channels support"
+                            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+                        if let url = URL(string: "mailto:\(Constants.supportEmail)?subject=\(subject)") {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        rowLabel(
+                            icon: "bubble.left.and.bubble.right.fill",
+                            color: .green,
+                            text: "Talk to us"
+                        )
+                    }
                     NavigationLink(destination: DiagnosticsSettingsView()) {
                         rowLabel(
                             icon: "stethoscope",

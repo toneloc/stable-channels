@@ -1061,6 +1061,8 @@ pub const CHANNEL_STATE_EVENTS: &[&str] = &[
     "EVENT_RETRY_ABANDONED",
     "EVENT_INTERRUPTED",
     "EVENT_UNREADABLE",
+    "EVENT_INBOX_UNAVAILABLE",
+    "EVENT_INBOX_SET_ASIDE",
     "CHANNEL_READY_UID_UNPARSEABLE",
     "TRADE_PARSE_PAYLOAD_FAILED",
     "TRADE_PARSE_SIGNED_FAILED",
@@ -1076,7 +1078,7 @@ pub const CHANNEL_STATE_EVENTS: &[&str] = &[
     "STABILITY_PAYMENT_PRICE_UNAVAILABLE", "STABILITY_PAYMENT_SIGNATURE_CHECK_FAILED", "STABILITY_PAYMENT_SIGNATURE_INVALID",
     "STABILITY_PAYMENT_SIGN_FAILED", "STABILITY_PAYMENT_ALLOCATION_INVALID", "STABILITY_PAYMENT_ALLOCATION_RETRY_DEFERRED",
     "LEGACY_STABILITY_MARKER_INVALID", "LEGACY_STABILITY_MARKER_UNAUTHENTICATED",
-    // Trade decisions: why a trade was or was not applied, and whether the answer reached the user
+    // Trade decisions: why a trade was or was not applied, and whether the answer reached the user; names only the removed old trade path wrote stay so stored rows keep their class
     "MESSAGE_RECEIVED", "TRADE_PARSED_PAYLOAD_OK", "TRADE_SIGNATURE_VALID", "TRADE_SIGNATURE_INVALID",
     "TRADE_ALLOCATION_REJECTED", "TRADE_CHANNEL_NOT_FOUND", "TRADE_CORRELATION_INVALID", "TRADE_EXCEEDS_BALANCE",
     "TRADE_FEE_INVALID", "TRADE_INVALID_AMOUNT", "TRADE_INVALID_QUOTE", "TRADE_QUOTE_DEVIATION_EXCEEDED",
@@ -1123,6 +1125,9 @@ const DIRECT_STATE_EVENTS: &[&str] = &[
 /// Events that are deliberately JSONL-only: high-volume or transport noise whose durable signal
 /// is carried by another record. Every emitted event name must be in exactly one of the three lists.
 pub const OPERATIONAL_EVENTS: &[&str] = &[
+    // The desktop pricing history rows recorded with no fresh price: a display figure, no money moves.
+    "UNPRICED_PAYMENTS_PRICED",
+    "UNPRICED_PAYMENTS_PRICE_FAILED",
     // One row per sync keysend attempt, hundreds an hour against offline phones; SYNC_RETRY_BLOCKED
     // and SYNC_RETRY_EXHAUSTED are the durable records of a channel that cannot be reached.
     "SYNC_MESSAGE_FAILED",
