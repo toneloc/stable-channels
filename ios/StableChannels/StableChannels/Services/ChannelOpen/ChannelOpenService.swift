@@ -108,6 +108,7 @@ final class ChannelOpenService {
             lspPubkey: lspPubkey,
             knownChannelIds: knownChannelIds,
             ended: ended,
+            fundingInWallet: fundingInWallet(),
             now: now
         )
         commit(step, userChannelId: userChannelId)
@@ -116,28 +117,32 @@ final class ChannelOpenService {
 
     /// Settles the saved open against the node's channels, for the events the app never saw.
     func reconcile(listedChannels: [ChannelSnapshot], lspPubkey: String, now: Date = Date()) {
-        // A first payment opens a channel: once one is listed the invoice no longer holds an open back.
-        if !listedChannels.isEmpty, store.firstPaymentInvoiceAt != nil {
-            store.firstPaymentInvoiceAt = nil
-        }
         let step = ChannelOpenPolicy.reconcile(
             open: pendingOpen,
             listed: listedChannels,
             isOpenInFlight: isOpenInFlight,
             walletSyncedSinceLoad: opener.lastOnchainSyncEndedAt().map { $0 > loadedAt } ?? false,
+            fundingInWallet: fundingInWallet(),
             lspPubkey: lspPubkey,
             now: now
         )
         commit(step, userChannelId: pendingOpen?.userChannelId)
         openChannel = pendingOpen.flatMap { open in listedChannels.first { open.owns($0, lspPubkey: lspPubkey) } }
         fundingSight = pendingOpen.flatMap(sight)
-        walletListsFunding = pendingOpen?.fundingTxid.map { !$0.isEmpty && opener.listsOnchainTx($0) } ?? false
+        walletListsFunding = fundingInWallet()
     }
 
-    /// Until the wallet lists the funding, its on-chain balance still holds the coins the open spent, so a
-    /// total must not add it to the channel's.
-    var onchainHoldsFunding: Bool {
-        pendingOpen != nil && !walletListsFunding
+    /// Read live: whether the wallet lists the saved open's funding.
+    private func fundingInWallet() -> Bool {
+        pendingOpen?.fundingTxid.map { !$0.isEmpty && opener.listsOnchainTx($0) } ?? false
+    }
+
+    func onchainHoldsFunding(nodeListsChannel: Bool) -> Bool {
+        ChannelOpenPolicy.onchainHoldsFunding(
+            pendingOpen,
+            walletListsFunding: walletListsFunding,
+            nodeListsChannel: nodeListsChannel
+        )
     }
 
     /// The open rule on the wallet's state and the open's own.

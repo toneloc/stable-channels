@@ -408,17 +408,17 @@ final class ChannelOpenServiceTests: XCTestCase {
         XCTAssertNil(store.pendingOpenData)
     }
 
-    /// A listed channel means the first payment, or another open, already happened.
-    func testTheInvoiceMarkerClearsOnceAChannelIsListed() {
+    /// A second invoice made before the first was paid can still open a channel after the first one closes,
+    /// so the hold lasts until the invoice expires, whatever the node lists.
+    func testTheInvoiceHoldLastsUntilItExpires() {
         let store = InMemoryChannelOpenStore()
         store.firstPaymentInvoiceAt = now
         let service = service(FakeOpener(), store: store)
 
-        service.reconcile(listedChannels: [], lspPubkey: lsp.pubkey)
-        XCTAssertEqual(store.firstPaymentInvoiceAt, now)
-
         service.reconcile(listedChannels: [lspChannel(ready: true)], lspPubkey: lsp.pubkey)
-        XCTAssertNil(store.firstPaymentInvoiceAt)
+
+        XCTAssertEqual(store.firstPaymentInvoiceAt, now)
+        XCTAssertEqual(service.invoiceSecsLeft(now: now), UInt64(Constants.invoiceExpirySecs))
     }
 
     func testTheFirstPaymentInvoiceIsRemembered() {
@@ -755,21 +755,21 @@ final class ChannelOpenServiceTests: XCTestCase {
     func testOnchainHoldsTheFundingUntilTheWalletListsIt() {
         let opener = FakeOpener()
         let service = service(opener, store: fundedStore())
-        XCTAssertTrue(service.onchainHoldsFunding)
+        XCTAssertTrue(service.onchainHoldsFunding(nodeListsChannel: true))
 
         service.reconcile(listedChannels: [fundingChannel(confirmations: 1)], lspPubkey: lsp.pubkey)
-        XCTAssertTrue(service.onchainHoldsFunding)
+        XCTAssertTrue(service.onchainHoldsFunding(nodeListsChannel: true))
 
         opener.listedTxids = ["tx1"]
         service.reconcile(listedChannels: [fundingChannel(confirmations: 1)], lspPubkey: lsp.pubkey)
-        XCTAssertFalse(service.onchainHoldsFunding)
+        XCTAssertFalse(service.onchainHoldsFunding(nodeListsChannel: true))
 
         let unreadable = InMemoryChannelOpenStore()
         unreadable.pendingOpenData = Data("{".utf8)
         let held = self.service(opener, store: unreadable)
         held.reconcile(listedChannels: [], lspPubkey: lsp.pubkey)
-        XCTAssertTrue(held.onchainHoldsFunding)
-        XCTAssertFalse(self.service(opener).onchainHoldsFunding)
+        XCTAssertTrue(held.onchainHoldsFunding(nodeListsChannel: false))
+        XCTAssertFalse(self.service(opener).onchainHoldsFunding(nodeListsChannel: true))
     }
 
     /// A deposit while the open's funding is in the wallet shows in the total beside the channel.
@@ -886,6 +886,20 @@ final class ChannelOpenEventRoutingTests: XCTestCase {
 
         try db.rawSQL.execute("DROP TABLE channels", params: [])
         XCTAssertEqual(db.channelRepo.recordedIds("new"), ["new"])
+    }
+
+    /// Starting an open saves it before any channel exists: the total must not switch to Lightning, which then
+    /// holds only what closed channels left.
+    func testTheTotalKeepsTheNoChannelRuleBeforeTheNewChannelExists() {
+        let appState = AppState(channelOpenStore: InMemoryChannelOpenStore(
+            pendingOpen: PendingChannelOpen(startedAt: Date(), amountSats: 50_000)
+        ))
+        appState.hasReadyChannel = false
+        appState.isChannelClosing = false
+        appState.onchainBalanceSats = 50_000
+        appState.lightningBalanceSats = 8_000
+
+        XCTAssertEqual(appState.totalBalanceSats, 50_000)
     }
 
     /// The close of a channel the wallet has a row for is that channel's, even with the open's id unknown.

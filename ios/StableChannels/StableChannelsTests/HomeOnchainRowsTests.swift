@@ -625,6 +625,61 @@ final class ChannelOpenSheetModelTests: XCTestCase {
         XCTAssertTrue(opening.isDone)
     }
 
+    /// A deposit or a fee refresh during Payment Confirmation changes the quote: nothing opens, and the
+    /// new quote needs another tap.
+    func testAQuoteThatChangedDuringAuthIsNotOpened() async {
+        requiresAuth = true
+        let changed = ChannelOpenPolicy.Decision.offerOpen(ChannelOpenQuote(amountSats: 70_000, feeSats: 500))
+        let model = ChannelOpenSheetModel(actions: .init(
+            decision: { self.decision },
+            refreshQuote: {},
+            requiresAuth: { true },
+            authenticate: { _ in
+                self.decision = changed
+                return true
+            },
+            authError: { nil },
+            open: { decision in
+                self.opened.append(decision)
+                return .started(userChannelId: "u1")
+            }
+        ))
+
+        await model.confirm()
+
+        XCTAssertEqual(opened, [])
+        XCTAssertEqual(model.message, ChannelOpenSheetModel.quoteChangedMessage)
+        XCTAssertEqual(model.quote, ChannelOpenQuote(amountSats: 70_000, feeSats: 500))
+        XCTAssertFalse(model.isDone)
+
+        await model.confirm()
+        XCTAssertEqual(opened, [changed])
+    }
+
+    /// An open no longer on offer after Payment Confirmation says why, not that the quote changed.
+    func testAnOpenNoLongerOfferedAfterAuthSaysWhy() async {
+        let model = ChannelOpenSheetModel(actions: .init(
+            decision: { self.decision },
+            refreshQuote: {},
+            requiresAuth: { true },
+            authenticate: { _ in
+                self.decision = .none(.depositConfirming)
+                return true
+            },
+            authError: { nil },
+            open: { decision in
+                self.opened.append(decision)
+                return .started(userChannelId: "u1")
+            }
+        ))
+
+        await model.confirm()
+
+        XCTAssertEqual(opened, [])
+        XCTAssertEqual(model.message, ChannelOpenOutcome.notAllowed(.depositConfirming).message)
+        XCTAssertFalse(model.canConfirm)
+    }
+
     func testNothingIsOpenedWithoutAnOffer() async {
         decision = .none(.closing)
         let model = model()

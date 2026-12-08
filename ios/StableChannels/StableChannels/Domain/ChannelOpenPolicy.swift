@@ -90,6 +90,7 @@ enum ChannelOpenPolicy {
         lspPubkey: String,
         knownChannelIds: Set<String>,
         ended: EndedOpen?,
+        fundingInWallet: Bool,
         now: Date
     ) -> ChannelOpenStep {
         // User channel ids are random, so this close can only be the end a reconcile already settled.
@@ -106,7 +107,7 @@ enum ChannelOpenPolicy {
         case .ready:
             return .ready
         case .closed:
-            return open.fundingTxid == nil ? .refused : open.closedAfterFunding
+            return open.fundingTxid == nil ? .refused : open.closedAfterFunding(fundingInWallet: fundingInWallet)
         }
     }
 
@@ -117,6 +118,7 @@ enum ChannelOpenPolicy {
         listed: [ChannelSnapshot],
         isOpenInFlight: Bool,
         walletSyncedSinceLoad: Bool,
+        fundingInWallet: Bool,
         lspPubkey: String,
         now: Date
     ) -> ChannelOpenStep {
@@ -127,6 +129,7 @@ enum ChannelOpenPolicy {
                 listed: listed,
                 isOpenInFlight: isOpenInFlight,
                 walletSyncedSinceLoad: walletSyncedSinceLoad,
+                fundingInWallet: fundingInWallet,
                 lspPubkey: lspPubkey
             )
         }
@@ -146,10 +149,11 @@ enum ChannelOpenPolicy {
         listed: [ChannelSnapshot],
         isOpenInFlight: Bool,
         walletSyncedSinceLoad: Bool,
+        fundingInWallet: Bool,
         lspPubkey: String
     ) -> ChannelOpenStep {
         if open.locksOnchainSpend {
-            guard open.userChannelId == nil else { return open.closedAfterFunding }
+            guard open.userChannelId == nil else { return open.closedAfterFunding(fundingInWallet: fundingInWallet) }
             let settled = walletSyncedSinceLoad && listed.allSatisfy(\.isChannelReady)
             return settled ? .released : .unrelated
         }
@@ -189,6 +193,15 @@ extension ChannelOpenPolicy {
         guard let fundedAt, let lastSyncEndedAt else { return .wait }
         let syncStartedBy = lastSyncEndedAt - TimeInterval(Constants.onchainWalletSyncTimeoutSecs)
         return syncStartedBy >= fundedAt + fundingSightGraceSecs ? .unseen : .wait
+    }
+
+    /// Until the wallet lists the funding, the on-chain balance still holds the coins it spent, so a total must
+    /// not add it to the channel's. Without a saved funding or a channel the node lists, there is no new
+    /// channel yet, and Lightning holds only what closed channels left.
+    static func onchainHoldsFunding(_ open: PendingChannelOpen?, walletListsFunding: Bool,
+                                    nodeListsChannel: Bool) -> Bool {
+        guard let open, !walletListsFunding else { return false }
+        return open.fundingTxid != nil || nodeListsChannel
     }
 
     /// Only an open whose funding never reached the network, and not while a cancel asked for in this run

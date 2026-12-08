@@ -49,6 +49,11 @@ final class ChannelOpenSheetModel {
         defaultValue: "Authentication required to open an account"
     )
 
+    static let quoteChangedMessage = String(
+        localized: "error_channel_open_quote_changed",
+        defaultValue: "The amount or network fee changed. Check it and tap Open account again."
+    )
+
     private let actions: Actions
     private var error: String?
     /// The quote confirmed: the saved open ends the offer while the node is asked.
@@ -100,8 +105,15 @@ final class ChannelOpenSheetModel {
             error = actions.authError() ?? Self.authRequiredMessage
             return
         }
-        // Read again: the balance can move while the prompt is up.
-        let outcome = await actions.open(actions.decision())
+        // Read again: the balance or the fee can move while the prompt is up. Open only what was confirmed.
+        let decision = actions.decision()
+        guard let confirmed = confirmedQuote, decision == .offerOpen(confirmed) else {
+            confirmedQuote = nil
+            // A new quote asks for another tap; no open on offer any more says why through `message`.
+            if case .offerOpen = decision { error = Self.quoteChangedMessage }
+            return
+        }
+        let outcome = await actions.open(decision)
         if let message = outcome.message {
             error = message
         } else {

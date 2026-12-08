@@ -214,7 +214,8 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         _ open: PendingChannelOpen?,
         _ event: ChannelOpenEvent,
         known: Set<String> = [],
-        ended: EndedOpen? = nil
+        ended: EndedOpen? = nil,
+        fundingInWallet: Bool = false
     ) -> ChannelOpenStep {
         ChannelOpenPolicy.step(
             open: open,
@@ -222,6 +223,7 @@ final class ChannelOpenLifecycleTests: XCTestCase {
             lspPubkey: lsp,
             knownChannelIds: known,
             ended: ended,
+            fundingInWallet: fundingInWallet,
             now: now
         )
     }
@@ -246,16 +248,40 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         _ open: PendingChannelOpen?,
         _ channels: [ChannelSnapshot],
         inFlight: Bool = false,
-        synced: Bool = false
+        synced: Bool = false,
+        fundingInWallet: Bool = false
     ) -> ChannelOpenStep {
         ChannelOpenPolicy.reconcile(
             open: open,
             listed: channels,
             isOpenInFlight: inFlight,
             walletSyncedSinceLoad: synced,
+            fundingInWallet: fundingInWallet,
             lspPubkey: lsp,
             now: now
         )
+    }
+
+    /// A cancel whose funding the wallet lists came too late: the close carries the funds, so it is a real one.
+    func testACancelledOpenWhoseFundingTheWalletListsClosesAsFunded() {
+        var cancelled = open(id: "u1", funding: "tx1")
+        cancelled.cancelRequested = true
+        XCTAssertEqual(step(cancelled, event(.closed, isOutbound: nil)), .cancelled)
+        XCTAssertEqual(step(cancelled, event(.closed, isOutbound: nil), fundingInWallet: true), .fundedClose)
+        XCTAssertEqual(reconcile(cancelled, []), .cancelled)
+        XCTAssertEqual(reconcile(cancelled, [], fundingInWallet: true), .fundedClose)
+    }
+
+    /// The total keeps the Lightning-only rule only with evidence of the new channel; before that, Lightning
+    /// holds only what closed channels left.
+    func testOnchainHoldsTheFundingOnlyWithEvidenceOfTheChannel() {
+        let rule = ChannelOpenPolicy.onchainHoldsFunding
+        XCTAssertFalse(rule(nil, false, true))
+        XCTAssertFalse(rule(open(), false, false))
+        XCTAssertTrue(rule(open(), false, true))
+        XCTAssertTrue(rule(open(id: "u1", funding: "tx1"), false, false))
+        XCTAssertTrue(rule(.unreadable, false, false))
+        XCTAssertFalse(rule(open(id: "u1", funding: "tx1"), true, true))
     }
 
     /// The node's list settles an open whose events the app never saw.

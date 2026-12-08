@@ -21,9 +21,10 @@ struct PendingChannelOpen: Codable, Equatable {
     /// to close its channel; the funding stays saved until that close arrives.
     var cancelRequested = false
 
-    /// The close of the open's channel after its funding was sent.
-    var closedAfterFunding: ChannelOpenStep {
-        cancelRequested ? .cancelled : .fundedClose
+    /// The close of the open's channel after its funding was sent. A cancel whose funding the wallet lists
+    /// came too late: the funding reached the network, so the close is a real one.
+    func closedAfterFunding(fundingInWallet: Bool) -> ChannelOpenStep {
+        cancelRequested && !fundingInWallet ? .cancelled : .fundedClose
     }
 
     /// The funding spent the wallet's coins: until the channel is ready they must not be spent again.

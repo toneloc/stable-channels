@@ -89,6 +89,7 @@ struct HomeView: View {
             .navigationBarHidden(true)
             .refreshable {
                 await appState.userInitiatedRefresh()
+                await appState.channelOpenService.refreshFee(balanceSats: appState.spendableOnchainSats)
             }
         }
         .task(id: HomeOnchainReloadKey(appState)) { loadPendingOnchain() }
@@ -105,6 +106,7 @@ struct HomeView: View {
             if scenePhase == .active {
                 checkNotifications()
                 Task.detached { [appState] in appState.ensureLSPConnected() }
+                Task { await appState.channelOpenService.refreshFee(balanceSats: appState.spendableOnchainSats) }
             }
         }
         .sheet(isPresented: $showSendSheet) { SendView() }
