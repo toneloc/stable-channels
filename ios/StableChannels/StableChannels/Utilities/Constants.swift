@@ -182,6 +182,14 @@ extension Constants {
     /// Size at which the LDK node log rotates at the next node start.
     static let ldkLogMaxBytes: UInt64 = 10 * 1024 * 1024
 
+    /// The LDK log path in `dataDir`, moved aside first if it is full. LDK appends with no limit of its own,
+    /// so this runs at each node start; one long session can still grow past the limit until the next start.
+    static func preparedLdkLogPath(in dataDir: URL) -> String {
+        let path = dataDir.appendingPathComponent("ldk-node.log").path
+        LogFile.rotateIfFull(path, maxBytes: ldkLogMaxBytes)
+        return path
+    }
+
     /// The logs the app and the notification extension write, each with its rotated copy, filtered to
     /// those on disk. The extension writes to the app group folder, not `userDataDir`.
     static func exportableLogURLs(

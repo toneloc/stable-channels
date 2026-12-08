@@ -1285,6 +1285,25 @@ final class MempoolWebSocketServiceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: rotated)), Data(repeating: 67, count: 150))
     }
 
+    /// At node start a full LDK log moves aside before LDK opens it; one under the limit stays.
+    func testLdkLogRotatesAtStartOnlyWhenFull() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("ldk-node.log").path
+
+        FileManager.default.createFile(atPath: path, contents: Data("small".utf8))
+        XCTAssertEqual(Constants.preparedLdkLogPath(in: dir), path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: LogFile.rotatedPath(for: path)))
+
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+        try handle.truncate(atOffset: Constants.ldkLogMaxBytes)
+        try handle.close()
+        XCTAssertEqual(Constants.preparedLdkLogPath(in: dir), path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: LogFile.rotatedPath(for: path)))
+    }
+
     /// Diagnostics export every log that exists, with its rotated copy, from the app and the extension folders.
     func testExportListsEveryLogAndItsRotatedCopy() throws {
         let fileManager = FileManager.default
