@@ -76,7 +76,11 @@ final class ChannelPresenceTests: XCTestCase {
         XCTAssertEqual(ChannelPresence.none.withSavedOpen(true), .opening)
         XCTAssertEqual(ChannelPresence.none.withSavedOpen(false), .none)
         XCTAssertEqual(ChannelPresence.opening.withSavedOpen(true), .opening)
-        XCTAssertEqual(ChannelPresence.readyConfirmed.withSavedOpen(true), .readyConfirmed)
+        // An open kept past its ready holds Move back: the wallet may still count the coins its funding spent.
+        XCTAssertEqual(ChannelPresence.readyConfirmed.withSavedOpen(true), .readyUnconfirmed)
+        XCTAssertFalse(ChannelPresence.readyConfirmed.withSavedOpen(true).canMove)
+        XCTAssertTrue(ChannelPresence.readyConfirmed.withSavedOpen(true).hasReadyChannel)
+        XCTAssertEqual(ChannelPresence.readyConfirmed.withSavedOpen(false), .readyConfirmed)
     }
 
     func testMoveTargetNeedsReadyAndConfirmed() {

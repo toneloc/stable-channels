@@ -1,3 +1,4 @@
+import LDKNode
 import XCTest
 @testable import StableChannels
 
@@ -273,6 +274,7 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         _ channels: [ChannelSnapshot],
         inFlight: Bool = false,
         synced: Bool = false,
+        syncEnded: Date? = nil,
         fundingInWallet: Bool = false
     ) -> ChannelOpenStep {
         ChannelOpenPolicy.reconcile(
@@ -280,6 +282,7 @@ final class ChannelOpenLifecycleTests: XCTestCase {
             listed: channels,
             isOpenInFlight: inFlight,
             walletSyncedSinceLoad: synced,
+            lastSyncEndedAt: syncEnded,
             fundingInWallet: fundingInWallet,
             lspPubkey: lsp,
             now: now
@@ -300,12 +303,15 @@ final class ChannelOpenLifecycleTests: XCTestCase {
     /// holds only what closed channels left.
     func testOnchainHoldsTheFundingOnlyWithEvidenceOfTheChannel() {
         let rule = ChannelOpenPolicy.onchainHoldsFunding
-        XCTAssertFalse(rule(nil, false, true))
-        XCTAssertFalse(rule(open(), false, false))
-        XCTAssertTrue(rule(open(), false, true))
-        XCTAssertTrue(rule(open(id: "u1", funding: "tx1"), false, false))
-        XCTAssertTrue(rule(.unreadable, false, false))
-        XCTAssertFalse(rule(open(id: "u1", funding: "tx1"), true, true))
+        let funded = [listed(funding: "tx1")]
+        XCTAssertFalse(rule(nil, false, funded))
+        XCTAssertFalse(rule(open(), false, []))
+        XCTAssertTrue(rule(open(), false, funded))
+        XCTAssertTrue(rule(open(id: "u1", funding: "tx1"), false, []))
+        XCTAssertTrue(rule(.unreadable, false, []))
+        XCTAssertFalse(rule(open(id: "u1", funding: "tx1"), true, funded))
+        // A channel still negotiating has no funding yet: Lightning holds only what closed channels left.
+        XCTAssertFalse(rule(open(), false, [listed()]))
     }
 
     /// The node's list settles an open whose events the app never saw.
@@ -323,10 +329,39 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         XCTAssertEqual(reconcile(open(id: "u1"), [listed("u2", funding: "tx2")]), .refused)
     }
 
-    func testReconcileEndsTheOpenOnceItsChannelIsReady() {
-        XCTAssertEqual(reconcile(open(id: "u1", funding: "tx1"), [listed(ready: true, funding: "tx1")]), .ready)
-        XCTAssertEqual(reconcile(open(), [listed(ready: true, funding: "tx1")]), .ready)
+    /// Ready ends the open once the wallet lists its funding; before that it is kept, so the on-chain balance
+    /// that still holds the spent coins is not added to the channel's.
+    func testReconcileEndsTheOpenOnceItsChannelIsReadyAndTheWalletListsItsFunding() {
+        let funded = open(id: "u1", funding: "tx1")
+        let readyChannel = listed(ready: true, funding: "tx1")
+        XCTAssertEqual(reconcile(funded, [readyChannel], fundingInWallet: true), .ready)
+        var kept = funded
+        kept.readyAt = now
+        XCTAssertEqual(reconcile(funded, [readyChannel]), .save(kept))
+        XCTAssertEqual(reconcile(kept, [readyChannel]), .unrelated)
+        XCTAssertEqual(reconcile(kept, [readyChannel], fundingInWallet: true), .ready)
         XCTAssertEqual(reconcile(nil, [listed(ready: true)]), .unrelated)
+    }
+
+    /// A wallet sync that ended after the ready lets the open go though the wallet never listed it, so a
+    /// missing row never holds on-chain sends forever; one that ended before does not.
+    func testASyncAfterTheReadyEndsAKeptOpen() {
+        var kept = open(id: "u1", funding: "tx1")
+        kept.readyAt = now
+        let readyChannel = listed(ready: true, funding: "tx1")
+        XCTAssertEqual(reconcile(kept, [readyChannel], syncEnded: now - 1), .unrelated)
+        XCTAssertEqual(reconcile(kept, [readyChannel], syncEnded: now), .unrelated)
+        XCTAssertEqual(reconcile(kept, [readyChannel], syncEnded: now + 1), .ready)
+        XCTAssertEqual(step(kept, event(.ready)), .unrelated)
+    }
+
+    /// Home shows no Opening row once the channel is ready, while the open is kept.
+    func testAKeptOpenShowsNoProgress() {
+        var kept = open(id: "u1", funding: "tx1")
+        XCTAssertNotNil(ChannelOpenProgress.of(kept, channel: nil, canCancel: false))
+        kept.readyAt = now
+        XCTAssertNil(ChannelOpenProgress.of(kept, channel: nil, canCancel: false))
+        XCTAssertNil(ChannelOpenProgress.of(nil, channel: nil, canCancel: false))
     }
 
     /// Dropped only when nothing is in flight and no channel to the LSP could be its own: a second open
@@ -353,7 +388,9 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         adopted.fundingTxid = "tx1"
         adopted.fundedAt = now
         XCTAssertEqual(reconcile(.unreadable, [listed(funding: "tx1")]), .save(adopted))
-        XCTAssertEqual(reconcile(.unreadable, [listed(ready: true)]), .ready)
+        var kept = PendingChannelOpen.unreadable
+        kept.readyAt = now
+        XCTAssertEqual(reconcile(.unreadable, [listed(ready: true)]), .save(kept))
     }
 
     /// Released only once a wallet sync since launch lists no channel still opening: a funding still
@@ -435,8 +472,11 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         XCTAssertEqual(step(open(id: "u1", funding: "tx1"), event(.pending(fundingTxid: "tx1"))), .unrelated)
     }
 
-    func testReadyEndsTheOpen() {
-        XCTAssertEqual(step(open(id: "u1", funding: "tx1"), event(.ready)), .ready)
+    func testReadyEndsTheOpenOnlyOnceTheWalletListsTheFunding() {
+        XCTAssertEqual(step(open(id: "u1", funding: "tx1"), event(.ready), fundingInWallet: true), .ready)
+        var kept = open(id: "u1", funding: "tx1")
+        kept.readyAt = now
+        XCTAssertEqual(step(open(id: "u1", funding: "tx1"), event(.ready)), .save(kept))
     }
 
     /// A close before any funding is a refusal: nothing moved, so it is not a channel close.
@@ -444,6 +484,20 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         XCTAssertEqual(step(open(id: "u1"), event(.closed)), .refused)
         // A closed channel is no longer listed, so its direction can be unknown.
         XCTAssertEqual(step(open(), event(.closed, isOutbound: nil)), .refused)
+    }
+
+    /// A commitment on chain or a cooperative close shows the channel was funded, though the open never saw
+    /// its funding; any other unfunded close stays a refusal.
+    func testACloseWithEvidenceOfFundingIsANormalClose() {
+        var proven = event(.closed)
+        proven.closeProvesFunding = true
+        XCTAssertEqual(step(open(id: "u1"), proven), .fundedClose)
+        XCTAssertEqual(step(open(id: "u1"), event(.closed)), .refused)
+        XCTAssertTrue(ChannelOpenEvent.provesFunding(.commitmentTxConfirmed))
+        XCTAssertTrue(ChannelOpenEvent.provesFunding(.counterpartyInitiatedCooperativeClosure))
+        XCTAssertFalse(ChannelOpenEvent.provesFunding(.counterpartyCoopClosedUnfundedChannel))
+        XCTAssertFalse(ChannelOpenEvent.provesFunding(.fundingTimedOut))
+        XCTAssertFalse(ChannelOpenEvent.provesFunding(nil))
     }
 
     func testACloseAfterFundingIsANormalClose() {
@@ -470,6 +524,8 @@ final class ChannelOpenLifecycleTests: XCTestCase {
     func testTheRecordRoundTripsAsJSON() throws {
         var saved = open(id: "u1", funding: "tx1")
         saved.cancelRequested = true
+        saved.cancelChannelId = "c1"
+        saved.readyAt = now
         let data = try JSONEncoder().encode(saved)
         XCTAssertEqual(try JSONDecoder().decode(PendingChannelOpen.self, from: data), saved)
     }
@@ -479,6 +535,8 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         let json = #"{"startedAt":0,"amountSats":50000,"userChannelId":"u1","fundingTxid":"tx1"}"#
         let decoded = try JSONDecoder().decode(PendingChannelOpen.self, from: Data(json.utf8))
         XCTAssertFalse(decoded.cancelRequested)
+        XCTAssertNil(decoded.readyAt)
+        XCTAssertNil(decoded.cancelChannelId)
         XCTAssertEqual(decoded.fundingTxid, "tx1")
     }
 
@@ -554,6 +612,19 @@ final class ChannelOpenFundingSightTests: XCTestCase {
         )
     }
 
+    /// The wallet's server can lag: every chain server must answer no, and one that could not be asked is no answer.
+    func testTheCancelCheckNeedsEveryServerToSayNo() {
+        let check = ChannelOpenPolicy.cancelCheck
+        XCTAssertEqual(check(.unseen, true, false), .allowed)
+        XCTAssertEqual(check(.unseen, true, true), .tooLate)
+        XCTAssertEqual(check(.unseen, true, nil), .unanswered)
+        XCTAssertEqual(check(.seen, true, false), .tooLate)
+        XCTAssertEqual(check(.seen, true, nil), .tooLate)
+        XCTAssertEqual(check(.wait, true, false), .tooLate)
+        XCTAssertEqual(check(.unseen, false, false), .tooLate)
+        XCTAssertEqual(check(.unseen, false, nil), .tooLate)
+    }
+
     /// Cancel is offered for a funding that never reached the network, and never again once asked for.
     func testCancelIsOfferedOnlyForAnUnseenFundingNotYetCancelled() {
         let funded = PendingChannelOpen(
@@ -581,6 +652,12 @@ final class ChannelOpenFundingSightTests: XCTestCase {
 }
 
 final class ChannelOpenCopyTests: XCTestCase {
+    /// Home redraws the open note each half minute only while an invoice counts down.
+    func testTheNoteRedrawsOftenOnlyWhileAnInvoiceIsLive() {
+        XCTAssertEqual(ChannelOpenPolicy.noteRedrawSecs(invoiceSecsLeft: 1), 30)
+        XCTAssertEqual(ChannelOpenPolicy.noteRedrawSecs(invoiceSecsLeft: 0), 3_600)
+    }
+
     func testHomeExplainsOnlyTheBlocksTheUserCanWaitOut() {
         XCTAssertEqual(
             ChannelOpenPolicy.blockedNote(.belowMinimum, invoiceSecsLeft: 0),
