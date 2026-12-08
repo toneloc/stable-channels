@@ -11,6 +11,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -96,27 +99,31 @@ fun ChannelView(appState: AppState) {
                 showForceClose = true
             }
         } else if (isClosing) {
-            // Channel is closing — show status
+            // A close can wait on the network rather than on work in this screen.
+            val closeTxid by appState.lastCloseTxid.collectAsState()
+            val transactionKnown = !closeTxid.isNullOrBlank()
             Spacer(Modifier.height(32.dp))
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(48.dp),
-                    color = Color(0xFFF59E0B),
-                )
-                Spacer(Modifier.height(16.dp))
                 Text(
-                    text = "Closing channel...",
+                    text =
+                        if (transactionKnown) "Closing transaction found"
+                        else "Waiting for the closing transaction",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "Funds will be swept to your onchain wallet",
+                    text =
+                        if (transactionKnown) "Check Home for updates on your onchain funds."
+                        else
+                            "The app hasn't found the closing transaction yet. This can take time.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
                 )
             }
             // A close that started but never finished still lists the channel.
