@@ -4217,10 +4217,10 @@ impl StableChannelManager {
             {
                 reject_correlated!(TradeRejectionReason::InvalidQuote);
             }
-            // Measured at the LSP's price, never the quote; a full exit is always allowed.
+            // Measured at the LSP's price, never the quote, less a millisat since f64 puts 100.1 - 100.0 under 0.1; a full exit is always allowed.
             if new_expected != 0.0
                 && (new_expected - current.expected_usd.0).abs() / btc_price * 100_000_000.0
-                    < MIN_TRADE_CHANGE_SATS
+                    < MIN_TRADE_CHANGE_SATS - 0.001
             {
                 reject_correlated!(TradeRejectionReason::InvalidAmount);
             }
@@ -11346,19 +11346,32 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_trade_changing_the_target_by_less_than_100_sats_is_refused() {
-        // At the LSP's $100,000: $0.0998 is 99.8 sats (100.2 at the wallet's 0.4%-low quote, which must not count), $0.09 is 90, $0.11 is 110.
-        for (target, refused) in [(50.0998, true), (49.91, true), (50.11, false), (49.89, false)] {
-            let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
+        // At the LSP's $100,000: $0.0998 is 99.8 sats (100.2 at the wallet's 0.4%-low quote, which must not count), $0.09999 is 99.99, $0.09 is 90, $0.11 is 110.
+        // $0.10 is exactly 100 sats, though f64 puts both 100.1 - 100.0 and 10.0 - 9.9 just under it.
+        for (start, target) in [(100.0, 100.1), (10.0, 9.9)] {
+            assert!((target - start as f64).abs() / 100_000.0 * 100_000_000.0 < 100.0);
+        }
+        for (start, target, refused) in [
+            (50.0, 50.0998, true),
+            (50.0, 50.09999, true),
+            (50.0, 49.91, true),
+            (50.0, 50.11, false),
+            (50.0, 49.89, false),
+            (100.0, 100.1, false),
+            (10.0, 9.9, false),
+        ] {
+            let backing_sats = (start * 1_000.0) as u64;
+            let (mut manager, fake) = correlated_rejection_context(start, backing_sats, backing_sats + 50_000);
             let envelope = correlated_trade_envelope_at(&fresh_hex_id(), target, Some(99_600.0), test_unix_now());
-            let fee = expected_trade_fee_msat(50.0, target, 99_600.0).unwrap();
+            let fee = expected_trade_fee_msat(start, target, 99_600.0).unwrap();
             if refused {
                 assert_eq!(
                     correlated_rejection_reason(&mut manager, &fake, &envelope, &fresh_hex_id(), fee, 100_000.0).await,
                     TradeRejectionReason::InvalidAmount,
                     "{target}"
                 );
-                assert_eq!(manager.stable_channels[0].expected_usd.0, 50.0);
-                assert_eq!(manager.stable_channels[0].backing_sats, 50_000);
+                assert_eq!(manager.stable_channels[0].expected_usd.0, start);
+                assert_eq!(manager.stable_channels[0].backing_sats, backing_sats);
             } else {
                 manager.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), &fake, 100_000.0).await;
                 assert!((manager.stable_channels[0].expected_usd.0 - target).abs() < 1e-9, "{target}");
