@@ -35,6 +35,7 @@ final class ChannelOpenPolicyTests: XCTestCase {
             (inputs(totalOnchainSats: 0, spendableOnchainSats: 0), .none(.noFunds)),
             (inputs(), .offerOpen(ChannelOpenQuote(amountSats: 50_000, feeSats: 500))),
             (inputs(presence: .opening), .none(.opening)),
+            (inputs(presence: .closing), .none(.closing)),
             (inputs(presence: .readyUnconfirmed), .none(.waitingForConfirmation)),
             (inputs(presence: .readyConfirmed), .offerMove),
             (inputs(presence: .readyConfirmed, spendableOnchainSats: 1), .offerMove),

@@ -4,6 +4,7 @@ enum ReceiveUnavailable: Equatable {
     case aboveLspBalance(maxSats: UInt64)
     case lspSideUnfunded
     case accountOpening
+    case accountClosing
 }
 
 enum ReceiveRoute: Equatable {
@@ -24,6 +25,8 @@ enum ReceiveRoutePolicy {
         case .opening:
             // A JIT invoice paid now would open a second channel.
             return .unavailable(.accountOpening)
+        case .closing:
+            return .unavailable(.accountClosing)
         case .readyUnconfirmed, .readyConfirmed:
             if receivableSats == 0 {
                 return .unavailable(.lspSideUnfunded)
@@ -62,6 +65,11 @@ enum ReceiveRoutePolicy {
             return String(
                 localized: "error_receive_account_opening",
                 defaultValue: "Your account is being opened. Receiving over Lightning turns on once Stable Channels adds its side."
+            )
+        case .accountClosing:
+            return String(
+                localized: "error_receive_account_closing",
+                defaultValue: "Your account is being closed. You can't receive over Lightning while it closes."
             )
         }
     }

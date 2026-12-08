@@ -168,6 +168,8 @@ struct ChannelSnapshot: Equatable {
     var isOutbound = false
     /// Nil until the funding transaction is known.
     var fundingTxid: String?
+    /// A shutdown was sent or received: the channel is closing.
+    var isClosing = false
 }
 
 extension ChannelSnapshot {

@@ -965,7 +965,8 @@ extension ChannelSnapshot {
             confirmations: details.confirmations,
             inboundCapacityMsat: details.inboundCapacityMsat,
             isOutbound: details.isOutbound,
-            fundingTxid: details.fundingTxo.map { "\($0.txid)" }
+            fundingTxid: details.fundingTxo.map { "\($0.txid)" },
+            isClosing: details.channelShutdownState.map { $0 != .notShuttingDown } ?? false
         )
     }
 }

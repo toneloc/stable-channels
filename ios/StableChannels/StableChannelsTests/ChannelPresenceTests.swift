@@ -23,6 +23,20 @@ final class ChannelPresenceTests: XCTestCase {
         XCTAssertEqual(snapshot.inboundCapacityMsat, 12_000_000)
     }
 
+    /// The node's shutdown state, not readiness, tells a closing channel from an opening one.
+    func testAChannelOnlyClosingIsClosingNotOpening() {
+        XCTAssertFalse(ChannelSnapshot(ChannelDetailsFixture.channel()).isClosing)
+        XCTAssertFalse(ChannelSnapshot(ChannelDetailsFixture.channel(shutdown: .notShuttingDown)).isClosing)
+        let closing = ChannelSnapshot(ChannelDetailsFixture.channel(isReady: false, shutdown: .shutdownInitiated))
+        XCTAssertTrue(closing.isClosing)
+
+        XCTAssertEqual(ChannelPresence.of([closing]), .closing)
+        let opening = ChannelSnapshot(ChannelDetailsFixture.channel(id: "c2", isReady: false))
+        XCTAssertEqual(ChannelPresence.of([closing, opening]), .opening)
+        XCTAssertEqual(ChannelPresence.of([closing, snapshot(isReady: true, confirmations: 6)]), .readyConfirmed)
+        XCTAssertEqual(ChannelPresence.closing.withSavedOpen(true), .closing)
+    }
+
     func testSnapshotKeepsDirectionAndFunding() {
         let snapshot = ChannelSnapshot(ChannelDetailsFixture.channel(isOutbound: true, fundingTxid: "tx1"))
         XCTAssertTrue(snapshot.isOutbound)

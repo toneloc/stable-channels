@@ -11,7 +11,8 @@ enum ChannelDetailsFixture {
         inboundSats: UInt64 = 50_000,
         counterparty: String = "020202020202020202020202020202020202020202020202020202020202020202",
         isOutbound: Bool = false,
-        fundingTxid: String? = nil
+        fundingTxid: String? = nil,
+        shutdown: ChannelShutdownState? = nil
     ) -> ChannelDetails {
         ChannelDetails(
             channelId: id,
@@ -53,7 +54,7 @@ enum ChannelDetailsFixture {
                 forceCloseAvoidanceMaxFeeSatoshis: 10_000,
                 acceptUnderpayingHtlcs: false
             ),
-            channelShutdownState: nil
+            channelShutdownState: shutdown
         )
     }
 }

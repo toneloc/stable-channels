@@ -33,6 +33,18 @@ final class ReceiveRoutePolicyTests: XCTestCase {
         )
     }
 
+    /// A closing account is not said to be opening, and offers no invoice either.
+    func testAClosingAccountRefusesLightningReceivesAsClosing() {
+        XCTAssertEqual(
+            ReceiveRoutePolicy.route(presence: .closing, amountSats: 5_000, receivableSats: 5_000),
+            .unavailable(.accountClosing)
+        )
+        XCTAssertEqual(
+            ReceiveRoutePolicy.message(.accountClosing, price: 100_000),
+            "Your account is being closed. You can't receive over Lightning while it closes."
+        )
+    }
+
     func testReceiveAboveTheLspSideIsRefusedWithTheCap() {
         XCTAssertEqual(
             ReceiveRoutePolicy.route(presence: .readyConfirmed, amountSats: 5_000, receivableSats: 4_999),

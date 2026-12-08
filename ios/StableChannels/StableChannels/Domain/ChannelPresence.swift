@@ -1,7 +1,7 @@
 import Foundation
 
 enum ChannelPresence: Equatable {
-    case none, opening, readyUnconfirmed, readyConfirmed
+    case none, opening, closing, readyUnconfirmed, readyConfirmed
 
     static func of(_ channels: [ChannelSnapshot]) -> ChannelPresence {
         if channels
@@ -9,6 +9,9 @@ enum ChannelPresence: Equatable {
             return .readyConfirmed
         } else if channels.contains(where: \.isChannelReady) {
             return .readyUnconfirmed
+        } else if !channels.isEmpty, channels.allSatisfy(\.isClosing) {
+            // A closing channel is no longer ready, which must not read as an account being opened.
+            return .closing
         } else if !channels.isEmpty {
             return .opening
         } else {

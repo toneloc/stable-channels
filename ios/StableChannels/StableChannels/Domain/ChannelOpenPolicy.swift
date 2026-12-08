@@ -39,6 +39,8 @@ enum ChannelOpenPolicy {
         switch inputs.presence {
         case .opening:
             return .none(.opening)
+        case .closing:
+            return .none(.closing)
         case .readyUnconfirmed:
             return .none(.waitingForConfirmation)
         case .readyConfirmed:
