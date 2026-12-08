@@ -50,7 +50,7 @@ class LdkBackgroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val contentText =
             when (intent?.getStringExtra(EXTRA_REASON)) {
-                REASON_SPLICE -> "Stable Channels is completing your on-chain move..."
+                REASON_SPLICE -> "Stable Channels is completing your onchain move..."
                 REASON_LSP_SPLICE -> "Stable Channels is updating your channel..."
                 REASON_CHANNEL_OPEN -> "Stable Channels is opening your account..."
                 else -> "Stable Channels is waiting for your payment to complete..."

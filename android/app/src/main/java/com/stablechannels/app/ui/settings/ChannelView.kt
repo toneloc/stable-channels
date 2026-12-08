@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.stablechannels.app.AppState
 import com.stablechannels.app.services.AuditService
+import com.stablechannels.app.services.ChannelOpenMessages
 import com.stablechannels.app.services.EmergencyClose
 import com.stablechannels.app.ui.components.NeutralOutlinedButton
 import com.stablechannels.app.ui.components.NeutralTextButton
@@ -143,7 +144,7 @@ fun ChannelView(appState: AppState) {
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Receive bitcoin over Lightning to open your first channel.",
+                text = ChannelOpenMessages.ACTIVATE_IN_SETTINGS,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

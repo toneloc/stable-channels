@@ -871,6 +871,10 @@ class AppState(private val context: Context) : ViewModel() {
         )
     val spendableOnchainSats: StateFlow<Long> = _spendableOnchainSats
 
+    /** See [ChannelOpenInputs.newestDepositConfirmations]; set on each balance refresh. */
+    private val _newestDepositConfirmations = MutableStateFlow<Int?>(null)
+    val newestDepositConfirmations: StateFlow<Int?> = _newestDepositConfirmations
+
     private val _closedChannelFunds = MutableStateFlow<ClosedChannelFunds?>(null)
     val closedChannelFunds: StateFlow<ClosedChannelFunds?> = _closedChannelFunds
     @Volatile private var ldkClosedChannelFunds: ClosedChannelFunds? = null
@@ -1037,6 +1041,12 @@ class AppState(private val context: Context) : ViewModel() {
     @Volatile private var channelOpenStartNode: Node? = null
     private val isStartingChannelOpen: Boolean
         get() = channelOpenStartNode.let { it != null && it === nodeService.node }
+
+    // The node that was asked to close the open's channel for a cancel. The close is in that
+    // node's hands, so Cancel is not offered a second time while it runs.
+    @Volatile private var channelOpenCancelNode: Node? = null
+    private val isChannelOpenCancelAsked: Boolean
+        get() = channelOpenCancelNode.let { it != null && it === nodeService.node }
 
     private var channelOpenSyncJob: Job? = null
 
@@ -4755,8 +4765,16 @@ class AppState(private val context: Context) : ViewModel() {
         nodeService.onchainSpendLocked = open != null && !open.walletSynced
         if (open == null) {
             channelOpenStartNode = null
+            channelOpenCancelNode = null
             _channelOpenProgress.value = null
         }
+    }
+
+    /** Brings Home's Cancel offer in line with the saved open without waiting for a refresh. */
+    private fun updateChannelOpenCancelOffer() {
+        val open = _pendingChannelOpen.value ?: return
+        val offered = ChannelOpenPolicy.offersCancel(open, isChannelOpenCancelAsked)
+        _channelOpenProgress.update { it?.copy(canCancel = offered) }
     }
 
     /** What Home offers for the on-chain balance while the wallet has no channel. */
@@ -4773,8 +4791,38 @@ class AppState(private val context: Context) : ViewModel() {
                 hasClosedChannelFunds = _closedChannelFunds.value != null,
                 isSpliceInFlight = isSweeping || pendingSplice != null,
                 openInvoiceSecsLeft = firstPaymentInvoiceSecsLeft(),
+                newestDepositConfirmations = _newestDepositConfirmations.value,
             )
         )
+
+    /**
+     * Confirmations of the wallet's newest confirmed deposit, as the node tells it; null when it
+     * lists none. A node that cannot be asked counts as a deposit with none, which holds the open
+     * back until it can.
+     */
+    private fun readNewestDepositConfirmations(): Int? =
+        try {
+            val node = nodeService.node ?: return null
+            val heights =
+                node
+                    .listPayments()
+                    .filter {
+                        it.direction == PaymentDirection.INBOUND &&
+                            it.status != PaymentStatus.FAILED
+                    }
+                    .mapNotNull {
+                        ((it.kind as? PaymentKind.Onchain)?.status as? ConfirmationStatus.Confirmed)
+                            ?.height
+                            ?.toInt()
+                    }
+            ChannelOpenPolicy.newestDepositConfirmations(
+                heights,
+                node.status().currentBestBlock.height.toInt(),
+            )
+        } catch (e: Exception) {
+            Log.w("AppState", "Deposit confirmations unreadable: ${e.message}")
+            0
+        }
 
     /** A history that cannot be read counts as a send under way, which blocks the open. */
     private fun pendingOnchainSendCount(): Int =
@@ -5171,14 +5219,19 @@ class AppState(private val context: Context) : ViewModel() {
                     setPendingChannelOpen(
                         open.copy(cancelRequested = true, cancelChannelId = channel.channelId)
                     )
+                    // With the mark, so it ends with the open: Cancel is not offered again while
+                    // this node closes the channel.
+                    channelOpenCancelNode = nodeService.node
                 }
                 unchanged
             }
         if (!marked) return ChannelOpenMessages.CANCEL_FAILED
+        updateChannelOpenCancelOffer()
         try {
             nodeService.closeChannel(channel.userChannelId, channel.counterpartyNodeId)
         } catch (e: Exception) {
-            // The channel is still there, so the open goes on as it was.
+            // The channel is still there, so the open goes on as it was, and Cancel is offered.
+            channelOpenCancelNode = null
             synchronized(channelOpenLock) {
                 val current = _pendingChannelOpen.value
                 if (current != null && current.cancelRequested != open.cancelRequested) {
@@ -5190,6 +5243,7 @@ class AppState(private val context: Context) : ViewModel() {
                     )
                 }
             }
+            updateChannelOpenCancelOffer()
             AuditService.log(
                 "CHANNEL_OPEN_CANCEL_FAILED",
                 mapOf("error" to (e.message ?: e.javaClass.simpleName)),
@@ -5402,7 +5456,7 @@ class AppState(private val context: Context) : ViewModel() {
                 fundingTxid = open.fundingTxid,
                 confirmations = channel.confirmations?.toInt(),
                 requiredConfirmations = channel.confirmationsRequired?.toInt(),
-                canCancel = open.fundingUnseen,
+                canCancel = ChannelOpenPolicy.offersCancel(open, isChannelOpenCancelAsked),
             )
     }
 
@@ -5937,6 +5991,15 @@ class AppState(private val context: Context) : ViewModel() {
         _canMoveToChannel.value =
             nodeService.channels.any { isMoveTarget(it.isChannelReady, it.confirmations) }
         _spendableOnchainSats.value = spendable
+        // Only a wallet that could open an account from this balance is asked.
+        _newestDepositConfirmations.value =
+            if (
+                onchain > 0L && nodeService.channels.isEmpty() && _pendingChannelOpen.value == null
+            ) {
+                readNewestDepositConfirmations()
+            } else {
+                null
+            }
         ldkClosedChannelFunds =
             ClosedChannelFunds.from(
                 lightningBalances = balances.lightningBalances,

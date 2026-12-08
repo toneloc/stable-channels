@@ -86,6 +86,8 @@ object Constants {
     const val MAX_CHANNEL_USD: Double = 100.0
     /** Smallest channel the app opens from on-chain funds: the balance less the network fee. */
     const val MIN_CHANNEL_OPEN_SATS: Long = 10_000L
+    /** Confirmations the newest on-chain deposit needs before the balance can open a channel. */
+    const val MIN_CHANNEL_OPEN_DEPOSIT_CONFIRMATIONS: Int = 3
     /** Above this share of the amount, the estimated network fee of an open counts as high. */
     const val HIGH_CHANNEL_OPEN_FEE_PERCENT: Long = 2L
     /** Stable-channel trade fee paid to the LSP as the TRADE_V1 keysend amount. */

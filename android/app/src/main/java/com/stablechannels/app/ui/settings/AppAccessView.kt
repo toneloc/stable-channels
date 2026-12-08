@@ -146,7 +146,7 @@ fun AppAccessView() {
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Require authentication before sends (Lightning and on-chain)",
+                        text = "Require authentication before sends (Lightning and onchain)",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

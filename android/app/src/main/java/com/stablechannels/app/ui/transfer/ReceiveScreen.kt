@@ -41,6 +41,7 @@ import kotlin.math.floor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.lightningdevkit.ldknode.ChannelDetails
+import org.lightningdevkit.ldknode.ChannelShutdownState
 
 internal const val RECEIVE_WAITING_FOR_PRICE =
     "Waiting for a current BTC price. A USD invoice needs one so you receive the full amount."
@@ -58,6 +59,31 @@ internal fun receiveInvoiceSats(usd: Double, accountingPrice: Double): Long? =
 
 internal const val RECEIVE_WAITING_FOR_LSP_FUNDING =
     "Receiving over Lightning turns on once Stable Channels adds its side of your account."
+
+internal const val RECEIVE_WHILE_CLOSING =
+    "Your account is being closed. You can't receive over Lightning while it closes."
+
+/**
+ * What Receive says in place of an invoice while the wallet's channel is not ready: one that is
+ * being opened, or one that is being closed. Null with a ready channel, and with none, where the
+ * first payment opens one. A close under way is told by the node's own shutdown state of the
+ * channel, so a channel that is closing is not said to be opening.
+ */
+internal fun receiveNotReadyMessage(
+    channels: List<ChannelDetails>,
+    openInProgress: Boolean,
+): String? =
+    when {
+        channels.any { it.isChannelReady } -> null
+        openInProgress -> ChannelOpenMessages.RECEIVE_WHILE_OPENING
+        channels.isEmpty() -> null
+        channels.all { it.isClosing() } -> RECEIVE_WHILE_CLOSING
+        else -> ChannelOpenMessages.RECEIVE_WHILE_OPENING
+    }
+
+private fun ChannelDetails.isClosing(): Boolean = channelShutdownState.let {
+    it != null && it != ChannelShutdownState.NOT_SHUTTING_DOWN
+}
 
 /**
  * The most a Lightning receive can be: the LSP pays it out of its side of one ready channel, and a
@@ -97,11 +123,11 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
     val isOnline by appState.isOnline.collectAsState()
 
     val hasChannel = appState.nodeService.channels.any { it.isChannelReady }
-    // A channel that is still opening cannot receive yet, and a first-payment invoice paid
-    // meanwhile would have the LSP open a second one (#283).
+    // A channel that is still opening, or one that is closing, cannot receive, and a
+    // first-payment invoice paid meanwhile would have the LSP open a second one (#283).
     val isOpeningChannel by appState.isOpeningChannelFlow.collectAsState()
-    val channelOpening =
-        !hasChannel && (isOpeningChannel || appState.nodeService.channels.isNotEmpty())
+    val notReadyMessage = receiveNotReadyMessage(appState.nodeService.channels, isOpeningChannel)
+    val channelNotReady = notReadyMessage != null
 
     val enteredUSD = amountUSD.toDoubleOrNull() ?: 0.0
     val enteredSats = receiveInvoiceSats(enteredUSD, trustedPrice) ?: 0L
@@ -217,7 +243,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                 }
             }
         } else {
-            if (channelOpening) {
+            if (notReadyMessage != null) {
                 Card(
                     colors =
                         CardDefaults.cardColors(
@@ -226,7 +252,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        ChannelOpenMessages.RECEIVE_WHILE_OPENING,
+                        notReadyMessage,
                         modifier = Modifier.padding(12.dp),
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -241,7 +267,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        "Receive a payment over Lightning to activate your account.",
+                        ChannelOpenMessages.ACTIVATE_ON_RECEIVE,
                         modifier = Modifier.padding(12.dp),
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -342,7 +368,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                 )
             }
 
-            if (!hasChannel && !channelOpening && enteredUSD > Constants.MAX_CHANNEL_USD) {
+            if (!hasChannel && !channelNotReady && enteredUSD > Constants.MAX_CHANNEL_USD) {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     "Amount exceeds $${Constants.MAX_CHANNEL_USD.toInt()} channel limit",
@@ -413,7 +439,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                 },
                 enabled =
                     !isGenerating &&
-                        !channelOpening &&
+                        !channelNotReady &&
                         enteredSats > 0 &&
                         (hasChannel || enteredUSD <= Constants.MAX_CHANNEL_USD) &&
                         fitsReceiveLimit,

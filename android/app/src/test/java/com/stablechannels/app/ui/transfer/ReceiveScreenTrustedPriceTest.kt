@@ -23,6 +23,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.lightningdevkit.ldknode.ChannelDetails
+import org.lightningdevkit.ldknode.ChannelShutdownState
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.after
@@ -125,6 +126,21 @@ class ReceiveScreenTrustedPriceTest {
     }
 
     @Test
+    fun whileTheOnlyChannelIsClosingItSaysSoAndOffersNoInvoice() {
+        // Built first: a mock cannot be stubbed inside another mock's stubbing.
+        val closing = mock(ChannelDetails::class.java)
+        `when`(closing.channelShutdownState).thenReturn(ChannelShutdownState.SHUTDOWN_INITIATED)
+        `when`(node.channels).thenReturn(listOf(closing))
+        priceRefreshed()
+        compose.setContent { MaterialTheme { ReceiveScreen(state) {} } }
+        compose.onNode(hasSetTextAction()).performTextInput("50")
+
+        compose.onNodeWithText(RECEIVE_WHILE_CLOSING).assertIsDisplayed()
+        compose.onNodeWithText(ChannelOpenMessages.RECEIVE_WHILE_OPENING).assertDoesNotExist()
+        compose.onNodeWithText("Generate Invoice").assertIsNotEnabled()
+    }
+
+    @Test
     fun firstPaymentInvoiceUsesTheTrustedPriceToo() {
         // No ready channel, so the invoice opens one (JIT).
         `when`(node.channels).thenReturn(emptyList())
@@ -134,6 +150,9 @@ class ReceiveScreenTrustedPriceTest {
         priceRefreshed()
         compose.setContent { MaterialTheme { ReceiveScreen(state) {} } }
         compose.onNode(hasSetTextAction()).performTextInput("50")
+
+        // The note names both ways to an account: this first payment, or on-chain funds.
+        compose.onNodeWithText(ChannelOpenMessages.ACTIVATE_ON_RECEIVE).assertIsDisplayed()
 
         // A price that went stale before the tap opens nothing.
         priceField<Date>("_lastUpdate").value = Date(0)

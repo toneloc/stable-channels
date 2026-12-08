@@ -17,7 +17,10 @@ sealed interface ChannelOpenOffer {
     enum class Reason {
         /** The node is down, or a close, a move or an on-chain send is still under way. */
         BUSY,
-        /** Some on-chain funds are unconfirmed; the funding transaction would spend them too. */
+        /**
+         * Some on-chain funds are unconfirmed, or the newest deposit has too few confirmations; the
+         * funding transaction would spend them too.
+         */
         DEPOSIT_CONFIRMING,
         /** The balance is under the smallest channel, so it is under it after the fee too. */
         BELOW_MINIMUM,
@@ -37,6 +40,11 @@ data class ChannelOpenInputs(
     val hasClosedChannelFunds: Boolean,
     val isSpliceInFlight: Boolean,
     val openInvoiceSecsLeft: Long,
+    /**
+     * Confirmations of the wallet's newest confirmed deposit; null when it has none, where the
+     * balance came another way (a closed channel's funds).
+     */
+    val newestDepositConfirmations: Int? = null,
 )
 
 /** What the on-chain wallet knows of an open's funding transaction once it was sent. */
@@ -135,6 +143,16 @@ object ChannelOpenPolicy {
             serversKnowFunding == false
 
     /**
+     * Whether Home offers Cancel for [open]: while its funding has not reached the network, and not
+     * a second time once the running node was asked to close the channel. That close is under way
+     * then, and a second cancel would find the channel gone and say the funding reached the
+     * network. [cancelAsked] holds for one run of the node only, so an open that is still there
+     * after a restart can be given up again.
+     */
+    fun offersCancel(open: PendingChannelOpen, cancelAsked: Boolean): Boolean =
+        open.fundingUnseen && !cancelAsked
+
+    /**
      * Whether the node's figure for the open's channel is left out of the Lightning balance. While
      * the funding has not reached the network the coins are still on-chain, and the node counts
      * them in the channel as well. Only on the wallet's own answer that it has no record of the
@@ -163,12 +181,25 @@ object ChannelOpenPolicy {
                     blocked(ChannelOpenOffer.Reason.DEPOSIT_CONFIRMING)
                 spendableOnchainSats < Constants.MIN_CHANNEL_OPEN_SATS ->
                     blocked(ChannelOpenOffer.Reason.BELOW_MINIMUM)
+                // A deposit that is only just confirmed can still be undone by a reorg or a
+                // double spend, and the funding transaction would go with it.
+                newestDepositConfirmations != null &&
+                    newestDepositConfirmations < Constants.MIN_CHANNEL_OPEN_DEPOSIT_CONFIRMATIONS ->
+                    blocked(ChannelOpenOffer.Reason.DEPOSIT_CONFIRMING)
                 openInvoiceSecsLeft > 0L -> blocked(ChannelOpenOffer.Reason.INVOICE_OPEN)
                 else -> ChannelOpenOffer.Available(spendableOnchainSats)
             }
         }
 
     private fun blocked(reason: ChannelOpenOffer.Reason) = ChannelOpenOffer.Blocked(reason)
+
+    /**
+     * Confirmations of the newest of the deposits confirmed at [confirmedHeights], with the chain
+     * tip at [tipHeight]; null without a confirmed deposit. Older deposits have more, so the newest
+     * one decides. An unconfirmed deposit is not asked about here: the balance shows it.
+     */
+    fun newestDepositConfirmations(confirmedHeights: List<Int>, tipHeight: Int): Int? =
+        confirmedHeights.maxOrNull()?.let { (tipHeight - it + 1).coerceAtLeast(0) }
 
     /**
      * Seconds until a first-payment invoice made at [createdAtMs] expires; 0 when there is none.
@@ -253,35 +284,50 @@ object ChannelOpenMessages {
     const val CANCEL_BUTTON = "Cancel"
     const val CANCEL_TITLE = "Cancel opening the account?"
     const val CANCEL_TEXT =
-        "The account's transaction has not reached the network. Your bitcoin is still " +
-            "on-chain, and you can open an account again."
+        "The account's transaction has not been broadcast yet. Your bitcoin is still " +
+            "onchain, and you can open an account again."
     const val CANCEL_CONFIRM = "Cancel opening"
     const val CANCEL_DISMISS = "Not now"
     val SHEET_NOTES =
         listOf(
-            "This uses all of your on-chain bitcoin. It can't be cancelled or sped up once sent.",
+            "This uses all of your onchain bitcoin. It can't be cancelled or sped up once sent.",
             "You can close the app. Your account is ready the next time you open the app after the " +
                 "confirmations.",
             "At first you can send over Lightning but not receive. Receiving and BTC \u2192 USD " +
                 "turn on once Stable Channels adds its side of your account.",
         )
+    /**
+     * How a wallet without an account gets one, now that there are two ways: a first payment over
+     * Lightning, or its own on-chain funds. As Home says it under the on-chain balance.
+     */
+    const val ACTIVATE =
+        "To activate your account, receive a payment over Lightning or open it with " +
+            "confirmed onchain bitcoin."
+    /** The same on Receive, where the first way is the screen itself. */
+    const val ACTIVATE_ON_RECEIVE =
+        "Receive a payment over Lightning to activate your account. You can also deposit " +
+            "onchain and open it from Home."
+    /** The same on the Channel screen in Settings, in that screen's own words. */
+    const val ACTIVATE_IN_SETTINGS =
+        "To open your first channel, receive bitcoin over Lightning or use confirmed " +
+            "onchain bitcoin from Home."
     const val READY = "Your account is ready"
     const val ALREADY_OPENING = "An account is already being opened."
-    const val BALANCE_CHANGED = "Your on-chain balance changed. Check the amount and try again."
+    const val BALANCE_CHANGED = "Your onchain balance changed. Check the amount and try again."
     const val NOT_AVAILABLE = "Opening an account is not available right now."
     const val NO_FEE_ESTIMATE = "The network fee could not be estimated. Try again later."
     const val REFUSED =
-        "The provider can't open a new account right now. Your bitcoin is still on-chain."
+        "The provider can't open a new account right now. Your bitcoin is still onchain."
     const val UNREACHABLE = "Couldn't reach the provider. Nothing was moved."
-    const val NOT_CREATED = "The account was not opened. Your bitcoin is still on-chain."
-    const val CANCELLED = "Opening the account was cancelled. Your bitcoin is still on-chain."
+    const val NOT_CREATED = "The account was not opened. Your bitcoin is still onchain."
+    const val CANCELLED = "Opening the account was cancelled. Your bitcoin is still onchain."
     /** What Home shows after an open that ended with nothing moved. */
     val FAILURES = setOf(REFUSED, UNREACHABLE, NOT_CREATED, CANCELLED)
     const val CANCEL_TOO_LATE =
         "The transaction has reached the network, so the account is still being opened."
     const val CANCEL_FAILED = "Opening could not be cancelled right now. Try again later."
     const val FUNDING_UNSEEN =
-        "The account's transaction has not reached the network. Your bitcoin is still on-chain."
+        "The account's transaction has not reached the network. Your bitcoin is still onchain."
     const val SPEND_LOCKED = "Your account is being opened. Try again in a few minutes."
     const val RECEIVE_WHILE_OPENING =
         "Your account is being opened. Receiving over Lightning turns on once Stable " +
@@ -289,7 +335,7 @@ object ChannelOpenMessages {
 
     fun invoiceOpen(secsLeft: Long): String {
         val minutes = ((secsLeft + 59L) / 60L).coerceAtLeast(1L)
-        return "Opening an account from on-chain funds is available in about $minutes min, " +
+        return "Opening an account from onchain funds is available in about $minutes min, " +
             "once your open Lightning invoice has expired."
     }
 
@@ -298,8 +344,12 @@ object ChannelOpenMessages {
         "Network fees are currently high relative to your balance. You may want to wait for " +
             "lower fees."
 
+    fun depositConfirming(): String =
+        "Opening an account from onchain funds needs " +
+            "${Constants.MIN_CHANNEL_OPEN_DEPOSIT_CONFIRMATIONS} confirmations of your deposit."
+
     fun belowMinimum(): String =
-        "Opening an account from on-chain funds needs at least " +
+        "Opening an account from onchain funds needs at least " +
             "${sats(Constants.MIN_CHANNEL_OPEN_SATS)} after the network fee."
 
     private fun sats(amount: Long): String = String.format(Locale.US, "%,d sats", amount)

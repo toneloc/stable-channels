@@ -1000,7 +1000,7 @@ class SpliceEventRecoveryTest {
             return notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString()
         }
         assertEquals(
-            "Stable Channels is completing your on-chain move...",
+            "Stable Channels is completing your onchain move...",
             notificationText(LdkBackgroundService.REASON_SPLICE),
         )
         assertEquals(
