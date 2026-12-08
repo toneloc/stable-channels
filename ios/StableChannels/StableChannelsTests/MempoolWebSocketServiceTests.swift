@@ -1242,7 +1242,7 @@ final class MempoolWebSocketServiceTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let path = dir.appendingPathComponent("audit_log.txt").path
-        let rotated = AuditService.rotatedPath(for: path)
+        let rotated = LogFile.rotatedPath(for: path)
         let originalLimit = AuditService.maxFileBytes
         defer { AuditService.maxFileBytes = originalLimit }
         AuditService.maxFileBytes = 200
@@ -1258,6 +1258,91 @@ final class MempoolWebSocketServiceTests: XCTestCase {
         let rotatedSize = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: rotated)[.size] as? UInt64)
         XCTAssertLessThan(size, 400)
         XCTAssertLessThan(rotatedSize, 400)
+    }
+
+    /// A file under its limit stays; a full one moves aside and replaces the previous rotation.
+    func testLogFileRotationKeepsOneFullFileAside() throws {
+        let fileManager = FileManager.default
+        let dir = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("nse_debug.log").path
+        let rotated = LogFile.rotatedPath(for: path)
+        XCTAssertEqual(URL(fileURLWithPath: rotated).lastPathComponent, "nse_debug.1.log")
+
+        try Data(repeating: 65, count: 99).write(to: URL(fileURLWithPath: path))
+        LogFile.rotateIfFull(path, maxBytes: 100)
+        XCTAssertTrue(fileManager.fileExists(atPath: path))
+        XCTAssertFalse(fileManager.fileExists(atPath: rotated))
+
+        try Data(repeating: 66, count: 100).write(to: URL(fileURLWithPath: path))
+        LogFile.rotateIfFull(path, maxBytes: 100)
+        XCTAssertFalse(fileManager.fileExists(atPath: path))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: rotated)), Data(repeating: 66, count: 100))
+
+        try Data(repeating: 67, count: 150).write(to: URL(fileURLWithPath: path))
+        LogFile.rotateIfFull(path, maxBytes: 100)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: rotated)), Data(repeating: 67, count: 150))
+    }
+
+    /// Many threads writing at once each land one whole line; none overwrites another.
+    func testConcurrentAppendsKeepEveryLineWhole() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("audit_log.txt").path
+        let tail = String(repeating: "x", count: 200)
+
+        DispatchQueue.concurrentPerform(iterations: 400) { index in
+            LogFile.append("line-\(index)-\(tail)\n", to: path, maxBytes: 10_000_000)
+        }
+
+        let lines = try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(lines.count, 400)
+        XCTAssertTrue(lines.allSatisfy { $0.hasPrefix("line-") && $0.hasSuffix(tail) })
+        XCTAssertEqual(Set(lines).count, 400)
+    }
+
+    /// A value JSON cannot hold is logged as text instead of crashing the app.
+    func testAuditLogWritesValuesJsonCannotHoldAsText() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("audit_log.txt").path
+        AuditService.setLogPath(path)
+
+        AuditService.log("JSON_SAFE_TEST", data: ["when": Date(timeIntervalSince1970: 0), "count": 2])
+
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(text.contains("JSON_SAFE_TEST"))
+        XCTAssertTrue(text.contains("1970"))
+        XCTAssertTrue(text.contains("\"count\":2"))
+    }
+
+    /// A burst of undecodable messages leaves one audit line, not one per message.
+    func testRepeatedDecodeFailuresAreThrottled() {
+        var logged: [[String: Any]] = []
+        AuditService.onLog = { event, data in
+            if event == "WEBSOCKET_DECODE_FAILED" { logged.append(data) }
+        }
+        defer { AuditService.onLog = nil }
+
+        for _ in 0 ..< 10 {
+            service.handleMessage("{not json")
+        }
+
+        XCTAssertEqual(logged.count, 1)
+        XCTAssertEqual(logged.first?["held_back"] as? Int, 0)
+    }
+
+    /// One event per interval gets through, with the count held back since the last one.
+    func testLogThrottleLetsOneThroughPerInterval() {
+        var throttle = LogThrottle(interval: 60)
+        let start = Date(timeIntervalSince1970: 1_000)
+        XCTAssertEqual(throttle.admit(at: start), 0)
+        XCTAssertNil(throttle.admit(at: start + 10))
+        XCTAssertNil(throttle.admit(at: start + 59))
+        XCTAssertEqual(throttle.admit(at: start + 60), 2)
+        XCTAssertNil(throttle.admit(at: start + 61))
+        XCTAssertEqual(throttle.admit(at: start - 100), 1, "a clock set back lets it through")
     }
 
     func testClearResolversUntracksSubscribedAddresses() {
