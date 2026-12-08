@@ -1285,6 +1285,27 @@ final class MempoolWebSocketServiceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: rotated)), Data(repeating: 67, count: 150))
     }
 
+    /// Diagnostics export every log that exists, with its rotated copy, from the app and the extension folders.
+    func testExportListsEveryLogAndItsRotatedCopy() throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let user = root.appendingPathComponent("user")
+        let group = root.appendingPathComponent("group")
+        try fileManager.createDirectory(at: user, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: group, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+        for url in [
+            user.appendingPathComponent("audit_log.txt"), user.appendingPathComponent("ldk-node.1.log"),
+            user.appendingPathComponent("ldk-node.log"), group.appendingPathComponent("nse_debug.log")
+        ] {
+            try Data("x".utf8).write(to: url)
+        }
+
+        let names = Constants.exportableLogURLs(userDir: user, groupDir: group).map(\.lastPathComponent)
+
+        XCTAssertEqual(names, ["audit_log.txt", "ldk-node.1.log", "ldk-node.log", "nse_debug.log"])
+    }
+
     /// Many threads writing at once each land one whole line; none overwrites another.
     func testConcurrentAppendsKeepEveryLineWhole() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
