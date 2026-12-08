@@ -690,12 +690,9 @@ fun HomeScreen(
                                 PendingRow("Deposit confirming...", effectiveTxid, context)
                             }
                             if (!hasReadyChannel) {
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    ChannelOpenMessages.ACTIVATE,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                // Why these funds cannot open an account yet, when the user can
+                                // do something about it. The card is only up with on-chain funds,
+                                // so it does not ask for any here.
                                 channelOpenBlockedNote(channelOpenOffer, invoiceSecsLeft)?.let {
                                     note ->
                                     Spacer(Modifier.height(4.dp))
@@ -720,15 +717,9 @@ fun HomeScreen(
                                     onClick = { showChannelOpen = true },
                                 )
                             } else if (!hasReadyChannel) {
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    ChannelOpenMessages.ACTIVATE,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
                                 channelOpenBlockedNote(channelOpenOffer, invoiceSecsLeft)?.let {
                                     note ->
-                                    Spacer(Modifier.height(4.dp))
+                                    Spacer(Modifier.height(8.dp))
                                     Text(
                                         note,
                                         style = MaterialTheme.typography.labelSmall,

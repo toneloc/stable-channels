@@ -297,8 +297,8 @@ object ChannelOpenMessages {
                 "turn on once Stable Channels adds its side of your account.",
         )
     /**
-     * What a wallet without an account is told, on Home, on Receive and on the Channel screen. It
-     * names no way in: a first payment over Lightning opens an account, and so do on-chain funds.
+     * What a wallet without an account is told on Receive and on the Channel screen. It names no
+     * way in: a first payment over Lightning opens an account, and so do on-chain funds.
      */
     const val ACTIVATE = "Receive funds to get started."
     const val READY = "Your account is ready"
