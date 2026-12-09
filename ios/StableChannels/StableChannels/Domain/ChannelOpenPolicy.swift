@@ -110,7 +110,8 @@ enum ChannelOpenPolicy {
     ) -> ChannelOpenStep {
         // User channel ids are random, so this close can only be the end a reconcile already settled.
         if case .closed = event.kind, let ended, event.userChannelId == ended.userChannelId {
-            return .endedEarlier(ended)
+            // A commitment on chain shows it was funded after all: a close like any other, not this open's.
+            return event.closeConfirmsCommitment ? .unrelated : .endedEarlier(ended)
         }
         guard let open, open.owns(event, lspPubkey: lspPubkey, knownChannelIds: knownChannelIds) else {
             return .unrelated
@@ -123,7 +124,10 @@ enum ChannelOpenPolicy {
             return open.afterReady(fundingInWallet: fundingInWallet, lastSyncEndedAt: nil, now: now)
         case .closed:
             let unfunded = open.fundingTxid == nil && !event.closeProvesFunding
-            return unfunded ? .refused : open.closedAfterFunding(fundingInWallet: fundingInWallet)
+            return unfunded ? .refused : open.closedAfterFunding(
+                fundingInWallet: fundingInWallet,
+                commitmentConfirmed: event.closeConfirmsCommitment
+            )
         }
     }
 

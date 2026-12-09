@@ -39,9 +39,10 @@ struct PendingChannelOpen: Codable, Equatable {
     }
 
     /// The close of the open's channel after its funding was sent. A cancel whose funding the wallet lists
-    /// came too late: the funding reached the network, so the close is a real one.
-    func closedAfterFunding(fundingInWallet: Bool) -> ChannelOpenStep {
-        cancelRequested && !fundingInWallet ? .cancelled : .fundedClose
+    /// came too late: the funding reached the network, so the close is a real one. So is a commitment on
+    /// chain, which a cancel's own cooperative close never is, though the wallet may not list the funding yet.
+    func closedAfterFunding(fundingInWallet: Bool, commitmentConfirmed: Bool = false) -> ChannelOpenStep {
+        cancelRequested && !fundingInWallet && !commitmentConfirmed ? .cancelled : .fundedClose
     }
 
     /// The funding spent the wallet's coins: until the channel is ready they must not be spent again.
@@ -148,11 +149,17 @@ struct ChannelOpenEvent: Equatable {
     let isOutbound: Bool?
     /// The close's reason shows the channel was funded, though the open never saw its funding.
     var closeProvesFunding = false
+    /// The close's reason is a commitment on chain: funded even when a cancel was asked.
+    var closeConfirmsCommitment = false
 
     /// A commitment on chain, or a cooperative close, which LDK reports apart for an unfunded channel.
     static func provesFunding(_ reason: ClosureReason?) -> Bool {
+        confirmsCommitment(reason) || ClosedChannelFunds.isCooperative(reason)
+    }
+
+    static func confirmsCommitment(_ reason: ClosureReason?) -> Bool {
         if case .commitmentTxConfirmed = reason { return true }
-        return ClosedChannelFunds.isCooperative(reason)
+        return false
     }
 }
 

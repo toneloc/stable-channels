@@ -110,7 +110,8 @@ final class ChannelOpenService {
             userChannelId: userChannelId,
             counterpartyNodeId: counterparty,
             isOutbound: listedChannels.first { $0.userChannelId == userChannelId }?.isOutbound,
-            closeProvesFunding: ChannelOpenEvent.provesFunding(closeReason)
+            closeProvesFunding: ChannelOpenEvent.provesFunding(closeReason),
+            closeConfirmsCommitment: ChannelOpenEvent.confirmsCommitment(closeReason)
         )
         let step = ChannelOpenPolicy.step(
             open: pendingOpen,
@@ -125,10 +126,12 @@ final class ChannelOpenService {
         return step
     }
 
-    /// Settles the saved open against the node's channels, for the events the app never saw.
-    func reconcile(listedChannels: [ChannelSnapshot], lspPubkey: String, now: Date = Date()) {
+    /// Settles the saved open against the node's channels, for the events the app never saw, and says what
+    /// the list was to it.
+    @discardableResult
+    func reconcile(listedChannels: [ChannelSnapshot], lspPubkey: String, now: Date = Date()) -> ChannelOpenStep {
         // A stopped node lists no channels, which would read as the open's channel closing.
-        guard opener.isRunning else { return }
+        guard opener.isRunning else { return .unrelated }
         let syncEndedAt = opener.lastOnchainSyncEndedAt()
         let step = ChannelOpenPolicy.reconcile(
             open: pendingOpen,
@@ -149,6 +152,7 @@ final class ChannelOpenService {
         if listedChannels.isEmpty, pendingOpen == nil {
             newestDepositConfirmations = opener.newestDepositConfirmations()
         }
+        return step
     }
 
     /// Read live: whether the wallet lists the saved open's funding.
@@ -203,7 +207,9 @@ final class ChannelOpenService {
         // Held through the checks, so a second tap does not ask again.
         cancelInFlight = true
         let checker = ChannelOpenCancelCheck(opener: opener, chainServers: makeChainServers(chainURLs))
-        let (check, channel) = await checker.run(asked)
+        let (looked, channel) = await checker.run(asked)
+        // A wallet sync during the lookup can list the funding: it reached the network after all.
+        let check: ChannelOpenPolicy.CancelCheck = fundingInWallet() ? .tooLate : looked
         guard check == .allowed, let channel, var open = pendingOpen, open == asked else {
             cancelInFlight = false
             log("CHANNEL_OPEN_CANCEL_REFUSED", ["check": "\(check)"])

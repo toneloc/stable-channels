@@ -2099,7 +2099,7 @@ class AppState {
             // An open that ended with nothing moved: no close to record or recover, only its channel to forget.
             if let message = routeToChannelOpen(.closed, userChannelId, counterparty, reason).endedWithNothingMoved {
                 rememberCooperativeClose(channelId, reason)
-                if stableChannel.userChannelId == userChannelId {
+                if stableChannel.userChannelId == userChannelId || nodeService.channels.isEmpty {
                     stableChannel.forgetChannel()
                     fundingTxid = nil
                 }
@@ -4404,7 +4404,13 @@ class AppState {
             performBackgroundStop()
             throw CancellationError()
         }
-        channelOpenService.reconcile(listedChannels: channelSnapshots, lspPubkey: activeLSP.pubkey)
+        reconcileChannelOpen()
+    }
+
+    /// Settles the saved open. A cancel it ends got no close event, so the funding saved for it goes here.
+    private func reconcileChannelOpen() {
+        let step = channelOpenService.reconcile(listedChannels: channelSnapshots, lspPubkey: activeLSP.pubkey)
+        if step == .cancelled, nodeService.channels.isEmpty { fundingTxid = nil }
     }
 
     // MARK: - Balance Refresh
@@ -4557,7 +4563,7 @@ class AppState {
     func refreshBalances() {
         nodeService.refreshChannels()
         // Before the balances: a wallet sync landing between the two then shows the opening rule, never a double count.
-        channelOpenService.reconcile(listedChannels: channelSnapshots, lspPubkey: activeLSP.pubkey)
+        reconcileChannelOpen()
         guard let balances = nodeService.balances() else { return }
         // Read right after the balance so deposit detection compares the two. They are separate
         // reads: a wallet sync landing between them can put a txid in the baseline without its
