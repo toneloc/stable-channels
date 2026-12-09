@@ -27,8 +27,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v6
@@ -37,31 +35,16 @@ jobs:
           java-version: '17'
 
       - name: Install ktfmt
+        # Pinned and checksummed, so the format rules cannot drift with a changed download.
         run: |
           curl -fsSL \
             -o /tmp/ktfmt.jar \
             https://repo1.maven.org/maven2/com/facebook/ktfmt/0.64/ktfmt-0.64-with-dependencies.jar
+          echo "5b3d5286fd2defcc7dc8e28c21ddf156cc6b2d8682bdcd929ce4333e7a6201f2  /tmp/ktfmt.jar" | sha256sum -c -
 
       - name: Check formatting
+        # Every Kotlin file, on pull requests too, as SwiftFormat does on iOS. Checking only the
+        # changed files let an unformatted file merge and then fail every later push to main.
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            BASE_REF="${{ github.base_ref }}"
-            if [ -z "$BASE_REF" ]; then
-              BASE_REF="main"
-            fi
-            git fetch origin "$BASE_REF"
-            CHANGED=$(git diff --name-only --diff-filter=ACMR "origin/$BASE_REF...HEAD" | grep '^android/.*\.kt$' || true)
-            if [ -z "$CHANGED" ]; then
-              echo "No Kotlin files modified."
-              exit 0
-            fi
-            echo "Checking Kotlin files:"
-            echo "$CHANGED"
-            echo "$CHANGED" | xargs java -jar /tmp/ktfmt.jar --kotlinlang-style --dry-run --set-exit-if-changed
-          else
-            find android -name "*.kt" -print0 |
-              xargs -0 java -jar /tmp/ktfmt.jar \
-                --kotlinlang-style \
-                --dry-run \
-                --set-exit-if-changed
-          fi
+          find android -name "*.kt" -print0 |
+            xargs -0 java -jar /tmp/ktfmt.jar --kotlinlang-style --dry-run --set-exit-if-changed
