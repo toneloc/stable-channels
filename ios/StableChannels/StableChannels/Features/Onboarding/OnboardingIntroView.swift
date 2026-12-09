@@ -23,7 +23,7 @@ struct OnboardingIntroView: View {
         stabilityEnabled: Bool = BuildFeatures.stability,
         startPage: OnboardingIntroPage? = nil,
         store: OnboardingIntroStoring = OnboardingIntroStore(),
-        hasWallet: @escaping () -> Bool = { WalletFiles.exist(in: NodeService.shared.dataDir) },
+        hasWallet: @escaping () -> Bool = { WalletFiles.existInAppWallet },
         asksNotifications: @escaping () async -> Bool = PushPermission.isUndetermined,
         createWallet: @escaping () async -> Void,
         onFinish: @escaping (OnboardingIntroExit) -> Void
@@ -102,7 +102,7 @@ struct OnboardingIntroView: View {
         .opacity(shows ? 1 : 0)
         .disabled(!shows)
         .accessibilityHidden(!shows)
-        .animation(OnboardingMotion.quick, value: shows)
+        .animation(OnboardingMotion.quick(reduceMotion), value: shows)
     }
 
     /// The signature level beam stands in for page dots.
@@ -129,10 +129,7 @@ struct OnboardingIntroView: View {
         return VStack(spacing: 4) {
             Button { perform(OnboardingIntro.primaryAction(on: selection)) } label: {
                 Text(label(for: OnboardingIntro.primaryAction(on: selection)))
-                    .font(.headline)
-                    .foregroundStyle(Color.revealButtonLabel)
-                    .frame(maxWidth: .infinity, minHeight: 52)
-                    .background(Color.revealButtonFill, in: Capsule())
+                    .revealPrimaryButton()
             }
             // Kept in the layout on every page so the primary button never moves.
             Button { secondary.map(perform) } label: {
@@ -182,7 +179,7 @@ struct OnboardingIntroView: View {
     private func advance() {
         guard OnboardingIntro.canLeave(selection, hasAgreed: hasAgreed) else { return consentNudges += 1 }
         guard index + 1 < pages.count else { return }
-        withAnimation(OnboardingMotion.quick) {
+        withAnimation(OnboardingMotion.quick(reduceMotion)) {
             selection = pages[index + 1]
         }
     }
@@ -190,7 +187,7 @@ struct OnboardingIntroView: View {
     private func skip() {
         guard OnboardingIntro.canLeave(selection, hasAgreed: hasAgreed) else { return consentNudges += 1 }
         guard let target = OnboardingIntro.skipTarget(from: selection, in: pages) else { return }
-        withAnimation(OnboardingMotion.quick) {
+        withAnimation(OnboardingMotion.quick(reduceMotion)) {
             selection = target
         }
     }
@@ -201,7 +198,7 @@ struct OnboardingIntroView: View {
     private func finish(_ exit: OnboardingIntroExit) {
         guard exit == .createWallet else { return onFinish(exit) }
         store.markFinished()
-        withAnimation(reduceMotion ? nil : OnboardingMotion.quick) { isFinishing = true }
+        withAnimation(OnboardingMotion.quick(reduceMotion)) { isFinishing = true }
         Task {
             await createWallet()
             hasStartEnded = true
@@ -211,7 +208,7 @@ struct OnboardingIntroView: View {
                 try? await Task.sleep(for: .milliseconds(200))
             }
             guard OnboardingIntro.showsFinishMoment(after: exit, hasWallet: hasWallet()) else { return onFinish(exit) }
-            withAnimation(reduceMotion ? nil : OnboardingMotion.quick) { isWalletReady = true }
+            withAnimation(OnboardingMotion.quick(reduceMotion)) { isWalletReady = true }
             try? await Task.sleep(for: .seconds(OnboardingIntro.finishMomentSeconds))
             onFinish(exit)
         }
@@ -223,14 +220,21 @@ struct OnboardingIntroView: View {
 /// wallet" opens the recovery phrase restore over the intro, which starts the restored wallet itself.
 struct OnboardingIntroLayer: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let store: OnboardingIntroStoring
     // Decided once, before anything creates a wallet, so a fresh install still counts as new.
-    @State private var showsIntro = OnboardingIntro.shouldShowAtLaunch(
-        store: OnboardingIntroStore(),
-        hasWallet: WalletFiles.exist(in: NodeService.shared.dataDir)
-    )
+    @State private var showsIntro: Bool
     @State private var hasStarted = false
     @State private var wantsRestore = false
     @State private var showsRestore = false
+
+    init(store: OnboardingIntroStoring = OnboardingIntroStore()) {
+        self.store = store
+        _showsIntro = State(initialValue: OnboardingIntro.showsAtLaunch(
+            store: store,
+            hasWallet: WalletFiles.existInAppWallet
+        ))
+    }
 
     /// Waits while a start that began at launch (a relaunch mid-intro with a wallet) still runs, so
     /// restore never races it. On a fresh install nothing runs and the restore opens at once.
@@ -246,7 +250,7 @@ struct OnboardingIntroLayer: View {
                     if exit == .restore {
                         wantsRestore = true
                     } else {
-                        withAnimation(OnboardingMotion.quick) { showsIntro = false }
+                        withAnimation(OnboardingMotion.quick(reduceMotion)) { showsIntro = false }
                     }
                 }
                 .transition(.opacity)
@@ -254,9 +258,12 @@ struct OnboardingIntroLayer: View {
         }
         .allowsHitTesting(showsIntro)
         .task {
+            if showsIntro {
+                store.markPending()
+            }
             guard NSClassFromString("XCTestCase") == nil, OnboardingIntro.startsWalletAtLaunch(
-                store: OnboardingIntroStore(),
-                hasWallet: WalletFiles.exist(in: NodeService.shared.dataDir)
+                store: store,
+                hasWallet: WalletFiles.existInAppWallet
             ) else { return }
             await startWallet()
         }
@@ -268,8 +275,8 @@ struct OnboardingIntroLayer: View {
         }
         .sheet(isPresented: $showsRestore) {
             OnboardingRestoreSheet {
-                OnboardingIntroStore().markFinished()
-                withAnimation(OnboardingMotion.quick) { showsIntro = false }
+                store.markFinished()
+                withAnimation(OnboardingMotion.quick(reduceMotion)) { showsIntro = false }
             }
         }
     }

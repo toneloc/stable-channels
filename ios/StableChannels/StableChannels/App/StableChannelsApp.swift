@@ -38,7 +38,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
 
         let asksNow = OnboardingIntro.asksNotificationsAtLaunch(
             store: OnboardingIntroStore(),
-            hasWallet: WalletFiles.exist(in: NodeService.shared.dataDir)
+            hasWallet: WalletFiles.existInAppWallet
         )
         if asksNow {
             Task { await PushPermission.request() }
