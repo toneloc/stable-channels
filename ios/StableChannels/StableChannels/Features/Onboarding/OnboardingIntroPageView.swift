@@ -156,14 +156,19 @@ struct OnboardingConsentRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var offset: CGFloat = 0
     @State private var showsPolicy = false
+    @State private var nudgeTask: Task<Void, Never>?
 
     private static let hint = String(localized: "onboarding_consent_hint", defaultValue: "Tick the box to continue")
-
-    var body: some View {
-        let label = String(
+    /// Parsed once: the row redraws on every frame of the nudge.
+    private static let label: AttributedString = {
+        let text = String(
             localized: "onboarding_consent",
             defaultValue: "I agree to the [privacy policy and terms of service](\(Constants.privacyPolicyURL))."
         )
+        return (try? AttributedString(markdown: text)) ?? AttributedString(text)
+    }()
+
+    var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 Button(action: toggle) { box }
@@ -175,7 +180,7 @@ struct OnboardingConsentRow: View {
                         defaultValue: "I agree to the privacy policy and terms of service"
                     ))
                     .accessibilityAddTraits(hasAgreed ? .isSelected : [])
-                Text((try? AttributedString(markdown: label)) ?? AttributedString(label))
+                Text(Self.label)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .tint(.primary)
@@ -213,16 +218,18 @@ struct OnboardingConsentRow: View {
     }
 
     private func toggle() {
-        withAnimation(reduceMotion ? nil : OnboardingMotion.quick) { hasAgreed.toggle() }
+        withAnimation(OnboardingMotion.quick(reduceMotion)) { hasAgreed.toggle() }
     }
 
     private func nudge() {
         AccessibilityNotification.Announcement(Self.hint).post()
         guard !reduceMotion else { return }
-        Task {
+        // One shake at a time: a quick second tap restarts it instead of running two over each other.
+        nudgeTask?.cancel()
+        nudgeTask = Task {
             for shift: CGFloat in [6, -6, 0] {
                 withAnimation(.easeInOut(duration: 0.08)) { offset = shift }
-                try? await Task.sleep(for: .milliseconds(80))
+                guard await (try? Task.sleep(for: .milliseconds(80))) != nil else { return }
             }
         }
     }
