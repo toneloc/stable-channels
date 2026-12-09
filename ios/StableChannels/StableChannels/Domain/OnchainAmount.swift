@@ -19,6 +19,31 @@ enum OnchainAmount {
         return total
     }
 
+    /// Whether an output value can be real: no more than ``maxSats``.
+    static func isPossibleOutput(sats: UInt64) -> Bool {
+        sats <= UInt64(maxSats)
+    }
+
+    /// An output value from an explorer's JSON, or nil unless it is a whole number of sats from 0 to ``maxSats``.
+    /// Read through Double, which holds every such value exactly, so a fraction, a negative or a number wider
+    /// than UInt64 is dropped instead of being truncated or wrapped into a small value. A JSON boolean is not a number.
+    static func outputSats(json value: Any?) -> UInt64? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let sats = UInt64(exactly: number.doubleValue),
+              isPossibleOutput(sats: sats) else { return nil }
+        return sats
+    }
+
+    /// The sum of output values, or nil when it would pass ``maxSats``: no real set of outputs can.
+    static func total(ofOutputSats values: some Sequence<UInt64>) -> UInt64? {
+        var signed: [Int64] = []
+        for value in values {
+            guard let sats = Int64(exactly: value) else { return nil }
+            signed.append(sats)
+        }
+        return total(of: signed).map(UInt64.init)
+    }
+
     /// `sats` in millisatoshis, or nil when `sats` is negative or above ``maxSats``.
     static func msats(fromSats sats: Int64) -> UInt64? {
         guard (0...maxSats).contains(sats) else { return nil }

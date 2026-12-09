@@ -7472,6 +7472,11 @@ mod tests {
         assert_eq!(records(&db), 1);
         // The refusal takes no trade id a request may still use.
         assert!(db.trade_decision_by_trade_id(&trade_id).unwrap().is_none());
+        let decision = db.trade_decision_summary(&payment_id).unwrap().unwrap();
+        assert_eq!((decision.counterparty.as_str(), decision.user_channel_id.as_str()), ("counterparty", "7"));
+        assert!(db.trade_decision_by_trade_id(&payment_id).unwrap().is_none(), "its payment id can't be taken for a trade id");
+        // A newer-format trade whose id happens to equal the payment id still saves its own decision.
+        assert!(db.persist_trade_rejection(&"d".repeat(64), &payment_id, "other", &channel_id, "7", "counterparty", "quote_expired", 100, "{}").unwrap());
     }
 
     #[test]

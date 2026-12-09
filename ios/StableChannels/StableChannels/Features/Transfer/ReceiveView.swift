@@ -54,6 +54,11 @@ struct ReceiveView: View {
         defaultValue: "The BTC price is out of date. Try again in a moment."
     )
 
+    static let anyAmountNeedsAccountMessage = String(
+        localized: "error_receive_any_amount_needs_account",
+        defaultValue: "Any Amount needs an open account. Enter an amount instead."
+    )
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 24) {
@@ -365,7 +370,11 @@ struct ReceiveView: View {
         errorMessage = nil
         do {
             let inv: Bolt11Invoice
-            switch ReceiveRoutePolicy.route(presence: appState.channelPresence) {
+            switch ReceiveRoutePolicy.route(
+                presence: appState.channelPresence,
+                amountSats: sats,
+                receivableSats: appState.lspLiquidity.receivableSats
+            ) {
             case .existingChannel:
                 inv = try appState.nodeService.receivePayment(
                     amountMsat: sats * 1000,
@@ -376,6 +385,10 @@ struct ReceiveView: View {
                     amountMsat: sats * 1000,
                     description: "Stable Channels payment"
                 )
+                appState.channelOpenService.noteFirstPaymentInvoice()
+            case .unavailable(let reason):
+                errorMessage = ReceiveRoutePolicy.message(reason, price: appState.priceService.accountingPrice)
+                return
             }
             invoiceAmountSats = sats
             invoice = inv.description
@@ -398,6 +411,21 @@ struct ReceiveView: View {
 
     private func createVariableInvoice() {
         errorMessage = nil
+        switch ReceiveRoutePolicy.route(
+            presence: appState.channelPresence,
+            amountSats: nil,
+            receivableSats: appState.lspLiquidity.receivableSats
+        ) {
+        case .existingChannel:
+            break
+        case .unavailable(let reason):
+            errorMessage = ReceiveRoutePolicy.message(reason, price: appState.priceService.accountingPrice)
+            return
+        case .jitChannel:
+            // The account closed or stopped between drawing the button and the tap.
+            errorMessage = Self.anyAmountNeedsAccountMessage
+            return
+        }
         do {
             let inv = try appState.nodeService.receiveVariablePayment(
                 description: "Stable Channels payment"

@@ -78,7 +78,7 @@ class PaymentFailureRecorderTest {
 
     @Test
     fun foregroundEventPublishesFailedTradeEvenBeforePendingMapRegistration() {
-        val row = db.recordPreparedTrade(prepare())
+        val row = db.recordPreparedTrade(prepare(), paymentId)
         db.attachTradePaymentId(row, paymentId)
         val state = appStateWithDatabase()
         val handler =
@@ -155,7 +155,7 @@ class PaymentFailureRecorderTest {
 
     @Test
     fun backgroundTradeFeeSuccessMarksTheDurableTradeFeePaid() {
-        val row = db.recordPreparedTrade(prepare())
+        val row = db.recordPreparedTrade(prepare(), paymentId)
         db.attachTradePaymentId(row, paymentId)
 
         assertTrue(LightningPaymentRecovery.recordSuccess(db, paymentId, 250L))
@@ -164,7 +164,7 @@ class PaymentFailureRecorderTest {
 
     @Test
     fun failedFeeIsTerminalEvenBeforeUiRegistrationAndSurvivesRestart() {
-        val row = db.recordPreparedTrade(prepare())
+        val row = db.recordPreparedTrade(prepare(), paymentId)
         db.attachTradePaymentId(row, paymentId)
         val result = recordFailure()
         assertTrue(result.isTrade)
@@ -183,7 +183,7 @@ class PaymentFailureRecorderTest {
     @Test
     fun failedUnattachedFeeIsRecoveredWithItsReason() {
         val trade = prepare()
-        db.recordPreparedTrade(trade)
+        db.recordPreparedTrade(trade, tradePaymentId = null)
         val result =
             PaymentFailureRecorder.record(db, paymentId, "ROUTE_NOT_FOUND") { trade.feeMsat }
         assertTrue(result.isTrade)
@@ -193,8 +193,64 @@ class PaymentFailureRecorderTest {
     }
 
     @Test
+    fun anotherPaymentOfTheFeeAmountCannotTakeTheTradesFeeId() {
+        val trade = prepare()
+        // The fee's id is saved with the row, before the fee is sent.
+        val row = db.recordPreparedTrade(trade, paymentId)
+        val unrelatedInvoiceId = "34".repeat(32)
+        db.recordPendingLightningPayment(unrelatedInvoiceId, "lightning", trade.feeMsat, 100_000.0)
+
+        assertNull(db.adoptUnattachedPreparedTrade(unrelatedInvoiceId, trade.feeMsat))
+
+        assertTrue(db.attachTradePaymentId(row, paymentId))
+        val result =
+            db.applyCorrelatedTradeAcceptance(
+                TradeControlMessage.Sync(
+                    channelId,
+                    "7",
+                    trade.newExpectedUsd,
+                    trade.newBackingSats,
+                    1,
+                    TradeCorrelation(trade.tradeId, paymentId, trade.requestHash),
+                )
+            )
+        assertEquals(TradeControlApplyStatus.APPLIED, result.status)
+        assertFalse(db.tradeIsUnresolved(row))
+    }
+
+    @Test
+    fun aFeeSuccessBeforeTheSendReturnsStillLetsItAttach() {
+        val row = db.recordPreparedTrade(prepare(), paymentId)
+        assertTrue(db.markTradeFeePaid(paymentId))
+        assertTrue(db.attachTradePaymentId(row, paymentId))
+        assertEquals("fee_paid", db.unresolvedTradePayments()[paymentId]?.status)
+        assertFalse(db.attachTradePaymentId(row, "34".repeat(32)))
+    }
+
+    @Test
+    fun anOlderUnattachedTradeSkipsAPaymentAlreadyBooked() {
+        val trade = prepare()
+        db.recordPreparedTrade(trade, tradePaymentId = null)
+        val bookedInvoiceId = "34".repeat(32)
+        db.recordPendingLightningPayment(bookedInvoiceId, "lightning", trade.feeMsat, 100_000.0)
+
+        assertNull(db.adoptUnattachedPreparedTrade(bookedInvoiceId, trade.feeMsat))
+        assertNull(db.failUnattachedPreparedTrade(bookedInvoiceId, trade.feeMsat))
+        assertNotNull(db.adoptUnattachedPreparedTrade(paymentId, trade.feeMsat))
+    }
+
+    @Test
+    fun failureOfThePlannedStabilityKeysendClearsItsMarker() {
+        assertTrue(db.claimPendingSend(10_000L, 100_000.0, paymentId))
+        assertEquals("", db.loadPendingSend()!!.paymentId)
+
+        assertTrue(recordFailure().isStability)
+        assertNull(db.loadPendingSend())
+    }
+
+    @Test
     fun unrelatedPaymentCannotFailAnUnattachedTrade() {
-        val row = db.recordPreparedTrade(prepare())
+        val row = db.recordPreparedTrade(prepare(), tradePaymentId = null)
         assertFalse(recordFailure().isTrade)
         assertTrue(db.tradeIsUnresolved(row))
         assertNull(db.terminalTradeOutcome(paymentId))
@@ -203,7 +259,7 @@ class PaymentFailureRecorderTest {
     @Test
     fun missingResponseIsUncertainAndALateSignedRejectionStillResolvesIt() {
         val trade = prepare()
-        val row = db.recordPreparedTrade(trade)
+        val row = db.recordPreparedTrade(trade, paymentId)
         db.attachTradePaymentId(row, paymentId)
         db.markTradeFeePaid(paymentId)
         db.markExpiredTradesUncertain(trade.expiresAt + 1)
@@ -230,8 +286,8 @@ class PaymentFailureRecorderTest {
             )
         for ((index, code) in codes.withIndex()) {
             val trade = prepare(index.toString(16).padStart(64, '0'))
-            val row = db.recordPreparedTrade(trade)
             val pid = (index + 20).toString(16).padStart(64, '0')
+            val row = db.recordPreparedTrade(trade, pid)
             db.attachTradePaymentId(row, pid)
             val payload =
                 JSONObject()
@@ -275,7 +331,7 @@ class PaymentFailureRecorderTest {
     @Test
     fun wrongCorrelationCannotRejectOrUnblockTheCurrentTrade() {
         val trade = prepare()
-        val row = db.recordPreparedTrade(trade)
+        val row = db.recordPreparedTrade(trade, paymentId)
         db.attachTradePaymentId(row, paymentId)
         val rejection = rejection(trade, "invalid_amount")
         val other = "11".repeat(32)
@@ -293,7 +349,7 @@ class PaymentFailureRecorderTest {
     @Test
     fun aLateFailureCannotUndoAnAcceptedTradeOrAPaidFee() {
         val trade = prepare()
-        val row = db.recordPreparedTrade(trade)
+        val row = db.recordPreparedTrade(trade, paymentId)
         db.attachTradePaymentId(row, paymentId)
         db.markTradeFeePaid(paymentId)
         assertTrue(recordFailure().isTrade)
@@ -318,7 +374,7 @@ class PaymentFailureRecorderTest {
 
     @Test
     fun stabilityFailureReleasesOnlyItsOwnSendMarker() {
-        db.claimPendingSend(10_000L, 100_000.0)
+        db.claimPendingSend(10_000L, 100_000.0, paymentId)
         db.setPendingSendPaymentId(paymentId)
         assertFalse(recordFailure("10".repeat(32)).isStability)
         assertNotNull(db.loadPendingSend())
@@ -329,7 +385,7 @@ class PaymentFailureRecorderTest {
 
     @Test
     fun persistenceFailureEscapesSoTheEventWillNotBeAcknowledged() {
-        val row = db.recordPreparedTrade(prepare())
+        val row = db.recordPreparedTrade(prepare(), paymentId)
         db.attachTradePaymentId(row, paymentId)
         db.writableDatabase.execSQL(
             "CREATE TRIGGER refuse_failure BEFORE UPDATE ON trades BEGIN SELECT RAISE(ABORT, 'test'); END"

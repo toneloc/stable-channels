@@ -29,26 +29,70 @@ final class TradeService {
         self.stabilityEnabled = stabilityEnabled
     }
 
-    private func liveSnapshot(sc: StableChannel, price: Double) -> StabilizationSnapshot? {
-        if let channel = nodeService.node?.listChannels()
-            .first(where: { $0.userChannelId == sc.userChannelId && $0.isChannelReady }) {
+    private func liveSnapshot(sc: StableChannel, price: Double,
+                              refresh: Bool) -> (snapshot: StabilizationSnapshot, lspSpendableSats: UInt64?)? {
+        if refresh {
+            nodeService.refreshChannels()
+        }
+        if let channel = ChannelSnapshot.readyStable(
+            in: nodeService.channels.map(ChannelSnapshot.init),
+            userChannelId: sc.userChannelId
+        ) {
             let capacity = channel.outboundCapacityMsat / 1000
-            return StabilizationSnapshot(receiverSats: capacity + (channel.unspendablePunishmentReserve ?? 0),
-                                         spendableSats: capacity, backingSats: sc.backingSats,
-                                         expectedUSD: sc.expectedUSD.amount, price: price)
+            let lspSpendable = LspBackingPolicy.lspSpendableSats(inboundCapacityMsat: channel.inboundCapacityMsat)
+            let snapshot = StabilizationSnapshot(receiverSats: capacity + (channel.unspendablePunishmentReserve ?? 0),
+                                                 spendableSats: capacity, backingSats: sc.backingSats,
+                                                 expectedUSD: sc.expectedUSD.amount, price: price)
+            return (snapshot: snapshot, lspSpendableSats: lspSpendable)
         }
         let ud = balanceCache
         let cachedSats = UInt64(bitPattern: Int64(ud?.integer(forKey: AppState.BalanceCacheKey.lightning) ?? 0))
         let hasReady = ud?.bool(forKey: AppState.BalanceCacheKey.hasReadyChannel) ?? false
         guard hasReady, cachedSats > 0 else { return nil }
-        return StabilizationSnapshot(receiverSats: cachedSats,
-                                     spendableSats: cachedSats, backingSats: sc.backingSats,
-                                     expectedUSD: sc.expectedUSD.amount, price: price)
+        let snapshot = StabilizationSnapshot(receiverSats: cachedSats,
+                                             spendableSats: cachedSats, backingSats: sc.backingSats,
+                                             expectedUSD: sc.expectedUSD.amount, price: price)
+        // A cache written before the LSP side was recorded leaves it unknown, which still refuses increases.
+        let lspSpendable = ud?.object(forKey: AppState.BalanceCacheKey.lspSpendable) == nil
+            ? nil
+            : UInt64(bitPattern: Int64(ud?.integer(forKey: AppState.BalanceCacheKey.lspSpendable) ?? 0))
+        return (snapshot: snapshot, lspSpendableSats: lspSpendable)
     }
 
     func maxSellCents(sc: StableChannel, price: Double) -> UInt64 {
         guard stabilityEnabled else { return 0 }
-        return liveSnapshot(sc: sc, price: price)?.maxOrderCents() ?? 0
+        // Reads the channel list from the last refresh, which the periodic refresh keeps current; a trade refreshes
+        // before it runs, so a stale Max is refused there rather than sent.
+        guard let live = liveSnapshot(sc: sc, price: price, refresh: false),
+              let lspSpendable = live.lspSpendableSats else { return 0 }
+        return offeredMaxCents(sc: sc, snapshot: live.snapshot, lspSpendableSats: lspSpendable, price: price)
+    }
+
+    /// The largest sell the trade itself accepts: within what the LSP side backs and what the channel can convert,
+    /// checked with the same net amount the trade computes. Max and the backing refusal both quote it.
+    private func offeredMaxCents(
+        sc: StableChannel,
+        snapshot: StabilizationSnapshot,
+        lspSpendableSats: UInt64,
+        price: Double
+    ) -> UInt64 {
+        let current = sc.expectedUSD.amount
+        let feeRate = Constants.stableChannelTradeFeeRate
+        let upper = min(
+            snapshot.maxOrderCents(),
+            LspBackingPolicy.maxGrossOrderCents(
+                expectedUSD: current, lspSpendableSats: lspSpendableSats, price: price, feeRate: feeRate
+            )
+        )
+        return LspBackingPolicy.largestAcceptedOrderCents(upTo: upper) { cents in
+            snapshot.accepts(cents) && LspBackingPolicy.increaseRefusal(
+                currentUSD: current,
+                newExpectedUSD: current + LspBackingPolicy.netUSD(grossCents: cents, feeRate: feeRate),
+                lspSpendableSats: lspSpendableSats,
+                price: price,
+                feeRate: feeRate
+            ) == nil
+        }
     }
 
     func executeBuy(
@@ -105,10 +149,27 @@ final class TradeService {
         newExpectedUSD: Double,
         price: Double
     ) throws -> TradeExecutionResult {
-        guard let snapshot = liveSnapshot(sc: sc, price: price) else {
+        guard let live = liveSnapshot(sc: sc, price: price, refresh: true) else {
             throw TradeValidationError.channelNotReady
         }
+        let snapshot = live.snapshot
         if newExpectedUSD > sc.expectedUSD.amount {
+            guard let lspSpendable = live.lspSpendableSats else { throw TradeValidationError.lspSideNotLoaded }
+            if let refusal = LspBackingPolicy.increaseRefusal(
+                currentUSD: sc.expectedUSD.amount,
+                newExpectedUSD: newExpectedUSD,
+                lspSpendableSats: lspSpendable,
+                price: price,
+                feeRate: Constants.stableChannelTradeFeeRate
+            ) {
+                // Quote the same checked maximum the sell screen offers, so entering it goes through.
+                if case .exceedsLspBacking = refusal {
+                    throw TradeValidationError.exceedsLspBacking(offeredMaxCents(
+                        sc: sc, snapshot: snapshot, lspSpendableSats: lspSpendable, price: price
+                    ))
+                }
+                throw refusal
+            }
             guard amountUSD * 100 < Double(Int64.max),
                   snapshot.accepts(UInt64((amountUSD * 100 + 1e-7).rounded(.down))) else {
                 throw TradeValidationError.stabilizationLimit(snapshot.maxOrderCents())

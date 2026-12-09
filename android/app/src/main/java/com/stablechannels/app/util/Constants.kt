@@ -7,6 +7,11 @@ object Constants {
     // Trade-entry only; never enforce these limits during settlement or reconciliation.
     const val MAX_STABLE_ALLOCATION_PERCENT = 99L
     const val CLIENT_SAFETY_MARGIN_SATS = 50L
+    /**
+     * A BTC -> USD trade is refused while the LSP's side of the channel is under this share of the
+     * USD balance the trade would give.
+     */
+    const val MIN_LSP_FUNDING_PERCENT = 10L
     const val SATS_IN_BTC: Long = 100_000_000L
     const val STABLE_CHANNEL_TLV_TYPE: Long = 13_377_331L
     const val SIGNED_STABILITY_TLV_TYPE: Long = 13_377_333L
@@ -79,6 +84,16 @@ object Constants {
     const val STABILITY_MAX_LIGHTNING_SYNC_AGE_SECS: Long = 120
     const val MIN_DISPLAY_USD: Double = 2.0
     const val MAX_CHANNEL_USD: Double = 100.0
+    /** Smallest channel the app opens from on-chain funds: the balance less the network fee. */
+    const val MIN_CHANNEL_OPEN_SATS: Long = 10_000L
+    /** Confirmations after which a plain on-chain payment, received or sent, counts as final. */
+    const val ONCHAIN_PAYMENT_CONFIRMATIONS: Int = 3
+    /** A channel close keeps the longer wait. */
+    const val CHANNEL_CLOSE_CONFIRMATIONS: Int = 6
+    /** Confirmations the newest on-chain deposit needs before the balance can open a channel. */
+    const val MIN_CHANNEL_OPEN_DEPOSIT_CONFIRMATIONS: Int = 3
+    /** Above this share of the amount, the estimated network fee of an open counts as high. */
+    const val HIGH_CHANNEL_OPEN_FEE_PERCENT: Long = 2L
     /** Stable-channel trade fee paid to the LSP as the TRADE_V1 keysend amount. */
     const val STABLE_CHANNEL_TRADE_FEE_RATE: Double = 0.01
     const val LIGHTNING_DEFAULT_FORWARDING_FEE_BASE_MSAT: Long = 1_000L

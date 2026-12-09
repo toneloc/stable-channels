@@ -23,6 +23,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -35,7 +36,13 @@ import com.stablechannels.app.domain.EmailPromptPolicy
 import com.stablechannels.app.domain.EmailPromptStoring
 import com.stablechannels.app.models.PaymentRecord
 import com.stablechannels.app.models.TradeRecord
+import com.stablechannels.app.services.ChannelOpenMessages
+import com.stablechannels.app.services.ChannelOpenOffer
 import com.stablechannels.app.services.EmailPromptStore
+import com.stablechannels.app.services.SellLimit
+import com.stablechannels.app.services.StabilizationPolicy
+import com.stablechannels.app.ui.ConfirmationLabels
+import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.components.StatusCapsule
 import com.stablechannels.app.ui.email.rememberEmailSettingsModel
 import com.stablechannels.app.ui.history.OrderDetailBottomSheet
@@ -73,12 +80,15 @@ fun HomeScreen(
     val hasReadyChannel by appState.hasReadyChannel.collectAsState()
     val canMoveToChannel by appState.canMoveToChannel.collectAsState()
     val spendableOnchainSats by appState.spendableOnchainSats.collectAsState()
+    val newestDepositConfirmations by appState.newestDepositConfirmations.collectAsState()
     val isSyncing by appState.isSyncing.collectAsState()
     val isFlashing by appState.paymentFlash.collectAsState()
     val confirmationUpdateEpoch by appState.confirmationUpdateEpoch.collectAsState()
     val isChannelClosing by appState.isChannelClosingFlow.collectAsState()
     val isOnline by appState.isOnline.collectAsState()
     val isOpeningChannel by appState.isOpeningChannelFlow.collectAsState()
+    val channelOpenProgress by appState.channelOpenProgress.collectAsState()
+    val isNodeRunning by appState.nodeService.isRunningFlow.collectAsState()
     val closedChannelFunds by appState.closedChannelFunds.collectAsState()
     val ownForceClose by appState.ownForceCloseState.collectAsState()
 
@@ -88,12 +98,44 @@ fun HomeScreen(
     var showReceive by remember { mutableStateOf(false) }
     var showBuy by remember { mutableStateOf(false) }
     var showSell by remember { mutableStateOf(false) }
+    var showChannelOpen by remember { mutableStateOf(false) }
+    var showChannelOpenCancel by remember { mutableStateOf(false) }
+    var isCancellingChannelOpen by remember { mutableStateOf(false) }
     var showEmailPrompt by remember { mutableStateOf(false) }
     var prefillTradeAmount by remember { mutableDoubleStateOf(0.0) }
     var showBTC by remember { mutableStateOf(false) }
     var pendingOnchainReceives by remember { mutableStateOf<List<PaymentRecord>>(emptyList()) }
     var pendingOnchainSends by remember { mutableStateOf<List<PaymentRecord>>(emptyList()) }
     val isSweeping by appState.isSpliceInFlightFlow.collectAsState()
+    // A live first-payment invoice holds the open back; read again as it runs out.
+    val firstPaymentInvoiceAt by appState.firstPaymentInvoiceAtMs.collectAsState()
+    val invoiceSecsLeft by
+        produceState(appState.firstPaymentInvoiceSecsLeft(), firstPaymentInvoiceAt) {
+            while (true) {
+                value = appState.firstPaymentInvoiceSecsLeft()
+                if (value <= 0L) break
+                kotlinx.coroutines.delay(minOf(value, 30L) * 1000L)
+            }
+        }
+    // Whether the on-chain balance can open a channel (#283); the keys are what the rule reads.
+    val channelOpenOffer =
+        remember(
+            invoiceSecsLeft,
+            onchainSats,
+            spendableOnchainSats,
+            newestDepositConfirmations,
+            lightningSats,
+            pendingOnchainSends,
+            isChannelClosing,
+            closedChannelFunds,
+            isSweeping,
+            hasReadyChannel,
+            isOpeningChannel,
+            isNodeRunning,
+            confirmationUpdateEpoch,
+        ) {
+            appState.channelOpenOffer(pendingOnchainSends.size)
+        }
 
     LaunchedEffect(Unit) {
         emailPromptStore.recordLaunchOnce()
@@ -159,6 +201,10 @@ fun HomeScreen(
     }
 
     val totalUSD = (totalSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice
+    // How much BTC can move to USD now, and whether the LSP's side of the channel limits it.
+    val sellLimit =
+        appState.tradeService?.sellLimit(sc, appState.priceService.accountingPrice.value)
+            ?: SellLimit(0L, false)
     val isDark = LocalDarkTheme.current
     val scope = rememberCoroutineScope()
 
@@ -227,11 +273,8 @@ fun HomeScreen(
                 nativeSats = nativeSatsCached,
                 totalSats = lightningSats,
                 btcPrice = btcPrice,
-                maxSellUSD =
-                    (appState.tradeService?.maxSellCents(
-                        sc,
-                        appState.priceService.accountingPrice.value,
-                    ) ?: 0L) / 100.0,
+                maxSellUSD = sellLimit.maxCents / 100.0,
+                sellLimitNote = StabilizationPolicy.limitNote(sellLimit.lspLimited),
                 isTrading = showBuy || showSell,
                 isOnline = isOnline,
                 showBtcFormat = showBTC,
@@ -287,8 +330,14 @@ fun HomeScreen(
                 }
 
             // On-chain section
-            // Stays visible after the balance hits zero while a send or splice is still confirming
-            if (onchainSats > 0 || pendingOnchainSends.isNotEmpty() || isSweeping) {
+            // Stays visible after the balance hits zero while a send, a splice or a channel open is
+            // still confirming
+            if (
+                onchainSats > 0 ||
+                    pendingOnchainSends.isNotEmpty() ||
+                    isSweeping ||
+                    isOpeningChannel
+            ) {
                 val onchainUSD = (onchainSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice
                 val pendingSends = pendingOnchainSends
                 val hasPendingOnchainSend = pendingSends.isNotEmpty()
@@ -313,7 +362,12 @@ fun HomeScreen(
                         pendingReceives.size == 1 &&
                             receiveConfirmations != null &&
                             receiveRequiredConfirmations != null ->
-                            " ($receiveConfirmations/$receiveRequiredConfirmations)"
+                            " (" +
+                                ConfirmationLabels.count(
+                                    receiveConfirmations,
+                                    receiveRequiredConfirmations,
+                                ) +
+                                ")"
                         pendingReceives.size > 1 -> " \u00b7 ${pendingReceives.size} deposits"
                         else -> ""
                     }
@@ -370,7 +424,31 @@ fun HomeScreen(
                                 }
                             }
                         }
-                        if (isSweeping && hasPendingOnchainReceive) {
+                        if (isOpeningChannel) {
+                            // The on-chain balance is on its way into a new channel (#283). A
+                            // deposit that arrives meanwhile keeps its own row.
+                            Spacer(Modifier.height(10.dp))
+                            PendingRow(
+                                ChannelOpenMessages.OPENING,
+                                channelOpenProgress?.fundingTxid,
+                                context,
+                                amountSats = channelOpenProgress?.amountSats,
+                                confirmations = channelOpenProgress?.confirmations,
+                                requiredConfirmations = channelOpenProgress?.requiredConfirmations,
+                                btcPrice = btcPrice,
+                            )
+                            if (channelOpenProgress?.canCancel == true) {
+                                // The funding never reached the network: the open can be given up.
+                                Spacer(Modifier.height(10.dp))
+                                OnchainActionRow(
+                                    label = ChannelOpenMessages.UNSEEN_ROW_LABEL,
+                                    button = ChannelOpenMessages.CANCEL_BUTTON,
+                                    enabled = !isCancellingChannelOpen,
+                                    onClick = { showChannelOpenCancel = true },
+                                )
+                            }
+                            PendingReceiveRows(pendingReceives, context, btcPrice)
+                        } else if (isSweeping && hasPendingOnchainReceive) {
                             // Move (splice-in) and a new deposit both in flight — show both
                             // instead of swallowing the deposit under the "Move pending" row.
                             if (!onchainExpanded) {
@@ -618,25 +696,43 @@ fun HomeScreen(
                                 PendingRow("Deposit confirming...", effectiveTxid, context)
                             }
                             if (!hasReadyChannel) {
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    "Receive a payment over Lightning to activate your account.",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                // Why these funds cannot open an account yet, when the user can
+                                // do something about it. The card is up with onchain funds, or
+                                // while a send, a sweep or an open is in flight, so it does not
+                                // ask to receive funds here.
+                                channelOpenBlockedNote(channelOpenOffer, invoiceSecsLeft)?.let {
+                                    note ->
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        note,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         } else {
                             // 4. Confirmed deposit and no channel to move it into yet: none, or
                             // one whose funding is still confirming (#467). A newer deposit can
                             // still be confirming alongside it.
                             PendingReceiveRows(pendingReceives, context, btcPrice)
-                            if (!hasReadyChannel) {
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    "Receive a payment over Lightning to activate your account.",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            if (channelOpenOffer is ChannelOpenOffer.Available) {
+                                // No channel: the balance can open one itself (#283).
+                                Spacer(Modifier.height(10.dp))
+                                OnchainActionRow(
+                                    label = ChannelOpenMessages.ROW_LABEL,
+                                    button = ChannelOpenMessages.BUTTON,
+                                    onClick = { showChannelOpen = true },
                                 )
+                            } else if (!hasReadyChannel) {
+                                channelOpenBlockedNote(channelOpenOffer, invoiceSecsLeft)?.let {
+                                    note ->
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        note,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                         pendingSends.forEach { send ->
@@ -671,9 +767,20 @@ fun HomeScreen(
             // Hint text when no channel and no funds
             if (!hasReadyChannel && totalSats == 0L && !isOpeningChannel) {
                 Text(
-                    "Receive BTC to get started",
+                    ChannelOpenMessages.ACTIVATE,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+
+            // A channel whose LSP side is still empty cannot be stabilized yet
+            if (hasReadyChannel && sellLimit.waitingForLsp) {
+                Text(
+                    StabilizationPolicy.WAITING_FOR_LSP_FUNDING,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(8.dp))
             }
@@ -681,6 +788,7 @@ fun HomeScreen(
             // Action buttons
             HomeActionButtons(
                 hasReadyChannel = hasReadyChannel,
+                sellEnabled = !sellLimit.waitingForLsp,
                 isOffline = !isOnline,
                 pulseReceive = !hasReadyChannel && totalSats == 0L && !isOpeningChannel,
                 onSend = { showSend = true },
@@ -786,6 +894,40 @@ fun HomeScreen(
         }
     }
 
+    if (showChannelOpen) {
+        ChannelOpenSheet(appState, btcPrice) { showChannelOpen = false }
+    }
+
+    if (showChannelOpenCancel) {
+        AlertDialog(
+            onDismissRequest = { showChannelOpenCancel = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            tonalElevation = 3.dp,
+            title = { Text(ChannelOpenMessages.CANCEL_TITLE) },
+            text = { Text(ChannelOpenMessages.CANCEL_TEXT) },
+            confirmButton = {
+                NeutralTextButton(
+                    onClick = {
+                        showChannelOpenCancel = false
+                        isCancellingChannelOpen = true
+                        scope.launch(Dispatchers.IO) {
+                            // The open ends when the node reports the close; a failure is shown.
+                            appState.cancelChannelOpen()?.let { appState.setStatus(it) }
+                            isCancellingChannelOpen = false
+                        }
+                    }
+                ) {
+                    Text(ChannelOpenMessages.CANCEL_CONFIRM)
+                }
+            },
+            dismissButton = {
+                NeutralTextButton(onClick = { showChannelOpenCancel = false }) {
+                    Text(ChannelOpenMessages.CANCEL_DISMISS)
+                }
+            },
+        )
+    }
+
     if (showEmailPrompt) {
         EmailPromptSheet(
             model = rememberEmailSettingsModel(appState.nodeService),
@@ -802,6 +944,50 @@ fun HomeScreen(
             currentPrice = btcPrice,
             onDismiss = { selectedPayment = null },
         )
+    }
+}
+
+/** Why the on-chain balance cannot open a channel yet, when the user can do something about it. */
+private fun channelOpenBlockedNote(offer: ChannelOpenOffer, invoiceSecsLeft: Long): String? =
+    when ((offer as? ChannelOpenOffer.Blocked)?.reason) {
+        ChannelOpenOffer.Reason.DEPOSIT_CONFIRMING -> ChannelOpenMessages.depositConfirming()
+        ChannelOpenOffer.Reason.BELOW_MINIMUM -> ChannelOpenMessages.belowMinimum()
+        ChannelOpenOffer.Reason.INVOICE_OPEN -> ChannelOpenMessages.invoiceOpen(invoiceSecsLeft)
+        else -> null
+    }
+
+/** A label with a small tonal button, like the Move row of the Onchain Account card. */
+@Composable
+private fun OnchainActionRow(
+    label: String,
+    button: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FilledTonalButton(
+            onClick = onClick,
+            enabled = enabled,
+            shape = RoundedCornerShape(12.dp),
+            colors =
+                ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.15f),
+                    contentColor = MaterialTheme.colorScheme.secondary,
+                ),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+            modifier = Modifier.height(32.dp),
+        ) {
+            Text(button, fontSize = 13.sp)
+        }
     }
 }
 
@@ -838,10 +1024,10 @@ private fun PendingRow(
     btcPrice: Double = 0.0,
     sign: String = "",
 ) {
-    // A real confirmation count gives concrete progress ("2/6 confirmations") instead of
+    // A real confirmation count gives concrete progress ("2/3 confirmations") instead of
     // a static hourglass that never changes for up to an hour on a fresh onchain deposit.
     // Only show progress once a txid is known — before that the confirmation tracker has
-    // nothing to count yet, and an empty ring next to "0/6" would read as stalled rather
+    // nothing to count yet, and an empty ring next to "0/3" would read as stalled rather
     // than as not-yet-detected.
     val progress =
         if (
@@ -879,8 +1065,11 @@ private fun PendingRow(
             val amountPrefix = if (amountText != null) "$amountText \u00b7 " else ""
             val caption =
                 when {
-                    progress != null ->
-                        "$amountPrefix$confirmations/$requiredConfirmations confirmations"
+                    progress != null -> {
+                        val count =
+                            ConfirmationLabels.count(confirmations ?: 0, requiredConfirmations ?: 0)
+                        "$amountPrefix$count confirmations"
+                    }
                     txid == null -> "${amountPrefix}pending confirmation"
                     amountText != null -> amountPrefix.removeSuffix(" \u00b7 ")
                     else -> null

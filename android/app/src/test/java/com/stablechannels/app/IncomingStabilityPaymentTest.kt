@@ -453,7 +453,7 @@ class IncomingStabilityPaymentTest {
                 tradeId = tradeId,
             )!!
         assertEquals(140_000L, prepared.newBackingSats)
-        db.recordPreparedTrade(prepared)
+        db.recordPreparedTrade(prepared, tradePaymentId = null)
         assertNotNull(db.adoptUnattachedPreparedTrade(paymentId, prepared.feeMsat))
 
         // Before the result, BTC falls to $80k and the background service books a 25,000-sat

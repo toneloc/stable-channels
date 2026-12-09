@@ -982,7 +982,91 @@ final class DatabaseServiceTests: XCTestCase {
         )
     }
 
+    // MARK: - Received-payment banner
+
+    func testTheReceivedBannerSkipsAFailedDeposit() throws {
+        func receive(_ id: String, status: String) throws {
+            _ = try service.paymentRepo.recordPayment(
+                paymentId: id, paymentType: "onchain", direction: "received", amountMsat: 5_000_000,
+                amountUSD: nil, btcPrice: nil, counterparty: nil, status: status
+            )
+        }
+        try receive("deposit-ok", status: "completed")
+        try receive("deposit-failed", status: "failed")
+        XCTAssertEqual(service.paymentRepo.latestReceivedPayment()?.paymentId, "deposit-ok")
+    }
+
+    func testTheReceivedBannerTapOpensTheRowItDescribes() {
+        let banner = ReceivedPaymentBanner(message: "Payment received: $5.00", paymentRowId: 7)
+        XCTAssertEqual(banner.paymentRowId(showing: "Payment received: $5.00"), 7)
+        XCTAssertNil(banner.paymentRowId(showing: "Order confirmed"))
+    }
+
+    func testTheReceivedBannerIsStaleOnceItsShownPaymentFails() throws {
+        func row(status: String) throws -> PaymentRecord? {
+            _ = try service.paymentRepo.recordPayment(
+                paymentId: "deposit-\(status)", paymentType: "onchain", direction: "received",
+                amountMsat: 5_000_000, amountUSD: nil, btcPrice: nil, counterparty: nil, status: status
+            )
+            return service.paymentRepo.payment(paymentId: "deposit-\(status)")
+        }
+        let message = "Payment received: $5.00"
+        let banner = ReceivedPaymentBanner(message: message, paymentRowId: 1)
+        XCTAssertTrue(banner.isStale(showing: message, row: try row(status: "failed")))
+        XCTAssertFalse(banner.isStale(showing: message, row: try row(status: "pending")))
+        XCTAssertFalse(banner.isStale(showing: "Order confirmed", row: try row(status: "failed")))
+    }
+
+    // MARK: - Statement results
+
+    func testAChangedRowCountBelongsToItsOwnStatement() throws {
+        let (sql, arm) = try connectionWithInterference("UPDATE race SET grp = 2 WHERE grp = 2")
+        arm()
+        XCTAssertEqual(try sql.executeReturningChanges("UPDATE race SET grp = 1 WHERE grp = 1"), 1)
+    }
+
+    func testAnInsertedRowIdBelongsToItsOwnStatement() throws {
+        let (sql, arm) = try connectionWithInterference("INSERT INTO race (grp) VALUES (9)")
+        arm()
+        XCTAssertEqual(try sql.executeReturningRowId("INSERT INTO race (grp) VALUES (1)"), 4)
+    }
+
+    /// An in-memory connection whose table `race` holds rows 1, 2, 2. Once armed, it runs
+    /// `interference` the second time the handle is fetched, as another caller's statement would
+    /// if a statement's result were read in a separate call.
+    private func connectionWithInterference(_ interference: String) throws -> (RawSQL, arm: () -> Void) {
+        var handle: OpaquePointer?
+        guard sqlite3_open(":memory:", &handle) == SQLITE_OK, let db = handle else {
+            throw DatabaseError.openFailed("in-memory database")
+        }
+        addTeardownBlock { sqlite3_close(db) }
+        var fetchesSinceArmed: Int?
+        let sql = RawSQL(getDB: {
+            if let fetches = fetchesSinceArmed {
+                fetchesSinceArmed = fetches + 1
+                if fetches + 1 == 2 { sqlite3_exec(db, interference, nil, nil, nil) }
+            }
+            return db
+        })
+        try sql.execute("CREATE TABLE race (grp INTEGER)")
+        try sql.execute("INSERT INTO race (grp) VALUES (1), (2), (2)")
+        return (sql, { fetchesSinceArmed = 0 })
+    }
+
     // MARK: - Mobile trade-result protocol
+
+    /// Double(UInt64.max / 1000) rounds up, so a fee at that bound used to pass the guard and trap when multiplied.
+    func testTradeFeeMsatRejectsSatsThatOverflowOnConversion() {
+        XCTAssertNil(TradeProtocol.feeMsat(fromSats: Double(UInt64.max / 1000)))
+        XCTAssertNil(TradeProtocol.feeMsat(fromSats: 0x1p64))
+        XCTAssertEqual(TradeProtocol.feeMsat(fromSats: 1000.9), 1_000_000)
+        XCTAssertEqual(TradeProtocol.feeMsat(fromSats: 0), 1)
+    }
+
+    func testTradeFeeMsatRejectsNegativeSats() {
+        XCTAssertNil(TradeProtocol.feeMsat(fromSats: -0.5))
+        XCTAssertNil(TradeProtocol.feeMsat(fromSats: -1))
+    }
 
     func testTradeProtocolHashAndFeeVectorsMatchRust() {
         let payload = #"{"type":"TRADE_V1","user_channel_id":"7","expected_usd":25.0}"#

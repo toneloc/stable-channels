@@ -24,6 +24,7 @@ fun HomeActionButtons(
     hasReadyChannel: Boolean,
     isOffline: Boolean = false,
     pulseReceive: Boolean = !hasReadyChannel,
+    sellEnabled: Boolean = true,
     onSend: () -> Unit,
     onReceive: () -> Unit,
     onBuy: () -> Unit,
@@ -72,7 +73,7 @@ fun HomeActionButtons(
                 title = "BTC → USD",
                 icon = Icons.Default.SouthEast,
                 color = SellPlum,
-                enabled = hasReadyChannel && !isOffline,
+                enabled = hasReadyChannel && sellEnabled && !isOffline,
                 modifier = Modifier.weight(1f),
                 onClick = onSell,
             )

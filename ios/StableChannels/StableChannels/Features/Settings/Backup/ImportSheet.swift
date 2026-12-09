@@ -200,36 +200,21 @@ struct ImportSheet: View {
             return
         }
 
-        // Check rate limit before attempting decryption
-        if RateLimitService.shared.isLocked {
-            lockoutSeconds = RateLimitService.shared.lockoutRemainingSeconds
-            isRateLimited = true
-            errorMessage = "\(String(localized: "error_rate_limited", defaultValue: "Too many attempts. Try again in")) \(lockoutSeconds)s"
-            return
-        }
-
         isProcessing = true
         defer { isProcessing = false }
         errorMessage = nil
 
         do {
-            let accessing = fileURL.startAccessingSecurityScopedResource()
-            defer {
-                if accessing {
-                    fileURL.stopAccessingSecurityScopedResource()
-                }
-            }
-
-            let encryptedData = try Data(contentsOf: fileURL)
-            let backup = try CryptoService.decrypt(data: encryptedData, passphrase: passphrase)
-
-            // Success — reset rate limit
-            RateLimitService.shared.recordSuccessfulAttempt()
+            let backup = try BackupImportService().importBackup(from: fileURL, passphrase: passphrase)
             onRestore?(backup.mnemonic)
             dismiss()
+        } catch BackupError.rateLimitExceeded(let seconds) {
+            lockoutSeconds = seconds
+            isRateLimited = true
+            errorMessage = "\(String(localized: "error_rate_limited", defaultValue: "Too many attempts. Try again in")) \(lockoutSeconds)s"
+        } catch BackupError.fileTooLarge {
+            errorMessage = String(localized: "error_invalid_backup", defaultValue: "Invalid backup file")
         } catch let error as CryptoError {
-            RateLimitService.shared.recordFailedAttempt()
-
             if case .invalidMagicBytes = error {
                 errorMessage = String(localized: "error_invalid_backup", defaultValue: "Invalid backup file")
             } else if case .unsupportedVersion = error {
@@ -246,7 +231,6 @@ struct ImportSheet: View {
                 }
             }
         } catch {
-            RateLimitService.shared.recordFailedAttempt()
             errorMessage = String(
                 localized: "error_import_failed",
                 defaultValue: "Decryption failed. Check passphrase."

@@ -1,5 +1,19 @@
 import Foundation
 
+/// The persisted daily candle key is an ASCII Gregorian date in UTC, not a UI date.
+enum DailyPriceKey {
+    private static let style = Date.ISO8601FormatStyle(timeZone: .gmt).year().month().day()
+
+    static func string(from date: Date) -> String {
+        date.formatted(style)
+    }
+
+    static func date(from key: String) -> Date? {
+        guard let date = try? style.parse(key), string(from: date) == key else { return nil }
+        return date
+    }
+}
+
 final class PriceRepository {
     private let rawSQL: RawSQL
 
@@ -62,18 +76,15 @@ final class PriceRepository {
         }
     }
 
-    func getDailyPrices(days: UInt32) throws -> [DailyPriceRecord] {
-        let calendar = Calendar.current
-        let cutoffDate = calendar.date(byAdding: .day, value: -Int(days), to: Date()) ?? Date()
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let cutoffStr = formatter.string(from: cutoffDate)
-
+    func getDailyPrices(days: UInt32, now: Date = Date()) throws -> [DailyPriceRecord] {
+        // UTC daily candles span fixed 24-hour buckets, independent of device DST.
+        let cutoff = DailyPriceKey.string(from: now.addingTimeInterval(-Double(days) * 86_400))
+        let today = DailyPriceKey.string(from: now)
         let sql = """
             SELECT date, open, high, low, close, volume FROM daily_prices
-            WHERE date >= ? ORDER BY date ASC
+            WHERE date BETWEEN ? AND ? ORDER BY date ASC
         """
-        let rows = try rawSQL.query(sql, params: [.text(cutoffStr)])
+        let rows = try rawSQL.query(sql, params: [.text(cutoff), .text(today)])
         return rows.map { row in
             DailyPriceRecord(
                 date: row.string(0),
@@ -121,8 +132,13 @@ final class PriceRepository {
         return rows.first?.optString(0)
     }
 
-    func getLatestDailyPriceDate() throws -> String? {
-        let rows = try rawSQL.query("SELECT date FROM daily_prices ORDER BY date DESC LIMIT 1", params: [])
+    func getLatestDailyPriceDate(now: Date = Date()) throws -> String? {
+        // Older builds may have persisted future-looking keys under another calendar.
+        // Leave those cache rows untouched, but never let them advance the backfill cursor.
+        let rows = try rawSQL.query(
+            "SELECT date FROM daily_prices WHERE date <= ? ORDER BY date DESC LIMIT 1",
+            params: [.text(DailyPriceKey.string(from: now))]
+        )
         return rows.first?.optString(0)
     }
 

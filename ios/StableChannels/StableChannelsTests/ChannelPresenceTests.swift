@@ -23,6 +23,27 @@ final class ChannelPresenceTests: XCTestCase {
         XCTAssertEqual(snapshot.inboundCapacityMsat, 12_000_000)
     }
 
+    /// The node's shutdown state, not readiness, tells a closing channel from an opening one.
+    func testAChannelOnlyClosingIsClosingNotOpening() {
+        XCTAssertFalse(ChannelSnapshot(ChannelDetailsFixture.channel()).isClosing)
+        XCTAssertFalse(ChannelSnapshot(ChannelDetailsFixture.channel(shutdown: .notShuttingDown)).isClosing)
+        let closing = ChannelSnapshot(ChannelDetailsFixture.channel(isReady: false, shutdown: .shutdownInitiated))
+        XCTAssertTrue(closing.isClosing)
+
+        XCTAssertEqual(ChannelPresence.of([closing]), .closing)
+        let opening = ChannelSnapshot(ChannelDetailsFixture.channel(id: "c2", isReady: false))
+        XCTAssertEqual(ChannelPresence.of([closing, opening]), .opening)
+        XCTAssertEqual(ChannelPresence.of([closing, snapshot(isReady: true, confirmations: 6)]), .readyConfirmed)
+        XCTAssertEqual(ChannelPresence.closing.withSavedOpen(true), .closing)
+    }
+
+    func testSnapshotKeepsDirectionAndFunding() {
+        let snapshot = ChannelSnapshot(ChannelDetailsFixture.channel(isOutbound: true, fundingTxid: "tx1"))
+        XCTAssertTrue(snapshot.isOutbound)
+        XCTAssertEqual(snapshot.fundingTxid, "tx1")
+        XCTAssertNil(ChannelSnapshot(ChannelDetailsFixture.channel()).fundingTxid)
+    }
+
     func testPresenceComesFromTheChannelListOnly() {
         XCTAssertEqual(ChannelPresence.of([]), .none)
         XCTAssertEqual(ChannelPresence.of([snapshot(isReady: false, confirmations: nil)]), .opening)
@@ -48,6 +69,14 @@ final class ChannelPresenceTests: XCTestCase {
         let opening = snapshot(isReady: false, confirmations: nil)
         let confirmed = snapshot(isReady: true, confirmations: 1)
         XCTAssertEqual(ChannelPresence.of([opening, confirmed]), .readyConfirmed)
+    }
+
+    /// A saved open is an opening account before the node lists its channel.
+    func testASavedOpenIsOpeningWhileNoChannelIsListed() {
+        XCTAssertEqual(ChannelPresence.none.withSavedOpen(true), .opening)
+        XCTAssertEqual(ChannelPresence.none.withSavedOpen(false), .none)
+        XCTAssertEqual(ChannelPresence.opening.withSavedOpen(true), .opening)
+        XCTAssertEqual(ChannelPresence.readyConfirmed.withSavedOpen(true), .readyConfirmed)
     }
 
     func testMoveTargetNeedsReadyAndConfirmed() {

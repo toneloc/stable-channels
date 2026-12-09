@@ -31,6 +31,7 @@ import com.stablechannels.app.AppState
 import com.stablechannels.app.models.PaymentRecord
 import com.stablechannels.app.models.TradeRecord
 import com.stablechannels.app.services.DatabaseService
+import com.stablechannels.app.ui.ConfirmationLabels
 import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.btcSpacedFormatted
 import com.stablechannels.app.util.relativeString
@@ -475,12 +476,7 @@ private fun PaymentRecord.historyStatusLabel(): String {
     if (!shouldShowConfirmationProgress()) {
         return status.replaceFirstChar { it.uppercase() }
     }
-    val required = requiredConfirmationsForDisplay()
-    return if (confirmations >= required) {
-        "Confirmed"
-    } else {
-        "${confirmations}/${required} confirmed"
-    }
+    return ConfirmationLabels.status(paymentType, status, confirmations)
 }
 
 private fun PaymentRecord.historyStatusColor(): Color {
@@ -493,14 +489,10 @@ private fun PaymentRecord.historyStatusColor(): Color {
         }
     }
     return when {
-        confirmations >= requiredConfirmationsForDisplay() -> Color(0xFF10B981)
+        ConfirmationLabels.isConfirmed(paymentType, status, confirmations) -> Color(0xFF10B981)
         confirmations > 0 -> Color(0xFF3B82F6)
         else -> Color(0xFFF59E0B)
     }
-}
-
-private fun PaymentRecord.requiredConfirmationsForDisplay(): Int {
-    return AppState.requiredConfirmationsForType(paymentType)
 }
 
 @Composable

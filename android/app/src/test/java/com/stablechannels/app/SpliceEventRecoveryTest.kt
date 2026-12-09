@@ -837,7 +837,7 @@ class SpliceEventRecoveryTest {
         expire(id)
         // A claimed send makes the tick bail out right after the release, so the release must come
         // first.
-        assertTrue(db.claimPendingSend(1_000_000, 100_000.0))
+        assertTrue(db.claimPendingSend(1_000_000, 100_000.0, "ab".repeat(32)))
         tick(state)
         assertFalse(state.isSpliceInFlight)
         assertEquals("failed", payment(id).status)
@@ -1000,7 +1000,7 @@ class SpliceEventRecoveryTest {
             return notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString()
         }
         assertEquals(
-            "Stable Channels is completing your on-chain move...",
+            "Stable Channels is completing your onchain move...",
             notificationText(LdkBackgroundService.REASON_SPLICE),
         )
         assertEquals(
