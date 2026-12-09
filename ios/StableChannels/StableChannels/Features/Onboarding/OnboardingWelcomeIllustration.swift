@@ -111,15 +111,19 @@ struct OnboardingNotificationsIllustration: View {
         }
         .task {
             guard !reduceMotion else { return }
-            for index in banners.indices {
-                try? await Task.sleep(for: .seconds(OnboardingMotion.quickSeconds))
-                for angle: Double in [14, -12, 9, -6, 3, 0] {
-                    withAnimation(.easeInOut(duration: 0.12)) { swing = angle }
-                    try? await Task.sleep(for: .milliseconds(120))
+            // Swiping away cancels the task; the throwing sleep stops it there, so it never sets
+            // state after onDisappear has reset it.
+            do {
+                for index in banners.indices {
+                    try await Task.sleep(for: .seconds(OnboardingMotion.quickSeconds))
+                    for angle: Double in [14, -12, 9, -6, 3, 0] {
+                        withAnimation(.easeInOut(duration: 0.12)) { swing = angle }
+                        try await Task.sleep(for: .milliseconds(120))
+                    }
+                    withAnimation(OnboardingMotion.calm) { arrived = index + 1 }
+                    try await Task.sleep(for: .seconds(1))
                 }
-                withAnimation(OnboardingMotion.calm) { arrived = index + 1 }
-                try? await Task.sleep(for: .seconds(1))
-            }
+            } catch {}
         }
         .onDisappear {
             swing = 0
