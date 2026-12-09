@@ -93,3 +93,128 @@ private final class SeedAuthProbe: BiometricAuthenticating {
         return false
     }
 }
+
+final class RecoveryPhraseEntryTests: XCTestCase {
+    /// The BIP39 test vector: 23 times "abandon", then "art".
+    private let phrase24 = Array(repeating: "abandon", count: 23).joined(separator: " ") + " art"
+    private let phrase12 = Array(repeating: "abandon", count: 11).joined(separator: " ") + " about"
+
+    // MARK: - Suggestions
+
+    func testSuggestsUpToFourListWordsForThePrefix() {
+        XCTAssertEqual(RecoveryPhraseEntry.suggestions(for: "ab"), ["abandon", "ability", "able", "about"])
+    }
+
+    func testNoSuggestionsForAnEmptyBoxOrLettersNoWordStartsWith() {
+        XCTAssertEqual(RecoveryPhraseEntry.suggestions(for: ""), [])
+        XCTAssertEqual(RecoveryPhraseEntry.suggestions(for: "xq"), [])
+    }
+
+    // MARK: - Invalid boxes
+
+    func testLettersThatCanStillBecomeAWordAreNotMarkedWhileTyping() {
+        XCTAssertFalse(RecoveryPhraseEntry.isInvalid("aba", isEditing: true))
+    }
+
+    func testLettersNoWordStartsWithAreMarkedWhileTyping() {
+        XCTAssertTrue(RecoveryPhraseEntry.isInvalid("abandonx", isEditing: true))
+    }
+
+    func testABoxLeftWithAWordOutsideTheListIsMarked() {
+        XCTAssertTrue(RecoveryPhraseEntry.isInvalid("aba", isEditing: false))
+    }
+
+    func testListWordsAndEmptyBoxesAreNeverMarked() {
+        XCTAssertFalse(RecoveryPhraseEntry.isInvalid("abandon", isEditing: false))
+        XCTAssertFalse(RecoveryPhraseEntry.isInvalid("", isEditing: false))
+    }
+
+    // MARK: - Typing
+
+    func testAWordNoOtherWordStartsWithMovesOn() {
+        var entry = RecoveryPhraseEntry()
+        XCTAssertEqual(entry.enter("zoo", at: 0), .box(1))
+        XCTAssertEqual(entry.words[0], "zoo")
+    }
+
+    func testAWordOtherWordsStartWithStays() {
+        var entry = RecoveryPhraseEntry()
+        XCTAssertEqual(entry.enter("act", at: 0), .stay)
+    }
+
+    func testASpaceAfterAWordMovesOnWithoutTheSpace() {
+        var entry = RecoveryPhraseEntry()
+        XCTAssertEqual(entry.enter("act ", at: 0), .box(1))
+        XCTAssertEqual(entry.words[0], "act")
+    }
+
+    func testCapitalsAndPunctuationAreDropped() {
+        var entry = RecoveryPhraseEntry()
+        _ = entry.enter("Act\u{2019}", at: 2)
+        XCTAssertEqual(entry.words[2], "act")
+    }
+
+    func testTheLastBoxFinishes() {
+        var entry = RecoveryPhraseEntry()
+        XCTAssertEqual(entry.enter("zoo", at: 11), .done)
+    }
+
+    func testChoosingASuggestionFillsTheBoxAndMovesOn() {
+        var entry = RecoveryPhraseEntry()
+        XCTAssertEqual(entry.choose("ability", at: 3), .box(4))
+        XCTAssertEqual(entry.words[3], "ability")
+    }
+
+    // MARK: - Paste
+
+    func testPasting24WordsIntoAnyBoxFillsAllAndSwitchesTo24() {
+        var entry = RecoveryPhraseEntry()
+        XCTAssertEqual(entry.enter(phrase24, at: 5), .done)
+        XCTAssertEqual(entry.wordCount, 24)
+        XCTAssertEqual(entry.phrase, phrase24)
+        XCTAssertTrue(MnemonicUtils.isValidBIP39(entry.phrase))
+    }
+
+    func testPasting12WordsSwitchesBackTo12() {
+        var entry = RecoveryPhraseEntry()
+        entry.setWordCount(24)
+        _ = entry.enter(phrase12, at: 20)
+        XCTAssertEqual(entry.wordCount, 12)
+        XCTAssertEqual(entry.phrase, phrase12)
+    }
+
+    func testANumberedPasteKeepsOnlyTheWords() {
+        var entry = RecoveryPhraseEntry()
+        XCTAssertEqual(entry.enter("1. abandon\n2. ability", at: 0), .box(2))
+        XCTAssertEqual(Array(entry.words.prefix(2)), ["abandon", "ability"])
+    }
+
+    func testABackupPhraseFillsTheBoxes() {
+        let entry = RecoveryPhraseEntry(phrase: phrase24)
+        XCTAssertEqual(entry.wordCount, 24)
+        XCTAssertTrue(entry.isFilled)
+    }
+
+    // MARK: - 12 or 24
+
+    func testThe13thBoxTakesAWordIn24WordMode() {
+        var entry = RecoveryPhraseEntry()
+        entry.setWordCount(24)
+        _ = entry.enter("abandon", at: 12)
+        XCTAssertEqual(entry.words[12], "abandon")
+        XCTAssertEqual(entry.next(after: 12), .box(13))
+    }
+
+    func testOnlyTheTwoPhraseLengthsAreAccepted() {
+        var entry = RecoveryPhraseEntry()
+        entry.setWordCount(13)
+        XCTAssertEqual(entry.wordCount, 12)
+    }
+
+    func testFilledOnlyWhenEveryVisibleBoxHoldsAWord() {
+        var entry = RecoveryPhraseEntry(phrase: phrase12)
+        XCTAssertTrue(entry.isFilled)
+        entry.setWordCount(24)
+        XCTAssertFalse(entry.isFilled)
+    }
+}
