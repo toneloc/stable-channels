@@ -11,24 +11,11 @@ struct OnboardingAddFundsIllustration: View {
 
     var body: some View {
         OnboardingIllustrationStage {
-            VStack(spacing: 20) {
-                home
-                HStack(spacing: 12) {
-                    receiveScreen(
-                        way: String(localized: "payment_type_lightning", defaultValue: "Lightning"),
-                        title: String(localized: "title_receive", defaultValue: "Receive"),
-                        caption: String(localized: "label_your_invoice", defaultValue: "Your Lightning Invoice"),
-                        showsOnchainLink: true
-                    )
-                    receiveScreen(
-                        way: String(localized: "payment_type_on_chain", defaultValue: "Onchain"),
-                        title: String(localized: "title_on_chain_receive", defaultValue: "Onchain Receive"),
-                        caption: String(localized: "label_your_address", defaultValue: "Your Bitcoin Address"),
-                        showsOnchainLink: false
-                    )
-                }
+            // Tighter on shorter screens, so the whole picture and its corner accents stay in the panel.
+            ViewThatFits(in: .vertical) {
+                layout(compact: false)
+                layout(compact: true)
             }
-            .padding(20)
         }
         .onAppear {
             guard !reduceMotion else { return hasArrived = true }
@@ -37,6 +24,30 @@ struct OnboardingAddFundsIllustration: View {
             }
         }
         .onDisappear { hasArrived = false }
+    }
+
+    private func layout(compact: Bool) -> some View {
+        VStack(spacing: compact ? 12 : 20) {
+            home
+            HStack(spacing: 12) {
+                receiveScreen(
+                    way: String(localized: "payment_type_lightning", defaultValue: "Lightning"),
+                    title: String(localized: "title_receive", defaultValue: "Receive"),
+                    caption: String(localized: "label_your_invoice", defaultValue: "Your Lightning Invoice"),
+                    showsOnchainLink: true,
+                    compact: compact
+                )
+                receiveScreen(
+                    way: String(localized: "payment_type_on_chain", defaultValue: "Onchain"),
+                    title: String(localized: "title_on_chain_receive", defaultValue: "Onchain Receive"),
+                    caption: String(localized: "label_your_address", defaultValue: "Your Bitcoin Address"),
+                    showsOnchainLink: false,
+                    compact: compact
+                )
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, compact ? 4 : 20)
     }
 
     private var home: some View {
@@ -54,18 +65,24 @@ struct OnboardingAddFundsIllustration: View {
         .onboardingScreenCard()
     }
 
-    private func receiveScreen(way: String, title: String, caption: String, showsOnchainLink: Bool) -> some View {
+    private func receiveScreen(
+        way: String,
+        title: String,
+        caption: String,
+        showsOnchainLink: Bool,
+        compact: Bool
+    ) -> some View {
         VStack(spacing: 8) {
             Text(way)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
                 .tracking(0.6)
-            screen(title: title, caption: caption, showsOnchainLink: showsOnchainLink)
+            screen(title: title, caption: caption, showsOnchainLink: showsOnchainLink, compact: compact)
         }
     }
 
-    private func screen(title: String, caption: String, showsOnchainLink: Bool) -> some View {
+    private func screen(title: String, caption: String, showsOnchainLink: Bool, compact: Bool) -> some View {
         VStack(spacing: 8) {
             Text(title)
                 .font(.caption2.weight(.semibold))
@@ -79,7 +96,7 @@ struct OnboardingAddFundsIllustration: View {
                     }
                 }
             Image(systemName: "qrcode")
-                .font(.system(size: 56, weight: .light))
+                .font(.system(size: compact ? 40 : 56, weight: .light))
                 .foregroundStyle(.primary)
             Text(caption)
                 .font(.system(size: 10))
