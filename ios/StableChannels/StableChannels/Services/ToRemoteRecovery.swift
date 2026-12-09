@@ -21,11 +21,21 @@ actor ToRemoteRecovery {
         /// Its sweep is broadcast, so the wallet counts it from its next sync. Optional so an output
         /// saved without it still decodes.
         var swept: Bool?
+        /// The funding txid whose search found it; nil when saved by an older build.
+        var fundingTxid: String?
+        /// The funding output its close spends; nil when saved by an older build.
+        var fundingVout: UInt32?
+        /// Its close was seen confirmed, so a later reply naming another spender of the funding output (a reorg, or
+        /// explorers that disagree) doesn't drop it.
+        var closeConfirmed: Bool?
+
+        var outpoint: String { "\(txid):\(vout)" }
     }
 
     struct State: Codable, Equatable {
         var fundingTxid: String?
-        /// Nil when not saved: the funding output is then found by its 2-of-2 witness.
+        /// Nil when not saved: the channel then counts as closed once every P2WSH output of the
+        /// funding tx is.
         var fundingVout: UInt32?
         /// After this time a one-time check ends, and a repeating search looks once a day.
         var until: TimeInterval = 0
@@ -41,6 +51,9 @@ actor ToRemoteRecovery {
         var destination: String?
         /// The last funding txid fully checked, so it is not looked up again.
         var checkedFundingTxid: String?
+        /// Outputs dropped as dust, as txid:vout, so a search doesn't find them again. Optional so a state saved
+        /// without it still decodes.
+        var dust: Set<String>?
 
         var active: Bool { fundingTxid != nil || !found.isEmpty }
     }
@@ -113,10 +126,15 @@ actor ToRemoteRecovery {
     /// Called on each balance refresh. A saved funding txid with no channel left in LDK means the
     /// channel data was lost (#348), so that funding txid gets looked up. Returns whether recovery
     /// may run now: never while LDK handles a close itself, so the two never race.
-    func onRefresh(savedFundingTxid: String?, ldkHasChannels: Bool, ldkHandlesClose: Bool) -> Bool {
+    func onRefresh(
+        savedFundingTxid: String?,
+        savedFundingVout: UInt32? = nil,
+        ldkHasChannels: Bool,
+        ldkHandlesClose: Bool
+    ) -> Bool {
         if ldkHandlesClose { return false }
         if let savedFundingTxid, !ldkHasChannels, needsCheck(savedFundingTxid) {
-            start(fundingTxid: savedFundingTxid, fundingVout: nil)
+            start(fundingTxid: savedFundingTxid, fundingVout: savedFundingVout)
         }
         return state.active
     }
@@ -133,6 +151,8 @@ actor ToRemoteRecovery {
             $0.attempts = 0
             $0.nextAt = 0
             $0.generation += 1
+            // Once nothing is left to sweep, an earlier recovery's address is not reused.
+            if $0.found.isEmpty { $0.destination = nil }
         }
         log("TO_REMOTE_RECOVERY_START", ["funding_txid": fundingTxid, "repeats": repeats])
     }
@@ -141,10 +161,18 @@ actor ToRemoteRecovery {
     /// the wallet that was replaced, then looks for the close of `fundingTxid`. The app forgets the
     /// funding txid of a closed channel, so that channel's is looked up again: what was found for it
     /// is found again when the same seed is restored.
-    func startAfterRestore(fundingTxid: String?, repeats: Bool) {
+    func startAfterRestore(fundingTxid: String?, fundingVout: UInt32? = nil, repeats: Bool) {
         let lookup = fundingTxid ?? state.fundingTxid ?? state.checkedFundingTxid
         update { $0 = State(generation: $0.generation + 1) }
-        if let lookup { start(fundingTxid: lookup, fundingVout: nil, repeats: repeats) }
+        if let lookup {
+            start(fundingTxid: lookup, fundingVout: fundingTxid == nil ? nil : fundingVout, repeats: repeats)
+        }
+    }
+
+    /// The funding output index in `saved` ("txid:vout"), when it was saved for `txid`.
+    static func fundingVout(saved: String?, for txid: String) -> UInt32? {
+        guard let saved, let colon = saved.lastIndex(of: ":"), saved[..<colon] == txid else { return nil }
+        return UInt32(saved[saved.index(after: colon)...])
     }
 
     /// Does whatever is due. Cheap to call often; returns at once while another run is going.
@@ -186,26 +214,42 @@ actor ToRemoteRecovery {
     private func search(_ keys: ToRemoteKeys, generation: Int) async {
         let s = state
         guard s.generation == generation, let fundingTxid = s.fundingTxid, now() >= s.nextAt else { return }
-        let result = await findByFunding(fundingTxid, vout: s.fundingVout, keys: keys)
+        let result = await findByFunding(fundingTxid, vout: s.fundingVout, keys: keys, tracked: s.found)
         let time = now()
         // An explorer that can't be reached is not an answer, so even a one-time check is retried. Past `until`, a
         // one-time check ends, and a repeating search goes on once a day, as the LSP may close later still.
-        let ends = result.map { $0.spent || s.oneTime == true && time >= s.until } ?? false
         let daily = s.oneTime != true && time >= s.until
         let newOutputs = (result?.outputs ?? []).filter { output in
-            !s.found.contains { $0.txid == output.txid && $0.vout == output.vout }
+            !s.found.contains { $0.outpoint == output.outpoint } && s.dust?.contains(output.outpoint) != true
         }
+        // An output whose close was replaced by another commitment will never confirm.
+        let stillSpent: (Output) -> Bool = { result?.replaced.contains($0.outpoint) != true }
+        // A one-time check doesn't end on a close still waiting to confirm, nor while an output this search found is
+        // still tracked.
+        let waits = (s.found.filter(stillSpent) + newOutputs).contains { $0.fundingTxid == fundingTxid }
+        let ends = result.map {
+            $0.closed || s.oneTime == true && time >= s.until && !$0.pending && !waits
+        } ?? false
         // A hostile explorer could list enough outputs to overflow a sum, or give one of ours a value that can't be
-        // real. Real outputs never pass the supply. Such a reply is not an answer, so the search goes on.
-        let sumPossible = OnchainAmount.total(ofOutputSats: (s.found + newOutputs).map(\.valueSats)) != nil
+        // real. Real outputs never pass the supply. Such a reply is not an answer, so the search goes on. The check
+        // covers what is saved: a reply that dropped a value drops no found output.
+        let kept = result?.dropped == true ? s.found : s.found.filter(stillSpent)
+        let sumPossible = OnchainAmount.total(ofOutputSats: (kept + newOutputs).map(\.valueSats)) != nil
         let possible = sumPossible && result?.dropped != true
         let added = sumPossible ? newOutputs : []
         update { current in
             guard current.generation == generation else { return }
+            if possible { current.found = current.found.filter(stillSpent) }
+            for index in current.found.indices
+                where result?.confirmedCloses.contains(current.found[index].txid) == true {
+                current.found[index].closeConfirmed = true
+            }
             current.found += added
             if ends, possible {
                 current.fundingTxid = nil
                 current.checkedFundingTxid = fundingTxid
+                // Nothing left to sweep: the next recovery gets a fresh address.
+                if current.found.isEmpty { current.destination = nil }
             }
             current.attempts += 1
             current.nextAt = time + (daily ? Self.maxBackoffSeconds : Self.backoffSeconds(current.attempts))
@@ -216,31 +260,36 @@ actor ToRemoteRecovery {
                 "sats": added.reduce(0) { $0 + $1.valueSats }
             ])
         }
-        if !state.active { log("TO_REMOTE_RECOVERY_END", ["found": false]) }
+        if !state.active { log("TO_REMOTE_RECOVERY_END", ["found": result?.paid == true]) }
     }
 
-    /// The outputs paying our keys in whatever spent the funding output, and whether the funding
-    /// output is spent. With no saved vout, the funding output is the one spent with a 2-of-2
-    /// multisig witness, as every channel close is. Nil when the explorer can't be reached. Outputs
+    /// What spends the funding output now: the outputs paying our keys, which of the `tracked` outputs were replaced,
+    /// and whether our channel's close is confirmed. Only then does the search end, as an unconfirmed close can still
+    /// be replaced by another commitment. With no saved vout our channel's output is one of the funding tx's P2WSH
+    /// outputs, and there may be others (another channel opened in the same tx, or an output added to end this
+    /// search), so it counts as closed once every one of them is. Nil when the explorer can't be reached. Outputs
     /// already swept and confirmed are left out.
     private func findByFunding(
         _ txid: String,
         vout: UInt32?,
-        keys: ToRemoteKeys
-    ) async -> (outputs: [Output], spent: Bool, dropped: Bool)? {
+        keys: ToRemoteKeys,
+        tracked: [Output]
+    ) async -> FundingSpend? {
         // A funding tx no explorer knows is not spent. That is an answer, unlike no reply.
         guard let spends = await getJSON("/tx/\(txid)/outspends", emptyIfMissing: true) as? [Any] else { return nil }
         let indices = vout.map { [Int($0)] } ?? Array(spends.indices)
-        var fundingSpent = false
+        var spenders: [Int: String] = [:]
+        var confirmedCloses: Set<String> = []
         var found: [Output] = []
         var dropped = false
+        var paid = false
         for index in indices {
-            guard index < spends.count,
-                  let spend = spends[index] as? [String: Any],
-                  spend["spent"] as? Bool == true,
-                  let closeTxid = spend["txid"] as? String else { continue }
+            // A spend without its txid is no answer for this output.
+            guard index < spends.count, let closeTxid = Self.spentBy(spends[index]) else { continue }
+            spenders[index] = closeTxid
+            let confirmed = Self.isSpentAndConfirmed(spends[index])
+            if confirmed { confirmedCloses.insert(closeTxid) }
             guard let close = await getJSON("/tx/\(closeTxid)") as? [String: Any] else { return nil }
-            if vout != nil || Self.spendsWithTwoOfTwo(close, txid: txid, index: index) { fundingSpent = true }
             let outputs = close["vout"] as? [[String: Any]] ?? []
             let matched = outputs.enumerated().compactMap { n, out -> Output? in
                 guard let script = (out["scriptpubkey"] as? String).flatMap({ Data(hex: $0) }),
@@ -249,33 +298,95 @@ actor ToRemoteRecovery {
                     dropped = true
                     return nil
                 }
-                return Output(txid: closeTxid, vout: UInt32(n), valueSats: value, keyIndex: key.index)
+                return Output(
+                    txid: closeTxid,
+                    vout: UInt32(n),
+                    valueSats: value,
+                    keyIndex: key.index,
+                    fundingTxid: txid,
+                    fundingVout: UInt32(index),
+                    closeConfirmed: confirmed
+                )
             }
             if matched.isEmpty { continue }
+            paid = true
             guard let closeSpends = await getJSON("/tx/\(closeTxid)/outspends") as? [Any] else { return nil }
             found += matched.filter {
                 let spend = Int($0.vout) < closeSpends.count ? closeSpends[Int($0.vout)] : nil
                 return !Self.isSpentAndConfirmed(spend)
             }
         }
-        return (found, fundingSpent, dropped)
-    }
-
-    /// Whether `tx` spends txid:index with a 2-of-2 multisig witness script.
-    private static func spendsWithTwoOfTwo(_ tx: [String: Any], txid: String, index: Int) -> Bool {
-        let inputs = tx["vin"] as? [[String: Any]] ?? []
-        return inputs.contains { input in
-            guard input["txid"] as? String == txid,
-                  (input["vout"] as? NSNumber)?.intValue == index,
-                  let script = (input["witness"] as? [String])?.last else { return false }
-            return isTwoOfTwo(script)
+        // Looked up only once something spends the funding tx; nil when no explorer replies.
+        let channelOutputs: [Int]?
+        if let vout {
+            channelOutputs = [Int(vout)]
+        } else if spenders.isEmpty {
+            channelOutputs = []
+        } else {
+            channelOutputs = await p2wshOutputs(txid)
         }
+        let channelSpends = (channelOutputs ?? []).map { $0 < spends.count ? spends[$0] : nil }
+        let spent = !channelSpends.isEmpty && channelSpends.allSatisfy { Self.spentBy($0) != nil }
+        let closed = spent && channelSpends.allSatisfy { Self.isSpentAndConfirmed($0) }
+        // Not knowing the channel outputs counts as pending too.
+        let pending = channelOutputs == nil || spent && !closed
+        // A tracked output was replaced when a confirmed close of another txid spends its funding output and its own
+        // close is no longer confirmed, or no longer known. One seen confirmed, or swept, is kept: only a reorg or an
+        // explorer that disagrees could name another spender.
+        var replaced: Set<String> = []
+        for output in tracked {
+            guard output.fundingTxid == txid, output.swept != true, output.closeConfirmed != true,
+                  let index = output.fundingVout.map(Int.init), let spender = spenders[index], spender != output.txid,
+                  Self.isSpentAndConfirmed(spends[index]), await isConfirmed(output.txid) == false else { continue }
+            replaced.insert(output.outpoint)
+        }
+        return FundingSpend(
+            outputs: found,
+            replaced: replaced,
+            confirmedCloses: confirmedCloses,
+            closed: closed,
+            pending: pending,
+            paid: paid,
+            dropped: dropped
+        )
     }
 
-    private static func isTwoOfTwo(_ script: String) -> Bool {
-        let bytes = Array(script.utf8)
-        return bytes.count == 142 && script.hasPrefix("5221") && script.hasSuffix("52ae")
-            && String(decoding: bytes[70 ..< 72], as: UTF8.self) == "21"
+    private struct FundingSpend {
+        let outputs: [Output]
+        /// Tracked outputs, as txid:vout, whose close was replaced by another commitment.
+        let replaced: Set<String>
+        /// The closes looked at whose spend of the funding output is confirmed.
+        let confirmedCloses: Set<String>
+        /// Our channel's close is confirmed.
+        let closed: Bool
+        /// Our channel's close may be in the mempool, so it could still be replaced.
+        let pending: Bool
+        /// Some close paid one of our keys, even if that output is swept already.
+        let paid: Bool
+        let dropped: Bool
+    }
+
+    /// False when `txid` is unconfirmed or no explorer knows it, nil when none replies.
+    private func isConfirmed(_ txid: String) async -> Bool? {
+        guard let reply = await getJSON("/tx/\(txid)/status", emptyIfMissing: true) else { return nil }
+        return (reply as? [String: Any])?["confirmed"] as? Bool == true
+    }
+
+    private static func spentBy(_ spend: Any?) -> String? {
+        guard let spend = spend as? [String: Any], spend["spent"] as? Bool == true,
+              let txid = spend["txid"] as? String, !txid.isEmpty else { return nil }
+        return txid
+    }
+
+    /// The funding tx's P2WSH outputs, the kind a channel's is: empty when no explorer knows the tx, nil when none
+    /// replies.
+    private func p2wshOutputs(_ txid: String) async -> [Int]? {
+        guard let reply = await getJSON("/tx/\(txid)", emptyIfMissing: true) else { return nil }
+        guard let tx = reply as? [String: Any], let outputs = tx["vout"] as? [[String: Any]] else { return [] }
+        return outputs.indices.filter {
+            let script = outputs[$0]["scriptpubkey"] as? String ?? ""
+            return script.count == 68 && script.hasPrefix("0020")
+        }
     }
 
     private func settle(
@@ -288,6 +399,7 @@ actor ToRemoteRecovery {
         guard now() - lastSettleAt >= Self.settleIntervalSeconds else { return }
         lastSettleAt = now()
         var done: [Output] = []
+        var dust: [String] = []
         // Outputs whose sweep is broadcast. They are kept until it confirms, so a sweep that drops out is broadcast
         // again.
         var swept: [Output] = []
@@ -333,6 +445,7 @@ actor ToRemoteRecovery {
                 // Dropped only when even 1 sat/vB would leave dust.
                 log("TO_REMOTE_DUST", ["outpoint": "\(output.txid):\(output.vout)", "sats": output.valueSats])
                 done.append(output)
+                dust.append(output.outpoint)
                 continue
             }
             // Waiting for lower fees costs nothing, as only our key can spend the output, so it waits while the
@@ -370,7 +483,9 @@ actor ToRemoteRecovery {
             for index in current.found.indices where swept.contains(current.found[index]) {
                 current.found[index].swept = true
             }
-            if current.found.isEmpty { current.destination = nil }
+            // Kept while the search goes on, as it may find more to sweep.
+            if current.found.isEmpty, current.fundingTxid == nil { current.destination = nil }
+            if !dust.isEmpty { current.dust = (current.dust ?? []).union(dust) }
         }
         if !state.active { log("TO_REMOTE_RECOVERY_END", ["found": true]) }
     }

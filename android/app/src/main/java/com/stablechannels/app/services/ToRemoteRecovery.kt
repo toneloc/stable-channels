@@ -52,7 +52,19 @@ class ToRemoteRecovery(
         val keyIndex: Int,
         /** Its sweep is broadcast, so the wallet counts it from its next sync. */
         val swept: Boolean = false,
-    )
+        /** The funding txid whose search found it; null when saved by an older build. */
+        val fundingTxid: String? = null,
+        /** The funding output its close spends; null when saved by an older build. */
+        val fundingVout: Int? = null,
+        /**
+         * Its close was seen confirmed, so a later reply naming another spender of the funding
+         * output (a reorg, or explorers that disagree) doesn't drop it.
+         */
+        val closeConfirmed: Boolean = false,
+    ) {
+        val outpoint: String
+            get() = "$txid:$vout"
+    }
 
     @Serializable
     data class State(
@@ -71,6 +83,8 @@ class ToRemoteRecovery(
         val destination: String? = null,
         /** The last funding txid fully checked, so it is not looked up again. */
         val checkedFundingTxid: String? = null,
+        /** Outputs dropped as dust, as txid:vout, so a search doesn't find them again. */
+        val dust: Set<String> = emptySet(),
     ) {
         val active: Boolean
             get() = fundingTxid != null || found.isNotEmpty()
@@ -130,6 +144,8 @@ class ToRemoteRecovery(
                 attempts = 0,
                 nextAt = 0,
                 generation = it.generation + 1,
+                // Once nothing is left to sweep, an earlier recovery's address is not reused.
+                destination = if (it.found.isEmpty()) null else it.destination,
             )
         }
         log("TO_REMOTE_RECOVERY_START", mapOf("funding_txid" to fundingTxid, "repeat" to repeat))
@@ -176,21 +192,38 @@ class ToRemoteRecovery(
         val s = state
         val fundingTxid = s.fundingTxid ?: return
         if (s.generation != generation || now() < s.nextAt) return
-        val result = findByFunding(fundingTxid, s.fundingVout, keys)
-        val found = result?.first.orEmpty()
+        val result = findByFunding(fundingTxid, s.fundingVout, keys, s.found)
+        val found = result?.found.orEmpty()
         val time = now()
         // An explorer that can't be reached is not an answer, so even a one-time check is retried.
         // Past until, a one-time check ends, and a repeating search goes on once a day, as the LSP
         // may close later still.
-        val ends = result != null && (result.second || s.oneTime && time >= s.until)
         val daily = !s.oneTime && time >= s.until
-        val added = found.filter { o -> s.found.none { it.txid == o.txid && it.vout == o.vout } }
+        val added = found.filter { o ->
+            s.found.none { it.outpoint == o.outpoint } && o.outpoint !in s.dust
+        }
+        // An output whose close was replaced by another commitment will never confirm.
+        fun kept(o: Output) = result == null || o.outpoint !in result.replaced
+        // A one-time check doesn't end on a close still waiting to confirm, nor while an output
+        // this search found is still tracked.
+        val waits = (s.found.filter(::kept) + added).any { it.fundingTxid == fundingTxid }
+        val ends =
+            result != null &&
+                (result.closed || s.oneTime && time >= s.until && !result.pending && !waits)
         update {
             if (it.generation != generation) return@update it
+            val confirmed = result?.confirmedCloses.orEmpty()
+            val left =
+                it.found.filter(::kept).map { o ->
+                    if (!o.closeConfirmed && o.txid in confirmed) o.copy(closeConfirmed = true)
+                    else o
+                } + added
             it.copy(
-                found = it.found + added,
+                found = left,
                 fundingTxid = if (ends) null else it.fundingTxid,
                 checkedFundingTxid = if (ends) fundingTxid else it.checkedFundingTxid,
+                // Nothing left to sweep: the next recovery gets a fresh address.
+                destination = if (ends && left.isEmpty()) null else it.destination,
                 attempts = it.attempts + 1,
                 nextAt = time + if (daily) MAX_BACKOFF_MS else backoffMs(it.attempts + 1),
             )
@@ -204,58 +237,128 @@ class ToRemoteRecovery(
                 ),
             )
         }
-        if (!state.active) log("TO_REMOTE_RECOVERY_END", mapOf("found" to false))
+        if (!state.active) log("TO_REMOTE_RECOVERY_END", mapOf("found" to (result?.paid == true)))
     }
 
     /**
-     * The outputs paying our keys in whatever spent the funding output, and whether the funding
-     * output is spent. With no saved vout, the funding output is the one spent with a 2-of-2
-     * multisig witness, as every channel close is. Null when the explorer can't be reached. Outputs
+     * What spends the funding output now: the outputs paying our keys, which of the [tracked]
+     * outputs were replaced, and whether our channel's close is confirmed. Only then does the
+     * search end, as an unconfirmed close can still be replaced by another commitment. With no
+     * saved vout our channel's output is one of the funding tx's P2WSH outputs, and there may be
+     * others (another channel opened in the same tx, or an output added to end this search), so it
+     * counts as closed once every one of them is. Null when the explorer can't be reached. Outputs
      * already swept and confirmed are left out.
      */
     private fun findByFunding(
         txid: String,
         vout: Int?,
         keys: ToRemoteKeys,
-    ): Pair<List<Output>, Boolean>? {
+        tracked: List<Output>,
+    ): FundingSpend? {
         // A funding tx no explorer knows is not spent. That is an answer, unlike no reply.
         val spends = getArray("/tx/$txid/outspends", emptyIfMissing = true) ?: return null
         val indices = vout?.let { listOf(it) } ?: (0 until spends.length()).toList()
-        var fundingSpent = false
+        val spenders = mutableMapOf<Int, String>()
+        val confirmedCloses = mutableSetOf<String>()
         val found = mutableListOf<Output>()
+        var paid = false
         for (index in indices) {
             val spend = spends.optJSONObject(index) ?: continue
-            if (!spend.optBoolean("spent")) continue
             // A spend without its txid is no answer for this output.
-            val closeTxid = spend.optString("txid").takeIf { it.isNotEmpty() } ?: continue
+            val closeTxid = spentBy(spend) ?: continue
+            spenders[index] = closeTxid
+            val confirmed = isSpentAndConfirmed(spend)
+            if (confirmed) confirmedCloses += closeTxid
             val close = getObject("/tx/$closeTxid") ?: return null
-            if (vout != null || spendsWithTwoOfTwo(close, txid, index)) fundingSpent = true
-            val outputs = close.optJSONArray("vout") ?: continue
+            val outputs = close.optJSONArray("vout") ?: JSONArray()
             val matched =
                 (0 until outputs.length()).mapNotNull { n ->
                     val out = outputs.getJSONObject(n)
                     keys.match(ByteVector(out.getString("scriptpubkey")).toByteArray())?.let {
-                        Output(closeTxid, n, out.getLong("value"), it.index)
+                        Output(
+                            closeTxid,
+                            n,
+                            out.getLong("value"),
+                            it.index,
+                            fundingTxid = txid,
+                            fundingVout = index,
+                            closeConfirmed = confirmed,
+                        )
                     }
                 }
             if (matched.isEmpty()) continue
+            paid = true
             val closeSpends = getArray("/tx/$closeTxid/outspends") ?: return null
             found += matched.filterNot { isSpentAndConfirmed(closeSpends.optJSONObject(it.vout)) }
         }
-        return found to fundingSpent
+        // Looked up only once something spends the funding tx; null when no explorer replies.
+        val channelOutputs =
+            when {
+                vout != null -> listOf(vout)
+                spenders.isEmpty() -> emptyList()
+                else -> p2wshOutputs(txid)
+            }
+        val channelSpends = channelOutputs.orEmpty().map { spends.optJSONObject(it) }
+        val spent =
+            channelSpends.isNotEmpty() && channelSpends.all { it != null && spentBy(it) != null }
+        val closed = spent && channelSpends.all { isSpentAndConfirmed(it) }
+        // Not knowing the channel outputs counts as pending too.
+        val pending = channelOutputs == null || spent && !closed
+        // A tracked output was replaced when a confirmed close of another txid spends its funding
+        // output and its own close is no longer confirmed, or no longer known. One seen confirmed,
+        // or swept, is kept: only a reorg or an explorer that disagrees could name another spender.
+        val replaced =
+            tracked
+                .filter { o ->
+                    val index = o.fundingVout ?: return@filter false
+                    val spender = spenders[index] ?: return@filter false
+                    o.fundingTxid == txid &&
+                        !o.swept &&
+                        !o.closeConfirmed &&
+                        spender != o.txid &&
+                        isSpentAndConfirmed(spends.optJSONObject(index)) &&
+                        isConfirmed(o.txid) == false
+                }
+                .map { it.outpoint }
+                .toSet()
+        return FundingSpend(found, replaced, confirmedCloses, closed, pending, paid)
     }
 
-    /** Whether [tx] spends txid:index with a 2-of-2 multisig witness script. */
-    private fun spendsWithTwoOfTwo(tx: JSONObject, txid: String, index: Int): Boolean {
-        val inputs = tx.optJSONArray("vin") ?: return false
-        return (0 until inputs.length()).any { i ->
-            val input = inputs.getJSONObject(i)
-            val witness = input.optJSONArray("witness")
-            input.optString("txid") == txid &&
-                input.optInt("vout", -1) == index &&
-                witness != null &&
-                witness.length() > 0 &&
-                isTwoOfTwo(witness.getString(witness.length() - 1))
+    private class FundingSpend(
+        val found: List<Output>,
+        /** Tracked outputs, as txid:vout, whose close was replaced by another commitment. */
+        val replaced: Set<String>,
+        /** The closes looked at whose spend of the funding output is confirmed. */
+        val confirmedCloses: Set<String>,
+        /** Our channel's close is confirmed. */
+        val closed: Boolean,
+        /** Our channel's close may be in the mempool, so it could still be replaced. */
+        val pending: Boolean,
+        /** Some close paid one of our keys, even if that output is swept already. */
+        val paid: Boolean,
+    )
+
+    /** False when [txid] is unconfirmed or no explorer knows it, null when none replies. */
+    private fun isConfirmed(txid: String): Boolean? {
+        val reply = get("/tx/$txid/status", emptyIfMissing = true) ?: return null
+        return runCatching { JSONObject(reply) }.getOrNull()?.optBoolean("confirmed") ?: false
+    }
+
+    private fun spentBy(spend: JSONObject): String? =
+        if (spend.optBoolean("spent")) spend.optString("txid").takeIf { it.isNotEmpty() } else null
+
+    /**
+     * The funding tx's P2WSH outputs, the kind a channel's is: empty when no explorer knows the tx,
+     * null when none replies.
+     */
+    private fun p2wshOutputs(txid: String): List<Int>? {
+        val reply = get("/tx/$txid", emptyIfMissing = true) ?: return null
+        val outputs =
+            runCatching { JSONObject(reply) }.getOrNull()?.optJSONArray("vout")
+                ?: return emptyList()
+        return (0 until outputs.length()).filter {
+            val script = outputs.optJSONObject(it)?.optString("scriptpubkey").orEmpty()
+            script.length == 68 && script.startsWith("0020")
         }
     }
 
@@ -268,6 +371,7 @@ class ToRemoteRecovery(
         if (now() - lastSettleAt < SETTLE_INTERVAL_MS) return
         lastSettleAt = now()
         val done = mutableListOf<Output>()
+        val dust = mutableListOf<String>()
         // Outputs whose sweep is broadcast. They are kept until it confirms, so a sweep that
         // drops out is broadcast again.
         val swept = mutableListOf<Output>()
@@ -306,6 +410,7 @@ class ToRemoteRecovery(
                     ),
                 )
                 done += output
+                dust += output.outpoint
                 continue
             }
             // Waiting for lower fees costs nothing, as only our key can spend the output, so it
@@ -349,7 +454,9 @@ class ToRemoteRecovery(
             val left = s.found.filterNot { it in done }
             s.copy(
                 found = left.map { if (it in swept) it.copy(swept = true) else it },
-                destination = if (left.isEmpty()) null else s.destination,
+                // Kept while the search goes on, as it may find more to sweep.
+                destination = if (left.isEmpty() && s.fundingTxid == null) null else s.destination,
+                dust = s.dust + dust,
             )
         }
         if (!state.active) log("TO_REMOTE_RECOVERY_END", mapOf("found" to true))
@@ -416,12 +523,6 @@ class ToRemoteRecovery(
         const val SETTLE_INTERVAL_MS = 60 * 1000L
         /** The longest delay between searches. */
         const val MAX_BACKOFF_MS = 24 * 60 * 60 * 1000L
-
-        private fun isTwoOfTwo(script: String) =
-            script.length == 142 &&
-                script.startsWith("5221") &&
-                script.substring(70, 72) == "21" &&
-                script.endsWith("52ae")
 
         /**
          * 1 minute, as the LSP closes within seconds of a reconnect, then 10 minutes doubling up to
