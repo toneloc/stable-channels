@@ -361,7 +361,8 @@ fun HomeScreen(
                         pendingReceives.size == 1 &&
                             receiveConfirmations != null &&
                             receiveRequiredConfirmations != null ->
-                            " ($receiveConfirmations/$receiveRequiredConfirmations)"
+                            " (${minOf(receiveConfirmations, receiveRequiredConfirmations)}/" +
+                                "$receiveRequiredConfirmations)"
                         pendingReceives.size > 1 -> " \u00b7 ${pendingReceives.size} deposits"
                         else -> ""
                     }
@@ -691,8 +692,9 @@ fun HomeScreen(
                             }
                             if (!hasReadyChannel) {
                                 // Why these funds cannot open an account yet, when the user can
-                                // do something about it. The card is only up with on-chain funds,
-                                // so it does not ask for any here.
+                                // do something about it. The card is up with onchain funds, or
+                                // while a send, a sweep or an open is in flight, so it does not
+                                // ask to receive funds here.
                                 channelOpenBlockedNote(channelOpenOffer, invoiceSecsLeft)?.let {
                                     note ->
                                     Spacer(Modifier.height(4.dp))

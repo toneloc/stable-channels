@@ -137,6 +137,23 @@ class PaymentConfirmationPassTest {
             assertEquals(listOf(true), rowsUpdatedCalls)
         }
 
+    @Test
+    fun `a row an older build left pending at four confirmations is completed at three`() =
+        runBlocking {
+            // That build counted onchain payments to 6, so the row was still pending at 4.
+            val rowId = recordSent("p1", "tx1")
+            db.updatePaymentConfirmationState(rowId, confirmations = 4, status = "pending")
+            routes["/blocks/tip/height"] = ok("110")
+            routes["/tx/tx1/status"] = ok("""{"confirmed":true,"block_height":100}""")
+
+            assertEquals(ConfirmationPollResult.Completed(failedLookups = 0), pass().run())
+
+            val row = payment(rowId)
+            assertEquals(3, row.confirmations)
+            assertEquals("completed", row.status)
+            assertEquals(listOf(true), rowsUpdatedCalls)
+        }
+
     private fun age(rowId: Long, days: Long) =
         db.writableDatabase.execSQL(
             "UPDATE payments SET created_at = created_at - ? WHERE id = ?",

@@ -1134,34 +1134,57 @@ class TradeDatabaseServiceTest {
         service.close()
     }
 
+    /** A row as the poller finds it: [confirmations] counted so far, and its [status]. */
+    private fun pollerRow(
+        service: DatabaseService,
+        id: String,
+        type: String,
+        confirmations: Int,
+        status: String,
+    ) {
+        val rowId =
+            service.recordPayment(
+                paymentId = id,
+                paymentType = type,
+                direction = "received",
+                amountMsat = 15_000_000,
+                amountUSD = 15.0,
+                btcPrice = 100_000.0,
+                txid = id.padEnd(64, '0'),
+                status = "pending",
+            )
+        service.updatePaymentConfirmationState(rowId, confirmations, status)
+    }
+
     @Test
     fun confirmationPollerFollowsEachKindToItsOwnTarget() {
         // An onchain payment is final at 3 confirmations and a channel close at 6. A row that
-        // reached its target must not be asked about again on every pass.
+        // reached its target must not be asked about again on every pass. A close row is marked
+        // completed as soon as its funds show up, and is still followed up to 6.
         val service = DatabaseService(context)
-        fun row(id: String, type: String, confirmations: Int): Long {
-            val rowId =
-                service.recordPayment(
-                    paymentId = id,
-                    paymentType = type,
-                    direction = "received",
-                    amountMsat = 15_000_000,
-                    amountUSD = 15.0,
-                    btcPrice = 100_000.0,
-                    txid = id.padEnd(64, '0'),
-                    status = "pending",
-                )
-            service.updatePaymentConfirmationState(rowId, confirmations, "pending")
-            return rowId
-        }
-        row("onchain-2", "onchain", 2)
-        row("onchain-3", "onchain", 3)
-        row("close-3", "channel_close", 3)
-        row("close-5", "channel_close", 5)
-        row("close-6", "channel_close", 6)
+        pollerRow(service, "onchain-2", "onchain", 2, "pending")
+        pollerRow(service, "onchain-3", "onchain", 3, "completed")
+        pollerRow(service, "close-3", "channel_close", 3, "pending")
+        pollerRow(service, "close-5", "channel_close", 5, "completed")
+        pollerRow(service, "close-6", "channel_close", 6, "completed")
 
         val offered = service.getPaymentsNeedingConfirmation().mapNotNull { it.paymentId }.toSet()
         assertEquals(setOf("onchain-2", "close-3", "close-5"), offered)
+        service.close()
+    }
+
+    @Test
+    fun confirmationPollerStillFollowsAPendingRowAtOrPastItsTarget() {
+        // A build that counted onchain payments to 6 left rows pending at 3, 4 and 5. After an
+        // update the poller must still pick them up, or they stay pending for good.
+        val service = DatabaseService(context)
+        pollerRow(service, "old-3", "onchain", 3, "pending")
+        pollerRow(service, "old-4", "onchain", 4, "pending")
+        pollerRow(service, "old-5", "onchain", 5, "pending")
+        pollerRow(service, "failed-4", "onchain", 4, "failed")
+
+        val offered = service.getPaymentsNeedingConfirmation().mapNotNull { it.paymentId }.toSet()
+        assertEquals(setOf("old-3", "old-4", "old-5"), offered)
         service.close()
     }
 
