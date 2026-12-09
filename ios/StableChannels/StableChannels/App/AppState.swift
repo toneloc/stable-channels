@@ -2937,6 +2937,7 @@ class AppState {
         guard ClosedChannelFunds.isCooperative(reason) else { return }
         let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
         let ids = shared?.stringArray(forKey: Self.coopClosedChannelIdsKey) ?? []
+        guard !ids.contains("\(channelId)") else { return }
         shared?.set(ids + ["\(channelId)"], forKey: Self.coopClosedChannelIdsKey)
     }
 

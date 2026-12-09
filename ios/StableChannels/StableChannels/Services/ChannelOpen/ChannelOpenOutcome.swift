@@ -1,4 +1,5 @@
 import Foundation
+import LDKNode
 
 enum ChannelOpenFailure: Error, Equatable {
     case insufficientFunds, lspUnreachable, refused(String)
@@ -89,5 +90,18 @@ enum ChannelOpenCancelOutcome: Equatable {
                 defaultValue: "Opening could not be cancelled right now. Try again later."
             )
         }
+    }
+}
+
+/// LDK's close reason read at the service edge, so the open's domain types stay free of the node's types.
+extension ChannelOpenEvent {
+    /// A commitment on chain, or a cooperative close, which LDK reports apart for an unfunded channel.
+    static func provesFunding(_ reason: ClosureReason?) -> Bool {
+        confirmsCommitment(reason) || ClosedChannelFunds.isCooperative(reason)
+    }
+
+    static func confirmsCommitment(_ reason: ClosureReason?) -> Bool {
+        if case .commitmentTxConfirmed = reason { return true }
+        return false
     }
 }

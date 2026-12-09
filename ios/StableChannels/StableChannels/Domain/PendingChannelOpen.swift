@@ -1,5 +1,4 @@
 import Foundation
-import LDKNode
 
 /// An open from on-chain funds, saved before the node is asked so it survives a restart.
 struct PendingChannelOpen: Codable, Equatable {
@@ -151,16 +150,6 @@ struct ChannelOpenEvent: Equatable {
     var closeProvesFunding = false
     /// The close's reason is a commitment on chain: funded even when a cancel was asked.
     var closeConfirmsCommitment = false
-
-    /// A commitment on chain, or a cooperative close, which LDK reports apart for an unfunded channel.
-    static func provesFunding(_ reason: ClosureReason?) -> Bool {
-        confirmsCommitment(reason) || ClosedChannelFunds.isCooperative(reason)
-    }
-
-    static func confirmsCommitment(_ reason: ClosureReason?) -> Bool {
-        if case .commitmentTxConfirmed = reason { return true }
-        return false
-    }
 }
 
 /// The channel of an open that ended with nothing moved, so its close event is never taken for a channel close.

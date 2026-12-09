@@ -115,7 +115,13 @@ final class UserDefaultsChannelOpenStore: ChannelOpenStore {
 
     var endedOpen: EndedOpen? {
         get {
-            defaults?.data(forKey: Self.endedOpenKey).flatMap { try? JSONDecoder().decode(EndedOpen.self, from: $0) }
+            guard let data = defaults?.data(forKey: Self.endedOpenKey) else { return nil }
+            do {
+                return try JSONDecoder().decode(EndedOpen.self, from: data)
+            } catch {
+                AuditService.log("CHANNEL_OPEN_ENDED_UNREADABLE", data: ["error": "\(error)"])
+                return nil
+            }
         }
         set { defaults?.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: Self.endedOpenKey) }
     }
