@@ -669,8 +669,9 @@ final class ChannelOpenServiceTests: XCTestCase {
         XCTAssertFalse(self.service(opener).onchainHoldsFunding(listedChannels: [fundingChannel()]))
     }
 
-    /// A deposit while the open's funding is in the wallet shows in the total beside the channel.
-    func testTheTotalCountsADepositDuringAFundedOpen() {
+    /// A deposit while the open's funding is still in the wallet stays out of the total, and counts beside
+    /// the channel once the node lists it.
+    func testTheTotalHoldsADepositBackUntilTheOpensChannelIsListed() {
         let lightning: UInt64 = 49_000
         let deposit: UInt64 = 20_000
         let held = BalanceCalculator.ChannelState(hasReadyChannel: false, hasAnyChannel: true, isOpeningChannel: true)

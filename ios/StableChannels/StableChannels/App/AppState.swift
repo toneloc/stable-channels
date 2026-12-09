@@ -4411,7 +4411,7 @@ class AppState {
     /// Settles the saved open. A cancel it ends got no close event, so the funding saved for it goes here.
     private func reconcileChannelOpen() {
         let step = channelOpenService.reconcile(listedChannels: channelSnapshots, lspPubkey: activeLSP.pubkey)
-        if step == .cancelled, nodeService.channels.isEmpty { fundingTxid = nil }
+        if step.clearsSavedFunding(channelsLeft: !nodeService.channels.isEmpty) { fundingTxid = nil }
     }
 
     // MARK: - Balance Refresh

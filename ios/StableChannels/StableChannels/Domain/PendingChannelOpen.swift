@@ -186,6 +186,12 @@ enum ChannelOpenStep: Equatable {
         defaultValue: "Opening the account was cancelled. Your bitcoin is still onchain."
     )
 
+    /// Whether the wallet's saved funding goes after this step: a cancel that ended the open with nothing
+    /// moved, and no channel left that the funding could still belong to.
+    func clearsSavedFunding(channelsLeft: Bool) -> Bool {
+        self == .cancelled && !channelsLeft
+    }
+
     /// What to tell the user when the open ended with nothing moved, so there is no close to record; nil
     /// for every other step.
     var endedWithNothingMoved: String? {

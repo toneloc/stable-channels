@@ -404,6 +404,16 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         XCTAssertEqual(reconcile(.unreadable, [listed(ready: true)]), .save(kept))
     }
 
+    /// Only a cancel with no channel left clears the saved funding; any other step, or a channel the
+    /// funding may still belong to, keeps it.
+    func testOnlyACancelWithNoChannelLeftClearsTheSavedFunding() {
+        XCTAssertTrue(ChannelOpenStep.cancelled.clearsSavedFunding(channelsLeft: false))
+        XCTAssertFalse(ChannelOpenStep.cancelled.clearsSavedFunding(channelsLeft: true))
+        for step: ChannelOpenStep in [.unrelated, .ready, .refused, .fundedClose, .released] {
+            XCTAssertFalse(step.clearsSavedFunding(channelsLeft: false), "\(step)")
+        }
+    }
+
     /// Released only once a wallet sync since launch lists no channel still opening: a funding still
     /// confirming keeps receive, a second open and on-chain sends held.
     func testAnUnreadableOpenIsReleasedOnlyAfterASyncListsNothingOpening() {
