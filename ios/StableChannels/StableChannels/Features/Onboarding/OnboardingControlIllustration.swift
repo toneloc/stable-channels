@@ -50,19 +50,10 @@ struct OnboardingControlIllustration: View {
     private var phraseGrid: some View {
         LazyVGrid(columns: columns, spacing: 8) {
             ForEach(1...wordCount, id: \.self) { number in
-                HStack(spacing: 4) {
-                    Text("\(number).")
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                SeedWordCell(number: number, size: .miniature) {
                     Text(verbatim: "•••••")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                 }
-                .padding(.horizontal, 8)
-                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                .background(
-                    Color(uiColor: .tertiarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
             }
         }
         .padding(12)
