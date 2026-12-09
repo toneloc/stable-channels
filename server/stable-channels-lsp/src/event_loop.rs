@@ -748,7 +748,7 @@ async fn requeued_before(inbox: &Inbox, id: i64) -> bool {
     }
 }
 
-/// Before its decision, a correlated trade request's handler writes only audit rows and the idempotent settlement marker, and it looks for a saved decision first, so handling it again decides it once and answers the wallet, which otherwise waits for an answer forever.
+/// Before its decision, a correlated trade request's handler writes only audit rows, the idempotent settlement marker and a waiting cut that a second run finds already made, and it looks for a saved decision first, so handling it again decides it once and answers the wallet, which otherwise waits for an answer forever.
 fn handled_again(row: &Row) -> bool {
     match &row.entry {
         Entry::Event(EventEnvelope { event: Some(EventVariant::PaymentReceived(received)) }) => {
@@ -1031,7 +1031,7 @@ async fn handle(
                     return;
                 }
                 let clearing = tokio::time::Instant::now();
-                // Nothing of it was applied, so a crash while it waits replays it.
+                // Nothing of it was decided (a waiting cut it made is found made on a replay), so a crash while it waits replays it.
                 if let Err(error) = off_worker(inbox, move |inbox| inbox.set_started(id, false)).await {
                     inbox_write_failed("clear_event_started", Some(id), &error);
                 }

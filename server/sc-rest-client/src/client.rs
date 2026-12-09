@@ -635,8 +635,7 @@ impl LspRestClient {
 	pub async fn resolve_books_gap(
 		&self, request: ResolveBooksGapRequest,
 	) -> Result<ResolveBooksGapResponse, LspRestError> {
-		let url = self.build_url(RESOLVE_BOOKS_GAP_PATH);
-		self.post_request(&request, &url).await
+		self.post_request(&request, RESOLVE_BOOKS_GAP_PATH).await
 	}
 
 	/// Queues an LSP splice-in that the daemon finishes once the phone is online, waking it by push first.
@@ -773,6 +772,20 @@ mod tests {
 		assert!(!needs_relogin(&LspRestError::new(AuthError, "this token lacks payments:send")));
 		assert!(!needs_relogin(&LspRestError::new(InternalServerError, SESSION_UNKNOWN)));
 		assert!(!needs_relogin(&LspRestError::new(InternalServerError, "boom")));
+	}
+
+	#[test]
+	fn every_call_signs_and_posts_its_bare_route() {
+		let src = include_str!("client.rs");
+		let code = &src[..src.find("#[cfg(test)]\nmod tests").expect("test module")];
+		// The route is signed as given and turned into a URL once, when it is sent.
+		assert_eq!(code.matches("self.build_url(").count(), 1);
+		let calls: Vec<&str> = code.split("self.post_request(&request, ").skip(1).collect();
+		assert!(calls.len() > 20);
+		for call in calls {
+			let route = &call[..call.find(')').unwrap()];
+			assert!(route.ends_with("_PATH") && !route.contains(['&', '(']), "{route}");
+		}
 	}
 
 	#[test]

@@ -1282,7 +1282,7 @@ mod tests {
 		use sc_rest_client::sc_protos::stable::ResolveBooksGapResponse;
 		let figures = ResolveBooksGapResponse {
 			ok: false,
-			status: "The books hold 50200 sats for the user and the channel 30100 sats, with 50000 sats of backing: a gap of 20100 sats. Confirm to apply".into(),
+			status: "The books hold 50,200 sats for the user and the channel 30,100 sats, with 50,000 sats of backing: a gap of 20,100 sats. Confirm to apply".into(),
 			needs_acknowledgement: true,
 			booked_sats: 50_200,
 			actual_sats: 30_100,
@@ -1320,7 +1320,7 @@ mod tests {
 		form.preview = Some(previewed(2));
 		form.latest_price = Some(100_000.0);
 		let html = render_resolve(form.clone());
-		for text in ["Books now", "50,200 sats", "Balance now", "30,100 sats", "Gap now", "20,100 sats", "Target after", "$50.00", "Stable part after", "29,900 sats", "a gap of 20100 sats. Confirm to apply"] {
+		for text in ["Books now", "50,200 sats", "Balance now", "30,100 sats", "Gap now", "20,100 sats", "Target after", "$50.00", "Stable part after", "29,900 sats", "a gap of 20,100 sats. Confirm to apply"] {
 			assert!(html.contains(text), "missing {text}");
 		}
 		assert!(html.contains("The next stability check tops the stable part back up to the target at the current price."));

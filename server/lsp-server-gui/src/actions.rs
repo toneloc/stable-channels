@@ -623,11 +623,16 @@ where
 
 /// Query one newest-selected ledger page (or the next older one when `appending`); each page is chronological.
 /// Channel history asks for linked, state-only rows; the technical view's filters apply only while it is shown.
-pub(crate) fn ledger_request(form: &ChannelLedgerForm, cursor: String, page_size: u32) -> ListChannelLedgerEventsRequest {
+/// None while no channel or ID is chosen, which the daemon refuses, so there is nothing to load.
+pub(crate) fn ledger_request(form: &ChannelLedgerForm, cursor: String, page_size: u32) -> Option<ListChannelLedgerEventsRequest> {
+	let identifier = form.identifier.trim();
+	if identifier.is_empty() {
+		return None;
+	}
 	let technical = form.show_technical;
 	let filter = |value: &String| if technical { value.clone() } else { String::new() };
-	ListChannelLedgerEventsRequest {
-		identifier: form.identifier.trim().to_owned(),
+	Some(ListChannelLedgerEventsRequest {
+		identifier: identifier.to_owned(),
 		category: filter(&form.category),
 		status: filter(&form.status),
 		completeness: filter(&form.completeness),
@@ -636,7 +641,7 @@ pub(crate) fn ledger_request(form: &ChannelLedgerForm, cursor: String, page_size
 		include_linked: true,
 		state_changes_only: !technical,
 		all_channels: false,
-	}
+	})
 }
 
 /// The Overview feed: newest state events across every channel, or the next older page when `more`.
@@ -718,15 +723,11 @@ pub fn fetch_channel_ledger(ctx: AppCtx, appending: bool) {
 	let request = ChannelLedgerRequestKey::from(&form);
 	let cursor =
 		if appending { ctx.data.peek().channel_ledger_cursor.clone().unwrap_or_default() } else { String::new() };
+	let Some(page_request) = ledger_request(&form, cursor, 50) else { return };
 	run_ledger(
 		ctx,
 		Op::ChannelLedger,
-		async move {
-			client
-				.list_channel_ledger_events(ledger_request(&form, cursor, 50))
-				.await
-				.map_err(|e| e.to_string())
-		},
+		async move { client.list_channel_ledger_events(page_request).await.map_err(|e| e.to_string()) },
 		move |ctx, v: ListChannelLedgerEventsResponse| {
 			if request != ChannelLedgerRequestKey::from(&ctx.forms.peek().channel_ledger) {
 				return;
@@ -752,6 +753,9 @@ pub fn fetch_channel_ledger(ctx: AppCtx, appending: bool) {
 pub fn export_channel_ledger(ctx: AppCtx) {
 	let Some(client) = client_for(ctx, LIST_CHANNEL_LEDGER_EVENTS_PATH) else { return };
 	let form = ctx.forms.peek().channel_ledger.clone();
+	if ledger_request(&form, String::new(), 200).is_none() {
+		return;
+	}
 	let request = ChannelLedgerRequestKey::from(&form);
 	run_ledger(
 		ctx,
@@ -762,10 +766,8 @@ pub fn export_channel_ledger(ctx: AppCtx) {
 			let mut events = Vec::new();
 			let mut overview = None;
 			loop {
-				let page = client
-					.list_channel_ledger_events(ledger_request(&form, cursor.clone(), 200))
-					.await
-					.map_err(|error| error.to_string())?;
+				let page_request = ledger_request(&form, cursor.clone(), 200).ok_or_else(|| "Pick a channel or paste an ID".to_owned())?;
+				let page = client.list_channel_ledger_events(page_request).await.map_err(|error| error.to_string())?;
 				if overview.is_none() {
 					overview = page.overview.clone();
 				}

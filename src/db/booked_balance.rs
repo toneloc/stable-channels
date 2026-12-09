@@ -374,8 +374,16 @@ fn draft(
     dedup_key: Option<String>,
     uid: &str,
     channel_id: &str,
-    detail: serde_json::Value,
+    mut detail: serde_json::Value,
 ) -> LedgerEventDraft {
+    // The audit log copies only the detail, so the detail names the channel as the refs do.
+    if let Some(fields) = detail.as_object_mut() {
+        for (key, value) in [("channel_id", channel_id), ("user_channel_id", uid)] {
+            if !value.is_empty() {
+                fields.entry(key).or_insert_with(|| value.into());
+            }
+        }
+    }
     LedgerEventDraft {
         event_type: event_type.to_owned(),
         category: "channel".to_owned(),
@@ -1075,6 +1083,21 @@ mod tests {
         assert!(db.booked_balance(UID).unwrap().unwrap().closed_at.is_some());
         db.mark_channel_closed(&UID.to_string()).unwrap();
         assert_eq!(events(&db, "BOOKED_BALANCE_CLOSED").len(), 1);
+    }
+
+    #[test]
+    fn every_books_row_names_its_channel_in_the_detail_the_audit_log_copies() {
+        let (_dir, db) = open();
+        anchor(&db, 50_000_000);
+        db.book(&change(-10_000, "p1")).unwrap();
+        let paused = BooksCheck { state: CheckState::Paused, direction: Some(GapDirection::Below), gap_msat: 12_000, ..BooksCheck::default() };
+        db.save_books_check(UID, &paused, Some(("BOOKED_BALANCE_MISMATCH", serde_json::json!({"channel_id": "kept"})))).unwrap();
+        for event_type in ["BOOKED_BALANCE_ANCHORED", "BOOKED_BALANCE_CHANGED"] {
+            let detail: serde_json::Value = serde_json::from_str(&events(&db, event_type)[0]).unwrap();
+            assert_eq!((detail["channel_id"].as_str(), detail["user_channel_id"].as_str()), (Some("abcd"), Some(UID.to_string().as_str())), "{event_type}");
+        }
+        let mismatch: serde_json::Value = serde_json::from_str(&events(&db, "BOOKED_BALANCE_MISMATCH")[0]).unwrap();
+        assert_eq!((mismatch["channel_id"].as_str(), mismatch["user_channel_id"].as_str()), (Some("kept"), Some(UID.to_string().as_str())));
     }
 
     #[test]

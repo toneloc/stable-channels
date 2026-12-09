@@ -1074,14 +1074,22 @@ mod paging_tests {
             newest_first: true,
             show_technical: false,
         };
-        let timeline = crate::actions::ledger_request(&form, String::new(), 50);
+        let timeline = crate::actions::ledger_request(&form, String::new(), 50).unwrap();
         assert_eq!((timeline.category.as_str(), timeline.status.as_str(), timeline.completeness.as_str()), ("", "", ""));
         assert!(timeline.include_linked && timeline.state_changes_only);
         assert_eq!(timeline.identifier, "uid");
-        let technical = crate::actions::ledger_request(&ChannelLedgerForm { show_technical: true, ..form }, "c".to_owned(), 200);
+        let technical = crate::actions::ledger_request(&ChannelLedgerForm { show_technical: true, ..form }, "c".to_owned(), 200).unwrap();
         assert_eq!(technical.status, "failed");
         assert!(!technical.state_changes_only);
         assert_eq!((technical.cursor.as_str(), technical.page_size), ("c", 200));
+    }
+
+    #[test]
+    fn a_history_with_no_channel_chosen_sends_nothing_the_daemon_refuses() {
+        for identifier in ["", "   "] {
+            let form = ChannelLedgerForm { identifier: identifier.to_owned(), show_technical: true, ..Default::default() };
+            assert!(crate::actions::ledger_request(&form, String::new(), 50).is_none(), "{identifier:?}");
+        }
     }
 
     #[test]
