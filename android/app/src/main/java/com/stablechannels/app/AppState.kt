@@ -3292,15 +3292,17 @@ class AppState(private val context: Context) : ViewModel() {
             // The sender stopped before saving that the keysend left. This event is that keysend:
             // its id is the one saved before sending. Reconcile through the normal replay path.
             try {
-                databaseService?.setPendingSendPaymentId(paymentId)
-                pending = pending.copy(paymentId = paymentId)
-                AuditService.log(
-                    "STABILITY_PAYMENT_MARKER_ADOPTED",
-                    mapOf(
-                        "payment_id" to paymentId,
-                        "amount_msat" to pending.amountMsat,
-                    ),
-                )
+                // Only the marker read above: a newer send may have claimed a new one since.
+                if (databaseService?.setPendingSendPaymentIdIfSame(pending, paymentId) == true) {
+                    pending = pending.copy(paymentId = paymentId)
+                    AuditService.log(
+                        "STABILITY_PAYMENT_MARKER_ADOPTED",
+                        mapOf(
+                            "payment_id" to paymentId,
+                            "amount_msat" to pending.amountMsat,
+                        ),
+                    )
+                }
             } catch (e: Exception) {
                 Log.w(
                     "AppState",
@@ -4397,6 +4399,8 @@ class AppState(private val context: Context) : ViewModel() {
                 return false
             } ?: return true
         var pendingPaymentId = pending.paymentId
+        // Another sender may claim a new marker while this runs, so only the marker read here is
+        // changed or cleared.
 
         if (pendingPaymentId.isEmpty()) {
             // The previous sender stopped before saving that the keysend left. Resolve the outcome
@@ -4422,27 +4426,29 @@ class AppState(private val context: Context) : ViewModel() {
                 }
             when (outcome) {
                 is UnconfirmedStabilitySend.Sent -> {
-                    db.setPendingSendPaymentId(outcome.paymentId)
+                    if (db.setPendingSendPaymentIdIfSame(pending, outcome.paymentId)) {
+                        AuditService.log(
+                            "STABILITY_PAYMENT_MARKER_ADOPTED",
+                            mapOf(
+                                "payment_id" to outcome.paymentId,
+                                "amount_msat" to pending.amountMsat,
+                            ),
+                        )
+                    }
                     pendingPaymentId = outcome.paymentId
-                    AuditService.log(
-                        "STABILITY_PAYMENT_MARKER_ADOPTED",
-                        mapOf(
-                            "payment_id" to outcome.paymentId,
-                            "amount_msat" to pending.amountMsat,
-                        ),
-                    )
                 }
                 UnconfirmedStabilitySend.Wait -> return false
                 is UnconfirmedStabilitySend.NotSent -> {
-                    db.clearPendingSend()
-                    AuditService.log(
-                        "STABILITY_PAYMENT_RECONCILE_CLEARED",
-                        buildMap {
-                            put("reason", outcome.reason)
-                            put("amount_msat", pending.amountMsat)
-                            outcome.paymentId?.let { put("payment_id", it) }
-                        },
-                    )
+                    if (db.clearPendingSendIfSame(pending)) {
+                        AuditService.log(
+                            "STABILITY_PAYMENT_RECONCILE_CLEARED",
+                            buildMap {
+                                put("reason", outcome.reason)
+                                put("amount_msat", pending.amountMsat)
+                                outcome.paymentId?.let { put("payment_id", it) }
+                            },
+                        )
+                    }
                     return true
                 }
             }
@@ -4479,7 +4485,7 @@ class AppState(private val context: Context) : ViewModel() {
                 // over a concurrent ordinary-send reconcile (#299 review).
                 publishBooksFromDB()
             }
-            db.clearPendingSend()
+            db.clearPendingSendIfSame(pending)
             true
         } catch (e: Exception) {
             FCMService.flagPendingPayment(context)

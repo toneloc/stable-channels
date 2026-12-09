@@ -98,6 +98,18 @@ class DatabaseService(context: Context) :
         internal const val PRICE_HISTORY_RETENTION_SECONDS = 90 * 86400L
 
         /**
+         * The send marker row [marker] was read from. A newer send's row has its own planned id and
+         * claim time; a marker saved by an older build has no planned id.
+         */
+        internal fun samePendingSend(marker: PendingStabilitySend): Pair<String, Array<String>> {
+            val where = "id = 1 AND created_at = ? AND amount_msat = ?"
+            val args = arrayOf(marker.createdAt.toString(), marker.amountMsat.toString())
+            val planned = marker.plannedPaymentId
+            return if (planned == null) "$where AND planned_payment_id IS NULL" to args
+            else "$where AND planned_payment_id = ?" to args + planned
+        }
+
+        /**
          * IF NOT EXISTS, and the column added on open, so either process (main app or background
          * service) can set it up, including on databases created before either existed.
          */
@@ -1868,6 +1880,19 @@ class DatabaseService(context: Context) :
             } catch (_: Exception) {}
             throw e
         }
+    }
+
+    /** Saves [paymentId] on the marker only while it is still the row [marker] was read from. */
+    fun setPendingSendPaymentIdIfSame(marker: PendingStabilitySend, paymentId: String): Boolean {
+        val (where, args) = samePendingSend(marker)
+        val values = ContentValues().apply { put("payment_id", paymentId) }
+        return writableDatabase.update("pending_stability_send", values, where, args) > 0
+    }
+
+    /** Deletes the marker only while it is still the row [marker] was read from. */
+    fun clearPendingSendIfSame(marker: PendingStabilitySend): Boolean {
+        val (where, args) = samePendingSend(marker)
+        return writableDatabase.delete("pending_stability_send", where, args) > 0
     }
 
     fun setPendingSendPaymentId(paymentId: String) {
