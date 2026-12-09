@@ -127,6 +127,8 @@ struct FixedFees: RecommendedFeesProviding {
 final class FakeChainServers: TxPresenceProviding, @unchecked Sendable {
     var known: Bool?
     private(set) var askedTxids: [String] = []
+    /// Runs while the servers are asked, as what a wallet sync meanwhile found.
+    var duringLookup: (@MainActor () -> Void)?
 
     init(known: Bool?) {
         self.known = known
@@ -134,6 +136,7 @@ final class FakeChainServers: TxPresenceProviding, @unchecked Sendable {
 
     func isKnown(txid: String) async -> Bool? {
         askedTxids.append(txid)
+        await duringLookup?()
         return known
     }
 }

@@ -157,6 +157,20 @@ final class ChannelOpenCancelTests: XCTestCase {
         XCTAssertEqual(store.pendingOpen?.cancelRequested, false)
     }
 
+    /// The wallet can list the funding while the servers are asked: it reached the network, so no close.
+    func testWhatTheWalletListsDuringTheLookupMakesItTooLate() async {
+        let opener = FakeOpener()
+        let servers = FakeChainServers(known: false)
+        servers.duringLookup = { opener.listedTxids = ["tx1"] }
+        let (service, store) = cancellable(opener, servers: servers)
+
+        let outcome = await service.cancel(chainURLs: urls)
+
+        XCTAssertEqual(outcome, .tooLate)
+        XCTAssertEqual(opener.closeCalls, [])
+        XCTAssertEqual(store.pendingOpen?.cancelRequested, false)
+    }
+
     /// The open moved on while the checks ran, so the channel they read is not closed.
     func testAnOpenThatEndedDuringTheChecksIsNotClosed() async {
         let opener = FakeOpener()
@@ -218,7 +232,7 @@ final class ChannelOpenCancelTests: XCTestCase {
         let outcome = await service.cancel(chainURLs: urls)
         XCTAssertEqual(outcome, .requested)
 
-        service.reconcile(listedChannels: [], lspPubkey: lsp.pubkey)
+        XCTAssertEqual(service.reconcile(listedChannels: [], lspPubkey: lsp.pubkey), .cancelled)
         XCTAssertNil(store.pendingOpen)
         XCTAssertEqual(store.cancelledOpens, ["u1": "tx1"])
 

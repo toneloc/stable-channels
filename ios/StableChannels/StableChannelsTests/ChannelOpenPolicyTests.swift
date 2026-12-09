@@ -426,6 +426,27 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         XCTAssertEqual(ChannelOpenStep.endedEarlier(cancelled).endedWithNothingMoved, ChannelOpenStep.cancelledMessage)
     }
 
+    /// A commitment on chain shows a cancelled open was funded, though the wallet does not list the funding yet:
+    /// a close like any other. The cancel's own close is cooperative, so it stays the cancel.
+    func testACommitmentOnChainMakesACancelledOpensCloseAFundedClose() {
+        var cancelled = open(id: "u1", funding: "tx1")
+        cancelled.cancelRequested = true
+        var commitment = event(.closed, isOutbound: nil)
+        commitment.closeProvesFunding = true
+        commitment.closeConfirmsCommitment = true
+        var cooperative = event(.closed, isOutbound: nil)
+        cooperative.closeProvesFunding = true
+        let ended = EndedOpen(userChannelId: "u1", wasCancelled: true)
+
+        XCTAssertEqual(step(cancelled, commitment), .fundedClose)
+        XCTAssertEqual(step(cancelled, cooperative), .cancelled)
+        XCTAssertEqual(step(nil, commitment, ended: ended), .unrelated)
+        XCTAssertEqual(step(nil, cooperative, ended: ended), .endedEarlier(ended))
+        XCTAssertTrue(ChannelOpenEvent.confirmsCommitment(.commitmentTxConfirmed))
+        XCTAssertFalse(ChannelOpenEvent.confirmsCommitment(.locallyInitiatedCooperativeClosure))
+        XCTAssertFalse(ChannelOpenEvent.confirmsCommitment(nil))
+    }
+
     /// A close of a channel the wallet already had is that channel's, not this open's refusal.
     func testACloseOfAKnownChannelIsNotTheOpens() {
         XCTAssertEqual(step(open(), event(.closed, id: "old", isOutbound: nil), known: ["old"]), .unrelated)

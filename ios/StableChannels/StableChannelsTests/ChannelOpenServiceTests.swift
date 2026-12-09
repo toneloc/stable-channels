@@ -803,6 +803,38 @@ final class ChannelOpenEventRoutingTests: XCTestCase {
         XCTAssertNotEqual(appState.statusMessage, ChannelOpenStep.refusedMessage)
     }
 
+    /// A commitment on chain closes a cancelled open whose funding the wallet does not list yet: a close, not
+    /// the cancel's message.
+    func testACommitmentOnChainIsNotACancel() {
+        var open = PendingChannelOpen(startedAt: Date(), amountSats: 50_000, userChannelId: "u1", fundingTxid: "tx1")
+        open.cancelRequested = true
+        let (appState, store) = appState(open)
+
+        appState.handleEvent(.channelClosed(
+            channelId: "c1",
+            userChannelId: "u1",
+            counterpartyNodeId: lsp,
+            reason: .commitmentTxConfirmed
+        ))
+
+        XCTAssertNil(store.pendingOpen)
+        XCTAssertNotEqual(appState.statusMessage, ChannelOpenStep.cancelledMessage)
+    }
+
+    /// The node's list ended the cancel and reset the stable channel first: its close still clears the funding.
+    func testTheCloseOfACancelTheListEndedClearsTheFunding() {
+        let store = InMemoryChannelOpenStore()
+        store.endedOpen = EndedOpen(userChannelId: "u1", wasCancelled: true)
+        let appState = AppState(channelOpenStore: store)
+        appState.fundingTxid = "tx1"
+        defer { appState.fundingTxid = nil }
+
+        appState.handleEvent(.channelClosed(channelId: "c1", userChannelId: "u1", counterpartyNodeId: lsp, reason: nil))
+
+        XCTAssertEqual(appState.statusMessage, ChannelOpenStep.cancelledMessage)
+        XCTAssertNil(appState.fundingTxid)
+    }
+
     func testARefusalEndsTheOpenWithoutAClose() {
         let (appState, store) = appState(PendingChannelOpen(startedAt: Date(), amountSats: 50_000, userChannelId: "u1"))
 
