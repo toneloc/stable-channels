@@ -8,20 +8,21 @@ struct ChannelOpenCancelCheck {
     let opener: any ChannelOpening
     let chainServers: any TxPresenceProviding
 
-    /// The check, with the open's channel as the node lists it after the sync.
+    /// The check, with the open's channel as the node lists it once every server has answered. The wallet
+    /// syncs first; the rule then reads the node and the wallet as they are after the lookup, so a wallet
+    /// record or a first confirmation that arrived meanwhile makes it too late, and so does a stopped node.
     func run(_ open: PendingChannelOpen) async -> (ChannelOpenPolicy.CancelCheck, ChannelSnapshot?) {
-        guard let txid = open.fundingTxid else { return (.tooLate, nil) }
-        let channels: [ChannelSnapshot]
+        guard let txid = open.fundingTxid, !txid.isEmpty else { return (.tooLate, nil) }
         do {
-            channels = try await opener.syncOnchainAndListChannels()
+            _ = try await opener.syncOnchainAndListChannels()
         } catch {
             return (.unanswered, nil)
         }
-        let channel = channels.first { $0.userChannelId == open.userChannelId }
+        let serversKnowFunding = await chainServers.isKnown(txid: txid)
+        let channel = opener.listChannels().first { $0.userChannelId == open.userChannelId }
         guard let sight = opener.fundingSight(open, confirmations: channel?.confirmations ?? 0) else {
             return (.tooLate, nil)
         }
-        let serversKnowFunding = await chainServers.isKnown(txid: txid)
         let check = ChannelOpenPolicy.cancelCheck(
             sight: sight,
             channelListed: channel != nil,

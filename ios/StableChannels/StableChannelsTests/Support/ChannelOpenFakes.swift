@@ -96,6 +96,13 @@ final class FakeOpener: ChannelOpening {
         if let syncError { throw syncError }
         return channelsAfterSync
     }
+
+    /// What the node lists now without a sync: the channels after the last sync, unless a test changed them.
+    var liveChannels: [ChannelSnapshot]?
+
+    func listChannels() -> [ChannelSnapshot] {
+        liveChannels ?? channelsAfterSync
+    }
 }
 
 /// The saved open, the first-payment invoice marker and the cancelled opens, kept in memory.

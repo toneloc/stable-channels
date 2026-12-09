@@ -207,9 +207,7 @@ final class ChannelOpenService {
         // Held through the checks, so a second tap does not ask again.
         cancelInFlight = true
         let checker = ChannelOpenCancelCheck(opener: opener, chainServers: makeChainServers(chainURLs))
-        let (looked, channel) = await checker.run(asked)
-        // A wallet sync during the lookup can list the funding: it reached the network after all.
-        let check: ChannelOpenPolicy.CancelCheck = fundingInWallet() ? .tooLate : looked
+        let (check, channel) = await checker.run(asked)
         guard check == .allowed, let channel, var open = pendingOpen, open == asked else {
             cancelInFlight = false
             log("CHANNEL_OPEN_CANCEL_REFUSED", ["check": "\(check)"])

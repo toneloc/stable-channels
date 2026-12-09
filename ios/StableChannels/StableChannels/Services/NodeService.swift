@@ -506,6 +506,12 @@ class NodeService: AppNodeService {
         return channels.map(ChannelSnapshot.init)
     }
 
+    func listChannels() -> [ChannelSnapshot] {
+        guard node != nil else { return [] }
+        refreshChannels()
+        return channels.map(ChannelSnapshot.init)
+    }
+
     func listsOnchainTx(_ txid: String) -> Bool {
         node?.listPayments().contains { payment in
             if case let .onchain(paymentTxid, _) = payment.kind { return paymentTxid == txid }

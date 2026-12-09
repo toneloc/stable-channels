@@ -11,6 +11,8 @@ protocol ChannelOpening: AnyObject {
     func spendableOnchainSats() -> UInt64
     /// Syncs the wallets, then reads the node's channels again.
     func syncOnchainAndListChannels() async throws -> [ChannelSnapshot]
+    /// The node's channels read now, without a sync; none while it is stopped.
+    func listChannels() -> [ChannelSnapshot]
     /// Whether the on-chain wallet has a record of the transaction `txid`.
     func listsOnchainTx(_ txid: String) -> Bool
     /// When the last on-chain wallet sync ended; nil before the first.

@@ -171,6 +171,35 @@ final class ChannelOpenCancelTests: XCTestCase {
         XCTAssertEqual(store.pendingOpen?.cancelRequested, false)
     }
 
+    /// The node can see the first confirmation while the servers are asked, before the wallet lists the
+    /// funding: it reached the network, so no close, and no cancel is saved.
+    func testAConfirmationSeenDuringTheLookupMakesItTooLate() async {
+        let opener = FakeOpener()
+        let servers = FakeChainServers(known: false)
+        servers.duringLookup = { opener.liveChannels = [self.fundingChannel(confirmations: 1)] }
+        let (service, store) = cancellable(opener, servers: servers)
+
+        let outcome = await service.cancel(chainURLs: urls)
+
+        XCTAssertEqual(outcome, .tooLate)
+        XCTAssertEqual(opener.closeCalls, [])
+        XCTAssertEqual(store.pendingOpen?.cancelRequested, false)
+    }
+
+    /// The channel can go while the servers are asked; nothing is left to close.
+    func testAChannelGoneDuringTheLookupIsNotClosed() async {
+        let opener = FakeOpener()
+        let servers = FakeChainServers(known: false)
+        servers.duringLookup = { opener.liveChannels = [] }
+        let (service, store) = cancellable(opener, servers: servers)
+
+        let outcome = await service.cancel(chainURLs: urls)
+
+        XCTAssertEqual(outcome, .tooLate)
+        XCTAssertEqual(opener.closeCalls, [])
+        XCTAssertEqual(store.pendingOpen?.cancelRequested, false)
+    }
+
     /// The open moved on while the checks ran, so the channel they read is not closed.
     func testAnOpenThatEndedDuringTheChecksIsNotClosed() async {
         let opener = FakeOpener()
