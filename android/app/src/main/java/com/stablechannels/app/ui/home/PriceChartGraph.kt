@@ -49,9 +49,7 @@ fun PriceChartGraph(
     val (minPrice, maxPrice) =
         remember(priceHistory) { PriceChartAlgorithms.minMaxPrices(priceHistory) }
     val priceRange = maxPrice - minPrice
-    val firstPrice = priceHistory.first().price
-    val displayPrice = selectedPoint?.price ?: currentPrice
-    val isUp = displayPrice >= firstPrice
+    val isUp = PriceChartAlgorithms.isTrendUp(priceHistory, selectedPoint?.price, currentPrice)
     val lineColor = if (isUp) Color(0xFF10B981) else Color(0xFFEF4444)
 
     val selectedIndex = selectedPoint?.let { sp ->
