@@ -127,14 +127,14 @@ final class ChannelRepository {
                 native_sats = ?, note = ?, receiver_sats = ?, latest_price = ?, updated_at = strftime('%s', 'now')
             WHERE user_channel_id = ?
         """
-        try rawSQL.execute(updateSQL, params: [
+        let updated = try rawSQL.executeReturningChanges(updateSQL, params: [
             .text(channelId), .real(expectedUSD), .integer(Int64(backingSats)),
             .integer(Int64(nativeSats)),
             note.map { .text($0) } ?? .null, .integer(Int64(receiverSats)), .real(latestPrice),
             .text(userChannelId)
         ])
 
-        if rawSQL.changes == 0 {
+        if updated == 0 {
             let insertSQL = """
                 INSERT INTO channels (channel_id, user_channel_id, expected_usd, stable_sats, native_sats, note, receiver_sats, latest_price)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -172,12 +172,11 @@ final class ChannelRepository {
                 receiver_sats = ?, latest_price = ?, updated_at = strftime('%s', 'now')
             WHERE user_channel_id = ?
         """
-        try rawSQL.execute(sql, params: [
+        let changedRows = try rawSQL.executeReturningChanges(sql, params: [
             .text(channelId), .real(expectedUSD), .integer(Int64(nativeSats)),
             note.map { .text($0) } ?? .null, .integer(Int64(receiverSats)),
             .real(latestPrice), .text(userChannelId)
         ])
-        let changedRows = rawSQL.changes
         guard changedRows == 1 else {
             throw DatabaseError.executeFailed(
                 "channel metadata UPDATE affected \(changedRows) rows for user_channel_id=\(userChannelId)"
@@ -303,12 +302,11 @@ final class ChannelRepository {
             INSERT INTO trades (channel_id, action, amount_usd, amount_btc, btc_price, fee_usd, payment_id, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """
-        try rawSQL.execute(sql, params: [
+        return try rawSQL.executeReturningRowId(sql, params: [
             .text(channelId), .text(action), .real(amountUSD), .real(amountBTC),
             .real(btcPrice), .real(feeUSD),
             paymentId.map { .text($0) } ?? .null, .text(status)
         ])
-        return rawSQL.lastInsertRowId
     }
 
     func recordPreparedTrade(_ trade: PreparedMobileTrade) throws -> Int64 {
@@ -326,7 +324,7 @@ final class ChannelRepository {
             guard unresolved.isEmpty else {
                 throw DatabaseError.executeFailed("A previous trade is still awaiting its signed result")
             }
-            try rawSQL.execute(
+            return try rawSQL.executeReturningRowId(
                 """
                 INSERT INTO trades (
                     channel_id, user_channel_id, action, amount_usd, amount_btc, btc_price,
@@ -345,7 +343,6 @@ final class ChannelRepository {
                     .integer(Int64(trade.expiresAt)), .integer(Int64(trade.createdAt))
                 ]
             )
-            return rawSQL.lastInsertRowId
         }
     }
 

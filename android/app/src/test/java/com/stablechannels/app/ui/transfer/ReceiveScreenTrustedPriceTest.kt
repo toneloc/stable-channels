@@ -11,6 +11,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import com.stablechannels.app.AppState
+import com.stablechannels.app.services.ChannelOpenMessages
 import com.stablechannels.app.services.NodeService
 import com.stablechannels.app.services.PriceService
 import java.util.Date
@@ -22,6 +23,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.lightningdevkit.ldknode.ChannelDetails
+import org.lightningdevkit.ldknode.ChannelShutdownState
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.after
@@ -51,6 +53,8 @@ class ReceiveScreenTrustedPriceTest {
         node = mock(NodeService::class.java)
         val channel = mock(ChannelDetails::class.java)
         `when`(channel.isChannelReady).thenReturn(true)
+        // 1 BTC on the LSP's side, so the amounts below fit.
+        `when`(channel.inboundCapacityMsat).thenReturn(100_000_000_000uL)
         `when`(node.channels).thenReturn(listOf(channel))
         // Stop at the node call; the test only checks what it was asked for.
         doAnswer { throw IllegalStateException("node not running") }
@@ -60,6 +64,7 @@ class ReceiveScreenTrustedPriceTest {
         `when`(state.nodeService).thenReturn(node)
         `when`(state.priceService).thenReturn(prices)
         `when`(state.isOnline).thenReturn(online)
+        `when`(state.isOpeningChannelFlow).thenReturn(MutableStateFlow(false))
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -108,6 +113,34 @@ class ReceiveScreenTrustedPriceTest {
     }
 
     @Test
+    fun whileAChannelIsOpeningNoFirstPaymentInvoiceIsOffered() {
+        // A payment to one would have the LSP open a second channel (#283).
+        `when`(node.channels).thenReturn(emptyList())
+        `when`(state.isOpeningChannelFlow).thenReturn(MutableStateFlow(true))
+        priceRefreshed()
+        compose.setContent { MaterialTheme { ReceiveScreen(state) {} } }
+        compose.onNode(hasSetTextAction()).performTextInput("50")
+
+        compose.onNodeWithText(ChannelOpenMessages.RECEIVE_WHILE_OPENING).assertIsDisplayed()
+        compose.onNodeWithText("Generate Invoice").assertIsNotEnabled()
+    }
+
+    @Test
+    fun whileTheOnlyChannelIsClosingItSaysSoAndOffersNoInvoice() {
+        // Built first: a mock cannot be stubbed inside another mock's stubbing.
+        val closing = mock(ChannelDetails::class.java)
+        `when`(closing.channelShutdownState).thenReturn(ChannelShutdownState.SHUTDOWN_INITIATED)
+        `when`(node.channels).thenReturn(listOf(closing))
+        priceRefreshed()
+        compose.setContent { MaterialTheme { ReceiveScreen(state) {} } }
+        compose.onNode(hasSetTextAction()).performTextInput("50")
+
+        compose.onNodeWithText(RECEIVE_WHILE_CLOSING).assertIsDisplayed()
+        compose.onNodeWithText(ChannelOpenMessages.RECEIVE_WHILE_OPENING).assertDoesNotExist()
+        compose.onNodeWithText("Generate Invoice").assertIsNotEnabled()
+    }
+
+    @Test
     fun firstPaymentInvoiceUsesTheTrustedPriceToo() {
         // No ready channel, so the invoice opens one (JIT).
         `when`(node.channels).thenReturn(emptyList())
@@ -117,6 +150,9 @@ class ReceiveScreenTrustedPriceTest {
         priceRefreshed()
         compose.setContent { MaterialTheme { ReceiveScreen(state) {} } }
         compose.onNode(hasSetTextAction()).performTextInput("50")
+
+        // The note names no way in: a first payment or on-chain funds both open an account.
+        compose.onNodeWithText(ChannelOpenMessages.ACTIVATE).assertIsDisplayed()
 
         // A price that went stale before the tap opens nothing.
         priceField<Date>("_lastUpdate").value = Date(0)

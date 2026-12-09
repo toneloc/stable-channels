@@ -287,7 +287,7 @@ class TradeDatabaseServiceTest {
             )
         assertNotNull(prepared)
         prepared!!
-        val tradeDbId = service.recordPreparedTrade(prepared)
+        val tradeDbId = service.recordPreparedTrade(prepared, tradePaymentId = null)
         val adopted = service.adoptUnattachedPreparedTrade(paymentId, prepared.feeMsat)
         assertNotNull(adopted)
         assertEquals(tradeDbId, adopted?.tradeDbId)
@@ -350,8 +350,8 @@ class TradeDatabaseServiceTest {
                 now = now + 1,
                 tradeId = "aa".repeat(32),
             )!!
-        val supersededDbId = service.recordPreparedTrade(superseded)
         val supersededPaymentId = "bb".repeat(32)
+        val supersededDbId = service.recordPreparedTrade(superseded, supersededPaymentId)
         assertTrue(service.attachTradePaymentId(supersededDbId, supersededPaymentId))
         val staleAcceptance =
             TradeControlMessage.Sync(
@@ -414,8 +414,8 @@ class TradeDatabaseServiceTest {
                 now = now,
                 tradeId = "ef".repeat(32),
             )!!
-        val rejectedDbId = service.recordPreparedTrade(rejectedTrade)
         val rejectedPaymentId = "cd".repeat(32)
+        val rejectedDbId = service.recordPreparedTrade(rejectedTrade, rejectedPaymentId)
         assertTrue(service.attachTradePaymentId(rejectedDbId, rejectedPaymentId))
         assertNull(service.terminalTradeOutcome(rejectedPaymentId))
 
@@ -458,8 +458,8 @@ class TradeDatabaseServiceTest {
                 now = now + 1,
                 tradeId = "aa".repeat(32),
             )!!
-        val acceptedDbId = service.recordPreparedTrade(acceptedTrade)
         val acceptedPaymentId = "bb".repeat(32)
+        val acceptedDbId = service.recordPreparedTrade(acceptedTrade, acceptedPaymentId)
         assertTrue(service.attachTradePaymentId(acceptedDbId, acceptedPaymentId))
         assertNull(service.terminalTradeOutcome(acceptedPaymentId))
 
@@ -510,7 +510,7 @@ class TradeDatabaseServiceTest {
                 tradeId = "56".repeat(32),
             )
         assertNotNull(prepared)
-        val tradeDbId = service.recordPreparedTrade(prepared!!)
+        val tradeDbId = service.recordPreparedTrade(prepared!!, tradePaymentId = null)
 
         val failed = service.failUnattachedPreparedTrade(paymentId, prepared.feeMsat)
 
@@ -561,7 +561,7 @@ class TradeDatabaseServiceTest {
                 quotePrice = 100_000.0,
                 tradeId = tradeId,
             )!!
-        val tradeDbId = service.recordPreparedTrade(prepared)
+        val tradeDbId = service.recordPreparedTrade(prepared, paymentId)
         service.attachTradePaymentId(tradeDbId, paymentId)
         service.deleteChannel("7")
 
@@ -886,8 +886,8 @@ class TradeDatabaseServiceTest {
                 now = now,
                 tradeId = "cc".repeat(32),
             )!!
-        val dbId = service.recordPreparedTrade(trade)
         val paymentId = "dd".repeat(32)
+        val dbId = service.recordPreparedTrade(trade, paymentId)
         assertTrue(service.attachTradePaymentId(dbId, paymentId))
         assertNull(service.mostRecentTradeFailure(3600)) // nothing terminal yet
 
@@ -1134,6 +1134,60 @@ class TradeDatabaseServiceTest {
         service.close()
     }
 
+    /** A row as the poller finds it: [confirmations] counted so far, and its [status]. */
+    private fun pollerRow(
+        service: DatabaseService,
+        id: String,
+        type: String,
+        confirmations: Int,
+        status: String,
+    ) {
+        val rowId =
+            service.recordPayment(
+                paymentId = id,
+                paymentType = type,
+                direction = "received",
+                amountMsat = 15_000_000,
+                amountUSD = 15.0,
+                btcPrice = 100_000.0,
+                txid = id.padEnd(64, '0'),
+                status = "pending",
+            )
+        service.updatePaymentConfirmationState(rowId, confirmations, status)
+    }
+
+    @Test
+    fun confirmationPollerFollowsEachKindToItsOwnTarget() {
+        // An onchain payment is final at 3 confirmations and a channel close at 6. A row that
+        // reached its target must not be asked about again on every pass. A close row is marked
+        // completed as soon as its funds show up, and is still followed up to 6.
+        val service = DatabaseService(context)
+        pollerRow(service, "onchain-2", "onchain", 2, "pending")
+        pollerRow(service, "onchain-3", "onchain", 3, "completed")
+        pollerRow(service, "close-3", "channel_close", 3, "pending")
+        pollerRow(service, "close-5", "channel_close", 5, "completed")
+        pollerRow(service, "close-6", "channel_close", 6, "completed")
+
+        val offered = service.getPaymentsNeedingConfirmation().mapNotNull { it.paymentId }.toSet()
+        assertEquals(setOf("onchain-2", "close-3", "close-5"), offered)
+        service.close()
+    }
+
+    @Test
+    fun confirmationPollerStillFollowsAPendingRowAtOrPastItsTarget() {
+        // A build that counted onchain payments to 6 left rows pending at 3, 4 and 5. After an
+        // update the poller must still pick them up, or they stay pending for good.
+        val service = DatabaseService(context)
+        pollerRow(service, "old-3", "onchain", 3, "pending")
+        pollerRow(service, "old-4", "onchain", 4, "pending")
+        pollerRow(service, "old-5", "onchain", 5, "pending")
+        pollerRow(service, "failed-4", "onchain", 4, "failed")
+
+        val offered = service.getPaymentsNeedingConfirmation().mapNotNull { it.paymentId }.toSet()
+        assertEquals(setOf("old-3", "old-4", "old-5"), offered)
+        service.close()
+    }
+
     @Test
     fun repairDefersWhileAStabilitySendIsStillUnreconciled() {
         // (1) A stability keysend that SUCCEEDED but whose backing debit is not recorded yet
@@ -1150,7 +1204,13 @@ class TradeDatabaseServiceTest {
             receiverSats = 20_000,
             latestPrice = 100_000.0,
         )
-        assertTrue(service.claimPendingSend(amountMsat = 5_000_000, price = 100_000.0))
+        assertTrue(
+            service.claimPendingSend(
+                amountMsat = 5_000_000,
+                price = 100_000.0,
+                plannedPaymentId = "55".repeat(32),
+            )
+        )
         service.setPendingSendPaymentId("55".repeat(32))
 
         // The sats have left the channel: backing 20,000 vs a live balance of 15,000.
@@ -1346,7 +1406,7 @@ class TradeDatabaseServiceTest {
                 tradeId = tradeId,
             )!!
         assertEquals(90_000L, prepared.newBackingSats)
-        service.recordPreparedTrade(prepared)
+        service.recordPreparedTrade(prepared, tradePaymentId = null)
         assertNotNull(service.adoptUnattachedPreparedTrade(paymentId, prepared.feeMsat))
 
         return TradeControlMessage.Sync(

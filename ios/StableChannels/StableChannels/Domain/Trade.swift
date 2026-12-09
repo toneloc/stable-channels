@@ -145,6 +145,23 @@ struct PaymentRecord: Codable, Equatable, Identifiable {
     }
 }
 
+/// The home "Payment received" banner and the payment row it describes, so the banner's text
+/// and its tap stay on the same payment.
+struct ReceivedPaymentBanner: Equatable {
+    let message: String
+    let paymentRowId: Int64
+
+    /// The row a tap opens while `shownMessage` is on screen; nil once another status replaced it.
+    func paymentRowId(showing shownMessage: String) -> Int64? {
+        shownMessage == message ? paymentRowId : nil
+    }
+
+    /// Whether the banner, still on screen, describes a payment that has since failed.
+    func isStale(showing shownMessage: String, row: PaymentRecord?) -> Bool {
+        shownMessage == message && row?.isFailed == true
+    }
+}
+
 struct PriceRecord: Codable, Identifiable {
     let id: Int64
     let price: Double

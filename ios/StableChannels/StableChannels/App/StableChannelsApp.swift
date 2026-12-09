@@ -59,6 +59,14 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         return true
     }
 
+    /// Seed words and the LSP token are typed in this app, so third-party keyboards are never offered.
+    func application(
+        _: UIApplication,
+        shouldAllowExtensionPointIdentifier extensionPointIdentifier: UIApplication.ExtensionPointIdentifier
+    ) -> Bool {
+        extensionPointIdentifier != .keyboard
+    }
+
     // MARK: - Token Registration
 
     func application(

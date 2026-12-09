@@ -1223,6 +1223,14 @@ final class MempoolWebSocketServiceTests: XCTestCase {
         XCTAssertNil(OnchainAmount.total(of: [Int64.max, 1]))
         XCTAssertNil(OnchainAmount.total(of: [1, Int64.max]))
         XCTAssertNil(OnchainAmount.total(of: [OnchainAmount.maxSats, 1]))
+        XCTAssertEqual(
+            OnchainAmount.total(ofOutputSats: [UInt64(OnchainAmount.maxSats)]),
+            UInt64(OnchainAmount.maxSats)
+        )
+        XCTAssertNil(OnchainAmount.total(ofOutputSats: [UInt64(OnchainAmount.maxSats), 1]))
+        XCTAssertNil(OnchainAmount.total(ofOutputSats: [UInt64.max]))
+        XCTAssertTrue(OnchainAmount.isPossibleOutput(sats: UInt64(OnchainAmount.maxSats)))
+        XCTAssertFalse(OnchainAmount.isPossibleOutput(sats: UInt64(OnchainAmount.maxSats) + 1))
 
         XCTAssertEqual(OnchainAmount.msats(fromSats: 1000), 1_000_000)
         XCTAssertEqual(OnchainAmount.msats(fromSats: OnchainAmount.maxSats), UInt64(OnchainAmount.maxSats) * 1000)
@@ -1234,7 +1242,7 @@ final class MempoolWebSocketServiceTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let path = dir.appendingPathComponent("audit_log.txt").path
-        let rotated = AuditService.rotatedPath(for: path)
+        let rotated = LogFile.rotatedPath(for: path)
         let originalLimit = AuditService.maxFileBytes
         defer { AuditService.maxFileBytes = originalLimit }
         AuditService.maxFileBytes = 200
@@ -1250,6 +1258,131 @@ final class MempoolWebSocketServiceTests: XCTestCase {
         let rotatedSize = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: rotated)[.size] as? UInt64)
         XCTAssertLessThan(size, 400)
         XCTAssertLessThan(rotatedSize, 400)
+    }
+
+    /// A file under its limit stays; a full one moves aside and replaces the previous rotation.
+    func testLogFileRotationKeepsOneFullFileAside() throws {
+        let fileManager = FileManager.default
+        let dir = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("nse_debug.log").path
+        let rotated = LogFile.rotatedPath(for: path)
+        XCTAssertEqual(URL(fileURLWithPath: rotated).lastPathComponent, "nse_debug.1.log")
+
+        try Data(repeating: 65, count: 99).write(to: URL(fileURLWithPath: path))
+        LogFile.rotateIfFull(path, maxBytes: 100)
+        XCTAssertTrue(fileManager.fileExists(atPath: path))
+        XCTAssertFalse(fileManager.fileExists(atPath: rotated))
+
+        try Data(repeating: 66, count: 100).write(to: URL(fileURLWithPath: path))
+        LogFile.rotateIfFull(path, maxBytes: 100)
+        XCTAssertFalse(fileManager.fileExists(atPath: path))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: rotated)), Data(repeating: 66, count: 100))
+
+        try Data(repeating: 67, count: 150).write(to: URL(fileURLWithPath: path))
+        LogFile.rotateIfFull(path, maxBytes: 100)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: rotated)), Data(repeating: 67, count: 150))
+    }
+
+    /// At node start a full LDK log moves aside before LDK opens it; one under the limit stays.
+    func testLdkLogRotatesAtStartOnlyWhenFull() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("ldk-node.log").path
+
+        FileManager.default.createFile(atPath: path, contents: Data("small".utf8))
+        XCTAssertEqual(Constants.preparedLdkLogPath(in: dir), path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: LogFile.rotatedPath(for: path)))
+
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+        try handle.truncate(atOffset: Constants.ldkLogMaxBytes)
+        try handle.close()
+        XCTAssertEqual(Constants.preparedLdkLogPath(in: dir), path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: LogFile.rotatedPath(for: path)))
+    }
+
+    /// Diagnostics export every log that exists, with its rotated copy, from the app and the extension folders.
+    func testExportListsEveryLogAndItsRotatedCopy() throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let user = root.appendingPathComponent("user")
+        let group = root.appendingPathComponent("group")
+        try fileManager.createDirectory(at: user, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: group, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+        for url in [
+            user.appendingPathComponent("audit_log.txt"), user.appendingPathComponent("ldk-node.1.log"),
+            user.appendingPathComponent("ldk-node.log"), group.appendingPathComponent("nse_debug.log")
+        ] {
+            try Data("x".utf8).write(to: url)
+        }
+
+        let names = Constants.exportableLogURLs(userDir: user, groupDir: group).map(\.lastPathComponent)
+
+        XCTAssertEqual(names, ["audit_log.txt", "ldk-node.1.log", "ldk-node.log", "nse_debug.log"])
+    }
+
+    /// Many threads writing at once each land one whole line; none overwrites another.
+    func testConcurrentAppendsKeepEveryLineWhole() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("audit_log.txt").path
+        let tail = String(repeating: "x", count: 200)
+
+        DispatchQueue.concurrentPerform(iterations: 400) { index in
+            LogFile.append("line-\(index)-\(tail)\n", to: path, maxBytes: 10_000_000)
+        }
+
+        let lines = try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(lines.count, 400)
+        XCTAssertTrue(lines.allSatisfy { $0.hasPrefix("line-") && $0.hasSuffix(tail) })
+        XCTAssertEqual(Set(lines).count, 400)
+    }
+
+    /// A value JSON cannot hold is logged as text instead of crashing the app.
+    func testAuditLogWritesValuesJsonCannotHoldAsText() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("audit_log.txt").path
+        AuditService.setLogPath(path)
+
+        AuditService.log("JSON_SAFE_TEST", data: ["when": Date(timeIntervalSince1970: 0), "count": 2])
+
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(text.contains("JSON_SAFE_TEST"))
+        XCTAssertTrue(text.contains("1970"))
+        XCTAssertTrue(text.contains("\"count\":2"))
+    }
+
+    /// A burst of undecodable messages leaves one audit line, not one per message.
+    func testRepeatedDecodeFailuresAreThrottled() {
+        var logged: [[String: Any]] = []
+        AuditService.onLog = { event, data in
+            if event == "WEBSOCKET_DECODE_FAILED" { logged.append(data) }
+        }
+        defer { AuditService.onLog = nil }
+
+        for _ in 0 ..< 10 {
+            service.handleMessage("{not json")
+        }
+
+        XCTAssertEqual(logged.count, 1)
+        XCTAssertEqual(logged.first?["held_back"] as? Int, 0)
+    }
+
+    /// One event per interval gets through, with the count held back since the last one.
+    func testLogThrottleLetsOneThroughPerInterval() {
+        var throttle = LogThrottle(interval: 60)
+        let start = Date(timeIntervalSince1970: 1_000)
+        XCTAssertEqual(throttle.admit(at: start), 0)
+        XCTAssertNil(throttle.admit(at: start + 10))
+        XCTAssertNil(throttle.admit(at: start + 59))
+        XCTAssertEqual(throttle.admit(at: start + 60), 2)
+        XCTAssertNil(throttle.admit(at: start + 61))
+        XCTAssertEqual(throttle.admit(at: start - 100), 1, "a clock set back lets it through")
     }
 
     func testClearResolversUntracksSubscribedAddresses() {

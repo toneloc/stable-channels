@@ -154,12 +154,12 @@ private fun RestoreWarningDialog(
                 if (restoreGuardUnavailable) {
                     "The server couldn't be reached to check whether this wallet " +
                         "still has an open Lightning channel. If it does, restoring " +
-                        "from seed alone will force-close it on-chain. Continue only " +
+                        "from seed alone will force-close it onchain. Continue only " +
                         "if you're sure, or try again with a network connection."
                 } else {
                     "This wallet still has an open Lightning channel with the LSP. " +
                         "Restoring from seed alone cannot restore the channel and it will " +
-                        "be force-closed on-chain. If the channel was open on this phone, the " +
+                        "be force-closed onchain. If the channel was open on this phone, the " +
                         "app then moves your funds to your onchain wallet automatically. Only " +
                         "continue if this is your only way back into the wallet."
                 }

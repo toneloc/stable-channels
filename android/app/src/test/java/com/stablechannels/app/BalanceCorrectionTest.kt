@@ -126,8 +126,8 @@ class BalanceCorrectionTest {
                 price,
                 tradeId = "ef".repeat(32),
             )!!
-        val tradeRow = db.recordPreparedTrade(trade)
         val paymentId = "12".repeat(32)
+        val tradeRow = db.recordPreparedTrade(trade, paymentId)
         db.attachTradePaymentId(tradeRow, paymentId)
         val message =
             TradeControlMessage.Sync(

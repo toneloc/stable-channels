@@ -226,6 +226,15 @@ struct HomeView: View {
                     showBTC.toggle()
                 }
             }
+
+            if appState.lspLiquidity.showsUnfundedNote(
+                stabilityShown: StabilitySurface.current.showsStablePosition,
+                stableUSD: appState.stableChannel.expectedUSD.amount
+            ) {
+                Text(TradeValidationError.lspSideUnfunded.errorDescription ?? "")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -296,7 +305,9 @@ struct HomeView: View {
     }
 
     private func openPaymentDetail() {
-        guard let payment = appState.paymentQueries.latestReceivedPayment() else { return }
+        let shownRowId = appState.receivedBanner?.paymentRowId(showing: appState.statusMessage)
+        guard let payment = shownRowId.flatMap({ try? appState.paymentQueries.payment(byId: $0) })
+            ?? appState.paymentQueries.latestReceivedPayment() else { return }
         paymentCoordinator.open(payment)
     }
 }

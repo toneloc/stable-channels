@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.stablechannels.app.services.StabilizationPolicy
 import com.stablechannels.app.util.Constants
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -40,6 +41,7 @@ fun BalanceBar(
     totalSats: Long,
     btcPrice: Double,
     maxSellUSD: Double = 0.0,
+    sellLimitNote: String = StabilizationPolicy.RESERVE_NOTE,
     isTrading: Boolean = false,
     isOnline: Boolean = true,
     showBtcFormat: Boolean = false,
@@ -219,6 +221,7 @@ fun BalanceBar(
                 btcPct = btcPct,
                 atSellLimit = state.atSellLimit,
                 maxSellUSD = maxSellUSD,
+                sellLimitNote = sellLimitNote,
                 showConversion = showConversion,
                 showDepositPrompt = state.showDepositPrompt,
                 stableColor = stableColor,

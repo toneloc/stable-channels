@@ -66,6 +66,22 @@ final class PriceChartAlgorithmsTests: XCTestCase {
         XCTAssertTrue(sampled.contains { $0.price == 99999 }, "LTTB should preserve local extrema peak")
     }
 
+    func testLttbKeepsPenultimatePeakAtProductionSampleSize() {
+        for count in 201...512 {
+            let records = (0...count).map { i in
+                makeRecord(1_700_000_000 + Int64(i) * 3600, i == count - 1 ? 90_000 : 60_000)
+            }
+            // The production history service may pass an ArraySlice.
+            let slice = records.dropFirst()
+            let sampled = PriceChartAlgorithms.lttbDownsample(slice, targetCount: 200)
+
+            XCTAssertEqual(sampled.count, 200)
+            XCTAssertEqual(sampled.first?.timestamp, slice.first?.timestamp)
+            XCTAssertEqual(sampled.dropLast().last?.timestamp, records[count - 1].timestamp, "\(count) records")
+            XCTAssertEqual(sampled.last?.timestamp, slice.last?.timestamp)
+        }
+    }
+
     func testLttbEdgeCases() {
         let records = (0..<10).map { i in
             makeRecord(Int64(i * 100), 50000.0 + Double(i * 100))
@@ -141,6 +157,42 @@ final class PriceChartAlgorithmsTests: XCTestCase {
             sampled.contains { $0.price == 99999.0 },
             "Must preserve peak even from non-zero startIndex slice"
         )
+    }
+
+    func testDailyPriceKeyRoundTripsABoundaryInUTC() throws {
+        let iso = ISO8601DateFormatter()
+        let start = try XCTUnwrap(iso.date(from: "2026-12-07T00:00:00Z"))
+        XCTAssertEqual(DailyPriceKey.string(from: start.addingTimeInterval(-1)), "2026-12-06")
+        let key = DailyPriceKey.string(from: start)
+        XCTAssertEqual(key, "2026-12-07")
+        XCTAssertEqual(DailyPriceKey.date(from: key), start)
+        XCTAssertEqual(PriceHistoryService.parseDailyDateToTimestamp(key), Int64(start.timeIntervalSince1970))
+        XCTAssertNil(DailyPriceKey.date(from: "2026-02-30"))
+    }
+
+    func testFutureCalendarKeyDoesNotPolluteChartOrBackfillCursor() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try DatabaseService(dataDir: directory)
+        let now = Date(timeIntervalSince1970: 1_796_601_600)
+
+        let legacy = DateFormatter()
+        legacy.locale = Locale(identifier: "th_TH")
+        legacy.calendar = Calendar(identifier: .buddhist)
+        legacy.dateFormat = "yyyy-MM-dd"
+        legacy.timeZone = .gmt
+        let legacyKey = legacy.string(from: now)
+        XCTAssertEqual(legacyKey, "2569-12-07")
+
+        let repo = database.priceRepo
+        let canonical = DailyPriceKey.string(from: now)
+        _ = try repo.backfillDailyPrices([
+            (legacyKey, 60_000, 61_000, 59_000, 60_000, nil),
+            (canonical, 60_000, 61_000, 59_000, 60_000, nil)
+        ])
+        XCTAssertEqual(try repo.getLatestDailyPriceDate(now: now), "2026-12-07")
+        XCTAssertEqual(try repo.getDailyPrices(days: 10, now: now).map(\.date), ["2026-12-07"])
     }
 
     func testDailyDateParsing() {

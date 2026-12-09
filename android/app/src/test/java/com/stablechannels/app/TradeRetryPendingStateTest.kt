@@ -55,7 +55,7 @@ class TradeRetryPendingStateTest {
     @Test
     fun retriedResultShowsTheTradeAsDelayed() {
         val prepared = prepareBuy()
-        val row = db.recordPreparedTrade(prepared)
+        val row = db.recordPreparedTrade(prepared, paymentId)
         assertTrue(db.attachTradePaymentId(row, paymentId))
         val state = appStateWithDatabase()
         assertTrue(state.addPendingTradePayment(paymentId, pending(prepared, row)))
@@ -69,8 +69,8 @@ class TradeRetryPendingStateTest {
     @Test
     fun retriedResultKeepsAnUnattachedTradeSoItsFeeIsStillRecognised() {
         val prepared = prepareBuy()
-        // The payment id was not stored, so the row's trade_payment_id stays NULL.
-        val row = db.recordPreparedTrade(prepared)
+        // A row from an older build: its trade_payment_id is NULL.
+        val row = db.recordPreparedTrade(prepared, tradePaymentId = null)
         val state = appStateWithDatabase()
         assertTrue(state.addPendingTradePayment(paymentId, pending(prepared, row)))
 
