@@ -177,11 +177,12 @@ object PriceChartAlgorithms {
     }
 
     /**
-     * Percent change from [first] to [current], or null when either price is missing (zero or
-     * less). A missing live quote has no return, so it must not show as -100%.
+     * Percent change from [first] to [current], or null when either price is missing (zero or less)
+     * or not finite, as on iOS. A missing live quote has no return, so it must not show as -100%,
+     * and a NaN or infinite price must not show as "NaN%".
      */
     fun percentageChange(first: Double, current: Double): Double? {
-        if (first <= 0 || current <= 0) return null
+        if (!first.isFinite() || !current.isFinite() || first <= 0 || current <= 0) return null
         return ((current - first) / first) * 100.0
     }
 

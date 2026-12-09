@@ -212,6 +212,14 @@ class PriceChartAlgorithmsTest {
     }
 
     @Test
+    fun testPercentageChangeWithNonFinitePriceIsNull() {
+        for (bad in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            assertNull(PriceChartAlgorithms.percentageChange(first = bad, current = 105000.0))
+            assertNull(PriceChartAlgorithms.percentageChange(first = 100000.0, current = bad))
+        }
+    }
+
+    @Test
     fun testPercentageChangeForScrubbedOrLivePrice() {
         assertEquals(
             5.0,
