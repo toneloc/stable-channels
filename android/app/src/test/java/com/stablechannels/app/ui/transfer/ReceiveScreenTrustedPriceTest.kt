@@ -151,8 +151,8 @@ class ReceiveScreenTrustedPriceTest {
         compose.setContent { MaterialTheme { ReceiveScreen(state) {} } }
         compose.onNode(hasSetTextAction()).performTextInput("50")
 
-        // The note names both ways to an account: this first payment, or on-chain funds.
-        compose.onNodeWithText(ChannelOpenMessages.ACTIVATE_ON_RECEIVE).assertIsDisplayed()
+        // The note names no way in: a first payment or on-chain funds both open an account.
+        compose.onNodeWithText(ChannelOpenMessages.ACTIVATE).assertIsDisplayed()
 
         // A price that went stale before the tap opens nothing.
         priceField<Date>("_lastUpdate").value = Date(0)

@@ -2055,6 +2055,11 @@ class DatabaseService(context: Context) :
      * is opened — so it usually won. One writer owns splice completion: the monitor.
      */
     fun getPaymentsNeedingConfirmation(limit: Int = 50): List<PaymentRecord> {
+        // Each kind is followed up to its own target, so a row that reached it is not asked again.
+        // A row that is still pending is always followed: a build that counted onchain payments
+        // to 6 left rows pending at 3 to 5, and after an update they must still be completed.
+        val onchainTarget = Constants.ONCHAIN_PAYMENT_CONFIRMATIONS
+        val closeTarget = Constants.CHANNEL_CLOSE_CONFIRMATIONS
         val cursor =
             readableDatabase.rawQuery(
                 """
@@ -2063,7 +2068,11 @@ class DatabaseService(context: Context) :
                 WHERE txid IS NOT NULL AND txid != ''
                   AND payment_type IN ('onchain', 'channel_close')
                   AND status != 'failed'
-                  AND confirmations < 6
+                  AND (
+                      status = 'pending'
+                      OR confirmations <
+                          CASE payment_type WHEN 'onchain' THEN $onchainTarget ELSE $closeTarget END
+                  )
                 ORDER BY created_at DESC
                 LIMIT ?
                 """

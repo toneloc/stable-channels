@@ -297,20 +297,10 @@ object ChannelOpenMessages {
                 "turn on once Stable Channels adds its side of your account.",
         )
     /**
-     * How a wallet without an account gets one, now that there are two ways: a first payment over
-     * Lightning, or its own on-chain funds. As Home says it under the on-chain balance.
+     * What a wallet without an account is told on Receive and on the Channel screen. It names no
+     * way in: a first payment over Lightning opens an account, and so do on-chain funds.
      */
-    const val ACTIVATE =
-        "To activate your account, receive a payment over Lightning or open it with " +
-            "confirmed onchain bitcoin."
-    /** The same on Receive, where the first way is the screen itself. */
-    const val ACTIVATE_ON_RECEIVE =
-        "Receive a payment over Lightning to activate your account. You can also deposit " +
-            "onchain and open it from Home."
-    /** The same on the Channel screen in Settings, in that screen's own words. */
-    const val ACTIVATE_IN_SETTINGS =
-        "To open your first channel, receive bitcoin over Lightning or use confirmed " +
-            "onchain bitcoin from Home."
+    const val ACTIVATE = "Receive funds to get started."
     const val READY = "Your account is ready"
     const val ALREADY_OPENING = "An account is already being opened."
     const val BALANCE_CHANGED = "Your onchain balance changed. Check the amount and try again."
