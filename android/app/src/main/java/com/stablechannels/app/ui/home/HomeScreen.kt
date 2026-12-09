@@ -41,6 +41,7 @@ import com.stablechannels.app.services.ChannelOpenOffer
 import com.stablechannels.app.services.EmailPromptStore
 import com.stablechannels.app.services.SellLimit
 import com.stablechannels.app.services.StabilizationPolicy
+import com.stablechannels.app.ui.ConfirmationLabels
 import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.components.StatusCapsule
 import com.stablechannels.app.ui.email.rememberEmailSettingsModel
@@ -361,8 +362,12 @@ fun HomeScreen(
                         pendingReceives.size == 1 &&
                             receiveConfirmations != null &&
                             receiveRequiredConfirmations != null ->
-                            " (${minOf(receiveConfirmations, receiveRequiredConfirmations)}/" +
-                                "$receiveRequiredConfirmations)"
+                            " (" +
+                                ConfirmationLabels.count(
+                                    receiveConfirmations,
+                                    receiveRequiredConfirmations,
+                                ) +
+                                ")"
                         pendingReceives.size > 1 -> " \u00b7 ${pendingReceives.size} deposits"
                         else -> ""
                     }
@@ -762,7 +767,7 @@ fun HomeScreen(
             // Hint text when no channel and no funds
             if (!hasReadyChannel && totalSats == 0L && !isOpeningChannel) {
                 Text(
-                    "Receive BTC to get started",
+                    ChannelOpenMessages.ACTIVATE,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1061,9 +1066,9 @@ private fun PendingRow(
             val caption =
                 when {
                     progress != null -> {
-                        // A count saved under an older, higher target is shown as the target.
-                        val shown = minOf(confirmations ?: 0, requiredConfirmations ?: 0)
-                        "$amountPrefix$shown/$requiredConfirmations confirmations"
+                        val count =
+                            ConfirmationLabels.count(confirmations ?: 0, requiredConfirmations ?: 0)
+                        "$amountPrefix$count confirmations"
                     }
                     txid == null -> "${amountPrefix}pending confirmation"
                     amountText != null -> amountPrefix.removeSuffix(" \u00b7 ")
