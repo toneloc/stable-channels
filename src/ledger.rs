@@ -1119,6 +1119,9 @@ const DIRECT_STATE_EVENTS: &[&str] = &[
 /// Events that are deliberately JSONL-only: high-volume or transport noise whose durable signal
 /// is carried by another record. Every emitted event name must be in exactly one of the three lists.
 pub const OPERATIONAL_EVENTS: &[&str] = &[
+    // The desktop pricing history rows recorded with no fresh price: a display figure, no money moves.
+    "UNPRICED_PAYMENTS_PRICED",
+    "UNPRICED_PAYMENTS_PRICE_FAILED",
     // One row per sync keysend attempt, hundreds an hour against offline phones; SYNC_RETRY_BLOCKED
     // and SYNC_RETRY_EXHAUSTED are the durable records of a channel that cannot be reached.
     "SYNC_MESSAGE_FAILED",
