@@ -1900,6 +1900,17 @@ class DatabaseService(context: Context) :
         writableDatabase.execSQL("DELETE FROM pending_stability_send WHERE id = 1")
     }
 
+    /**
+     * Deletes the marker only while it is still [paymentId]'s (its saved or planned id). A failure
+     * event read before another sender claimed the marker then can't delete the new one.
+     */
+    fun clearPendingSend(paymentId: String): Boolean =
+        writableDatabase.delete(
+            "pending_stability_send",
+            "id = 1 AND (payment_id = ? OR planned_payment_id = ?)",
+            arrayOf(paymentId, paymentId),
+        ) > 0
+
     fun getRecentPayments(limit: Int = 50): List<PaymentRecord> {
         val cursor =
             readableDatabase.rawQuery(

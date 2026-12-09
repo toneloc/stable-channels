@@ -20,7 +20,7 @@ object PaymentFailureRecorder {
             pendingSend != null &&
                 (pendingSend.paymentId == paymentId || pendingSend.plannedPaymentId == paymentId)
         ) {
-            db.clearPendingSend()
+            db.clearPendingSend(paymentId)
             return RecordedPaymentFailure(isStability = true)
         }
         if (db.tradePaymentExists(paymentId)) {
@@ -42,6 +42,14 @@ object PaymentFailureRecorder {
                     tradeOutcome = db.terminalTradeOutcome(paymentId),
                 )
             }
+        }
+        // If the fee's id was attached to its trade after the checks above, that trade failed.
+        if (db.tradePaymentExists(paymentId)) {
+            db.markTradePaymentFailed(paymentId, reasonCode)
+            return RecordedPaymentFailure(
+                isTrade = true,
+                tradeOutcome = db.terminalTradeOutcome(paymentId),
+            )
         }
         db.updatePaymentStatus(paymentId, "failed")
         return RecordedPaymentFailure()
