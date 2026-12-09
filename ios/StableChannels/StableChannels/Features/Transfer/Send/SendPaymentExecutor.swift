@@ -215,9 +215,9 @@ struct SendPaymentExecutor {
         }
     }
 
-    /// An account's funding spent the wallet's coins; until its channel is ready they must not be spent again.
+    /// An account open reserves the wallet's coins; until its channel is ready they must not be spent again.
     private static func ensureNoOpenHoldsOnchain(_ appState: AppState) throws {
-        guard appState.channelOpenService.pendingOpen?.locksOnchainSpend != true else {
+        guard !PendingChannelOpen.holdsOnchainSends(appState.channelOpenService.pendingOpen) else {
             throw NSError(
                 domain: "Send",
                 code: 5,

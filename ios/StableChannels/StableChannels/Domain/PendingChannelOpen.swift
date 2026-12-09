@@ -49,6 +49,12 @@ struct PendingChannelOpen: Codable, Equatable {
         fundingTxid != nil
     }
 
+    /// The open reserves the wallet's coins from the moment it is saved, before the node builds the funding,
+    /// so any saved open holds on-chain sends. Every way an unfunded open ends clears it.
+    static func holdsOnchainSends(_ open: PendingChannelOpen?) -> Bool {
+        open != nil
+    }
+
     /// With its id saved, only that channel. Without one, only an outbound channel to the LSP that is not
     /// ready yet: never a channel the LSP opened for a first payment. A closed channel is no longer
     /// listed, so its unknown direction still counts, and the refusal of an open whose id the call has

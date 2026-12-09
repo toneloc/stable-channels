@@ -556,6 +556,14 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         )
     }
 
+    func testAnySavedOpenHoldsOnchainSends() {
+        XCTAssertFalse(PendingChannelOpen.holdsOnchainSends(nil))
+        XCTAssertTrue(PendingChannelOpen.holdsOnchainSends(open()))
+        XCTAssertTrue(PendingChannelOpen.holdsOnchainSends(open(id: "u1")))
+        XCTAssertTrue(PendingChannelOpen.holdsOnchainSends(open(id: "u1", funding: "tx1")))
+        XCTAssertTrue(PendingChannelOpen.holdsOnchainSends(.unreadable))
+    }
+
     func testRefusedMessage() {
         XCTAssertEqual(
             ChannelOpenStep.refusedMessage,
