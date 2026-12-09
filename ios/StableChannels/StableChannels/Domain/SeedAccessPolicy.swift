@@ -27,3 +27,96 @@ enum AppLifecyclePhase {
     case inactive
     case background
 }
+
+/// The words typed into the restore screen's numbered boxes. It only shapes the input: which list words a
+/// box's letters can still become, which boxes hold a word outside the list, and a pasted phrase spread
+/// over the boxes. The checksum is still checked on Restore.
+struct RecoveryPhraseEntry: Equatable {
+    /// Where the keyboard goes after an edit.
+    enum Focus: Equatable {
+        case stay, box(Int), done
+    }
+
+    static let wordCounts = [SeedConstants.wordCount12, SeedConstants.wordCount24]
+    static let suggestionLimit = 4
+
+    private(set) var words = Array(repeating: "", count: SeedConstants.maxWordCount)
+    private(set) var wordCount = SeedConstants.wordCount12
+
+    init() {}
+
+    /// A phrase from a backup file fills the boxes as a paste does.
+    init(phrase: String) {
+        fill(with: Self.letterRuns(in: phrase))
+    }
+
+    /// The visible boxes' words, in order.
+    var phrase: String {
+        words.prefix(wordCount).joined(separator: " ")
+    }
+
+    /// Restore is offered once every visible box holds something.
+    var isFilled: Bool {
+        !words.prefix(wordCount).contains("")
+    }
+
+    /// 12 or 24 boxes. Words past the 12th stay hidden, not lost, while 12 is chosen.
+    mutating func setWordCount(_ count: Int) {
+        guard Self.wordCounts.contains(count) else { return }
+        wordCount = count
+    }
+
+    /// Typing or pasting into box `index`. Two or more words are a pasted phrase and fill the boxes from
+    /// the first. One word stays in its box, and a space after it, or a list word no other word starts
+    /// with, moves to the next box. Anything but the letters a to z only separates words.
+    mutating func enter(_ text: String, at index: Int) -> Focus {
+        guard words.indices.contains(index) else { return .stay }
+        let typed = Self.letterRuns(in: text)
+        if typed.count > 1 {
+            fill(with: typed)
+            return words.prefix(wordCount).firstIndex(of: "").map(Focus.box) ?? .done
+        }
+        let word = typed.first ?? ""
+        words[index] = word
+        let endsWord = !word.isEmpty && text.lowercased().last.map(Self.isWordLetter) == false
+        let isUnique = Self.suggestions(for: word) == [word]
+        return endsWord || isUnique ? next(after: index) : .stay
+    }
+
+    /// A chosen suggestion fills the box and moves on.
+    mutating func choose(_ word: String, at index: Int) -> Focus {
+        guard words.indices.contains(index) else { return .stay }
+        words[index] = word
+        return next(after: index)
+    }
+
+    func next(after index: Int) -> Focus {
+        index + 1 < wordCount ? .box(index + 1) : .done
+    }
+
+    /// Up to four list words starting with the letters typed; none for an empty box.
+    static func suggestions(for prefix: String) -> [String] {
+        guard !prefix.isEmpty else { return [] }
+        return Array(MnemonicUtils.bip39Words.lazy.filter { $0.hasPrefix(prefix) }.prefix(suggestionLimit))
+    }
+
+    /// Marked once the letters can no longer become a list word, or once the box is left holding one that
+    /// is not in the list. Typing is never blocked.
+    static func isInvalid(_ word: String, isEditing: Bool) -> Bool {
+        guard !word.isEmpty, !MnemonicUtils.isBIP39Word(word) else { return false }
+        return !isEditing || suggestions(for: word).isEmpty
+    }
+
+    private mutating func fill(with typed: [String]) {
+        words = MnemonicUtils.wordsToFields(typed)
+        wordCount = typed.count > SeedConstants.wordCount12 ? SeedConstants.wordCount24 : SeedConstants.wordCount12
+    }
+
+    private static func letterRuns(in text: String) -> [String] {
+        text.lowercased().split { !isWordLetter($0) }.map(String.init)
+    }
+
+    private static func isWordLetter(_ character: Character) -> Bool {
+        ("a" ... "z").contains(character)
+    }
+}

@@ -2,6 +2,8 @@ import SwiftUI
 
 extension Color {
     static let stablePrimary = Color(red: 0/255, green: 163/255, blue: 224/255)
+    /// Bitcoin orange: the brand accent.
+    static let brandOrange = Color(red: 247/255, green: 147/255, blue: 26/255)
     static let trendPositive = Color(red: 0.06, green: 0.73, blue: 0.51)
     static let trendNegative = Color(red: 0.94, green: 0.27, blue: 0.27)
     static let sendBlue = Color.blue

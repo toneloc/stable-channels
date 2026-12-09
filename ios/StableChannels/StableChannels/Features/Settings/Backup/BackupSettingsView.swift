@@ -8,10 +8,8 @@ struct BackupSettingsView: View {
     // MARK: - UI State
 
     @State private var showRestore = false
-    @State private var restoreMnemonic = ""
+    @State private var phraseEntry = RecoveryPhraseEntry()
     @State private var restoreSourceIsCloud = false
-    @State private var isRestoring = false
-    @State private var restoreError: String?
     @State private var showingBackupPrompt = false
     @State private var showingExportSheet = false
     @State private var showingImportSheet = false
@@ -19,37 +17,25 @@ struct BackupSettingsView: View {
     @State private var showBackupSuccess = false
     @State private var backupError: String?
     @State private var showingRestoreSheet = false
-    @State private var wordFields: [String] = Array(repeating: "", count: SeedConstants.maxWordCount)
-    @State private var isWordFieldsReadOnly = false
-    @State private var isImportingSeed = false
+    @State private var isPhraseReadOnly = false
     @State private var showingOverwriteAlert = false
     @State private var isCheckingRemote = false
     @State private var showingRevealPhraseSheet = false
     /// Mirrors `scenePhase` in state: the auth task reads it after an await, when an environment copy would be stale.
     @State private var lifecyclePhase = AppLifecyclePhase.active
 
-    // MARK: - Computed Properties
-
-    private var restoreValid: Bool {
-        guard MnemonicUtils.isValidWordCount(wordFields.filter { !$0.isEmpty }.count) else { return false }
-        return MnemonicUtils.hasValidCharacterFormat(restoreMnemonic)
-    }
-
     // MARK: - Actions
 
     private func cancelRestore() {
-        restoreMnemonic = ""
+        phraseEntry = RecoveryPhraseEntry()
         showRestore = false
-        restoreError = nil
-        wordFields = Array(repeating: "", count: SeedConstants.maxWordCount)
-        isWordFieldsReadOnly = false
+        isPhraseReadOnly = false
     }
 
     /// Closes every sheet holding the phrase or backup secrets and clears the phrase from memory.
     /// A restore already running keeps its own copy of the phrase and finishes in AppState.
     private func closeSeedScreens() {
         cancelRestore()
-        isImportingSeed = false
         showingRestoreSheet = false
         showingImportSheet = false
         showingExportSheet = false
@@ -57,12 +43,9 @@ struct BackupSettingsView: View {
     }
 
     private func importMnemonic(_ mnemonic: String, fromCloud: Bool = false) {
-        isImportingSeed = true
         restoreSourceIsCloud = fromCloud
-        restoreMnemonic = ""
-        wordFields = MnemonicUtils.wordsToFields(MnemonicUtils.parseMnemonic(mnemonic))
-        isWordFieldsReadOnly = true
-        restoreMnemonic = mnemonic
+        phraseEntry = RecoveryPhraseEntry(phrase: mnemonic)
+        isPhraseReadOnly = true
         showRestore = true
     }
 
@@ -123,14 +106,11 @@ struct BackupSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showRestore) {
             RestoreSeedSheet(
-                restoreMnemonic: $restoreMnemonic,
-                wordFields: $wordFields,
-                isWordFieldsReadOnly: $isWordFieldsReadOnly,
-                isImportingSeed: $isImportingSeed,
-                isRestoring: $isRestoring,
-                restoreError: $restoreError,
+                entry: $phraseEntry,
+                isReadOnly: isPhraseReadOnly,
                 onCancel: { cancelRestore() },
                 onSuccess: {
+                    isPhraseReadOnly = false
                     if restoreSourceIsCloud {
                         backupService.markLocalBackupAsEnabled()
                     }
@@ -222,6 +202,7 @@ struct BackupSettingsView: View {
         Section {
             Button {
                 authorizeSeedAccess(reason: "Authenticate to restore from a recovery phrase") {
+                    isPhraseReadOnly = false
                     showRestore = true
                 }
             } label: {
