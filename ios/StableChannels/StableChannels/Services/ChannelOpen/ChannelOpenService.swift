@@ -180,7 +180,8 @@ final class ChannelOpenService {
             spendableOnchainSats: wallet.spendableOnchainSats,
             invoiceSecsLeft: invoiceSecsLeft(now: now),
             feeSats: quotedFeeSats,
-            newestDepositConfirmations: newestDepositConfirmations
+            newestDepositConfirmations: newestDepositConfirmations,
+            isNodeRunning: opener.isRunning
         ))
     }
 

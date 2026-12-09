@@ -56,8 +56,8 @@ enum ChannelOpenOutcome: Equatable {
                 localized: "error_channel_open_no_fee",
                 defaultValue: "The network fee could not be estimated. Try again later."
             )
-        case .notAllowed(.belowMinimum):
-            ChannelOpenPolicy.blockedNote(.belowMinimum, invoiceSecsLeft: 0)
+        case let .notAllowed(reason) where reason == .belowMinimum || reason == .depositSettling:
+            ChannelOpenPolicy.blockedNote(reason, invoiceSecsLeft: 0)
         case .notAllowed:
             String(
                 localized: "error_channel_open_not_available",

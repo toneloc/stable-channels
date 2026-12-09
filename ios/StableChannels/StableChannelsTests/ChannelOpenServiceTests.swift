@@ -717,6 +717,22 @@ final class ChannelOpenServiceTests: XCTestCase {
         )
     }
 
+    /// A stopped node skips reconcile, so no confirmations are read; nothing is offered until it runs.
+    func testNothingIsOfferedWhileTheNodeIsStopped() async {
+        let opener = FakeOpener()
+        opener.isRunning = false
+        let service = service(opener)
+        await service.refreshFee(balanceSats: 50_000)
+        let wallet = ChannelOpenWallet(
+            presence: .none, isChannelClosing: false, isMovePending: false, isOnchainSendInFlight: false,
+            totalOnchainSats: 50_000, spendableOnchainSats: 50_000
+        )
+
+        service.reconcile(listedChannels: [], lspPubkey: lsp.pubkey)
+
+        XCTAssertEqual(service.decide(wallet, now: now), .none(.nodeStopped))
+    }
+
     /// Each reconcile reads the newest deposit's confirmations from the node for the open rule.
     func testTheOpenWaitsForThreeDepositConfirmations() async {
         let opener = FakeOpener()
@@ -729,7 +745,7 @@ final class ChannelOpenServiceTests: XCTestCase {
         )
 
         service.reconcile(listedChannels: [], lspPubkey: lsp.pubkey)
-        XCTAssertEqual(service.decide(wallet, now: now), .none(.depositConfirming))
+        XCTAssertEqual(service.decide(wallet, now: now), .none(.depositSettling))
 
         opener.depositConfirmations = 3
         service.reconcile(listedChannels: [], lspPubkey: lsp.pubkey)

@@ -8,6 +8,8 @@ enum ChannelOpenPolicy {
     enum Reason: Equatable {
         case noFunds, opening, waitingForConfirmation, closing, moveInFlight, channelExists
         case depositConfirming, onchainSendInFlight, invoiceLive, openPending, noFeeEstimate, belowMinimum
+        /// Confirmed, but not yet by `minDepositConfirmations` blocks; Home has no other row that says so.
+        case depositSettling, nodeStopped
     }
 
     enum Decision: Equatable {
@@ -29,6 +31,8 @@ enum ChannelOpenPolicy {
         let feeSats: UInt64?
         /// Confirmations of the newest confirmed deposit; nil when the balance has no deposit behind it.
         var newestDepositConfirmations: Int?
+        /// A stopped node reads no deposit confirmations, so the deposit rule could not hold the open back.
+        var isNodeRunning = true
     }
 
     /// Confirmations the newest deposit needs before the balance can open a channel.
@@ -75,9 +79,13 @@ enum ChannelOpenPolicy {
         if inputs.spendableOnchainSats != inputs.totalOnchainSats {
             return .none(.depositConfirming)
         }
+        // A stopped node reads no confirmations, so the rule below could not hold the open back.
+        if !inputs.isNodeRunning {
+            return .none(.nodeStopped)
+        }
         // A deposit only just confirmed can still be undone by a reorg or a double spend.
         if let confirmations = inputs.newestDepositConfirmations, confirmations < minDepositConfirmations {
-            return .none(.depositConfirming)
+            return .none(.depositSettling)
         }
         if inputs.invoiceSecsLeft > 0 {
             return .none(.invoiceLive)
@@ -211,6 +219,11 @@ extension ChannelOpenPolicy {
             return String(
                 localized: "channel_open_below_minimum",
                 defaultValue: "Opening an account from onchain funds needs at least \(minimum) after the network fee."
+            )
+        case .depositSettling:
+            return String(
+                localized: "channel_open_deposit_confirming",
+                defaultValue: "Opening an account from onchain funds is available once your latest deposit has \(minDepositConfirmations) confirmations."
             )
         case .invoiceLive:
             let minutes = max((invoiceSecsLeft + 59) / 60, 1)

@@ -13,7 +13,8 @@ final class ChannelOpenPolicyTests: XCTestCase {
         spendableOnchainSats: UInt64 = 50_000,
         invoiceSecsLeft: UInt64 = 0,
         feeSats: UInt64? = 500,
-        newestDepositConfirmations: Int? = nil
+        newestDepositConfirmations: Int? = nil,
+        isNodeRunning: Bool = true
     ) -> ChannelOpenPolicy.Inputs {
         ChannelOpenPolicy.Inputs(
             presence: presence,
@@ -25,7 +26,8 @@ final class ChannelOpenPolicyTests: XCTestCase {
             spendableOnchainSats: spendableOnchainSats,
             invoiceSecsLeft: invoiceSecsLeft,
             feeSats: feeSats,
-            newestDepositConfirmations: newestDepositConfirmations
+            newestDepositConfirmations: newestDepositConfirmations,
+            isNodeRunning: isNodeRunning
         )
     }
 
@@ -35,7 +37,7 @@ final class ChannelOpenPolicyTests: XCTestCase {
 
     /// A deposit only just confirmed can still be undone, and the funding would go with it.
     func testTheNewestDepositNeedsThreeConfirmations() {
-        XCTAssertEqual(decide(inputs(newestDepositConfirmations: 2)), .none(.depositConfirming))
+        XCTAssertEqual(decide(inputs(newestDepositConfirmations: 2)), .none(.depositSettling))
         XCTAssertEqual(
             decide(inputs(newestDepositConfirmations: 3)),
             .offerOpen(ChannelOpenQuote(amountSats: 50_000, feeSats: 500))
@@ -43,6 +45,15 @@ final class ChannelOpenPolicyTests: XCTestCase {
         XCTAssertEqual(
             decide(inputs(newestDepositConfirmations: nil)),
             .offerOpen(ChannelOpenQuote(amountSats: 50_000, feeSats: 500))
+        )
+    }
+
+    /// A stopped node reads no deposit confirmations, so nothing is offered until it runs.
+    func testNothingIsOfferedWhileTheNodeIsStopped() {
+        XCTAssertEqual(decide(inputs(isNodeRunning: false)), .none(.nodeStopped))
+        XCTAssertEqual(
+            decide(inputs(totalOnchainSats: 0, spendableOnchainSats: 0, isNodeRunning: false)),
+            .none(.noFunds)
         )
     }
 
@@ -686,11 +697,15 @@ final class ChannelOpenCopyTests: XCTestCase {
         )
         let others: [ChannelOpenPolicy.Reason] = [
             .noFunds, .opening, .waitingForConfirmation, .closing, .moveInFlight, .channelExists,
-            .depositConfirming, .onchainSendInFlight, .openPending, .noFeeEstimate
+            .depositConfirming, .onchainSendInFlight, .openPending, .noFeeEstimate, .nodeStopped
         ]
         for reason in others {
             XCTAssertNil(ChannelOpenPolicy.blockedNote(reason, invoiceSecsLeft: 600), "\(reason)")
         }
+        XCTAssertEqual(
+            ChannelOpenPolicy.blockedNote(.depositSettling, invoiceSecsLeft: 0),
+            "Opening an account from onchain funds is available once your latest deposit has 3 confirmations."
+        )
     }
 
     /// Minutes round up, so the last seconds still read as one minute.
