@@ -5,6 +5,7 @@ import fr.acinq.bitcoin.Transaction
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -180,6 +181,7 @@ class ToRemoteRecoveryTest {
                     45,
                     fundingTxid = funding,
                     fundingVout = 0,
+                    closeConfirmed = true,
                 )
             ),
             recovery.state.found,
@@ -606,6 +608,7 @@ class ToRemoteRecoveryTest {
                     45,
                     fundingTxid = funding,
                     fundingVout = 1,
+                    closeConfirmed = true,
                 )
             ),
             recovery.state.found,
@@ -777,6 +780,10 @@ class ToRemoteRecoveryTest {
         assertEquals(funding, recovery.state.fundingTxid)
         assertTrue(posted.isEmpty())
         assertEquals(1, addressRequests)
+        // Dropped as dust, it is not found again.
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertEquals(0, recovery.pendingSats)
     }
 
     private val otherClose = "cc".repeat(32)
@@ -808,16 +815,85 @@ class ToRemoteRecoveryTest {
         recovery.runNow()
         assertEquals(94_467, recovery.pendingSats)
 
-        // Another commitment replaces our close while the other channel's output is unspent:
-        // what the replaced close paid is dropped.
+        // Another commitment replaces our close while the other channel's output is unspent. Until
+        // it confirms, both are tracked.
         val replacement = "bb".repeat(32)
         routes["/tx/$funding/outspends"] =
             """[{"spent":true,"txid":"$replacement","vin":0,"status":{"confirmed":false}},{"spent":false}]"""
         routes["/tx/$replacement"] = """{"vout":[{"scriptpubkey":"$ours","value":94000}]}"""
         routes["/tx/$replacement/outspends"] = """[{"spent":false}]"""
+        routes["/tx/$close/status"] = """{"confirmed":false}"""
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertEquals(188_467L, recovery.pendingSats)
+
+        // Once it confirms and our close is gone, what the replaced close paid is dropped.
+        routes.remove("/tx/$close/status")
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$replacement","vin":0,"status":{"confirmed":true}},{"spent":false}]"""
+        missing += "/tx/$close/status"
         clock = recovery.state.nextAt
         recovery.runNow()
         assertEquals(94_000L, recovery.pendingSats)
+    }
+
+    /** Our close found unconfirmed, then a confirmed replacement paying us 94,000. */
+    private fun replacedByAConfirmedClose(): ToRemoteRecovery {
+        twoChannelsOursUnconfirmed()
+        val recovery = recovery()
+        recovery.start(funding, null)
+        recovery.runNow()
+        val replacement = "bb".repeat(32)
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$replacement","vin":0,"status":{"confirmed":true}},{"spent":false}]"""
+        routes["/tx/$replacement"] = """{"vout":[{"scriptpubkey":"$ours","value":94000}]}"""
+        routes["/tx/$replacement/outspends"] = """[{"spent":false}]"""
+        return recovery
+    }
+
+    @Test
+    fun aCloseSeenConfirmedIsNotDroppedByAReplyNamingAnotherSpender() {
+        twoChannelsOursUnconfirmed()
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$close","vin":0,"status":{"confirmed":true}},{"spent":false}]"""
+        val recovery = recovery()
+        recovery.start(funding, null)
+        recovery.runNow()
+        assertTrue(recovery.state.found.single().closeConfirmed)
+
+        // A reorg, or an explorer that disagrees, names another confirmed spender.
+        val other = "bb".repeat(32)
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$other","vin":0,"status":{"confirmed":true}},{"spent":false}]"""
+        routes["/tx/$other"] = """{"vout":[$lspOutput]}"""
+        missing += "/tx/$close/status"
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertEquals(94_467, recovery.pendingSats)
+    }
+
+    @Test
+    fun aCloseAnExplorerStillHasConfirmedIsNotDropped() {
+        val recovery = replacedByAConfirmedClose()
+        routes["/tx/$close/status"] = """{"confirmed":true}"""
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertEquals(188_467L, recovery.pendingSats)
+    }
+
+    @Test
+    fun aSweptOutputIsNotDroppedByAReplacement() {
+        val before = replacedByAConfirmedClose().state
+        saved =
+            Json.encodeToString(
+                ToRemoteRecovery.State.serializer(),
+                before.copy(found = before.found.map { it.copy(swept = true) }),
+            )
+        val recovery = recovery()
+        missing += "/tx/$close/status"
+        clock = recovery.state.nextAt
+        recovery.runNow()
+        assertTrue(recovery.state.found.any { it.txid == close })
     }
 
     @Test
@@ -939,6 +1015,7 @@ class ToRemoteRecoveryTest {
                     45,
                     fundingTxid = funding,
                     fundingVout = 0,
+                    closeConfirmed = true,
                 )
             ),
             recovery.state.found,

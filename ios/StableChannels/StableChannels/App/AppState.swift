@@ -591,6 +591,22 @@ class AppState {
         }
     }
 
+    /// Sets the funding txid and saves its output index with it ("txid:vout"), so a recovery search checks only our
+    /// channel's output (#364).
+    private func saveFunding(_ txo: OutPoint) {
+        fundingTxid = "\(txo.txid)"
+        UserDefaults(suiteName: Constants.appGroupIdentifier)?
+            .set("\(txo.txid):\(txo.vout)", forKey: "funding_outpoint")
+    }
+
+    /// The saved output index of `txid`'s funding output, when it was saved with that txid.
+    private func savedFundingVout(for txid: String) -> UInt32? {
+        ToRemoteRecovery.fundingVout(
+            saved: UserDefaults(suiteName: Constants.appGroupIdentifier)?.string(forKey: "funding_outpoint"),
+            for: txid
+        )
+    }
+
     // MARK: - Transaction Link Service
 
     let transactionLinkService = TransactionLinkService()
@@ -901,6 +917,7 @@ class AppState {
 
         // Kept for the recovery below: the reset clears it.
         let lostFundingTxid = fundingTxid
+        let lostFundingVout = lostFundingTxid.flatMap(savedFundingVout(for:))
         resetInMemoryWalletState()
         dropDatabaseServices()
         wipeWalletPersistence()
@@ -918,7 +935,11 @@ class AppState {
             // is looked for on chain instead (#364). Set up before the node starts, so a start that
             // fails still finds it on the next one. When the LSP said there is no channel, one check
             // covers a close that already happened.
-            await toRemoteRecovery.startAfterRestore(fundingTxid: lostFundingTxid, repeats: acknowledgeForceClose)
+            await toRemoteRecovery.startAfterRestore(
+                fundingTxid: lostFundingTxid,
+                fundingVout: lostFundingVout,
+                repeats: acknowledgeForceClose
+            )
             try await startNodeWithFailover(mnemonic: words)
 
             let nodeId = nodeService.nodeId
@@ -994,6 +1015,7 @@ class AppState {
 
         let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
         shared?.removeObject(forKey: "funding_txid")
+        shared?.removeObject(forKey: "funding_outpoint")
         shared?.removeObject(forKey: "node_id")
         shared?.set(Int64(0), forKey: BalanceCacheKey.lightning)
         shared?.set(Int64(0), forKey: BalanceCacheKey.onchain)
@@ -1974,7 +1996,7 @@ class AppState {
             if stableChannel.userChannelId.isEmpty {
                 stableChannel.userChannelId = userChannelId
             }
-            fundingTxid = "\(fundingTxo.txid)"
+            saveFunding(fundingTxo)
             refreshBalances()
             updateStableBalances()
 
@@ -2915,14 +2937,17 @@ class AppState {
             // If LDK can't claim this close (lost or stale channel data, #348), the funds are found
             // by what spent the funding tx (#364). Skipped while LDK handles the close itself.
             if let closedFunding = fundingTxid {
+                let closedVout = savedFundingVout(for: closedFunding)
                 Task {
-                    await toRemoteRecovery.start(fundingTxid: closedFunding, fundingVout: nil)
+                    await toRemoteRecovery.start(fundingTxid: closedFunding, fundingVout: closedVout)
                 }
             }
             // Stale after close: would otherwise link to the old channel's funding tx.
             fundingTxid = nil
             UserDefaults(suiteName: Constants.appGroupIdentifier)?
                 .removeObject(forKey: "funding_txid")
+            UserDefaults(suiteName: Constants.appGroupIdentifier)?
+                .removeObject(forKey: "funding_outpoint")
         }
 
         // refreshBalances() self-clears isChannelClosing when lightning balance hits 0
@@ -3025,7 +3050,7 @@ class AppState {
             if (try? databaseService?.spliceRepo.isLspSplice(txid: txidStr)) == true {
                 // The LSP's own splice: no Move of the user's, so only the funding and the balances
                 // change.
-                fundingTxid = txidStr
+                saveFunding(newFundingTxo)
                 refreshBalances()
                 updateStableBalances()
                 return
@@ -3038,7 +3063,7 @@ class AppState {
             return
         }
 
-        fundingTxid = txidStr
+        saveFunding(newFundingTxo)
         isSweeping = true
         spliceTxid = txidStr
         pendingSplice = nil
@@ -4449,6 +4474,12 @@ class AppState {
     private func runToRemoteRecovery(ldkHandlesClose: Bool) {
         guard toRemoteRecoveryTask == nil else { return }
         let savedFunding = fundingTxid
+        // A wallet from before the output index was saved: take it from the live channel.
+        if let savedFunding, savedFundingVout(for: savedFunding) == nil,
+           let txo = nodeService.channels.compactMap(\.fundingTxo).first(where: { savedFunding == "\($0.txid)" }) {
+            saveFunding(txo)
+        }
+        let savedVout = savedFunding.flatMap(savedFundingVout(for:))
         let ldkHasChannels = !nodeService.channels.isEmpty
         toRemoteRecoveryTask = Task { [weak self] in
             guard let self else { return }
@@ -4456,6 +4487,7 @@ class AppState {
             let recovery = toRemoteRecovery
             let mayRun = await recovery.onRefresh(
                 savedFundingTxid: savedFunding,
+                savedFundingVout: savedVout,
                 ldkHasChannels: ldkHasChannels,
                 ldkHandlesClose: ldkHandlesClose
             )
