@@ -82,7 +82,8 @@ struct TxConfirmationResolver: TxConfirmationProvider, TxPresenceProviding {
     func isKnown(txid: String) async -> Bool? {
         let singlePass = ResilientEsploraClient(
             urlSession: client.urlSession,
-            config: .singlePass(chainURLs: client.config.chainURLs)
+            // The same cap as every lookup here: a found transaction's full body can pass 1 MB.
+            config: .singlePass(chainURLs: client.config.chainURLs, maxBodyBytes: client.config.maxBodyBytes)
         )
         let lookup = await singlePass.lookup(
             // `/tx/:txid/status` answers 200 `{"confirmed":false}` even for a txid it has never seen; only this 404s.

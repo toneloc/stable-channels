@@ -905,6 +905,19 @@ extension ResilientEsploraClientTests {
         }
     }
 
+    /// A known transaction's full body can pass 1 MB; it still counts as known.
+    func testTxPresenceReadsALargeTransactionAsKnown() async {
+        let resolver = TxConfirmationResolver(chainURLs: ["https://primary.local"], urlSession: session)
+        MockURLProtocol.requestHandler = { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(count: 2 * 1_048_576))
+        }
+
+        let known = await resolver.isKnown(txid: validTxid)
+
+        XCTAssertEqual(known, true)
+    }
+
     /// Esplora answers 200 on `/tx/:txid/status` even for a txid it has never seen, so only `/tx/:txid` can say no.
     func testTxPresenceAsksTheRouteThat404sForAnUnknownTx() async {
         let resolver = TxConfirmationResolver(chainURLs: ["https://primary.local"], urlSession: session)
