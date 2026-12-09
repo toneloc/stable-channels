@@ -1,6 +1,7 @@
 package com.stablechannels.app.push
 
 import android.app.Service
+import android.content.ContentValues
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
 import android.os.IBinder
@@ -108,7 +109,8 @@ class StabilityProcessingService : Service() {
                     event.paymentId != null &&
                     pending.plannedPaymentId == event.paymentId
             ) {
-                db.setPendingSendPaymentId(event.paymentId!!)
+                // Only the marker read above: a newer send may have claimed a new one since.
+                db.setPendingSendPaymentIdIfSame(pending, event.paymentId!!)
             }
             LightningPaymentRecovery.recordSuccess(db, event.paymentId, event.feePaidMsat?.toLong())
             AuditService.log(
@@ -1451,6 +1453,8 @@ class StabilityProcessingService : Service() {
     private fun reconcilePendingOutgoingPayment(node: Node, dbPath: String): Boolean {
         val pending = loadPendingSendFromDB(dbPath) ?: return true
         var pendingPaymentId = pending.paymentId
+        // Another sender may claim a new marker while this runs, so only the marker read here is
+        // changed or cleared.
 
         if (pendingPaymentId.isEmpty()) {
             // The previous sender stopped before saving that the keysend left. Resolve the outcome
@@ -1470,22 +1474,31 @@ class StabilityProcessingService : Service() {
                 }
             when (outcome) {
                 is UnconfirmedStabilitySend.Sent -> {
-                    setPendingSendPaymentIdInDB(dbPath, outcome.paymentId)
+                    if (setPendingSendPaymentIdInDBIfSame(dbPath, pending, outcome.paymentId)) {
+                        Log.d(
+                            TAG,
+                            "Reconcile: keysend ${outcome.paymentId} was sent for this marker",
+                        )
+                    }
                     pendingPaymentId = outcome.paymentId
-                    Log.d(TAG, "Reconcile: keysend ${outcome.paymentId} was sent for this marker")
                 }
                 UnconfirmedStabilitySend.Wait -> return false
                 is UnconfirmedStabilitySend.NotSent -> {
-                    clearPendingSendInDB(dbPath)
-                    Log.w(TAG, "Reconcile: ${outcome.reason} — cleared marker, no debit")
+                    if (clearPendingSendInDBIfSame(dbPath, pending)) {
+                        Log.w(TAG, "Reconcile: ${outcome.reason} — cleared marker, no debit")
+                    }
                     return true
                 }
             }
         }
 
         if (pending.amountMsat <= 0) {
-            clearPendingSendInDB(dbPath)
-            Log.w(TAG, "Reconcile: corrupt marker (amount_msat=${pending.amountMsat}) — cleared")
+            if (clearPendingSendInDBIfSame(dbPath, pending)) {
+                Log.w(
+                    TAG,
+                    "Reconcile: corrupt marker (amount_msat=${pending.amountMsat}) — cleared",
+                )
+            }
             return true
         }
 
@@ -1505,7 +1518,7 @@ class StabilityProcessingService : Service() {
             Log.e(TAG, "Could not reconcile previously sent payment — will retry later")
             return false
         }
-        clearPendingSendInDB(dbPath)
+        clearPendingSendInDBIfSame(dbPath, pending)
         Log.d(TAG, "Reconciled previously sent outgoing payment $pendingPaymentId")
         return true
     }
@@ -1623,6 +1636,33 @@ class StabilityProcessingService : Service() {
                     arrayOf(paymentId),
                 )
                 .use { it.moveToFirst() }
+        } finally {
+            db.close()
+        }
+    }
+
+    private fun setPendingSendPaymentIdInDBIfSame(
+        dbPath: String,
+        marker: PendingStabilitySend,
+        paymentId: String,
+    ): Boolean {
+        val db = SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READWRITE)
+        try {
+            ensurePendingSendTable(db)
+            val (where, args) = DatabaseService.samePendingSend(marker)
+            val values = ContentValues().apply { put("payment_id", paymentId) }
+            return db.update("pending_stability_send", values, where, args) > 0
+        } finally {
+            db.close()
+        }
+    }
+
+    private fun clearPendingSendInDBIfSame(dbPath: String, marker: PendingStabilitySend): Boolean {
+        val db = SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READWRITE)
+        try {
+            ensurePendingSendTable(db)
+            val (where, args) = DatabaseService.samePendingSend(marker)
+            return db.delete("pending_stability_send", where, args) > 0
         } finally {
             db.close()
         }
