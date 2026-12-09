@@ -2,6 +2,8 @@ package com.stablechannels.app.ui.home
 
 import com.stablechannels.app.models.PriceRecord
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -194,5 +196,70 @@ class PriceChartAlgorithmsTest {
             PriceChartAlgorithms.sliceHistory(ChartPeriod.MONTH_1, hourly, daily, cutoffSec = 50)
         assertEquals(3, result.size)
         assertEquals(50000.0, result[0].price, 0.001)
+    }
+
+    // Issue #579: rising history $100,000 -> $105,000 with no ticker quote loaded.
+    private val risingHistory = listOf(makeRecord(100, 100000.0), makeRecord(200, 105000.0))
+
+    @Test
+    fun testPercentageChangeWithoutLiveQuoteIsNull() {
+        assertNull(PriceChartAlgorithms.percentageChange(first = 100000.0, current = 0.0))
+    }
+
+    @Test
+    fun testPercentageChangeWithoutFirstPriceIsNull() {
+        assertNull(PriceChartAlgorithms.percentageChange(first = 0.0, current = 105000.0))
+    }
+
+    @Test
+    fun testPercentageChangeWithNonFinitePriceIsNull() {
+        for (bad in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            assertNull(PriceChartAlgorithms.percentageChange(first = bad, current = 105000.0))
+            assertNull(PriceChartAlgorithms.percentageChange(first = 100000.0, current = bad))
+        }
+    }
+
+    @Test
+    fun testPercentageChangeForScrubbedOrLivePrice() {
+        assertEquals(
+            5.0,
+            PriceChartAlgorithms.percentageChange(first = 100000.0, current = 105000.0)!!,
+            0.0001,
+        )
+        assertEquals(
+            -5.0,
+            PriceChartAlgorithms.percentageChange(first = 100000.0, current = 95000.0)!!,
+            0.0001,
+        )
+    }
+
+    @Test
+    fun testTrendFollowsHistoryWhenNoLiveQuote() {
+        assertTrue(
+            PriceChartAlgorithms.isTrendUp(risingHistory, selectedPrice = null, livePrice = 0.0)
+        )
+        val falling = listOf(makeRecord(100, 105000.0), makeRecord(200, 100000.0))
+        assertFalse(PriceChartAlgorithms.isTrendUp(falling, selectedPrice = null, livePrice = 0.0))
+    }
+
+    @Test
+    fun testTrendPrefersSelectedPointThenLiveQuote() {
+        assertFalse(
+            PriceChartAlgorithms.isTrendUp(risingHistory, selectedPrice = 99000.0, livePrice = 0.0)
+        )
+        assertFalse(
+            PriceChartAlgorithms.isTrendUp(
+                risingHistory,
+                selectedPrice = null,
+                livePrice = 99000.0,
+            )
+        )
+        assertTrue(
+            PriceChartAlgorithms.isTrendUp(
+                risingHistory,
+                selectedPrice = 101000.0,
+                livePrice = 99000.0,
+            )
+        )
     }
 }

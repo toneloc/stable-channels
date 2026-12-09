@@ -98,13 +98,17 @@ fun PriceChartHeader(
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
             )
-            if (priceHistory.size >= 2) {
-                val activePrice = selectedPoint?.price ?: currentPrice
-                val firstPrice = priceHistory.first().price
-                val isUp = activePrice >= firstPrice
-                val changeColor = if (isUp) Color(0xFF10B981) else Color(0xFFEF4444)
-                val changePercent =
-                    if (firstPrice > 0) ((activePrice - firstPrice) / firstPrice) * 100.0 else 0.0
+            val changePercent =
+                if (priceHistory.size >= 2) {
+                    PriceChartAlgorithms.percentageChange(
+                        first = priceHistory.first().price,
+                        current = selectedPoint?.price ?: currentPrice,
+                    )
+                } else {
+                    null
+                }
+            if (changePercent != null) {
+                val changeColor = if (changePercent >= 0) Color(0xFF10B981) else Color(0xFFEF4444)
                 Text(
                     text = changePercent.percentFormatted(),
                     color = changeColor,
