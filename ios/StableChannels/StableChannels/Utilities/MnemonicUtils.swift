@@ -25,11 +25,6 @@ enum MnemonicUtils {
 
     // MARK: - Validation
 
-    /// Check if mnemonic has valid word count (12 or 24)
-    static func isValidWordCount(_ mnemonic: String) -> Bool {
-        isValidWordCount(parseMnemonic(mnemonic).count)
-    }
-
     /// Whether `count` is a supported phrase length (12 or 24)
     static func isValidWordCount(_ count: Int) -> Bool {
         count == SeedConstants.wordCount12 || count == SeedConstants.wordCount24
