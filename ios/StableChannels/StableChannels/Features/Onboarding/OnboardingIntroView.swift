@@ -1,0 +1,287 @@
+import SwiftUI
+
+/// The first-launch intro: swipeable pages on how to use the app, a notifications question, then the
+/// choice between the new wallet and restoring one.
+struct OnboardingIntroView: View {
+    private let stabilityEnabled: Bool
+    private let store: OnboardingIntroStoring
+    private let hasWallet: () -> Bool
+    private let asksNotifications: () async -> Bool
+    private let createWallet: () async -> Void
+    private let onFinish: (OnboardingIntroExit) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pages: [OnboardingIntroPage]
+    @State private var selection: OnboardingIntroPage
+    @State private var isFinishing = false
+    @State private var isWalletReady = false
+    @State private var hasStartEnded = false
+    @State private var hasAgreed = false
+    @State private var consentNudges = 0
+
+    init(
+        stabilityEnabled: Bool = BuildFeatures.stability,
+        startPage: OnboardingIntroPage? = nil,
+        store: OnboardingIntroStoring = OnboardingIntroStore(),
+        hasWallet: @escaping () -> Bool = { WalletFiles.exist(in: NodeService.shared.dataDir) },
+        asksNotifications: @escaping () async -> Bool = PushPermission.isUndetermined,
+        createWallet: @escaping () async -> Void,
+        onFinish: @escaping (OnboardingIntroExit) -> Void
+    ) {
+        let pages = OnboardingIntro.pages(stabilityEnabled: stabilityEnabled, asksNotifications: true)
+        self.stabilityEnabled = stabilityEnabled
+        self.store = store
+        self.hasWallet = hasWallet
+        self.asksNotifications = asksNotifications
+        self.createWallet = createWallet
+        self.onFinish = onFinish
+        _pages = State(initialValue: pages)
+        _selection = State(initialValue: startPage.flatMap { pages.contains($0) ? $0 : nil } ?? pages[0])
+    }
+
+    private var index: Int {
+        pages.firstIndex(of: selection) ?? 0
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            skipButton
+
+            TabView(selection: $selection) {
+                ForEach(pages, id: \.self) { page in
+                    OnboardingIntroPageView(page: page)
+                        .tag(page)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+
+            VStack(spacing: 16) {
+                progressBeam
+                consent
+                actionButtons
+            }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 8)
+        }
+        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+        .overlay {
+            if isFinishing {
+                Group {
+                    if isWalletReady {
+                        OnboardingFinishMoment()
+                    } else {
+                        OnboardingCreatingWallet()
+                    }
+                }
+                .transition(.opacity)
+            }
+        }
+        // A swipe on from Welcome before the agreement springs back, like Continue.
+        .onChange(of: selection) { old, _ in
+            guard !OnboardingIntro.canLeave(old, hasAgreed: hasAgreed) else { return }
+            selection = old
+            consentNudges += 1
+        }
+        .task {
+            let asks = await asksNotifications()
+            pages = OnboardingIntro.pages(stabilityEnabled: stabilityEnabled, asksNotifications: asks)
+        }
+    }
+
+    private var skipButton: some View {
+        let shows = OnboardingIntro.showsSkip(on: selection)
+        return HStack {
+            Spacer()
+            Button(String(localized: "onboarding_skip", defaultValue: "Skip"), action: skip)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                .padding(.horizontal, 24)
+        }
+        // Kept in the layout on the question pages so the pages do not jump.
+        .opacity(shows ? 1 : 0)
+        .disabled(!shows)
+        .accessibilityHidden(!shows)
+        .animation(OnboardingMotion.quick, value: shows)
+    }
+
+    /// The signature level beam stands in for page dots.
+    private var progressBeam: some View {
+        OnboardingProgressBeam(progress: OnboardingIntro.progress(of: selection, in: pages))
+            .accessibilityElement()
+            .accessibilityLabel(String(
+                localized: "onboarding_page_position",
+                defaultValue: "Page \(index + 1) of \(pages.count)"
+            ))
+    }
+
+    /// Kept in the layout on every page so the buttons never move.
+    private var consent: some View {
+        let shows = OnboardingIntro.showsConsent(on: selection)
+        return OnboardingConsentRow(hasAgreed: $hasAgreed, nudges: consentNudges)
+            .opacity(shows ? 1 : 0)
+            .accessibilityHidden(!shows)
+            .allowsHitTesting(shows)
+    }
+
+    private var actionButtons: some View {
+        let secondary = OnboardingIntro.secondaryAction(on: selection)
+        return VStack(spacing: 4) {
+            Button { perform(OnboardingIntro.primaryAction(on: selection)) } label: {
+                Text(label(for: OnboardingIntro.primaryAction(on: selection)))
+                    .font(.headline)
+                    .foregroundStyle(Color.revealButtonLabel)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .background(Color.revealButtonFill, in: Capsule())
+            }
+            // Kept in the layout on every page so the primary button never moves.
+            Button { secondary.map(perform) } label: {
+                Text(secondary.map(label(for:)) ?? " ")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .opacity(secondary == nil ? 0 : 1)
+            .disabled(secondary == nil)
+            .accessibilityHidden(secondary == nil)
+        }
+        .disabled(isFinishing)
+    }
+
+    private func label(for action: OnboardingIntroAction) -> String {
+        switch action {
+        case .next:
+            String(localized: "button_continue", defaultValue: "Continue")
+        case .enableNotifications:
+            String(localized: "onboarding_enable_notifications", defaultValue: "Turn on notifications")
+        case .notNow:
+            String(localized: "button_not_now", defaultValue: "Not now")
+        case .createWallet:
+            String(localized: "onboarding_create_wallet", defaultValue: "Create wallet")
+        case .restore:
+            String(localized: "onboarding_have_wallet", defaultValue: "I already have a wallet")
+        }
+    }
+
+    private func perform(_ action: OnboardingIntroAction) {
+        switch action {
+        case .next, .notNow:
+            advance()
+        case .enableNotifications:
+            Task {
+                await PushPermission.request()
+                advance()
+            }
+        case .createWallet:
+            finish(.createWallet)
+        case .restore:
+            finish(.restore)
+        }
+    }
+
+    private func advance() {
+        guard OnboardingIntro.canLeave(selection, hasAgreed: hasAgreed) else { return consentNudges += 1 }
+        guard index + 1 < pages.count else { return }
+        withAnimation(OnboardingMotion.quick) {
+            selection = pages[index + 1]
+        }
+    }
+
+    private func skip() {
+        guard OnboardingIntro.canLeave(selection, hasAgreed: hasAgreed) else { return consentNudges += 1 }
+        guard let target = OnboardingIntro.skipTarget(from: selection, in: pages) else { return }
+        withAnimation(OnboardingMotion.quick) {
+            selection = target
+        }
+    }
+
+    /// Restore leaves the intro open behind its screen, so cancelling it comes back here. A new wallet
+    /// is created now: "Creating your wallet" shows until its seed is on disk, or until the start ends
+    /// without one (offline), which then shows the app's own offline screen.
+    private func finish(_ exit: OnboardingIntroExit) {
+        guard exit == .createWallet else { return onFinish(exit) }
+        store.markFinished()
+        withAnimation(reduceMotion ? nil : OnboardingMotion.quick) { isFinishing = true }
+        Task {
+            await createWallet()
+            hasStartEnded = true
+        }
+        Task {
+            while !hasWallet(), !hasStartEnded {
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            guard OnboardingIntro.showsFinishMoment(after: exit, hasWallet: hasWallet()) else { return onFinish(exit) }
+            withAnimation(reduceMotion ? nil : OnboardingMotion.quick) { isWalletReady = true }
+            try? await Task.sleep(for: .seconds(OnboardingIntro.finishMomentSeconds))
+            onFinish(exit)
+        }
+    }
+}
+
+/// The intro above the startup screens, and the one place the wallet starts at launch: as before, except
+/// while the intro waits for the wallet choice. Then "Create wallet" starts it, and "I already have a
+/// wallet" opens the recovery phrase restore over the intro, which starts the restored wallet itself.
+struct OnboardingIntroLayer: View {
+    @Environment(AppState.self) private var appState
+    // Decided once, before anything creates a wallet, so a fresh install still counts as new.
+    @State private var showsIntro = OnboardingIntro.shouldShowAtLaunch(
+        store: OnboardingIntroStore(),
+        hasWallet: WalletFiles.exist(in: NodeService.shared.dataDir)
+    )
+    @State private var hasStarted = false
+    @State private var wantsRestore = false
+    @State private var showsRestore = false
+
+    /// Waits while a start that began at launch (a relaunch mid-intro with a wallet) still runs, so
+    /// restore never races it. On a fresh install nothing runs and the restore opens at once.
+    private var restoreCanOpen: Bool {
+        wantsRestore && !appState.isNodeFlowInProgress
+    }
+
+    var body: some View {
+        ZStack {
+            Color.clear
+            if showsIntro {
+                OnboardingIntroView(createWallet: startWallet) { exit in
+                    if exit == .restore {
+                        wantsRestore = true
+                    } else {
+                        withAnimation(OnboardingMotion.quick) { showsIntro = false }
+                    }
+                }
+                .transition(.opacity)
+            }
+        }
+        .allowsHitTesting(showsIntro)
+        .task {
+            guard NSClassFromString("XCTestCase") == nil, OnboardingIntro.startsWalletAtLaunch(
+                store: OnboardingIntroStore(),
+                hasWallet: WalletFiles.exist(in: NodeService.shared.dataDir)
+            ) else { return }
+            await startWallet()
+        }
+        // Latched: the restore itself runs a node flow, and must not close its own screen.
+        .onChange(of: restoreCanOpen) { _, canOpen in
+            guard canOpen else { return }
+            wantsRestore = false
+            showsRestore = true
+        }
+        .sheet(isPresented: $showsRestore) {
+            OnboardingRestoreSheet {
+                OnboardingIntroStore().markFinished()
+                withAnimation(OnboardingMotion.quick) { showsIntro = false }
+            }
+        }
+    }
+
+    /// One start per launch: "Create wallet" after a launch that already started only waits for it.
+    private func startWallet() async {
+        guard !hasStarted else { return }
+        hasStarted = true
+        await appState.start()
+    }
+}
+
+#Preview {
+    OnboardingIntroView(createWallet: {}, onFinish: { _ in })
+}
