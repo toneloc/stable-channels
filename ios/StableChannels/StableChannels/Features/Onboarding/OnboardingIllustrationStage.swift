@@ -18,15 +18,20 @@ extension View {
     /// A piece of an app screen as a raised card: white in light mode, the app's dark card gray in dark
     /// mode, so it stands off the page in both.
     func onboardingScreenCard(cornerRadius: CGFloat = 20) -> some View {
-        background(
-            Color(uiColor: .secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.08), radius: 18, y: 8)
+        onboardingHairlineCard(cornerRadius: cornerRadius)
+            .shadow(color: .black.opacity(0.08), radius: 18, y: 8)
+    }
+
+    /// A filled rounded card edged with a faint hairline, the base of every card in the intro pictures.
+    func onboardingHairlineCard(
+        fill: Color = Color(uiColor: .secondarySystemGroupedBackground),
+        cornerRadius: CGFloat
+    ) -> some View {
+        background(fill, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
     }
 }
 
@@ -64,10 +69,16 @@ enum OnboardingMotion {
     static let calmSeconds = 0.8
     static let quick = Animation.easeInOut(duration: quickSeconds)
     static let calm = Animation.easeInOut(duration: calmSeconds)
+
+    /// The quick curve, or none with Reduce Motion on.
+    static func quick(_ reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : quick
+    }
 }
 
 /// The intro's progress as a level beam: a thin line, filled in orange as you go.
 struct OnboardingProgressBeam: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let progress: Double
 
     var body: some View {
@@ -81,7 +92,7 @@ struct OnboardingProgressBeam: View {
                 }
             }
             .frame(width: 120, height: 4)
-            .animation(OnboardingMotion.quick, value: progress)
+            .animation(OnboardingMotion.quick(reduceMotion), value: progress)
     }
 }
 
@@ -150,14 +161,7 @@ struct OnboardingAccentView: View {
     private func card(@ViewBuilder _ content: () -> some View) -> some View {
         content()
             .padding(size * 0.2)
-            .background(
-                Color(uiColor: .secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-            )
+            .onboardingHairlineCard(cornerRadius: size * 0.28)
             .solidShadow()
     }
 }

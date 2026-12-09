@@ -252,14 +252,7 @@ private struct OnboardingNotificationBanner: View {
             }
         }
         .padding(12)
-        .background(
-            Color(uiColor: .secondarySystemBackground),
-            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
+        .onboardingHairlineCard(fill: Color(uiColor: .secondarySystemBackground), cornerRadius: 13)
     }
 }
 
