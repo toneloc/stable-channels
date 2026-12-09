@@ -904,4 +904,17 @@ extension ResilientEsploraClientTests {
             XCTAssertEqual(known, expected, "primary \(primary), fallback \(fallback)")
         }
     }
+
+    /// Esplora answers 200 on `/tx/:txid/status` even for a txid it has never seen, so only `/tx/:txid` can say no.
+    func testTxPresenceAsksTheRouteThat404sForAnUnknownTx() async {
+        let resolver = TxConfirmationResolver(chainURLs: ["https://primary.local"], urlSession: session)
+        MockURLProtocol.requestHandler = { req in
+            let status = req.url?.path.hasSuffix("/status") == true ? 200 : 404
+            return self.jsonResponse(body: ["confirmed": false], status: status)
+        }
+
+        let known = await resolver.isKnown(txid: validTxid)
+
+        XCTAssertEqual(known, false)
+    }
 }

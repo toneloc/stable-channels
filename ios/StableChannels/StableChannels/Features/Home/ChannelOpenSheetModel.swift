@@ -24,7 +24,11 @@ extension ChannelOpenSheetModel.Actions {
             requiresAuth: { UserDefaults.standard.bool(forKey: Constants.transactionAuthEnabledKey) },
             authenticate: { await appState.authenticate(reason: $0) },
             authError: { appState.authError },
-            open: { await appState.channelOpenService.open(lsp: appState.activeLSP, decision: $0) }
+            open: { decision in
+                // A message left by an earlier refusal or cancel would read as news about this open.
+                appState.statusMessage = ""
+                return await appState.channelOpenService.open(lsp: appState.activeLSP, decision: decision)
+            }
         )
     }
 }

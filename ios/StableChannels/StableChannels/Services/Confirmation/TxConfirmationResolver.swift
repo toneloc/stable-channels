@@ -85,7 +85,8 @@ struct TxConfirmationResolver: TxConfirmationProvider, TxPresenceProviding {
             config: .singlePass(chainURLs: client.config.chainURLs)
         )
         let lookup = await singlePass.lookup(
-            endpointBuilder: { ["\(ResilientEsploraClient.trimSlash($0))/tx/\(txid)/status"] },
+            // `/tx/:txid/status` answers 200 `{"confirmed":false}` even for a txid it has never seen; only this 404s.
+            endpointBuilder: { ["\(ResilientEsploraClient.trimSlash($0))/tx/\(txid)"] },
             resultParser: { _ in true }
         )
         switch lookup {
