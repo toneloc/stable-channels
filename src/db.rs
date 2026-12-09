@@ -2271,6 +2271,28 @@ impl Database {
         Ok(inserted == 1)
     }
 
+    /// Saves a refused old-format trade as rejected, so its fee can be refunded; the wallet is sent no response.
+    pub fn record_old_format_trade_refusal(
+        &self,
+        inbound_payment_id: &str,
+        request_hash: &str,
+        channel_id: &str,
+        user_channel_id: &str,
+        counterparty: &str,
+        decided_at: i64,
+    ) -> SqliteResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO trade_decisions (
+                inbound_payment_id, trade_id, request_hash, channel_id, user_channel_id,
+                counterparty, outcome, reason_code, decided_at, response_status,
+                next_response_attempt_at, delivery_deadline
+             ) VALUES (?1, 'legacy:' || ?1, ?2, ?3, ?4, ?5, 'rejected', 'legacy_format', ?6, 'abandoned', ?6, ?6)",
+            params![inbound_payment_id, request_hash, channel_id, user_channel_id, counterparty, decided_at],
+        )?;
+        Ok(inserted == 1)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn persist_trade_acceptance(
         &self,
@@ -5917,6 +5939,20 @@ mod tests {
         assert_eq!((decision.outcome.as_str(), decision.counterparty.as_str(), decision.user_channel_id.as_str()), ("rejected", "02ab", "7"));
         assert_eq!(db.list_trade_decision_summaries().unwrap(), vec![decision]);
         assert!(db.trade_decision_summary("missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_refused_old_format_trade_is_a_rejected_decision_with_no_response_to_send() {
+        let db = Database::open_in_memory().unwrap();
+        let payment_id = "3c9e1f7a5b2d8064e1a3c5f7092b4d6e8f0a1c3e5b7d9f2a4c6e8b0d1f3a5c7e";
+        assert!(db.record_old_format_trade_refusal(payment_id, "hash", "chan", "7", "02ab", 100).unwrap());
+        assert!(!db.record_old_format_trade_refusal(payment_id, "hash", "chan", "7", "02ab", 200).unwrap(), "saved once");
+        let decision = db.trade_decision_summary(payment_id).unwrap().unwrap();
+        assert_eq!((decision.outcome.as_str(), decision.counterparty.as_str(), decision.user_channel_id.as_str()), ("rejected", "02ab", "7"));
+        assert!(db.due_trade_responses(100, 10).unwrap().is_empty());
+        assert!(db.trade_decision_by_trade_id(payment_id).unwrap().is_none(), "its id can't be taken for a trade id");
+        // A newer-format trade whose id happens to equal the payment id still saves its own decision.
+        assert!(db.persist_trade_rejection(&"d".repeat(64), payment_id, "other", "chan", "7", "02ab", "quote_expired", 100, "{}").unwrap());
     }
 
     #[test]
