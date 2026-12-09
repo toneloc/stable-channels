@@ -119,7 +119,7 @@ final class ChannelOpenService {
             lspPubkey: lspPubkey,
             knownChannelIds: knownChannelIds,
             ended: store.endedOpen,
-            fundingInWallet: fundingInWallet(),
+            fundingInWallet: opener.listsFunding(of: pendingOpen),
             now: now
         )
         commit(step, userChannelId: userChannelId)
@@ -133,31 +133,32 @@ final class ChannelOpenService {
         // A stopped node lists no channels, which would read as the open's channel closing.
         guard opener.isRunning else { return .unrelated }
         let syncEndedAt = opener.lastOnchainSyncEndedAt()
+        // Each read scans every payment, so it is read once and again only if the step changed the open.
+        let openBefore = pendingOpen
+        let listsFundingBefore = opener.listsFunding(of: pendingOpen)
         let step = ChannelOpenPolicy.reconcile(
             open: pendingOpen,
             listed: listedChannels,
             isOpenInFlight: isOpenInFlight,
             walletSyncedSinceLoad: syncEndedAt.map { $0 > loadedAt } ?? false,
             lastSyncEndedAt: syncEndedAt,
-            fundingInWallet: fundingInWallet(),
+            fundingInWallet: listsFundingBefore,
             lspPubkey: lspPubkey,
             now: now
         )
         commit(step, userChannelId: pendingOpen?.userChannelId)
+        let listsFunding = pendingOpen == openBefore ? listsFundingBefore : opener.listsFunding(of: pendingOpen)
         openChannel = pendingOpen.flatMap { open in listedChannels.first { open.owns($0, lspPubkey: lspPubkey) } }
-        fundingSight = pendingOpen.flatMap { opener.fundingSight($0, confirmations: openChannel?.confirmations ?? 0) }
-        walletListsFunding = fundingInWallet()
+        fundingSight = pendingOpen.flatMap {
+            opener.fundingSight($0, confirmations: openChannel?.confirmations ?? 0, walletListsFunding: listsFunding)
+        }
+        walletListsFunding = listsFunding
         cancelledOpens.dropFundingsSeen()
         // The scan reads every payment, and only an open with no channel and no saved open uses it.
         if listedChannels.isEmpty, pendingOpen == nil {
             newestDepositConfirmations = opener.newestDepositConfirmations()
         }
         return step
-    }
-
-    /// Read live: whether the wallet lists the saved open's funding.
-    private func fundingInWallet() -> Bool {
-        pendingOpen?.fundingTxid.map { !$0.isEmpty && opener.listsOnchainTx($0) } ?? false
     }
 
     func onchainHoldsFunding(listedChannels: [ChannelSnapshot]) -> Bool {

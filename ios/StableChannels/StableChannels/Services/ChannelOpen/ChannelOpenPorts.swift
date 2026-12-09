@@ -25,11 +25,21 @@ protocol ChannelOpening: AnyObject {
 }
 
 extension ChannelOpening {
+    /// Read live: whether the wallet lists the open's funding; false with no open or nothing sent yet.
+    func listsFunding(of open: PendingChannelOpen?) -> Bool {
+        open?.fundingTxid.map { !$0.isEmpty && listsOnchainTx($0) } ?? false
+    }
+
     /// What the wallet knows of the open's funding, with the confirmations its channel has; nil before it is sent.
-    func fundingSight(_ open: PendingChannelOpen, confirmations: UInt32) -> FundingSight? {
+    /// `walletListsFunding`, when the caller already read it, saves another scan of every payment.
+    func fundingSight(
+        _ open: PendingChannelOpen,
+        confirmations: UInt32,
+        walletListsFunding: Bool? = nil
+    ) -> FundingSight? {
         guard let txid = open.fundingTxid, !txid.isEmpty else { return nil }
         return ChannelOpenPolicy.fundingSight(
-            walletListsFunding: listsOnchainTx(txid),
+            walletListsFunding: walletListsFunding ?? listsOnchainTx(txid),
             confirmations: confirmations,
             fundedAt: open.fundedAt,
             lastSyncEndedAt: lastOnchainSyncEndedAt()

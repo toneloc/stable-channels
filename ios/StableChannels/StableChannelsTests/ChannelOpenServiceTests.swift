@@ -625,6 +625,16 @@ final class ChannelOpenServiceTests: XCTestCase {
         ))
     }
 
+    /// One reconcile reads the wallet for the open's funding once: each read scans every payment.
+    func testAReconcileReadsTheWalletForTheFundingOnce() {
+        let opener = FakeOpener()
+        let service = service(opener, store: fundedStore())
+
+        service.reconcile(listedChannels: [fundingChannel(confirmations: 1)], lspPubkey: lsp.pubkey)
+
+        XCTAssertEqual(opener.listsOnchainTxCalls, 1)
+    }
+
     /// Home shows the open with its funding's confirmations, and offers no cancel while it may be out there.
     func testProgressShowsTheFundingConfirmations() {
         let opener = FakeOpener()

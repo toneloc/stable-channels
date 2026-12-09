@@ -62,8 +62,11 @@ final class FakeOpener: ChannelOpening {
     var depositConfirmations: Int?
     var depositScans = 0
 
+    var listsOnchainTxCalls = 0
+
     func listsOnchainTx(_ txid: String) -> Bool {
-        listedTxids.contains(txid)
+        listsOnchainTxCalls += 1
+        return listedTxids.contains(txid)
     }
 
     func lastOnchainSyncEndedAt() -> Date? {
