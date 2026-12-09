@@ -11,12 +11,21 @@ internal object PriceChartDateLabels {
 
     private fun PriceRecord.isDailyCandle(): Boolean = source == "daily"
 
-    fun selected(record: PriceRecord, period: ChartPeriod, localZone: TimeZone = TimeZone.getDefault()): String {
-        val pattern = if (!record.isDailyCandle() && period == ChartPeriod.DAY_1) "h:mm a" else "MMM d, yyyy"
+    fun selected(
+        record: PriceRecord,
+        period: ChartPeriod,
+        localZone: TimeZone = TimeZone.getDefault(),
+    ): String {
+        val pattern =
+            if (!record.isDailyCandle() && period == ChartPeriod.DAY_1) "h:mm a" else "MMM d, yyyy"
         return format(record, pattern, localZone)
     }
 
-    fun axis(record: PriceRecord, period: ChartPeriod, localZone: TimeZone = TimeZone.getDefault()): String {
+    fun axis(
+        record: PriceRecord,
+        period: ChartPeriod,
+        localZone: TimeZone = TimeZone.getDefault(),
+    ): String {
         val pattern =
             when {
                 period == ChartPeriod.DAY_1 -> if (record.isDailyCandle()) "MMM d" else "ha"
