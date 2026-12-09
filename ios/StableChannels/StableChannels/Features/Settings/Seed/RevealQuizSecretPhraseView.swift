@@ -185,11 +185,7 @@ struct RevealQuizSecretPhraseView: View {
             // Dismiss Done Button pinned to bottom
             Button(action: onDone) {
                 Text(String(localized: "button_done", defaultValue: "Done"))
-                    .font(.headline)
-                    .foregroundStyle(Color.revealButtonLabel)
-                    .frame(maxWidth: .infinity, minHeight: 52)
-                    .background(Color.revealButtonFill)
-                    .clipShape(Capsule())
+                    .revealPrimaryButton()
             }
             .padding(.horizontal, 24)
             .padding(.bottom, 20)

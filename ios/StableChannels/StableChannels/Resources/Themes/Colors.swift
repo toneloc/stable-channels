@@ -21,6 +21,16 @@ extension Color {
     static let revealVeil = Color(uiColor: .systemGroupedBackground).opacity(0.55)
 }
 
+extension View {
+    /// The filled capsule call to action of the recovery phrase screens and the email prompt.
+    func revealPrimaryButton() -> some View {
+        font(.headline)
+            .foregroundStyle(Color.revealButtonLabel)
+            .frame(maxWidth: .infinity, minHeight: Constants.primaryButtonMinHeight)
+            .background(Color.revealButtonFill, in: Capsule())
+    }
+}
+
 extension ShapeStyle where Self == Color {
     static var trendPositive: Color { Color.trendPositive }
     static var trendNegative: Color { Color.trendNegative }

@@ -63,11 +63,7 @@ struct RevealQuizLearnMoreSheet: View {
                         dismiss()
                     } label: {
                         Text(String(localized: "button_done", defaultValue: "Done"))
-                            .font(.headline)
-                            .foregroundStyle(Color.revealButtonLabel)
-                            .frame(maxWidth: .infinity, minHeight: 50)
-                            .background(Color.revealButtonFill)
-                            .clipShape(Capsule())
+                            .revealPrimaryButton()
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 20)

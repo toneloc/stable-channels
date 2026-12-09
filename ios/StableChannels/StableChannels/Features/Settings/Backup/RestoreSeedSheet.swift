@@ -172,10 +172,7 @@ struct RestoreSeedSheet: View {
                     ? String(localized: "restoring", defaultValue: "Restoring...")
                     : String(localized: "button_restore", defaultValue: "Restore"))
             }
-            .font(.headline)
-            .foregroundStyle(Color.revealButtonLabel)
-            .frame(maxWidth: .infinity, minHeight: 52)
-            .background(Color.revealButtonFill, in: Capsule())
+            .revealPrimaryButton()
         }
         .disabled(!entry.isFilled || isRestoring)
         .opacity(entry.isFilled ? 1 : 0.4)
@@ -186,12 +183,6 @@ struct RestoreSeedSheet: View {
         restoreError = nil
 
         let input = entry.phrase
-
-        guard MnemonicUtils.isValidWordCount(input) else {
-            isRestoring = false
-            restoreError = String(localized: "error_seed_word_count")
-            return
-        }
 
         do {
             try await appState.restoreWalletFromMnemonic(
