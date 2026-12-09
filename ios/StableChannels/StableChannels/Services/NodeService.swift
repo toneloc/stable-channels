@@ -319,7 +319,8 @@ class NodeService: AppNodeService {
 
         let builder = Builder.fromConfig(config: config)
 
-        let logPath = dataDir.appendingPathComponent("ldk-node.log").path
+        // After the node dir lock and before LDK opens the log, so nothing else is writing it.
+        let logPath = Constants.preparedLdkLogPath(in: dataDir)
         builder.setFilesystemLogger(logFilePath: logPath, maxLogLevel: .debug)
 
         builder.setChainSourceEsplora(serverUrl: esploraURL, config: Constants.esploraSyncConfig)
