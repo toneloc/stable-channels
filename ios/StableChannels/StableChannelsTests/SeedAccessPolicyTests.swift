@@ -110,6 +110,15 @@ final class RecoveryPhraseEntryTests: XCTestCase {
         XCTAssertEqual(RecoveryPhraseEntry.suggestions(for: "xq"), [])
     }
 
+    func testSuggestionsMatchAScanOfTheWholeListAtItsEdges() {
+        // The search starts at the prefix's place in the sorted list, so check the ends and a word
+        // that is a prefix of the next ones against a plain scan.
+        for prefix in ["a", "abandon", "act", "zoo", "zz", "z", "m"] {
+            let scanned = Array(MnemonicUtils.bip39Words.filter { $0.hasPrefix(prefix) }.prefix(4))
+            XCTAssertEqual(RecoveryPhraseEntry.suggestions(for: prefix), scanned, prefix)
+        }
+    }
+
     // MARK: - Invalid boxes
 
     func testLettersThatCanStillBecomeAWordAreNotMarkedWhileTyping() {

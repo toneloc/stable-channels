@@ -97,7 +97,10 @@ struct RecoveryPhraseEntry: Equatable {
     /// Up to four list words starting with the letters typed; none for an empty box.
     static func suggestions(for prefix: String) -> [String] {
         guard !prefix.isEmpty else { return [] }
-        return Array(MnemonicUtils.bip39Words.lazy.filter { $0.hasPrefix(prefix) }.prefix(suggestionLimit))
+        // The list is sorted, so the matches are one run starting at the prefix's lower bound.
+        let words = MnemonicUtils.bip39Words
+        let start = words.lowerBound(for: prefix)
+        return Array(words[start...].prefix { $0.hasPrefix(prefix) }.prefix(suggestionLimit))
     }
 
     /// Marked once the letters can no longer become a list word, or once the box is left holding one that
