@@ -8,4 +8,9 @@ enum WalletFiles {
             fileManager.fileExists(atPath: walletDir.appendingPathComponent($0).path)
         }
     }
+
+    /// Whether the app's own wallet folder already holds a wallet.
+    static var existInAppWallet: Bool {
+        exist(in: NodeService.shared.dataDir)
+    }
 }

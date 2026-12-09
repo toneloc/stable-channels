@@ -87,7 +87,7 @@ enum OnboardingIntro {
     /// The launch request for notification permission waits while the intro shows, since the intro
     /// asks on its own page; every other launch asks as before.
     static func asksNotificationsAtLaunch(store: OnboardingIntroStoring, hasWallet: Bool) -> Bool {
-        !shouldShow(hasFinished: store.hasFinished, isPending: store.isPending, hasWallet: hasWallet)
+        !showsAtLaunch(store: store, hasWallet: hasWallet)
     }
 
     /// The wallet starts at launch unless the intro is waiting for the wallet choice: until the user
@@ -97,14 +97,10 @@ enum OnboardingIntro {
         hasWallet || store.hasFinished
     }
 
-    /// Decides at launch and, when the intro shows, records it as pending before the wallet is
-    /// created, so a launch that is killed mid-intro shows it again.
-    static func shouldShowAtLaunch(store: OnboardingIntroStoring, hasWallet: Bool) -> Bool {
-        let shows = shouldShow(hasFinished: store.hasFinished, isPending: store.isPending, hasWallet: hasWallet)
-        if shows {
-            store.markPending()
-        }
-        return shows
+    /// Whether the intro shows at this launch, read from the store. Only a query: the layer marks the
+    /// intro pending itself, before anything creates a wallet, so a launch killed mid-intro shows it again.
+    static func showsAtLaunch(store: OnboardingIntroStoring, hasWallet: Bool) -> Bool {
+        shouldShow(hasFinished: store.hasFinished, isPending: store.isPending, hasWallet: hasWallet)
     }
 }
 

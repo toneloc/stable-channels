@@ -131,7 +131,8 @@ final class OnboardingIntroTests: XCTestCase {
     func testFreshInstallShowingTheIntroStartsNothing() {
         let store = OnboardingIntroStore(defaults: makeIsolatedDefaults())
         XCTAssertFalse(OnboardingIntro.startsWalletAtLaunch(store: store, hasWallet: false))
-        XCTAssertTrue(OnboardingIntro.shouldShowAtLaunch(store: store, hasWallet: false))
+        XCTAssertTrue(OnboardingIntro.showsAtLaunch(store: store, hasWallet: false))
+        store.markPending()
         XCTAssertFalse(OnboardingIntro.startsWalletAtLaunch(store: store, hasWallet: false))
     }
 
@@ -202,24 +203,26 @@ final class OnboardingIntroTests: XCTestCase {
 
     // MARK: - Launch decision with the store
 
-    func testFreshLaunchMarksPendingSoTheNextLaunchShowsItAgain() {
+    func testAPendingIntroShowsAgainAfterAKillMidIntro() {
         let store = OnboardingIntroStore(defaults: makeIsolatedDefaults())
-        XCTAssertTrue(OnboardingIntro.shouldShowAtLaunch(store: store, hasWallet: false))
+        XCTAssertTrue(OnboardingIntro.showsAtLaunch(store: store, hasWallet: false))
+        store.markPending()
         // Killed mid-intro: the wallet now exists.
-        XCTAssertTrue(OnboardingIntro.shouldShowAtLaunch(store: store, hasWallet: true))
+        XCTAssertTrue(OnboardingIntro.showsAtLaunch(store: store, hasWallet: true))
     }
 
-    func testExistingWalletLaunchStaysHiddenAndMarksNothing() {
+    func testTheLaunchQueryMarksNothing() {
         let store = OnboardingIntroStore(defaults: makeIsolatedDefaults())
-        XCTAssertFalse(OnboardingIntro.shouldShowAtLaunch(store: store, hasWallet: true))
+        XCTAssertTrue(OnboardingIntro.showsAtLaunch(store: store, hasWallet: false))
         XCTAssertFalse(store.isPending)
+        XCTAssertFalse(OnboardingIntro.showsAtLaunch(store: store, hasWallet: true))
     }
 
     func testHiddenAtLaunchOnceFinished() {
         let store = OnboardingIntroStore(defaults: makeIsolatedDefaults())
-        _ = OnboardingIntro.shouldShowAtLaunch(store: store, hasWallet: false)
+        store.markPending()
         store.markFinished()
-        XCTAssertFalse(OnboardingIntro.shouldShowAtLaunch(store: store, hasWallet: true))
+        XCTAssertFalse(OnboardingIntro.showsAtLaunch(store: store, hasWallet: true))
     }
 
     // MARK: - Store
