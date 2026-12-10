@@ -184,12 +184,19 @@ final class RecoveryPhraseEntryTests: XCTestCase {
         XCTAssertTrue(MnemonicUtils.isValidBIP39(entry.phrase))
     }
 
-    func testPasting12WordsSwitchesBackTo12() {
+    func testPasting12WordsSwitchesBackTo12UnlessTheyFinishTheTypedFirstHalf() {
         var entry = RecoveryPhraseEntry()
         entry.setWordCount(24)
         _ = entry.enter(phrase12, at: 20)
         XCTAssertEqual(entry.wordCount, 12)
         XCTAssertEqual(entry.phrase, phrase12)
+        // Unless they finish a 24-word phrase whose first 12 boxes are typed: then those are kept.
+        let words = phrase24.split(separator: " ")
+        var typed = RecoveryPhraseEntry()
+        _ = typed.enter(words.prefix(12).joined(separator: " "), at: 0)
+        typed.setWordCount(24)
+        XCTAssertEqual(typed.enter(words.suffix(12).joined(separator: " "), at: 12), .done)
+        XCTAssertEqual(typed.phrase, phrase24)
     }
 
     func testANumberedPasteKeepsOnlyTheWords() {

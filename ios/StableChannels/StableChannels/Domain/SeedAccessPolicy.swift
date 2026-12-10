@@ -76,7 +76,8 @@ struct RecoveryPhraseEntry: Equatable {
     }
 
     /// Typing or pasting into box `index`. Twelve or more words are a pasted phrase and fill the boxes from
-    /// the first. A few words, as a stray space makes, go into this box and the ones after it, and are
+    /// the first, unless they exactly finish a phrase whose earlier boxes are already filled. A few words, as a stray
+    /// space makes, go into this box and the ones after it, and are
     /// refused if they would run past the last box. One word stays in its box, and a space after it, or a
     /// list word no other word starts with, moves to the next box. Anything but the letters a to z only
     /// separates words.
@@ -84,6 +85,12 @@ struct RecoveryPhraseEntry: Equatable {
         guard words.indices.contains(index) else { return .stay }
         let typed = Self.letterRuns(in: text)
         hasTooManyWords = false
+        // The second half of a phrase pasted after the first was typed fills only the boxes it reaches.
+        let finishesTypedPhrase = index > 0 && index + typed.count == wordCount && !words.prefix(index).contains("")
+        if typed.count >= SeedConstants.wordCount12, finishesTypedPhrase {
+            words.replaceSubrange(index ..< wordCount, with: typed)
+            return .done
+        }
         if typed.count >= SeedConstants.wordCount12 {
             fill(with: Self.separating(words[index], from: typed))
             guard !hasTooManyWords else { return .stay }
