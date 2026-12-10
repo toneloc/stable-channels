@@ -194,8 +194,45 @@ final class RecoveryPhraseEntryTests: XCTestCase {
 
     func testANumberedPasteKeepsOnlyTheWords() {
         var entry = RecoveryPhraseEntry()
-        XCTAssertEqual(entry.enter("1. abandon\n2. ability", at: 0), .box(2))
+        XCTAssertEqual(entry.enter("1. abandon\n2. ability", at: 0), .box(1))
         XCTAssertEqual(Array(entry.words.prefix(2)), ["abandon", "ability"])
+    }
+
+    /// A stray space or a dictated pair goes into this box and the next; the other boxes and the length stay.
+    func testAFewWordsInOneBoxFillFromThereAndKeepTheRest() {
+        var entry = RecoveryPhraseEntry(phrase: phrase24)
+        XCTAssertEqual(entry.enter("abandon a", at: 4), .box(5))
+        XCTAssertEqual(entry.wordCount, 24)
+        XCTAssertEqual(Array(entry.words.prefix(6)), ["abandon", "abandon", "abandon", "abandon", "abandon", "a"])
+        XCTAssertEqual(entry.words[23], "art")
+        XCTAssertEqual(entry.enter("able ", at: 10), .box(11))
+    }
+
+    /// A few words that would run past the last box are refused, never cut off.
+    func testAFewWordsPastTheLastBoxAreRefused() {
+        var entry = RecoveryPhraseEntry(phrase: phrase12)
+        let before = entry.words
+        XCTAssertEqual(entry.enter("abandon ability able", at: 10), .stay)
+        XCTAssertEqual(entry.words, before)
+    }
+
+    /// More than 24 words fill nothing and keep Restore off until a box is edited.
+    func testMoreThan24WordsAreRefusedNotCutOff() {
+        let phrase25 = "zoo " + phrase24
+        var entry = RecoveryPhraseEntry(phrase: phrase12)
+        let before = entry.words
+        XCTAssertEqual(entry.enter(phrase25, at: 0), .stay)
+        XCTAssertTrue(entry.hasTooManyWords)
+        XCTAssertFalse(entry.isFilled)
+        XCTAssertEqual(entry.words, before)
+
+        _ = entry.enter("abandon", at: 0)
+        XCTAssertFalse(entry.hasTooManyWords)
+        XCTAssertTrue(entry.isFilled)
+
+        let imported = RecoveryPhraseEntry(phrase: phrase25)
+        XCTAssertTrue(imported.hasTooManyWords)
+        XCTAssertFalse(imported.isFilled)
     }
 
     func testABackupPhraseFillsTheBoxes() {

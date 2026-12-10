@@ -42,6 +42,9 @@ struct RecoveryPhraseEntry: Equatable {
 
     private(set) var words = Array(repeating: "", count: SeedConstants.maxWordCount)
     private(set) var wordCount = SeedConstants.wordCount12
+    /// The last paste or backup phrase had more than 24 words. Nothing was filled, and Restore stays off
+    /// until a box is edited, so extra words are never cut off into a phrase that might still pass.
+    private(set) var hasTooManyWords = false
 
     init() {}
 
@@ -57,7 +60,7 @@ struct RecoveryPhraseEntry: Equatable {
 
     /// Restore is offered once every visible box holds something.
     var isFilled: Bool {
-        !words.prefix(wordCount).contains("")
+        !hasTooManyWords && !words.prefix(wordCount).contains("")
     }
 
     /// 12 or 24 boxes. Words past the 12th stay hidden, not lost, while 12 is chosen.
@@ -66,19 +69,29 @@ struct RecoveryPhraseEntry: Equatable {
         wordCount = count
     }
 
-    /// Typing or pasting into box `index`. Two or more words are a pasted phrase and fill the boxes from
-    /// the first. One word stays in its box, and a space after it, or a list word no other word starts
-    /// with, moves to the next box. Anything but the letters a to z only separates words.
+    /// Typing or pasting into box `index`. Twelve or more words are a pasted phrase and fill the boxes from
+    /// the first. A few words, as a stray space makes, go into this box and the ones after it, and are
+    /// refused if they would run past the last box. One word stays in its box, and a space after it, or a
+    /// list word no other word starts with, moves to the next box. Anything but the letters a to z only
+    /// separates words.
     mutating func enter(_ text: String, at index: Int) -> Focus {
         guard words.indices.contains(index) else { return .stay }
         let typed = Self.letterRuns(in: text)
-        if typed.count > 1 {
+        hasTooManyWords = false
+        if typed.count >= SeedConstants.wordCount12 {
             fill(with: typed)
+            guard !hasTooManyWords else { return .stay }
             return words.prefix(wordCount).firstIndex(of: "").map(Focus.box) ?? .done
+        }
+        if typed.count > 1 {
+            let last = index + typed.count - 1
+            guard last < wordCount else { return .stay }
+            words.replaceSubrange(index ... last, with: typed)
+            return Self.endsWithSeparator(text) ? next(after: last) : .box(last)
         }
         let word = typed.first ?? ""
         words[index] = word
-        let endsWord = !word.isEmpty && text.lowercased().last.map(Self.isWordLetter) == false
+        let endsWord = !word.isEmpty && Self.endsWithSeparator(text)
         let isUnique = Self.suggestions(for: word) == [word]
         return endsWord || isUnique ? next(after: index) : .stay
     }
@@ -86,6 +99,7 @@ struct RecoveryPhraseEntry: Equatable {
     /// A chosen suggestion fills the box and moves on.
     mutating func choose(_ word: String, at index: Int) -> Focus {
         guard words.indices.contains(index) else { return .stay }
+        hasTooManyWords = false
         words[index] = word
         return next(after: index)
     }
@@ -111,12 +125,20 @@ struct RecoveryPhraseEntry: Equatable {
     }
 
     private mutating func fill(with typed: [String]) {
+        guard typed.count <= SeedConstants.maxWordCount else {
+            hasTooManyWords = true
+            return
+        }
         words = MnemonicUtils.wordsToFields(typed)
         wordCount = typed.count > SeedConstants.wordCount12 ? SeedConstants.wordCount24 : SeedConstants.wordCount12
     }
 
     private static func letterRuns(in text: String) -> [String] {
         text.lowercased().split { !isWordLetter($0) }.map(String.init)
+    }
+
+    private static func endsWithSeparator(_ text: String) -> Bool {
+        text.lowercased().last.map(isWordLetter) == false
     }
 
     private static func isWordLetter(_ character: Character) -> Bool {

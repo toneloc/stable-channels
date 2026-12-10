@@ -49,8 +49,10 @@ struct RestoreSeedSheet: View {
                                 .stroke(Color.revealHairline, lineWidth: 1)
                         )
 
-                    if let restoreError {
-                        Text(restoreError)
+                    if let message = restoreError ?? (entry.hasTooManyWords
+                        ? String(localized: "error_seed_word_count")
+                        : nil) {
+                        Text(message)
                             .font(.footnote)
                             .foregroundStyle(.red)
                             .multilineTextAlignment(.center)
