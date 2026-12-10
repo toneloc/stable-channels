@@ -189,15 +189,19 @@ struct OnboardingConsentRow: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                Button(action: toggle) { box }
-                    .buttonStyle(.plain)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .offset(x: offset)
-                    .accessibilityLabel(String(
-                        localized: "onboarding_consent_box",
-                        defaultValue: "I agree to the privacy policy and terms of service"
-                    ))
-                    .accessibilityAddTraits(hasAgreed ? .isSelected : [])
+                // The 44-point square around the box takes the tap, not just the 22-point box drawn in it.
+                Button(action: toggle) {
+                    box
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .offset(x: offset)
+                .accessibilityLabel(String(
+                    localized: "onboarding_consent_box",
+                    defaultValue: "I agree to the privacy policy and terms of service"
+                ))
+                .accessibilityAddTraits(hasAgreed ? .isSelected : [])
                 Text(Self.label)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
