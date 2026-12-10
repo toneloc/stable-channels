@@ -1,19 +1,22 @@
 package com.stablechannels.app.ui.settings
 
+import com.stablechannels.app.domain.seed.RecoveryPhraseEntry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-private val PHRASE = "abandon ".repeat(11) + "about"
+private val PHRASE = List(11) { "abandon" }.joinToString(" ") + " about"
+private val PHRASE_24 = List(23) { "abandon" }.joinToString(" ") + " art"
+private val OTHER_PHRASE = List(11) { "zoo" }.joinToString(" ") + " wrong"
 
 class RestoreFlowTest {
 
     private fun checking(): Pair<RestoreFlow, RestoreCheck> {
         val flow = RestoreFlow { true }
         flow.open()
-        flow.onPhraseChanged(PHRASE)
+        flow.onWordChanged(0, PHRASE)
         return flow to flow.startCheck()!!
     }
 
@@ -21,7 +24,7 @@ class RestoreFlowTest {
     fun `leaving the app during the channel check clears the phrase and opens no warning`() {
         val (flow, check) = checking()
         flow.onBackground()
-        assertEquals("", flow.phrase)
+        assertEquals(RecoveryPhraseEntry(), flow.entry)
         assertFalse(flow.isOpen)
         assertFalse(flow.isBusy)
 
@@ -57,7 +60,7 @@ class RestoreFlowTest {
         val (flow, check) = checking()
         assertTrue(flow.startApply(check.phrase))
         flow.onBackground()
-        assertEquals("", flow.phrase)
+        assertEquals(RecoveryPhraseEntry(), flow.entry)
         assertTrue(flow.isOpen)
         assertTrue(flow.isBusy)
         assertFalse(flow.startApply(check.phrase))
@@ -82,9 +85,10 @@ class RestoreFlowTest {
     }
 
     @Test
-    fun `only 12 or 24 words start the check`() {
+    fun `only 12 or 24 filled boxes start the check`() {
         val flow = RestoreFlow { true }
-        flow.onPhraseChanged("abandon about")
+        flow.onWordChanged(0, "abandon")
+        flow.onWordChanged(1, "about")
         assertNull(flow.startCheck())
         assertEquals("Seed phrase must be 12 or 24 words", flow.error)
         assertFalse(flow.isBusy)
@@ -93,7 +97,7 @@ class RestoreFlowTest {
     @Test
     fun `a phrase that fails BIP39 stops at a clear error before the channel check`() {
         val flow = RestoreFlow { it != PHRASE }
-        flow.onPhraseChanged(PHRASE)
+        flow.onWordChanged(0, PHRASE)
         assertNull(flow.startCheck())
         assertEquals("Invalid seed words", flow.error)
         assertFalse(flow.isBusy)
@@ -101,21 +105,11 @@ class RestoreFlowTest {
     }
 
     @Test
-    fun `typing the phrase fills the word cells and locks them`() {
-        val flow = RestoreFlow { true }
-        flow.onPhraseChanged(" Abandon  about ")
-        assertEquals(listOf("abandon", "about") + List(22) { "" }, flow.wordFields)
-        assertTrue(flow.isWordFieldsReadOnly)
-    }
-
-    @Test
-    fun `editing a cell rebuilds the phrase and keeps the cells editable`() {
+    fun `editing cells updates the entry and keeps the other cells`() {
         val flow = RestoreFlow { true }
         flow.onWordChanged(0, "abandon")
         flow.onWordChanged(2, " about\n")
-        assertEquals("abandon about", flow.phrase)
-        assertEquals(listOf("abandon", "", "about"), flow.wordFields.take(3))
-        assertFalse(flow.isWordFieldsReadOnly)
+        assertEquals(listOf("abandon", "", "about"), flow.entry.words.take(3))
     }
 
     @Test
@@ -123,45 +117,61 @@ class RestoreFlowTest {
         val flow = RestoreFlow { true }
         flow.onWordChanged(0, "zoo")
         flow.onWordChanged(1, " Abandon ability\nable ")
-        assertEquals(listOf("zoo", "abandon", "ability", "able", ""), flow.wordFields.take(5))
-        assertEquals("zoo abandon ability able", flow.phrase)
+        assertEquals(listOf("zoo", "abandon", "ability", "able", ""), flow.entry.words.take(5))
 
         flow.onWordChanged(0, PHRASE)
         assertEquals(PHRASE, flow.phrase)
-        assertEquals(12, flow.wordFields.count { it.isNotEmpty() })
+        assertEquals(12, flow.entry.words.count { it.isNotEmpty() })
     }
 
     @Test
-    fun `clearing the phrase unlocks the word cells`() {
+    fun `a numbered paste fills the boxes with just the words`() {
         val flow = RestoreFlow { true }
-        flow.onPhraseChanged(PHRASE)
-        flow.onPhraseChanged("")
-        assertFalse(flow.isWordFieldsReadOnly)
-    }
-
-    @Test
-    fun `a numbered paste shows the format error`() {
-        val flow = RestoreFlow { true }
-        assertNull(flow.formatError)
-        flow.onPhraseChanged(
-            PHRASE.split(" ").mapIndexed { i, w -> "${i + 1}. $w" }.joinToString(" ")
+        flow.onWordChanged(
+            0,
+            PHRASE.split(" ").mapIndexed { i, w -> "${i + 1}. $w" }.joinToString(" "),
         )
-        assertFalse(flow.canRestore)
-        assertEquals("Enter only the words, without numbers or punctuation", flow.formatError)
-        flow.onPhraseChanged(PHRASE)
-        assertNull(flow.formatError)
+        assertTrue(flow.canRestore)
+        assertEquals(PHRASE, flow.phrase)
+        assertNull(flow.inputNote)
     }
 
     @Test
-    fun `restore is allowed only with 12 or 24 letter-only words and nothing running`() {
+    fun `pasting more than 24 words keeps restore off and shows word count error`() {
         val flow = RestoreFlow { true }
-        flow.onPhraseChanged("abandon about")
+        flow.onWordChanged(0, "zoo $PHRASE_24")
         assertFalse(flow.canRestore)
-        flow.onPhraseChanged(PHRASE)
+        assertEquals("Seed phrase must be 12 or 24 words", flow.inputNote)
+    }
+
+    @Test
+    fun `hidden words past 12 keep restore off and explain why`() {
+        val flow = RestoreFlow { true }
+        flow.onWordChanged(0, PHRASE_24)
+        flow.onWordCountChanged(12)
+        assertFalse(flow.canRestore)
+        assertEquals(
+            "Words 13 to 24 are filled. Switch to 24 words to restore.",
+            flow.inputNote,
+        )
+        flow.onWordCountChanged(24)
         assertTrue(flow.canRestore)
-        flow.onPhraseChanged(PHRASE.replace("about", "ab0ut"))
+        assertNull(flow.inputNote)
+    }
+
+    @Test
+    fun `restore is allowed only with valid BIP39 words, checksum, and nothing running`() {
+        val flow = RestoreFlow()
+        flow.onWordChanged(0, "abandon")
         assertFalse(flow.canRestore)
-        flow.onPhraseChanged(PHRASE)
+
+        val badChecksum = List(12) { "abandon" }.joinToString(" ")
+        flow.onWordChanged(0, badChecksum)
+        assertFalse(flow.canRestore)
+
+        flow.onWordChanged(0, PHRASE)
+        assertTrue(flow.canRestore)
+
         flow.startCheck()
         assertFalse(flow.canRestore)
     }
@@ -169,7 +179,7 @@ class RestoreFlowTest {
     @Test
     fun `the check uses the normalized phrase and still matches it`() {
         val flow = RestoreFlow { true }
-        flow.onPhraseChanged("  " + PHRASE.uppercase().replace(" ", "\n "))
+        flow.onWordChanged(0, "  " + PHRASE.uppercase().replace(" ", "\n "))
         val check = flow.startCheck()!!
         assertEquals(PHRASE, check.phrase)
         assertEquals(PHRASE, flow.onChecked(check, channelExists = false))
@@ -179,16 +189,14 @@ class RestoreFlowTest {
     fun `leaving the app or closing clears the word cells`() {
         val flow = RestoreFlow { true }
         flow.open()
-        flow.onPhraseChanged(PHRASE)
+        flow.onWordChanged(0, PHRASE)
         flow.onBackground()
-        assertTrue(flow.wordFields.all { it.isEmpty() })
-        assertFalse(flow.isWordFieldsReadOnly)
+        assertEquals(RecoveryPhraseEntry(), flow.entry)
 
         flow.open()
         flow.onWordChanged(0, "abandon")
         flow.close()
-        assertTrue(flow.wordFields.all { it.isEmpty() })
-        assertEquals("", flow.phrase)
+        assertEquals(RecoveryPhraseEntry(), flow.entry)
     }
 
     /** Check A, leave the app, come back with the same phrase and start check B. */
@@ -196,7 +204,7 @@ class RestoreFlowTest {
         val (flow, checkA) = checking()
         flow.onBackground()
         flow.open()
-        flow.onPhraseChanged(PHRASE)
+        flow.onWordChanged(0, PHRASE)
         return Triple(flow, checkA, flow.startCheck()!!)
     }
 
@@ -226,14 +234,12 @@ class RestoreFlowTest {
         assertFalse(flow.isBusy)
     }
 
-    private val OTHER_PHRASE = "zoo ".repeat(11) + "wrong"
-
     @Test
     fun `restore anyway restores the phrase that was checked, not one edited after`() {
         val (flow, check) = checking()
         assertNull(flow.onChecked(check, channelExists = true))
 
-        flow.onPhraseChanged(OTHER_PHRASE)
+        flow.onWordChanged(0, OTHER_PHRASE)
 
         assertEquals(PHRASE, flow.confirmWarning())
     }
@@ -251,7 +257,7 @@ class RestoreFlowTest {
     @Test
     fun `a check whose phrase was edited ends without restoring or warning`() {
         val (flow, check) = checking()
-        flow.onPhraseChanged(OTHER_PHRASE)
+        flow.onWordChanged(0, OTHER_PHRASE)
 
         assertNull(flow.onChecked(check, channelExists = false))
         assertNull(flow.warning)

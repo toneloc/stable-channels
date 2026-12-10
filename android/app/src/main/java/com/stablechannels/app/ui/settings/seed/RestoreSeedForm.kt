@@ -1,8 +1,8 @@
 package com.stablechannels.app.ui.settings.seed
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,166 +11,236 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Restore
-import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.stablechannels.app.domain.seed.MnemonicInput
+import com.stablechannels.app.R
+import com.stablechannels.app.domain.seed.RecoveryPhraseEntry
+import com.stablechannels.app.ui.components.InkButton
 import com.stablechannels.app.ui.settings.RestoreFlow
+import com.stablechannels.app.ui.settings.RestoreInputNote
+import com.stablechannels.app.ui.theme.AppSizes
 
-/** The restore sheet body: warning, phrase field, word cells and the Restore button. */
+/**
+ * The restore sheet body: optional replace warning, 12/24 word switch, numbered word boxes,
+ * validation note, Restore button, and keyboard suggestion bar.
+ */
 @Composable
 internal fun RestoreSeedForm(
     restore: RestoreFlow,
     onRestore: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var focusedBox by remember { mutableStateOf<Int?>(null) }
+    var pendingFocus by remember { mutableStateOf<RecoveryPhraseEntry.Focus?>(null) }
+    val isEditable = !restore.isReadOnly && !restore.isBusy
+
     NoLearningTextInput {
-        Column(
-            modifier.verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
-        ) {
-            RestoreHeader()
-            PhraseField(restore.phrase, enabled = !restore.isBusy, restore::onPhraseChanged)
-            SeedWordGrid(
-                wordFields = restore.wordFields,
-                isReadOnly = restore.isWordFieldsReadOnly || restore.isBusy,
-                wordCount = MnemonicInput.detectWordCount(restore.phrase),
-                onWordChanged = restore::onWordChanged,
-            )
-            (restore.formatError ?: restore.error)?.let {
-                Text(it, fontSize = 12.sp, color = RevealColors.red)
-            }
-            RestoreButton(restore.canRestore, isBusy = restore.isBusy, onClick = onRestore)
-        }
-    }
-}
-
-@Composable
-private fun RestoreHeader() {
-    Column(
-        Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Icon(Icons.Filled.Restore, null, Modifier.size(48.dp), tint = RevealColors.orange)
-        Text("Restore Seed", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        WarningBanner()
-        Text(
-            "Enter your 12 or 24 word seed phrase",
-            fontSize = 16.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-        )
-    }
-}
-
-@Composable
-private fun WarningBanner() {
-    Column(
-        Modifier.fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(RevealColors.orange.copy(alpha = 0.1f))
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Filled.Warning, null, tint = RevealColors.orange)
-            Text(
-                "Partial Recovery Warning",
-                Modifier.padding(start = 8.dp),
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
-        Text(
-            "This recovery will restore onchain funds but NOT Lightning channel state. Lightning " +
-                "funds will be lost and may require LSP force-close.",
-            fontSize = 12.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Text(
-            "Please withdraw all BTC before proceeding. Existing wallet data will be completely " +
-                "overwritten.",
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = RevealColors.red,
-        )
-    }
-}
-
-@Composable
-private fun PhraseField(phrase: String, enabled: Boolean, onPhraseChanged: (String) -> Unit) {
-    val style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 17.sp)
-    BasicTextField(
-        value = phrase,
-        onValueChange = onPhraseChanged,
-        modifier =
-            Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(RevealColors.secondaryGroupedBackground)
-                .padding(16.dp),
-        enabled = enabled,
-        textStyle = style.copy(color = LocalContentColor.current),
-        keyboardOptions = SeedKeyboardOptions,
-        minLines = 5,
-        maxLines = 10,
-        cursorBrush = SolidColor(LocalContentColor.current),
-        decorationBox = { field ->
-            if (phrase.isEmpty()) {
+        Column(modifier) {
+            Column(
+                Modifier.weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(24.dp),
+            ) {
                 Text(
-                    "word1 word2 word3...",
-                    style = style,
+                    text = stringResource(R.string.restore_phrase_instruction),
+                    modifier = Modifier.fillMaxWidth(),
+                    fontSize = 15.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                if (restore.warnsAboutReplacing) ReplaceNote()
+                WordCountPicker(
+                    selectedCount = restore.entry.wordCount,
+                    enabled = isEditable,
+                    onSelect = restore::onWordCountChanged,
+                )
+                val gridShape = RoundedCornerShape(AppSizes.CardCornerRadius)
+                Column(
+                    Modifier.fillMaxWidth()
+                        .clip(gridShape)
+                        .background(RevealColors.secondaryGroupedBackground)
+                        .border(1.dp, RevealColors.hairline, gridShape)
+                        .padding(14.dp)
+                ) {
+                    SeedWordGrid(
+                        entry = restore.entry,
+                        isEditable = isEditable,
+                        focusedBox = focusedBox,
+                        pendingFocus = pendingFocus,
+                        onFocusConsumed = { pendingFocus = null },
+                        onFocusChanged = { index, isFocused ->
+                            if (isFocused) focusedBox = index
+                            else if (focusedBox == index) focusedBox = null
+                        },
+                        onWordChanged = { index, text ->
+                            pendingFocus = restore.onWordChanged(index, text)
+                        },
+                        onNextBox = { pendingFocus = it },
+                    )
+                }
+                val note =
+                    restore.error
+                        ?: when (restore.inputNoteKind) {
+                            RestoreInputNote.TOO_MANY_WORDS ->
+                                stringResource(R.string.error_seed_word_count)
+                            RestoreInputNote.HIDDEN_WORDS ->
+                                stringResource(R.string.restore_hidden_words)
+                            null -> null
+                        }
+                if (note != null) {
+                    Text(
+                        text = note,
+                        modifier = Modifier.fillMaxWidth(),
+                        fontSize = 13.sp,
+                        color = RevealColors.red,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                RestoreButton(
+                    canRestore = restore.canRestore,
+                    isBusy = restore.isBusy,
+                    onClick = onRestore,
                 )
             }
-            field()
-        },
-    )
+            val activeIndex = focusedBox
+            val suggestions =
+                if (isEditable && activeIndex != null && activeIndex < restore.entry.wordCount) {
+                    RecoveryPhraseEntry.suggestions(restore.entry.words[activeIndex])
+                } else {
+                    emptyList()
+                }
+            SeedSuggestionBar(
+                suggestions = suggestions,
+                onSelect = { word ->
+                    if (activeIndex != null) {
+                        pendingFocus = restore.onSuggestionChosen(activeIndex, word)
+                    }
+                },
+            )
+        }
+    }
 }
 
 @Composable
-private fun RestoreButton(isValid: Boolean, isBusy: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(14.dp)
+private fun ReplaceNote() {
+    val shape = RoundedCornerShape(AppSizes.SmallCardCornerRadius)
     Row(
-        Modifier.fillMaxWidth()
-            .clip(shape)
-            .background(RevealColors.secondaryGroupedBackground)
-            .border(
-                1.dp,
-                if (isValid) RevealColors.blue.copy(alpha = 0.3f) else Color.Transparent,
-                shape,
-            )
-            .clickable(enabled = isValid && !isBusy, role = Role.Button, onClick = onClick)
-            .padding(vertical = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically,
+        modifier =
+            Modifier.fillMaxWidth()
+                .clip(shape)
+                .background(RevealColors.secondaryGroupedBackground)
+                .border(1.dp, RevealColors.hairline, shape)
+                .padding(16.dp)
+                .semantics(mergeDescendants = true) {},
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.Top,
     ) {
-        val color = if (isValid) RevealColors.blue else MaterialTheme.colorScheme.onSurfaceVariant
-        if (isBusy) {
-            CircularProgressIndicator(Modifier.size(16.dp), color = color, strokeWidth = 2.dp)
-            Text("Restoring...", fontSize = 17.sp, color = color)
-        } else {
-            Text("Restore", fontSize = 17.sp, color = color)
+        Icon(
+            Icons.Outlined.WarningAmber,
+            contentDescription = null,
+            tint = RevealColors.brandOrange,
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                stringResource(R.string.restore_replace_title),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                stringResource(R.string.restore_replace_message),
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun WordCountPicker(selectedCount: Int, enabled: Boolean, onSelect: (Int) -> Unit) {
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        RecoveryPhraseEntry.WORD_COUNTS.forEachIndexed { index, count ->
+            SegmentedButton(
+                selected = selectedCount == count,
+                onClick = { onSelect(count) },
+                shape =
+                    SegmentedButtonDefaults.itemShape(
+                        index = index,
+                        count = RecoveryPhraseEntry.WORD_COUNTS.size,
+                    ),
+                enabled = enabled,
+                border = BorderStroke(1.dp, RevealColors.hairline),
+            ) {
+                Text(stringResource(R.string.restore_word_count_option, count))
+            }
+        }
+    }
+}
+
+@Composable
+private fun RestoreButton(canRestore: Boolean, isBusy: Boolean, onClick: () -> Unit) {
+    InkButton(
+        onClick = onClick,
+        enabled = canRestore && !isBusy,
+        modifier = Modifier.fillMaxWidth().alpha(if (canRestore) 1f else 0.4f),
+        colors =
+            ButtonDefaults.buttonColors(
+                containerColor = RevealColors.buttonFill,
+                contentColor = RevealColors.buttonLabel,
+                disabledContainerColor = RevealColors.buttonFill,
+                disabledContentColor = RevealColors.buttonLabel,
+            ),
+        minHeight = AppSizes.PrimaryButtonMinHeight,
+        restingRadius = AppSizes.PrimaryButtonMinHeight / 2,
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (isBusy) {
+                CircularProgressIndicator(
+                    Modifier.size(16.dp),
+                    color = RevealColors.buttonLabel,
+                    strokeWidth = 2.dp,
+                )
+                Text(
+                    stringResource(R.string.restoring),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            } else {
+                Text(
+                    stringResource(R.string.button_restore),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
     }
 }

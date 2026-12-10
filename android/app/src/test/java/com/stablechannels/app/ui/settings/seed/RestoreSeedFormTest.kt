@@ -7,7 +7,6 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onFirst
@@ -15,6 +14,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import com.stablechannels.app.ui.settings.RestoreFlow
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -23,7 +23,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-private val TWELVE = List(12) { "abandon" }.joinToString(" ")
+private val VALID_TWELVE = List(11) { "abandon" }.joinToString(" ") + " about"
+private val VALID_TWENTY_FOUR = List(23) { "abandon" }.joinToString(" ") + " art"
+private val BAD_CHECKSUM_TWELVE = List(12) { "abandon" }.joinToString(" ")
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -31,10 +33,11 @@ class RestoreSeedFormTest {
 
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
-    private val restore = RestoreFlow { true }
+    private val restore = RestoreFlow()
     private var restores = 0
 
-    private fun showForm() {
+    private fun showForm(warnsAboutReplacing: Boolean = true) {
+        restore.warnsAboutReplacing = warnsAboutReplacing
         compose.setContent { RestoreSeedForm(restore = restore, onRestore = { restores++ }) }
     }
 
@@ -65,40 +68,85 @@ class RestoreSeedFormTest {
     }
 
     @Test
-    fun `restore stays disabled until 12 or 24 words are entered`() {
+    fun `restore stays disabled until all boxes hold valid BIP39 words and checksum passes`() {
         showForm()
         compose.onNodeWithText("Restore").assertIsNotEnabled()
-        restore.onPhraseChanged("abandon about")
+
+        restore.onWordChanged(0, BAD_CHECKSUM_TWELVE)
         compose.onNodeWithText("Restore").assertIsNotEnabled()
 
-        restore.onPhraseChanged(TWELVE)
+        restore.onWordChanged(0, VALID_TWELVE)
         compose.onNodeWithText("Restore").performScrollTo().assertIsEnabled().performClick()
         assertEquals(1, restores)
     }
 
     @Test
-    fun `the grid shows 12 cells, then 24 once the phrase grows past 12 words`() {
+    fun `word count switch toggles between 12 and 24 boxes`() {
         showForm()
         compose.onNodeWithText("12.").assertExists()
         compose.onNodeWithText("13.").assertDoesNotExist()
-        restore.onPhraseChanged("$TWELVE about")
+        compose.onNodeWithText("24 words").performClick()
         compose.onNodeWithText("24.").assertExists()
+        compose.onNodeWithText("12 words").performClick()
+        compose.onNodeWithText("13.").assertDoesNotExist()
+    }
+
+    @Test
+    fun `hidden words past 12 disable restore and show the note`() {
+        showForm()
+        restore.onWordChanged(0, VALID_TWENTY_FOUR)
+        compose.onNodeWithText("12 words").performClick()
+        compose
+            .onNodeWithText("Words 13 to 24 are filled. Switch to 24 words to restore.")
+            .assertExists()
+        compose.onNodeWithText("Restore").assertIsNotEnabled()
+    }
+
+    @Test
+    fun `pasting more than 24 words shows word count error`() {
+        showForm()
+        restore.onWordChanged(0, "zoo $VALID_TWENTY_FOUR")
+        compose.onNodeWithText("Seed phrase must be 12 or 24 words").assertExists()
+        compose.onNodeWithText("Restore").assertIsNotEnabled()
+    }
+
+    @Test
+    fun `typing into a box shows suggestions and choosing one fills it`() {
+        showForm()
+        compose.onNodeWithContentDescription("Word 1").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Word 1").performTextInput("ab")
+        compose.onNodeWithText("ability").performClick()
+        assertEquals("ability", restore.entry.words[0])
     }
 
     @Test
     fun `a running restore shows its progress label`() {
         showForm()
-        restore.onPhraseChanged(TWELVE)
+        restore.onWordChanged(0, VALID_TWELVE)
         restore.startCheck()
         compose.onNodeWithText("Restoring...").assertIsNotEnabled()
     }
 
     @Test
     fun `the copy matches the iOS strings`() {
+        showForm(warnsAboutReplacing = true)
+        compose
+            .onNodeWithText("Type each word in order, or paste the whole phrase into any box")
+            .assertExists()
+        compose.onNodeWithText("This replaces the wallet on this phone").assertExists()
+    }
+
+    @Test
+    fun `replace note is hidden during onboarding`() {
+        showForm(warnsAboutReplacing = false)
+        compose.onNodeWithText("This replaces the wallet on this phone").assertDoesNotExist()
+    }
+
+    @Test
+    fun `invalid word outside the BIP39 list gets invalid accessibility label when unfocused`() {
         showForm()
-        compose.onNodeWithText("Restore Seed").assertExists()
-        compose.onNodeWithText("Enter your 12 or 24 word seed phrase").assertExists()
-        compose.onNodeWithText("word1 word2 word3...", useUnmergedTree = true).assertExists()
+        restore.onWordChanged(0, "aba")
+        compose.onNodeWithContentDescription("Word 1, not in the word list").assertExists()
     }
 
     @Test
@@ -106,23 +154,13 @@ class RestoreSeedFormTest {
         showForm()
         compose.onNodeWithContentDescription("Word 1").assertExists()
         compose.onNodeWithContentDescription("Word 12").assertExists()
-        restore.onPhraseChanged(TWELVE)
+        restore.onWordChanged(0, VALID_TWELVE)
         compose.onNodeWithContentDescription("Word 12").assertExists()
     }
 
     @Test
-    fun `a numbered paste shows the format error`() {
+    fun `the word cells use the no-learning seed keyboard`() {
         showForm()
-        restore.onPhraseChanged("1. abandon 2. ability")
-        compose
-            .onNodeWithText("Enter only the words, without numbers or punctuation")
-            .assertExists()
-    }
-
-    @Test
-    fun `the phrase field and word cells use the no-learning seed keyboard`() {
-        showForm()
-        assertSeedKeyboard(editorInfoOf(compose.onAllNodes(hasSetTextAction()).onFirst()))
         assertSeedKeyboard(
             editorInfoOf(compose.onAllNodesWithContentDescription("Word 1").onFirst())
         )
