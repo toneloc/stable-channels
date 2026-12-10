@@ -30,11 +30,9 @@
     <string name="restore_phrase_instruction">Type each word in order, or paste the whole phrase into any box</string>
     <string name="restore_replace_title">This replaces the wallet on this phone</string>
     <string name="restore_replace_message">The phrase brings back onchain funds, not Lightning channel state, so Lightning funds can be lost and may need a force close by the LSP. Withdraw all bitcoin first.</string>
-    <string name="restore_word_count">Phrase length</string>
     <string name="restore_word_count_option">%1$d words</string>
     <string name="restore_hidden_words">Words 13 to 24 are filled. Switch to 24 words to restore.</string>
     <string name="error_seed_word_count">Seed phrase must be 12 or 24 words</string>
-    <string name="error_seed_invalid_words">Invalid seed words</string>
     <string name="button_restore">Restore</string>
     <string name="restoring">Restoring...</string>
     <string name="button_cancel">Cancel</string>

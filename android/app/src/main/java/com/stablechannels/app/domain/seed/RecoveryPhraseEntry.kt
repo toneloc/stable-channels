@@ -55,7 +55,7 @@ data class RecoveryPhraseEntry(
         if (at !in words.indices) return EditResult(this, Focus.Stay)
         val typed = letterRuns(text)
         if (typed.size >= MnemonicInput.WORD_COUNT_12) {
-            val filled = fill(typed)
+            val filled = fill(separating(words[at], typed))
             if (filled.hasTooManyWords) return EditResult(filled, Focus.Stay)
             val firstEmpty = filled.words.take(filled.wordCount).indexOf("").takeIf { it >= 0 }
             val focus = firstEmpty?.let(Focus::Box) ?: Focus.Done
@@ -147,6 +147,26 @@ data class RecoveryPhraseEntry(
             }
             if (start >= 0) runs.add(lower.substring(start))
             return runs
+        }
+
+        /**
+         * A phrase pasted beside letters already in the box arrives joined to them ("ab" + "abandon
+         * ..."). The letters are dropped from the end word they joined when that alone turns it
+         * into a list word.
+         */
+        private fun separating(letters: String, runs: List<String>): List<String> {
+            if (letters.isEmpty() || runs.isEmpty()) return runs
+            fun splits(joined: String, word: String) =
+                !MnemonicInput.isBIP39Word(joined) && MnemonicInput.isBIP39Word(word)
+            val first = runs.first()
+            val last = runs.last()
+            return when {
+                first.startsWith(letters) && splits(first, first.removePrefix(letters)) ->
+                    listOf(first.removePrefix(letters)) + runs.drop(1)
+                last.endsWith(letters) && splits(last, last.removeSuffix(letters)) ->
+                    runs.dropLast(1) + last.removeSuffix(letters)
+                else -> runs
+            }
         }
 
         private fun endsWithSeparator(text: String): Boolean {

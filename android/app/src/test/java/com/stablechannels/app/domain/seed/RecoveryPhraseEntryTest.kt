@@ -235,4 +235,24 @@ class RecoveryPhraseEntryTest {
         entry = entry.withWordCount(24)
         assertFalse(entry.isFilled)
     }
+
+    /** A phrase pasted after or before letters already in the box arrives joined to them. */
+    @Test
+    fun `a paste beside letters in the box drops them`() {
+        for (pasted in listOf("ab$phrase12", "${phrase12}ab")) {
+            val typed = RecoveryPhraseEntry().enter("ab", at = 0)
+            assertEquals(RecoveryPhraseEntry.Focus.Stay, typed.focus)
+            val result = typed.entry.enter(pasted, at = 0)
+            assertEquals(RecoveryPhraseEntry.Focus.Done, result.focus)
+            assertEquals(phrase12, result.entry.phrase)
+        }
+    }
+
+    @Test
+    fun `letters that join into a list word are kept`() {
+        // "ex" before a pasted "act ..." makes "exact", itself a list word, so nothing is trimmed.
+        val typed = RecoveryPhraseEntry().enter("ex", at = 0).entry
+        val pasted = "exact " + List(11) { "abandon" }.joinToString(" ")
+        assertEquals("exact", typed.enter(pasted, at = 0).entry.words[0])
+    }
 }

@@ -4,7 +4,10 @@ import android.text.InputType
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -15,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.text.AnnotatedString
 import com.stablechannels.app.ui.settings.RestoreFlow
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -163,6 +167,18 @@ class RestoreSeedFormTest {
         showForm()
         assertSeedKeyboard(
             editorInfoOf(compose.onAllNodesWithContentDescription("Word 1").onFirst())
+        )
+    }
+
+    @Test
+    fun `a refused edit does not stay in the box`() {
+        showForm()
+        val last = compose.onNodeWithContentDescription("Word 12")
+        last.performScrollTo().performTextInput("abandon ability")
+        compose.waitForIdle()
+        assertEquals("", restore.entry.words[11])
+        last.assert(
+            SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString(""))
         )
     }
 }
