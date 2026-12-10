@@ -59,11 +59,12 @@ class RecoveryPhraseEntryTest {
     // Typing
 
     @Test
-    fun `a word no other word starts with moves on`() {
+    fun `a word no other word starts with moves on once`() {
         val entry = RecoveryPhraseEntry()
         val result = entry.enter("zoo", at = 0)
         assertEquals(RecoveryPhraseEntry.Focus.Box(1), result.focus)
         assertEquals("zoo", result.entry.words[0])
+        assertEquals(RecoveryPhraseEntry.Focus.Stay, result.entry.enter("zoo", at = 0).focus)
     }
 
     @Test
@@ -196,7 +197,7 @@ class RecoveryPhraseEntryTest {
         assertFalse(entry.isFilled)
         assertEquals(before, entry.words)
 
-        entry = entry.enter("abandon", at = 0).entry
+        entry = entry.enter("able", at = 0).entry
         assertFalse(entry.hasTooManyWords)
         assertTrue(entry.isFilled)
 

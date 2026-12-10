@@ -52,7 +52,9 @@ data class RecoveryPhraseEntry(
      *    the last box. Anything outside a-z only separates words.
      */
     fun enter(text: String, at: Int): EditResult {
-        if (at !in words.indices) return EditResult(this, Focus.Stay)
+        // Unchanged text is no edit, so it never moves the cursor on (iOS fields hand it back on
+        // focus).
+        if (at !in words.indices || text == words[at]) return EditResult(this, Focus.Stay)
         val typed = letterRuns(text)
         // The second half of a phrase pasted after the first was typed fills only the boxes it
         // reaches.
