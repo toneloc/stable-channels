@@ -1289,61 +1289,66 @@ class AppState(private val context: Context) : ViewModel() {
             },
         )
 
-    fun start() {
-        nodeService.onchainSpendLocked = _pendingChannelOpen.value?.walletSynced == false
+    @Volatile private var servicesInitialized = false
+
+    private fun ensureInitialized() {
+        if (servicesInitialized) return
+        servicesInitialized = true
+        val db = DatabaseService(context)
+        databaseService = db
         viewModelScope.launch(Dispatchers.IO) {
+            databaseService?.seedHistoricalPrices()
+            _chartUpdateTrigger.value = System.currentTimeMillis()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            backfillHourlyPrices()
+            backfillDailyPrices()
+        }
+        tradeService = TradeService(nodeService, db)
+        db.markExpiredTradesUncertain()
+        _pendingTradePayments.value = db.unresolvedTradePayments()
+        refreshAllTradeOutcomes(_tradeOutcomes.value.keys + _pendingTradePayments.value.keys)
+        surfaceUnseenTradeFailure()
+
+        val auditPath = File(Constants.userDataDir(context), "audit_log.txt").absolutePath
+        AuditService.setLogPath(auditPath)
+
+        loadChannelFromDB()
+        priceService.startAutoRefresh()
+        observeConnectivity()
+
+        viewModelScope.launch(Dispatchers.IO) {
+            for ((event, ack) in nodeService.eventChannel) {
+                var succeeded = false
+                try {
+                    handleEvent(event)
+                    succeeded = true
+                } catch (e: Exception) {
+                    Log.e("AppState", "Event handler threw — not acknowledging", e)
+                } finally {
+                    ack.complete(succeeded)
+                }
+            }
+        }
+    }
+
+    fun start() {
+        viewModelScope.launch(Dispatchers.IO) { startAndAwait() }
+    }
+
+    suspend fun startAndAwait() {
+        isInitialized = true
+        nodeService.onchainSpendLocked = _pendingChannelOpen.value?.walletSynced == false
+        withContext(Dispatchers.IO) {
             try {
-                val db = DatabaseService(context)
-                databaseService = db
-                launch {
-                    databaseService?.seedHistoricalPrices()
-                    _chartUpdateTrigger.value = System.currentTimeMillis()
-                }
-                launch {
-                    backfillHourlyPrices()
-                    backfillDailyPrices()
-                }
-                tradeService = TradeService(nodeService, db)
-                db.markExpiredTradesUncertain()
-                _pendingTradePayments.value = db.unresolvedTradePayments()
-                refreshAllTradeOutcomes(
-                    _tradeOutcomes.value.keys + _pendingTradePayments.value.keys
-                )
-                surfaceUnseenTradeFailure()
-
-                val auditPath = File(Constants.userDataDir(context), "audit_log.txt").absolutePath
-                AuditService.setLogPath(auditPath)
-
-                // Load cached channel state so UI has correct slider/values immediately
-                loadChannelFromDB()
-                priceService.startAutoRefresh()
-                observeConnectivity()
-
-                // Consume LDK events. Each event carries a CompletableDeferred; completing it
-                // unblocks NodeService so it can call n.eventHandled() and fetch the next event.
-                launch {
-                    for ((event, ack) in nodeService.eventChannel) {
-                        var succeeded = false
-                        try {
-                            handleEvent(event)
-                            succeeded = true
-                        } catch (e: Exception) {
-                            Log.e("AppState", "Event handler threw — not acknowledging", e)
-                        } finally {
-                            ack.complete(succeeded)
-                        }
-                    }
-                }
-
-                val seedFile = File(Constants.userDataDir(context), "keys_seed")
-                val seedPhraseFile = File(Constants.userDataDir(context), "seed_phrase")
-                val hasExistingWallet = seedFile.exists() || seedPhraseFile.exists()
+                ensureInitialized()
+                val hasExistingWallet = WalletFiles.existInAppWallet(context)
 
                 if (hasExistingWallet) {
                     if (!_isOnline.value) {
                         AuditService.log("STARTUP_ALREADY_OFFLINE", emptyMap())
                         deferNodeStartUntilOnline()
-                        return@launch
+                        return@withContext
                     }
                     chainUrl = resolveChainUrl()
                     val hasCachedChannel = _stableChannel.value.userChannelId.isNotEmpty()
@@ -1356,7 +1361,7 @@ class AppState(private val context: Context) : ViewModel() {
                     if (!waitForBackgroundService()) {
                         _isSyncing.value = false
                         scheduleNodeStartRetry()
-                        return@launch
+                        return@withContext
                     }
                     loadChannelFromDB() // reload — SPS may have incremented backingSats while we
                     // waited
@@ -1404,7 +1409,7 @@ class AppState(private val context: Context) : ViewModel() {
                     if (!_isOnline.value) {
                         AuditService.log("WALLET_CREATE_ALREADY_OFFLINE", emptyMap())
                         _phase.value = Phase.OFFLINE
-                        return@launch
+                        return@withContext
                     }
                     chainUrl = resolveChainUrl()
                     _phase.value = Phase.SYNCING
@@ -1854,11 +1859,7 @@ class AppState(private val context: Context) : ViewModel() {
     private val isRetryingConnection = MutableStateFlow(false)
     val isRetrying: StateFlow<Boolean> = isRetryingConnection.asStateFlow()
 
-    fun hasExistingWallet(): Boolean {
-        val seedFile = File(Constants.userDataDir(context), "keys_seed")
-        val seedPhraseFile = File(Constants.userDataDir(context), "seed_phrase")
-        return seedFile.exists() || seedPhraseFile.exists()
-    }
+    fun hasExistingWallet(): Boolean = WalletFiles.existInAppWallet(context)
 
     fun setPhaseWallet() {
         _phase.value = Phase.WALLET
@@ -5616,6 +5617,8 @@ class AppState(private val context: Context) : ViewModel() {
      * happened.
      */
     suspend fun startRestoredNode(mnemonic: String, channelMayExist: Boolean) {
+        isInitialized = true
+        ensureInitialized()
         ownForceClose.clear()
         nodeService.stop()
         // A restored seed is a different node: the old wallet's open and invoice are not its own.
@@ -5629,6 +5632,13 @@ class AppState(private val context: Context) : ViewModel() {
         toRemoteRecovery.startAfterRestore(fundingTxid, fundingVout, repeat = channelMayExist)
         chainUrl = resolveChainUrl()
         nodeService.start(Network.BITCOIN, chainUrl, mnemonic)
+        cacheNodeId()
+        resetNodeStartRetryState()
+        _phase.value = Phase.WALLET
+        connectMempoolWebSocket()
+        reregisterPushTokenIfNeeded()
+        startStabilityTimer()
+        coldStartPending = false
     }
 
     private fun publishClosedChannelFunds() {

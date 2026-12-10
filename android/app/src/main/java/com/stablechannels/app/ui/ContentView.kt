@@ -34,6 +34,7 @@ import com.stablechannels.app.ui.components.BalanceScaleKinematics.Stage
 import com.stablechannels.app.ui.components.InkButton
 import com.stablechannels.app.ui.components.OfflinePageView
 import com.stablechannels.app.ui.components.UnifiedBalanceLaunchView
+import com.stablechannels.app.ui.onboarding.OnboardingIntroLayer
 
 @Composable
 fun ContentView(appState: AppState) {
@@ -58,6 +59,7 @@ fun ContentView(appState: AppState) {
                 )
             Phase.ERROR -> ErrorView(errorMessage) { appState.start() }
         }
+        OnboardingIntroLayer(appState)
     }
 }
 
