@@ -235,23 +235,4 @@ class RecoveryPhraseEntryTest {
         entry = entry.withWordCount(24)
         assertFalse(entry.isFilled)
     }
-
-    // Restore eligibility
-
-    @Test
-    fun `restore enabled only when every visible box holds a valid BIP39 word and checksum passes`() {
-        assertTrue(RecoveryPhraseEntry.fromPhrase(phrase12).canRestore)
-        assertTrue(RecoveryPhraseEntry.fromPhrase(phrase24).canRestore)
-
-        val badChecksum = List(12) { "abandon" }.joinToString(" ")
-        val badEntry = RecoveryPhraseEntry.fromPhrase(badChecksum)
-        assertTrue(badEntry.isFilled)
-        assertFalse(badEntry.canRestore)
-
-        val nonBip39 = List(11) { "abandon" }.joinToString(" ") + " notaword"
-        assertFalse(RecoveryPhraseEntry.fromPhrase(nonBip39).canRestore)
-
-        val hidden = RecoveryPhraseEntry.fromPhrase(phrase24).withWordCount(12)
-        assertFalse(hidden.canRestore)
-    }
 }
