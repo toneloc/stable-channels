@@ -248,6 +248,15 @@ final class OnboardingIntroTests: XCTestCase {
         XCTAssertTrue(OnboardingIntroStore(defaults: defaults).hasFinished)
     }
 
+    /// A build without stability makes no stability payments, so its notifications page says nothing of them.
+    func testTheNotificationsPageMentionsStabilityOnlyInABuildWithIt() {
+        let plain = OnboardingIntroPageView.notificationsCopy(stabilityEnabled: false)
+        XCTAssertFalse((plain.title + plain.subtitle).localizedCaseInsensitiveContains("stab"))
+        XCTAssertFalse(plain.subtitle.localizedCaseInsensitiveContains("dollar"))
+        let stable = OnboardingIntroPageView.notificationsCopy(stabilityEnabled: true)
+        XCTAssertEqual(stable.title, "Stay connected to stay stable")
+    }
+
     // MARK: - Existing wallet on disk
 
     func testEmptyWalletFolderIsNotAWallet() throws {

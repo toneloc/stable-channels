@@ -85,10 +85,31 @@ struct OnboardingIntroPageView: View {
         case .control:
             String(localized: "onboarding_control_title", defaultValue: "You stay in control")
         case .notifications:
-            String(localized: "onboarding_notifications_title", defaultValue: "Stay connected to stay stable")
+            Self.notificationsCopy(stabilityEnabled: BuildFeatures.stability).title
         case .ready:
             String(localized: "onboarding_ready_title", defaultValue: "Ready when you are")
         }
+    }
+
+    /// The notifications page in the build's own words: only a build with stability makes the small, frequent
+    /// payments that keep a dollar balance steady.
+    static func notificationsCopy(stabilityEnabled: Bool) -> (title: String, subtitle: String) {
+        guard stabilityEnabled else {
+            return (
+                String(localized: "onboarding_notifications_title_payments", defaultValue: "Know when bitcoin arrives"),
+                String(
+                    localized: "onboarding_notifications_subtitle_payments",
+                    defaultValue: "Turn on notifications to hear about payments as they come in, even with the app closed."
+                )
+            )
+        }
+        return (
+            String(localized: "onboarding_notifications_title", defaultValue: "Stay connected to stay stable"),
+            String(
+                localized: "onboarding_notifications_subtitle",
+                defaultValue: "Small, frequent payments keep your dollar balance steady. Turn on notifications to stay updated."
+            )
+        )
     }
 
     /// One-line captions end without a period; the two-sentence paragraph keeps its periods.
@@ -115,10 +136,7 @@ struct OnboardingIntroPageView: View {
                 defaultValue: "Back up your recovery phrase in Settings. Anyone with it can spend your bitcoin."
             )
         case .notifications:
-            String(
-                localized: "onboarding_notifications_subtitle",
-                defaultValue: "Small, frequent payments keep your dollar balance steady. Turn on notifications to stay updated."
-            )
+            Self.notificationsCopy(stabilityEnabled: BuildFeatures.stability).subtitle
         case .ready:
             String(
                 localized: "onboarding_ready_subtitle",
