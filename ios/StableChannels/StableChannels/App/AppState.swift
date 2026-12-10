@@ -2910,12 +2910,10 @@ class AppState {
             try? databaseService?.channelRepo.deleteChannel(userChannelId: "\(userChannelId)")
             stableChannel.forgetChannel()
             // If LDK can't claim this close (lost or stale channel data, #348), the funds are found
-            // by what spent the funding tx (#364). Skipped while LDK handles the close itself.
-            if let closedFunding = fundingTxid {
+            // by what spent the funding tx (#364), a cancelled open's from its ledger. Skipped while LDK handles it.
+            if let closedFunding = fundingTxid ?? channelOpenService.cancelledOpens.fundingTxid(channelId: channelId) {
                 let closedVout = savedFundingVout(for: closedFunding)
-                Task {
-                    await toRemoteRecovery.start(fundingTxid: closedFunding, fundingVout: closedVout)
-                }
+                Task { await toRemoteRecovery.start(fundingTxid: closedFunding, fundingVout: closedVout) }
             }
             // Stale after close: would otherwise link to the old channel's funding tx; its didSet clears the key.
             fundingTxid = nil
@@ -4408,10 +4406,12 @@ class AppState {
         reconcileChannelOpen()
     }
 
-    /// Settles the saved open. A cancel it ends got no close event, so the funding saved for it goes here.
+    /// Settles the saved open and, since a cancel it ends gets no close event, the wallet's saved funding.
     private func reconcileChannelOpen() {
         let step = channelOpenService.reconcile(listedChannels: channelSnapshots, lspPubkey: activeLSP.pubkey)
-        if step.clearsSavedFunding(channelsLeft: !nodeService.channels.isEmpty) { fundingTxid = nil }
+        let funding = step.savedFunding(fundingTxid, channelsLeft: !nodeService.channels.isEmpty,
+                                        cancelledFundingSeen: channelOpenService.cancelledFundingSeen)
+        if funding != fundingTxid { fundingTxid = funding }
     }
 
     // MARK: - Balance Refresh

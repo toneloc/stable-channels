@@ -56,7 +56,7 @@ enum ChannelOpenOutcome: Equatable {
                 localized: "error_channel_open_no_fee",
                 defaultValue: "The network fee could not be estimated. Try again later."
             )
-        case let .notAllowed(reason) where reason == .belowMinimum || reason == .depositSettling:
+        case let .notAllowed(reason) where [.belowMinimum, .depositSettling, .closedFundsSettling].contains(reason):
             ChannelOpenPolicy.blockedNote(reason, invoiceSecsLeft: 0)
         case .notAllowed:
             String(
@@ -74,11 +74,24 @@ enum ChannelOpenCancelOutcome: Equatable {
     case tooLate
     /// The node did not close the channel; the open goes on.
     case failed
+    /// The channel went while the cancel looked, so nothing was funded and there is nothing to close.
+    case channelGone
+
+    /// What a cancel that did not go ahead tells the user; an allowed one whose open moved on meanwhile failed.
+    init(notCancelled check: ChannelOpenPolicy.CancelCheck) {
+        switch check {
+        case .tooLate: self = .tooLate
+        case .channelGone: self = .channelGone
+        case .unanswered, .allowed: self = .failed
+        }
+    }
 
     var message: String? {
         switch self {
         case .requested:
             nil
+        case .channelGone:
+            ChannelOpenStep.refusedMessage
         case .tooLate:
             String(
                 localized: "error_channel_open_cancel_too_late",
@@ -95,6 +108,24 @@ enum ChannelOpenCancelOutcome: Equatable {
 
 /// LDK's close reason read at the service edge, so the open's domain types stay free of the node's types.
 extension ChannelOpenEvent {
+    /// The node's event as the open's rule reads it; its direction comes from the node's list.
+    init(
+        _ kind: Kind,
+        userChannelId: String,
+        counterparty: String?,
+        listed: [ChannelSnapshot],
+        closeReason: ClosureReason?
+    ) {
+        self.init(
+            kind: kind,
+            userChannelId: userChannelId,
+            counterpartyNodeId: counterparty,
+            isOutbound: listed.first { $0.userChannelId == userChannelId }?.isOutbound,
+            closeProvesFunding: Self.provesFunding(closeReason),
+            closeConfirmsCommitment: Self.confirmsCommitment(closeReason)
+        )
+    }
+
     /// A commitment on chain, or a cooperative close, which LDK reports apart for an unfunded channel.
     static func provesFunding(_ reason: ClosureReason?) -> Bool {
         confirmsCommitment(reason) || ClosedChannelFunds.isCooperative(reason)

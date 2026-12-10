@@ -38,16 +38,28 @@ extension ChannelOpenPolicy {
         return sight == .unseen && !cancelInFlight
     }
 
+    /// A cancel the node took whose close never came, say with the provider offline, can be asked again after this.
+    static let cancelRetrySecs: TimeInterval = 600
+
+    /// Whether a cancel asked for at `askedAt` still holds a second one back at `now`.
+    static func cancelInFlight(askedAt: Date?, now: Date) -> Bool {
+        askedAt.map { now < $0 + cancelRetrySecs } ?? false
+    }
+
     enum CancelCheck: Equatable {
-        case allowed, tooLate, unanswered
+        /// `channelGone`: the node no longer lists the open's channel, so nothing is left to close.
+        case allowed, tooLate, unanswered, channelGone
     }
 
     /// The last look before a cancel closes the channel, taken after a fresh wallet sync. The wallet's server can
     /// lag, so every chain server must answer that it has no such transaction: one that knows it makes the cancel
     /// too late, and one that could not be asked leaves it to a retry.
     static func cancelCheck(sight: FundingSight, channelListed: Bool, serversKnowFunding: Bool?) -> CancelCheck {
-        if sight == .seen || !channelListed {
+        if sight == .seen {
             return .tooLate
+        }
+        if !channelListed {
+            return .channelGone
         }
         guard let serversKnowFunding else { return .unanswered }
         return sight == .unseen && !serversKnowFunding ? .allowed : .tooLate

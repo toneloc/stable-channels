@@ -54,13 +54,16 @@ struct HomeView: View {
                     }
 
                     // Ticks while a live first-payment invoice holds the open back, so its minutes stay current.
-                    TimelineView(.periodic(
-                        from: .now,
-                        by: ChannelOpenPolicy
-                            .noteRedrawSecs(invoiceSecsLeft: appState.channelOpenService.invoiceSecsLeft())
-                    )) { _ in
-                        if let onchainCard {
-                            HomeSavingsSectionView(card: onchainCard, showBTC: showBTC)
+                    // Only with a card, so an empty timeline adds no gap to the stack.
+                    if onchainCard != nil {
+                        TimelineView(.periodic(
+                            from: .now,
+                            by: ChannelOpenPolicy
+                                .noteRedrawSecs(invoiceSecsLeft: appState.channelOpenService.invoiceSecsLeft())
+                        )) { _ in
+                            if let onchainCard {
+                                HomeSavingsSectionView(card: onchainCard, showBTC: showBTC)
+                            }
                         }
                     }
 

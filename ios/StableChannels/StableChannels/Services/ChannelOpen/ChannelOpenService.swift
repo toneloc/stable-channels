@@ -16,8 +16,10 @@ final class ChannelOpenService {
     private var isOpenInFlight = false
     /// A refusal ended the open while its call ran.
     private var wasRefusedInFlight = false
-    /// A cancel was asked for in this run: no second one until its close arrives.
-    private var cancelInFlight = false
+    /// When a cancel was asked for in this run: no second one until its close arrives or `cancelRetrySecs` pass.
+    private var cancelAskedAt: Date?
+    /// The funding of a cancelled open the last reconcile found the wallet lists: it reached the network after all.
+    private(set) var cancelledFundingSeen: String?
     /// The on-chain wallet lists the saved open's funding, so its balance no longer counts the coins it spent.
     private var walletListsFunding = false
     /// Read by a reconcile with no channel and no saved open, the only state the open rule uses it in.
@@ -105,17 +107,12 @@ final class ChannelOpenService {
         closeReason: ClosureReason? = nil,
         now: Date = Date()
     ) -> ChannelOpenStep {
-        let event = ChannelOpenEvent(
-            kind: kind,
-            userChannelId: userChannelId,
-            counterpartyNodeId: counterparty,
-            isOutbound: listedChannels.first { $0.userChannelId == userChannelId }?.isOutbound,
-            closeProvesFunding: ChannelOpenEvent.provesFunding(closeReason),
-            closeConfirmsCommitment: ChannelOpenEvent.confirmsCommitment(closeReason)
-        )
         let step = ChannelOpenPolicy.step(
             open: pendingOpen,
-            event: event,
+            event: ChannelOpenEvent(
+                kind, userChannelId: userChannelId, counterparty: counterparty, listed: listedChannels,
+                closeReason: closeReason
+            ),
             lspPubkey: lspPubkey,
             knownChannelIds: knownChannelIds,
             ended: store.endedOpen,
@@ -147,13 +144,14 @@ final class ChannelOpenService {
             now: now
         )
         commit(step, userChannelId: pendingOpen?.userChannelId)
+        if !ChannelOpenPolicy.cancelInFlight(askedAt: cancelAskedAt, now: now) { cancelAskedAt = nil }
         let listsFunding = pendingOpen == openBefore ? listsFundingBefore : opener.listsFunding(of: pendingOpen)
         openChannel = pendingOpen.flatMap { open in listedChannels.first { open.owns($0, lspPubkey: lspPubkey) } }
         fundingSight = pendingOpen.flatMap {
             opener.fundingSight($0, confirmations: openChannel?.confirmations ?? 0, walletListsFunding: listsFunding)
         }
         walletListsFunding = listsFunding
-        cancelledOpens.dropFundingsSeen()
+        cancelledFundingSeen = cancelledOpens.dropFundingsSeen().first
         // The scan reads every payment, and only an open with no channel and no saved open uses it.
         if listedChannels.isEmpty, pendingOpen == nil {
             newestDepositConfirmations = opener.newestDepositConfirmations()
@@ -182,7 +180,8 @@ final class ChannelOpenService {
             invoiceSecsLeft: invoiceSecsLeft(now: now),
             feeSats: quotedFeeSats,
             newestDepositConfirmations: newestDepositConfirmations,
-            isNodeRunning: opener.isRunning
+            isNodeRunning: opener.isRunning,
+            lightningSats: wallet.lightningSats
         ))
     }
 
@@ -191,7 +190,7 @@ final class ChannelOpenService {
     }
 
     var canCancel: Bool {
-        ChannelOpenPolicy.canCancel(pendingOpen, sight: fundingSight, cancelInFlight: cancelInFlight)
+        ChannelOpenPolicy.canCancel(pendingOpen, sight: fundingSight, cancelInFlight: cancelAskedAt != nil)
     }
 
     var progress: ChannelOpenProgress? {
@@ -201,19 +200,19 @@ final class ChannelOpenService {
     /// Gives up an open whose funding never reached the network by closing its channel, once a fresh wallet
     /// sync and every chain server at `chainURLs` agree. The funding stays saved, so on-chain sends stay held,
     /// until the close arrives.
-    func cancel(chainURLs: [String]) async -> ChannelOpenCancelOutcome {
+    func cancel(chainURLs: [String], now: Date = Date()) async -> ChannelOpenCancelOutcome {
         guard let asked = pendingOpen, canCancel else {
             log("CHANNEL_OPEN_CANCEL_REFUSED", [:])
             return .tooLate
         }
         // Held through the checks, so a second tap does not ask again.
-        cancelInFlight = true
+        cancelAskedAt = now
         let checker = ChannelOpenCancelCheck(opener: opener, chainServers: makeChainServers(chainURLs))
         let (check, channel) = await checker.run(asked)
         guard check == .allowed, let channel, var open = pendingOpen, open == asked else {
-            cancelInFlight = false
+            cancelAskedAt = nil
             log("CHANNEL_OPEN_CANCEL_REFUSED", ["check": "\(check)"])
-            return check == .tooLate ? .tooLate : .failed
+            return ChannelOpenCancelOutcome(notCancelled: check)
         }
         open.cancelRequested = true
         open.cancelChannelId = channel.channelId
@@ -227,7 +226,7 @@ final class ChannelOpenService {
         } catch {
             // The channel is still there, so the open goes on as it was, with a cancel from before a relaunch kept.
             save(asked)
-            cancelInFlight = false
+            cancelAskedAt = nil
             log("CHANNEL_OPEN_CANCEL_FAILED", ["error": "\(error)"])
             return .failed
         }
@@ -285,7 +284,7 @@ final class ChannelOpenService {
         // Read for the open as it was; the next reconcile reads it again.
         fundingSight = nil
         walletListsFunding = false
-        if pendingOpen == nil { cancelInFlight = false }
+        if pendingOpen == nil { cancelAskedAt = nil }
         log("CHANNEL_OPEN_STEP", ["step": "\(step)", "user_channel_id": userChannelId ?? ""])
     }
 

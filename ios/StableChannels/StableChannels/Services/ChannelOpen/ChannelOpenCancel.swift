@@ -59,10 +59,21 @@ struct CancelledChannelOpens {
         store.cancelledOpens[channelId] = txid
     }
 
-    func dropFundingsSeen() {
+    /// The funding of the cancelled open whose channel is `channelId`, while the ledger keeps it.
+    func fundingTxid(channelId: String) -> String? {
+        store.cancelledOpens[channelId]
+    }
+
+    /// Drops the cancelled opens whose funding the wallet lists, and returns those fundings: they reached the
+    /// network after all.
+    @discardableResult
+    func dropFundingsSeen() -> [String] {
+        var seen: [String] = []
         for (channelId, txid) in store.cancelledOpens where opener.listsOnchainTx(txid) {
             store.cancelledOpens[channelId] = nil
+            seen.append(txid)
             log("CHANNEL_OPEN_CANCELLED_FUNDING_SEEN", ["channel_id": channelId, "funding_txid": txid])
         }
+        return seen
     }
 }

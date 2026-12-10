@@ -152,7 +152,7 @@ final class ChannelOpenCancelTests: XCTestCase {
         opener.channelsAfterSync = []
         let gone = await service.cancel(chainURLs: urls)
 
-        XCTAssertEqual([listed, confirmed, gone], [.tooLate, .tooLate, .tooLate])
+        XCTAssertEqual([listed, confirmed, gone], [.tooLate, .tooLate, .channelGone])
         XCTAssertEqual(opener.closeCalls, [])
         XCTAssertEqual(store.pendingOpen?.cancelRequested, false)
     }
@@ -195,7 +195,7 @@ final class ChannelOpenCancelTests: XCTestCase {
 
         let outcome = await service.cancel(chainURLs: urls)
 
-        XCTAssertEqual(outcome, .tooLate)
+        XCTAssertEqual(outcome, .channelGone)
         XCTAssertEqual(opener.closeCalls, [])
         XCTAssertEqual(store.pendingOpen?.cancelRequested, false)
     }

@@ -490,7 +490,8 @@ class NodeService: AppNodeService {
                 )
             }
         }.value
-        refreshChannels()
+        // Back on the main actor: views read the observed channel list there.
+        await MainActor.run { refreshChannels() }
         return userChannelId
     }
 
@@ -502,8 +503,7 @@ class NodeService: AppNodeService {
         guard let node else { throw NodeServiceError.notRunning }
         // A full wallet sync blocks on the chain server; keep it off the caller's actor.
         try await Task.detached(priority: .userInitiated) { try node.syncWallets() }.value
-        refreshChannels()
-        return channels.map(ChannelSnapshot.init)
+        return await MainActor.run { listChannels() }
     }
 
     func listChannels() -> [ChannelSnapshot] {
