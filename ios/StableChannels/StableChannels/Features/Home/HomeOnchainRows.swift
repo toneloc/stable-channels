@@ -166,6 +166,14 @@ enum HomeOnchainRows {
         return card
     }
 
+    /// The Onchain Account header's USD figure. Returns nil when the wallet holds onchain sats and
+    /// has no BTC/USD quote, so the view can show a placeholder in place of $0.00.
+    static func headerUSDText(sats: UInt64, btcPrice: Double) -> String? {
+        guard sats > 0 else { return 0.0.usdFormatted }
+        guard btcPrice > 0 else { return nil }
+        return BitcoinUnits.usd(sats: sats, price: btcPrice).usdFormatted
+    }
+
     /// Signed amount: USD at `btcPrice`, or spaced BTC when asked for or when the price is unknown.
     static func amountText(sats: UInt64, btcPrice: Double, showBTC: Bool,
                            sign: HomeOnchainRow.Sign = .neutral) -> String {

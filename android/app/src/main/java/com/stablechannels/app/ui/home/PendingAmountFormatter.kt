@@ -18,6 +18,16 @@ object PendingAmountFormatter {
         return sign + (amountUSD?.usdFormatted() ?: "${amountSats.btcSpacedFormatted()} BTC")
     }
 
+    /**
+     * The Onchain Account header's USD figure. Returns a dash when the wallet holds onchain sats
+     * and has no BTC/USD quote; the Total Balance shows "Fetching price..." in that state.
+     */
+    fun onchainHeaderText(onchainSats: Long, btcPrice: Double): String {
+        if (onchainSats <= 0) return 0.0.usdFormatted()
+        if (btcPrice <= 0) return "\u2014"
+        return ((onchainSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice).usdFormatted()
+    }
+
     fun moveToLightningLabel(spendableSats: Long, btcPrice: Double): String {
         return if (btcPrice > 0) {
             val spendableUSD = (spendableSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice
