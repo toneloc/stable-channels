@@ -78,9 +78,10 @@ enum OnboardingIntro {
         return pages[(index + 1)...].first { !showsSkip(on: $0) }
     }
 
-    /// "Your wallet is ready" only when it is true: a new wallet was chosen and its seed is on disk.
-    static func showsFinishMoment(after exit: OnboardingIntroExit, hasWallet: Bool) -> Bool {
-        exit == .createWallet && hasWallet
+    /// "Your wallet is ready" only when it is true: a new wallet was chosen and its node runs. A seed on
+    /// disk is not enough, since it is saved before a start that can still fail.
+    static func showsFinishMoment(after exit: OnboardingIntroExit, isWalletRunning: Bool) -> Bool {
+        exit == .createWallet && isWalletRunning
     }
 
     /// Never once finished or skipped. Shows on a fresh install, and again if the app was closed
@@ -100,6 +101,24 @@ enum OnboardingIntro {
     /// and so does a finished intro, since "Create wallet" finished it before the seed was saved.
     static func startsWalletAtLaunch(store: OnboardingIntroStoring, hasWallet: Bool) -> Bool {
         hasWallet || store.hasFinished
+    }
+
+    /// The layer's own launch start: as `startsWalletAtLaunch`, never in the unit-test host, where a running
+    /// node and the intro's animations would disturb timing-sensitive tests.
+    static func runsLaunchStart(store: OnboardingIntroStoring, hasWallet: Bool, isTestHost: Bool) -> Bool {
+        !isTestHost && startsWalletAtLaunch(store: store, hasWallet: hasWallet)
+    }
+
+    /// One wallet start per launch, and none over a node already running: an interrupted restore's retry
+    /// can start one without the layer.
+    static func startsWallet(hasStarted: Bool, isNodeRunning: Bool) -> Bool {
+        !hasStarted && !isNodeRunning
+    }
+
+    /// "I already have a wallet" waits while a node flow runs (a launch start), so restore never races it,
+    /// and is dropped once the intro closed: Create wallet ended it, and Home must not get the sheet.
+    static func restoreCanOpen(wantsRestore: Bool, showsIntro: Bool, isNodeBusy: Bool) -> Bool {
+        wantsRestore && showsIntro && !isNodeBusy
     }
 
     /// Whether the intro shows at this launch, read from the store. Only a query: the layer marks the

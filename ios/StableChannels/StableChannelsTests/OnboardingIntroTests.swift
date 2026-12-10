@@ -33,13 +33,9 @@ final class OnboardingIntroTests: XCTestCase {
         XCTAssertEqual(OnboardingIntro.progress(of: .control, in: pages), 0.75)
     }
 
-    func testBeamIsFullOnTheLastPage() {
-        let pages = OnboardingIntro.pages(stabilityEnabled: true, asksNotifications: true)
-        XCTAssertEqual(OnboardingIntro.progress(of: .ready, in: pages), 1)
-    }
-
-    func testBeamIsEmptyForAPageNotShown() {
+    func testBeamIsFullOnTheLastPageAndEmptyForAPageNotShown() {
         let pages = OnboardingIntro.pages(stabilityEnabled: false, asksNotifications: false)
+        XCTAssertEqual(OnboardingIntro.progress(of: .ready, in: pages), 1)
         XCTAssertEqual(OnboardingIntro.progress(of: .stability, in: pages), 0)
     }
 
@@ -98,14 +94,12 @@ final class OnboardingIntroTests: XCTestCase {
         XCTAssertFalse(OnboardingIntro.showsSkip(on: .ready))
     }
 
-    func testSkipLandsOnTheNotificationsQuestionFirst() {
-        let pages = OnboardingIntro.pages(stabilityEnabled: true, asksNotifications: true)
-        XCTAssertEqual(OnboardingIntro.skipTarget(from: .welcome, in: pages), .notifications)
-    }
-
-    func testSkipLandsOnTheWalletChoiceOnceNotificationsAreAnswered() {
-        let pages = OnboardingIntro.pages(stabilityEnabled: true, asksNotifications: false)
-        XCTAssertEqual(OnboardingIntro.skipTarget(from: .welcome, in: pages), .ready)
+    /// Skip lands on the notifications question first, or on the wallet choice once it is answered.
+    func testSkipLandsOnTheNextQuestion() {
+        let asking = OnboardingIntro.pages(stabilityEnabled: true, asksNotifications: true)
+        XCTAssertEqual(OnboardingIntro.skipTarget(from: .welcome, in: asking), .notifications)
+        let answered = OnboardingIntro.pages(stabilityEnabled: true, asksNotifications: false)
+        XCTAssertEqual(OnboardingIntro.skipTarget(from: .welcome, in: answered), .ready)
     }
 
     /// Skip after the notifications question goes on to the wallet choice, never back to the question.
@@ -116,16 +110,11 @@ final class OnboardingIntroTests: XCTestCase {
 
     // MARK: - Finish moment
 
-    func testWalletReadyMomentAfterCreatingAWallet() {
-        XCTAssertTrue(OnboardingIntro.showsFinishMoment(after: .createWallet, hasWallet: true))
-    }
-
-    func testNoWalletReadyMomentWhenTheWalletIsNotOnDiskYet() {
-        XCTAssertFalse(OnboardingIntro.showsFinishMoment(after: .createWallet, hasWallet: false))
-    }
-
-    func testNoWalletReadyMomentBeforeRestoring() {
-        XCTAssertFalse(OnboardingIntro.showsFinishMoment(after: .restore, hasWallet: true))
+    /// Only once the new wallet runs: a seed on disk alone can still be followed by a failed start.
+    func testWalletReadyMomentOnlyOnceTheCreatedWalletRuns() {
+        XCTAssertTrue(OnboardingIntro.showsFinishMoment(after: .createWallet, isWalletRunning: true))
+        XCTAssertFalse(OnboardingIntro.showsFinishMoment(after: .createWallet, isWalletRunning: false))
+        XCTAssertFalse(OnboardingIntro.showsFinishMoment(after: .restore, isWalletRunning: true))
     }
 
     func testWalletReadyMomentLastsAboutASecond() {
@@ -166,6 +155,29 @@ final class OnboardingIntroTests: XCTestCase {
         XCTAssertTrue(OnboardingIntro.startsWalletAtLaunch(store: store, hasWallet: false))
     }
 
+    /// The layer's launch start: as decided above, never in the unit-test host.
+    func testTheLayerStartsAtLaunchOnlyOutsideTheTestHost() {
+        let store = OnboardingIntroStore(defaults: makeIsolatedDefaults())
+        XCTAssertTrue(OnboardingIntro.runsLaunchStart(store: store, hasWallet: true, isTestHost: false))
+        XCTAssertFalse(OnboardingIntro.runsLaunchStart(store: store, hasWallet: true, isTestHost: true))
+        XCTAssertFalse(OnboardingIntro.runsLaunchStart(store: store, hasWallet: false, isTestHost: false))
+    }
+
+    /// One start per launch, and none over a running node, which an interrupted restore's retry can leave.
+    func testTheWalletStartsOncePerLaunchAndNeverOverARunningNode() {
+        XCTAssertTrue(OnboardingIntro.startsWallet(hasStarted: false, isNodeRunning: false))
+        XCTAssertFalse(OnboardingIntro.startsWallet(hasStarted: true, isNodeRunning: false))
+        XCTAssertFalse(OnboardingIntro.startsWallet(hasStarted: false, isNodeRunning: true))
+    }
+
+    /// A restore asked for while a launch start runs opens once it ends, and never once the intro closed.
+    func testAQueuedRestoreOpensOnlyWhileTheIntroShows() {
+        XCTAssertFalse(OnboardingIntro.restoreCanOpen(wantsRestore: true, showsIntro: true, isNodeBusy: true))
+        XCTAssertTrue(OnboardingIntro.restoreCanOpen(wantsRestore: true, showsIntro: true, isNodeBusy: false))
+        XCTAssertFalse(OnboardingIntro.restoreCanOpen(wantsRestore: true, showsIntro: false, isNodeBusy: false))
+        XCTAssertFalse(OnboardingIntro.restoreCanOpen(wantsRestore: false, showsIntro: true, isNodeBusy: false))
+    }
+
     // MARK: - Notification permission at launch
 
     func testFreshInstallLeavesThePermissionToTheIntro() {
@@ -192,20 +204,12 @@ final class OnboardingIntroTests: XCTestCase {
 
     // MARK: - When the intro shows
 
-    func testShowsOnFreshInstall() {
+    /// Shows on a fresh install and again after a kill mid-intro; hidden once finished and for updaters.
+    func testShowsOnFreshInstallOrMidIntroOnly() {
         XCTAssertTrue(OnboardingIntro.shouldShow(hasFinished: false, isPending: false, hasWallet: false))
-    }
-
-    func testHiddenOnceFinishedOrSkipped() {
-        XCTAssertFalse(OnboardingIntro.shouldShow(hasFinished: true, isPending: true, hasWallet: true))
-    }
-
-    func testHiddenForExistingWalletAfterUpdate() {
-        XCTAssertFalse(OnboardingIntro.shouldShow(hasFinished: false, isPending: false, hasWallet: true))
-    }
-
-    func testShowsAgainAfterKillMidIntro() {
         XCTAssertTrue(OnboardingIntro.shouldShow(hasFinished: false, isPending: true, hasWallet: true))
+        XCTAssertFalse(OnboardingIntro.shouldShow(hasFinished: true, isPending: true, hasWallet: true))
+        XCTAssertFalse(OnboardingIntro.shouldShow(hasFinished: false, isPending: false, hasWallet: true))
     }
 
     // MARK: - Launch decision with the store
@@ -234,14 +238,9 @@ final class OnboardingIntroTests: XCTestCase {
 
     // MARK: - Store
 
-    func testStoreStartsUnfinishedAndNotPending() {
+    func testStoreStartsUnfinishedAndNotPendingAndFinishingClearsPending() {
         let store = OnboardingIntroStore(defaults: makeIsolatedDefaults())
-        XCTAssertFalse(store.hasFinished)
-        XCTAssertFalse(store.isPending)
-    }
-
-    func testFinishingClearsPending() {
-        let store = OnboardingIntroStore(defaults: makeIsolatedDefaults())
+        XCTAssertFalse(store.hasFinished || store.isPending)
         store.markPending()
         store.markFinished()
         XCTAssertFalse(store.isPending)
@@ -271,12 +270,6 @@ final class OnboardingIntroTests: XCTestCase {
         XCTAssertFalse(WalletFiles.exist(in: dir))
     }
 
-    func testRecoveryPhraseFileMeansAWallet() throws {
-        let dir = try makeTemporaryDirectory()
-        try Data("words".utf8).write(to: dir.appendingPathComponent("seed_phrase"))
-        XCTAssertTrue(WalletFiles.exist(in: dir))
-    }
-
     /// A wallet still in the folder from before the App Group is moved by the next start, so the launch
     /// must count it as a wallet; once moved, or with a wallet already in place, nothing waits.
     func testAWalletInTheOldFolderWaitsToBeMoved() throws {
@@ -284,16 +277,22 @@ final class OnboardingIntroTests: XCTestCase {
         let wallet = try makeTemporaryDirectory()
         XCTAssertFalse(WalletFiles.awaitMove(from: legacy, to: wallet))
 
+        XCTAssertFalse(WalletFiles.exist(in: wallet, orMovedFrom: legacy))
+
         try Data([0x01]).write(to: legacy.appendingPathComponent("keys_seed"))
         XCTAssertTrue(WalletFiles.awaitMove(from: legacy, to: wallet))
+        XCTAssertTrue(WalletFiles.exist(in: wallet, orMovedFrom: legacy), "The launch counts the waiting wallet")
 
         try Data([0x01]).write(to: wallet.appendingPathComponent("keys_seed"))
         XCTAssertFalse(WalletFiles.awaitMove(from: legacy, to: wallet))
     }
 
-    func testRawSeedFileOfOlderWalletsMeansAWallet() throws {
-        let dir = try makeTemporaryDirectory()
-        try Data([0x01]).write(to: dir.appendingPathComponent("keys_seed"))
-        XCTAssertTrue(WalletFiles.exist(in: dir))
+    /// The recovery phrase file, or the raw seed file of older wallets.
+    func testEitherSeedFileMeansAWallet() throws {
+        for file in ["seed_phrase", "keys_seed"] {
+            let dir = try makeTemporaryDirectory()
+            try Data([0x01]).write(to: dir.appendingPathComponent(file))
+            XCTAssertTrue(WalletFiles.exist(in: dir))
+        }
     }
 }

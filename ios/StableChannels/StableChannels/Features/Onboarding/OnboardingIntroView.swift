@@ -5,9 +5,9 @@ import SwiftUI
 struct OnboardingIntroView: View {
     private let stabilityEnabled: Bool
     private let store: OnboardingIntroStoring
-    private let hasWallet: () -> Bool
     private let asksNotifications: () async -> Bool
-    private let createWallet: () async -> Void
+    /// Creates and starts the wallet; true once its node runs.
+    private let createWallet: () async -> Bool
     private let onFinish: (OnboardingIntroExit) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -15,7 +15,6 @@ struct OnboardingIntroView: View {
     @State private var selection: OnboardingIntroPage
     @State private var isFinishing = false
     @State private var isWalletReady = false
-    @State private var hasStartEnded = false
     @State private var hasAgreed = false
     @State private var consentNudges = 0
 
@@ -23,15 +22,13 @@ struct OnboardingIntroView: View {
         stabilityEnabled: Bool = BuildFeatures.stability,
         startPage: OnboardingIntroPage? = nil,
         store: OnboardingIntroStoring = OnboardingIntroStore(),
-        hasWallet: @escaping () -> Bool = { WalletFiles.existInAppWallet },
         asksNotifications: @escaping () async -> Bool = PushPermission.isUndetermined,
-        createWallet: @escaping () async -> Void,
+        createWallet: @escaping () async -> Bool,
         onFinish: @escaping (OnboardingIntroExit) -> Void
     ) {
         let pages = OnboardingIntro.pages(stabilityEnabled: stabilityEnabled, asksNotifications: true)
         self.stabilityEnabled = stabilityEnabled
         self.store = store
-        self.hasWallet = hasWallet
         self.asksNotifications = asksNotifications
         self.createWallet = createWallet
         self.onFinish = onFinish
@@ -198,21 +195,15 @@ struct OnboardingIntroView: View {
     }
 
     /// Restore leaves the intro open behind its screen, so cancelling it comes back here. A new wallet
-    /// is created now: "Creating your wallet" shows until its seed is on disk, or until the start ends
-    /// without one (offline), which then shows the app's own offline screen.
+    /// is created now: "Creating your wallet" shows until the start ends, then "Your wallet is ready" only
+    /// if its node runs; a failed or offline start goes straight to the app's own error or offline screen.
     private func finish(_ exit: OnboardingIntroExit) {
         guard exit == .createWallet else { return onFinish(exit) }
         store.markFinished()
         withAnimation(OnboardingMotion.quick(reduceMotion)) { isFinishing = true }
         Task {
-            await createWallet()
-            hasStartEnded = true
-        }
-        Task {
-            while !hasWallet(), !hasStartEnded {
-                try? await Task.sleep(for: .milliseconds(200))
-            }
-            guard OnboardingIntro.showsFinishMoment(after: exit, hasWallet: hasWallet()) else { return onFinish(exit) }
+            let runs = await createWallet()
+            guard OnboardingIntro.showsFinishMoment(after: exit, isWalletRunning: runs) else { return onFinish(exit) }
             withAnimation(OnboardingMotion.quick(reduceMotion)) { isWalletReady = true }
             try? await Task.sleep(for: .seconds(OnboardingIntro.finishMomentSeconds))
             onFinish(exit)
@@ -236,28 +227,27 @@ struct OnboardingIntroLayer: View {
     init(store: OnboardingIntroStoring = OnboardingIntroStore()) {
         self.store = store
         // Never in the unit-test host: its animations would run on the main thread under timing-sensitive tests.
-        _showsIntro = State(initialValue: NSClassFromString("XCTestCase") == nil && OnboardingIntro.showsAtLaunch(
+        _showsIntro = State(initialValue: !Self.isTestHost && OnboardingIntro.showsAtLaunch(
             store: store,
             hasWallet: WalletFiles.existAtLaunch
         ))
     }
 
-    /// Waits while a start that began at launch (a relaunch mid-intro with a wallet) still runs, so
-    /// restore never races it. On a fresh install nothing runs and the restore opens at once.
+    private static let isTestHost = NSClassFromString("XCTestCase") != nil
+
     private var restoreCanOpen: Bool {
-        wantsRestore && !appState.isNodeFlowInProgress
+        let busy = appState.isNodeFlowInProgress
+        return OnboardingIntro.restoreCanOpen(wantsRestore: wantsRestore, showsIntro: showsIntro, isNodeBusy: busy)
     }
 
     var body: some View {
         ZStack {
             Color.clear
             if showsIntro {
-                OnboardingIntroView(createWallet: startWallet) { exit in
-                    if exit == .restore {
-                        wantsRestore = true
-                    } else {
-                        withAnimation(OnboardingMotion.quick(reduceMotion)) { showsIntro = false }
-                    }
+                OnboardingIntroView(store: store, createWallet: startWallet) { exit in
+                    wantsRestore = exit == .restore
+                    guard !wantsRestore else { return }
+                    withAnimation(OnboardingMotion.quick(reduceMotion)) { showsIntro = false }
                 }
                 .transition(.opacity)
             }
@@ -267,9 +257,10 @@ struct OnboardingIntroLayer: View {
             if showsIntro {
                 store.markPending()
             }
-            guard NSClassFromString("XCTestCase") == nil, OnboardingIntro.startsWalletAtLaunch(
+            guard OnboardingIntro.runsLaunchStart(
                 store: store,
-                hasWallet: WalletFiles.existAtLaunch
+                hasWallet: WalletFiles.existAtLaunch,
+                isTestHost: Self.isTestHost
             ) else { return }
             await startWallet()
         }
@@ -287,14 +278,21 @@ struct OnboardingIntroLayer: View {
         }
     }
 
-    /// One start per launch: "Create wallet" after a launch that already started only waits for it.
-    private func startWallet() async {
-        guard !hasStarted else { return }
+    /// One start per launch: "Create wallet" waits for a flow that is still running (the launch start, or an
+    /// interrupted restore's retry), then starts only if nothing started and no node runs.
+    @discardableResult
+    private func startWallet() async -> Bool {
+        while appState.isNodeFlowInProgress {
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        let isRunning = appState.nodeService.isRunning
+        guard OnboardingIntro.startsWallet(hasStarted: hasStarted, isNodeRunning: isRunning) else { return isRunning }
         hasStarted = true
         await appState.start()
+        return appState.nodeService.isRunning
     }
 }
 
 #Preview {
-    OnboardingIntroView(createWallet: {}, onFinish: { _ in })
+    OnboardingIntroView(createWallet: { false }, onFinish: { _ in })
 }
