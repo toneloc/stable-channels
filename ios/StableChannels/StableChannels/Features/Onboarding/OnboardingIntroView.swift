@@ -232,7 +232,7 @@ struct OnboardingIntroLayer: View {
         self.store = store
         _showsIntro = State(initialValue: OnboardingIntro.showsAtLaunch(
             store: store,
-            hasWallet: WalletFiles.existInAppWallet
+            hasWallet: WalletFiles.existAtLaunch
         ))
     }
 
@@ -263,7 +263,7 @@ struct OnboardingIntroLayer: View {
             }
             guard NSClassFromString("XCTestCase") == nil, OnboardingIntro.startsWalletAtLaunch(
                 store: store,
-                hasWallet: WalletFiles.existInAppWallet
+                hasWallet: WalletFiles.existAtLaunch
             ) else { return }
             await startWallet()
         }

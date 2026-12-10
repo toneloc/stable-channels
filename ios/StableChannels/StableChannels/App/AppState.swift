@@ -1545,14 +1545,10 @@ class AppState {
     /// Migrate LDK data from old Application Support directory to shared App Group container.
     /// This is needed so the Notification Service Extension can access the node data.
     private func migrateDataDirIfNeeded() {
-        let oldDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("StableChannels").appendingPathComponent("user")
+        let oldDir = WalletFiles.legacyDir
         let newDir = walletDir
         let fm = FileManager.default
-
-        // Only migrate if old seed exists and new seed does not
-        guard fm.fileExists(atPath: oldDir.appendingPathComponent("keys_seed").path),
-              !fm.fileExists(atPath: newDir.appendingPathComponent("keys_seed").path) else { return }
+        guard WalletFiles.awaitMove(from: oldDir, to: newDir, fileManager: fm) else { return }
 
         try? fm.createDirectory(at: newDir, withIntermediateDirectories: true)
         if let contents = try? fm.contentsOfDirectory(atPath: oldDir.path) {

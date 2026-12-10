@@ -261,6 +261,20 @@ final class OnboardingIntroTests: XCTestCase {
         XCTAssertTrue(WalletFiles.exist(in: dir))
     }
 
+    /// A wallet still in the folder from before the App Group is moved by the next start, so the launch
+    /// must count it as a wallet; once moved, or with a wallet already in place, nothing waits.
+    func testAWalletInTheOldFolderWaitsToBeMoved() throws {
+        let legacy = try makeTemporaryDirectory()
+        let wallet = try makeTemporaryDirectory()
+        XCTAssertFalse(WalletFiles.awaitMove(from: legacy, to: wallet))
+
+        try Data([0x01]).write(to: legacy.appendingPathComponent("keys_seed"))
+        XCTAssertTrue(WalletFiles.awaitMove(from: legacy, to: wallet))
+
+        try Data([0x01]).write(to: wallet.appendingPathComponent("keys_seed"))
+        XCTAssertFalse(WalletFiles.awaitMove(from: legacy, to: wallet))
+    }
+
     func testRawSeedFileOfOlderWalletsMeansAWallet() throws {
         let dir = try makeTemporaryDirectory()
         try Data([0x01]).write(to: dir.appendingPathComponent("keys_seed"))
