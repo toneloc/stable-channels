@@ -235,6 +235,22 @@ final class RecoveryPhraseEntryTests: XCTestCase {
         XCTAssertFalse(imported.isFilled)
     }
 
+    /// Going back to 12 after a 24-word paste hides words 13 to 24; Restore waits until 24 is chosen again,
+    /// so the first 12 alone are never sent.
+    func testHiddenWordsPastTheTwelfthKeepRestoreOff() {
+        var entry = RecoveryPhraseEntry(phrase: phrase24)
+        entry.setWordCount(12)
+        XCTAssertTrue(entry.hasHiddenWords)
+        XCTAssertFalse(entry.isFilled)
+        entry.setWordCount(24)
+        XCTAssertFalse(entry.hasHiddenWords)
+        XCTAssertTrue(entry.isFilled)
+
+        let twelve = RecoveryPhraseEntry(phrase: phrase12)
+        XCTAssertFalse(twelve.hasHiddenWords)
+        XCTAssertTrue(twelve.isFilled)
+    }
+
     func testABackupPhraseFillsTheBoxes() {
         let entry = RecoveryPhraseEntry(phrase: phrase24)
         XCTAssertEqual(entry.wordCount, 24)

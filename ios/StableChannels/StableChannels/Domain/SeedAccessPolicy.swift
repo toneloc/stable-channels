@@ -60,7 +60,13 @@ struct RecoveryPhraseEntry: Equatable {
 
     /// Restore is offered once every visible box holds something.
     var isFilled: Bool {
-        !hasTooManyWords && !words.prefix(wordCount).contains("")
+        !hasTooManyWords && !hasHiddenWords && !words.prefix(wordCount).contains("")
+    }
+
+    /// Words typed or pasted past the 12th while 12 is chosen. They are kept, not lost, so Restore waits
+    /// until 24 is chosen again: restoring the first 12 alone could pass the checksum and open another wallet.
+    var hasHiddenWords: Bool {
+        words.dropFirst(wordCount).contains { !$0.isEmpty }
     }
 
     /// 12 or 24 boxes. Words past the 12th stay hidden, not lost, while 12 is chosen.

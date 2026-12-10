@@ -49,9 +49,7 @@ struct RestoreSeedSheet: View {
                                 .stroke(Color.revealHairline, lineWidth: 1)
                         )
 
-                    if let message = restoreError ?? (entry.hasTooManyWords
-                        ? String(localized: "error_seed_word_count")
-                        : nil) {
+                    if let message = restoreError ?? inputNote {
                         Text(message)
                             .font(.footnote)
                             .foregroundStyle(.red)
@@ -159,6 +157,20 @@ struct RestoreSeedSheet: View {
         }
         .pickerStyle(.segmented)
         .disabled(isReadOnly || isRestoring)
+    }
+
+    /// Why Restore is off for what is in the boxes, when the boxes alone explain it.
+    private var inputNote: String? {
+        if entry.hasTooManyWords {
+            return String(localized: "error_seed_word_count")
+        }
+        if entry.hasHiddenWords {
+            return String(
+                localized: "restore_hidden_words",
+                defaultValue: "Words 13 to 24 are filled. Switch to 24 words to restore."
+            )
+        }
+        return nil
     }
 
     private var restoreButton: some View {
