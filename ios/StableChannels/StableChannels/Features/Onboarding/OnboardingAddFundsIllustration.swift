@@ -17,13 +17,14 @@ struct OnboardingAddFundsIllustration: View {
                 layout(compact: true)
             }
         }
-        .onAppear {
+        .onOnboardingPageShown {
             guard !reduceMotion else { return hasArrived = true }
             withAnimation(OnboardingMotion.calm.delay(OnboardingMotion.calmSeconds)) {
                 hasArrived = true
             }
+        } reset: {
+            hasArrived = false
         }
-        .onDisappear { hasArrived = false }
     }
 
     private func layout(compact: Bool) -> some View {

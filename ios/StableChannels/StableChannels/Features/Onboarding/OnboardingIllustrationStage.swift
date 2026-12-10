@@ -14,6 +14,31 @@ struct OnboardingIllustrationStage<Content: View>: View {
     }
 }
 
+extension EnvironmentValues {
+    /// Whether this intro page is the one on screen. The paging view builds the pages beside it ahead of time.
+    @Entry var onboardingPageIsVisible = true
+}
+
+extension View {
+    /// Plays a picture's motion each time its page comes on screen and resets it when the page leaves. The
+    /// paging view builds the next page ahead of time, so `onAppear` would play the motion before it is seen.
+    func onOnboardingPageShown(play: @escaping () -> Void, reset: @escaping () -> Void) -> some View {
+        modifier(OnboardingPageShown(play: play, reset: reset))
+    }
+}
+
+private struct OnboardingPageShown: ViewModifier {
+    @Environment(\.onboardingPageIsVisible) private var isVisible
+    let play: () -> Void
+    let reset: () -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: isVisible, initial: true) { _, visible in
+            visible ? play() : reset()
+        }
+    }
+}
+
 extension View {
     /// A piece of an app screen as a raised card: white in light mode, the app's dark card gray in dark
     /// mode, so it stands off the page in both.
