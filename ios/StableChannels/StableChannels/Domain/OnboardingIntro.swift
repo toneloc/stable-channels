@@ -56,6 +56,11 @@ enum OnboardingIntro {
         page == .welcome
     }
 
+    /// The last page offers a way to reach a person before choosing create or restore.
+    static func showsHelp(on page: OnboardingIntroPage) -> Bool {
+        page == .ready
+    }
+
     /// Continue, Skip and swiping on from Welcome wait for the ticked agreement. It is not stored, so a
     /// relaunch mid-intro asks again.
     static func canLeave(_ page: OnboardingIntroPage, hasAgreed: Bool) -> Bool {
