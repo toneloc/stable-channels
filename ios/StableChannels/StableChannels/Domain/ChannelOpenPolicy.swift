@@ -10,6 +10,8 @@ enum ChannelOpenPolicy {
         case depositConfirming, onchainSendInFlight, invoiceLive, openPending, noFeeEstimate, belowMinimum
         /// Confirmed, but not yet by `minDepositConfirmations` blocks; Home has no other row that says so.
         case depositSettling, nodeStopped
+        /// LDK still counts a closed channel's funds, which the on-chain wallet may already hold as well.
+        case closedFundsSettling
     }
 
     enum Decision: Equatable {
@@ -33,6 +35,9 @@ enum ChannelOpenPolicy {
         var newestDepositConfirmations: Int?
         /// A stopped node reads no deposit confirmations, so the deposit rule could not hold the open back.
         var isNodeRunning = true
+        /// LDK's Lightning total less what it still counts for cancelled opens; with no channel listed, a
+        /// closed channel's funds it has not let go of yet.
+        var lightningSats: UInt64 = 0
     }
 
     /// Confirmations the newest deposit needs before the balance can open a channel.
@@ -74,6 +79,10 @@ enum ChannelOpenPolicy {
         }
         if inputs.isOnchainSendInFlight {
             return .none(.onchainSendInFlight)
+        }
+        // A new channel's total would add these funds, also on-chain once a close output confirms, twice.
+        if inputs.lightningSats > 0 {
+            return .none(.closedFundsSettling)
         }
         // The funding transaction would spend the unconfirmed coins too.
         if inputs.spendableOnchainSats != inputs.totalOnchainSats {
@@ -224,6 +233,11 @@ extension ChannelOpenPolicy {
             return String(
                 localized: "channel_open_deposit_confirming",
                 defaultValue: "Opening an account from onchain funds is available once your latest deposit has \(minDepositConfirmations) confirmations."
+            )
+        case .closedFundsSettling:
+            return String(
+                localized: "channel_open_closed_funds_settling",
+                defaultValue: "Opening an account from onchain funds is available once your closed account's funds have settled."
             )
         case .invoiceLive:
             let minutes = max((invoiceSecsLeft + 59) / 60, 1)

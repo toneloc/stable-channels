@@ -10,7 +10,8 @@ extension ChannelOpenWallet {
             isMovePending: appState.isSweeping,
             isOnchainSendInFlight: !appState.pendingOutboundSend.entries.isEmpty,
             totalOnchainSats: appState.onchainBalanceSats,
-            spendableOnchainSats: appState.spendableOnchainSats
+            spendableOnchainSats: appState.spendableOnchainSats,
+            lightningSats: appState.lightningBalanceSats
         )
     }
 }

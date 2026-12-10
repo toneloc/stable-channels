@@ -55,6 +55,8 @@ struct ChannelOpenWallet: Equatable {
     let isOnchainSendInFlight: Bool
     let totalOnchainSats: UInt64
     let spendableOnchainSats: UInt64
+    /// LDK's Lightning total less what it still counts for cancelled opens.
+    var lightningSats: UInt64 = 0
 }
 
 /// Where the saved open and the first-payment invoice marker live; each write is done when it returns.
