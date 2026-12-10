@@ -86,10 +86,10 @@ struct OnboardingNotificationsIllustration: View {
 
     // Real moves of the $60.53 kept steady on the stability page, from the bundled price history: the
     // close fell from $78,288.60 to $76,542.00 (2.23%) on 2026-09-10, so the LSP paid $1.35; it rose to
-    // $77,219.20 (0.88%) on 2026-09-11, so the wallet paid $0.54, 694 sats at that price.
+    // $77,210.90 (0.87%) on 2026-09-11, so the wallet paid $0.53, 685 sats at that price.
     private static let receivedUSD = 1.35
-    private static let sentSats: UInt64 = 694
-    private static let sentUSD = 0.54
+    private static let sentSats: UInt64 = 685
+    private static let sentUSD = 0.53
     private let copy = StabilityNotificationCopy.current
 
     private var banners: [(title: String, body: String)] {
