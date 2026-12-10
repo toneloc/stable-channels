@@ -76,7 +76,7 @@ internal fun RestoreSeedForm(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
-                ReplaceNote()
+                if (restore.warnsAboutReplacing) ReplaceNote()
                 WordCountPicker(
                     selectedCount = restore.entry.wordCount,
                     enabled = isEditable,

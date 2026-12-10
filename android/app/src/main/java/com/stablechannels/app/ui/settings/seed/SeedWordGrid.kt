@@ -45,18 +45,29 @@ import com.stablechannels.app.domain.seed.MnemonicInput
 import com.stablechannels.app.domain.seed.RecoveryPhraseEntry
 import com.stablechannels.app.ui.theme.AppSizes
 
-/** One numbered word box, shared between the Reveal Recovery Phrase screen and the Restore grid. */
+internal enum class SeedWordCellSize {
+    REGULAR,
+    MINIATURE,
+}
+
+/**
+ * One numbered word box, shared between the Reveal Recovery Phrase screen, the Restore grid, and
+ * the miniature Backup illustration in onboarding.
+ */
 @Composable
 internal fun SeedWordCell(
     number: Int,
     modifier: Modifier = Modifier,
     isInvalid: Boolean = false,
+    size: SeedWordCellSize = SeedWordCellSize.REGULAR,
     word: @Composable RowScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(AppSizes.CellCornerRadius)
     val borderColor = if (isInvalid) RevealColors.red.copy(alpha = 0.6f) else RevealColors.hairline
-    val minHeight = AppSizes.CellMinHeight
-    val verticalPadding = 4.dp
+    val minHeight =
+        if (size == SeedWordCellSize.REGULAR) AppSizes.CellMinHeight
+        else AppSizes.MiniatureCellMinHeight
+    val verticalPadding = if (size == SeedWordCellSize.REGULAR) 4.dp else 0.dp
     Row(
         modifier =
             modifier
@@ -72,8 +83,9 @@ internal fun SeedWordCell(
         Text(
             "$number.",
             fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 12.sp,
+            fontWeight =
+                if (size == SeedWordCellSize.REGULAR) FontWeight.Bold else FontWeight.SemiBold,
+            fontSize = if (size == SeedWordCellSize.REGULAR) 12.sp else 9.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             softWrap = false,
         )
