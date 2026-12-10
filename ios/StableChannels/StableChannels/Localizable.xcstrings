@@ -618,6 +618,165 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Move %@ to Lightning" } }
       }
     },
+    "restore_hidden_words" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Words 13 to 24 are filled. Switch to 24 words to restore."
+          }
+        }
+      }
+    },
+    "restore_phrase_instruction" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Type each word in order, or paste the whole phrase into any box"
+          }
+        }
+      }
+    },
+    "restore_phrase_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "استعادة المحفظة"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ওয়ালেট পুনরুদ্ধার করুন"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wallet wiederherstellen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Restore wallet"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restaurar Billetera"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restaurer le portefeuille"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "वॉलेट पुनर्स्थापित करें"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ウォレットを復元"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restaurar Carteira"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Восстановить кошелек"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "恢复钱包"
+          }
+        }
+      }
+    },
+    "restore_replace_message" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "The phrase brings back onchain funds, not Lightning channel state, so Lightning funds can be lost and may need a force close by the LSP. Withdraw all bitcoin first."
+          }
+        }
+      }
+    },
+    "restore_replace_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "This replaces the wallet on this phone"
+          }
+        }
+      }
+    },
+    "restore_word_count" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Phrase length"
+          }
+        }
+      }
+    },
+    "restore_word_count_option" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%lld words"
+          }
+        }
+      }
+    },
+    "restore_word_invalid" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "not in the word list"
+          }
+        }
+      }
+    },
+    "restore_word_label" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Word %lld"
+          }
+        }
+      }
+    },
     "status_account_opening" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -14679,77 +14838,6 @@
         }
       }
     },
-    "instruction_restore" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "أدخل عبارة الاسترداد المكونة من 12 أو 24 كلمة"
-          }
-        },
-        "bn" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "আপনার ১২ বা ২৪ শব্দের সীড ফ্রেজ লিখুন"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Geben Sie Ihre 12- oder 24-Wörter-Seed-Phrase ein"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Enter your 12 or 24 word seed phrase"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ingresa las 12 o 24 palabras de tu semilla"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Entrez votre phrase secrète de 12 ou 24 mots"
-          }
-        },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "अपना 12 या 24 शब्दों का सीड वाक्यांश दर्ज करें"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "12語または24語のシードフレーズを入力してください"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Insira sua frase de recuperação de 12 ou 24 palavras"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Введите seed-фразу из 12 или 24 слов"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "输入您的 12 词或 24 词助记词"
-          }
-        }
-      }
-    },
     "invoice_description" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -21555,70 +21643,6 @@
     "Open Settings" : {
 
     },
-    "Partial Recovery Warning" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تحذير استرداد جزئي"
-          }
-        },
-        "bn" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "আংশিক পুনরুদ্ধারের সতর্কতা"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Warnung zur teilweisen Wiederherstellung"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aviso de Recuperación Parcial"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Avertissement de récupération partielle"
-          }
-        },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "आंशिक पुनर्प्राप्ति चेतावनी"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "部分的な復元の警告"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aviso de Recuperação Parcial"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Предупреждение о частичном восстановлении"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "部分恢复警告"
-          }
-        }
-      }
-    },
     "passphrase" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -23935,77 +23959,6 @@
         }
       }
     },
-    "placeholder_seed" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "كلمة1 كلمة2 كلمة3..."
-          }
-        },
-        "bn" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "শব্দ১ শব্দ২ শব্দ৩..."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "wort1 wort2 wort3..."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "word1 word2 word3..."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "palabra1 palabra2 palabra3..."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "mot1 mot2 mot3..."
-          }
-        },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "शब्द1 शब्द2 शब्द3..."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "単語1 単語2 単語3..."
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "palavra1 palavra2 palavra3..."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "слово1 слово2 слово3..."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "word1 word2 word3..."
-          }
-        }
-      }
-    },
     "placeholder_token" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -24078,70 +24031,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "请发送电子邮件至"
-          }
-        }
-      }
-    },
-    "Please withdraw all BTC before proceeding. Existing wallet data will be completely overwritten." : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "يرجى سحب كل الـ BTC قبل المتابعة. سيتم استبدال بيانات المحفظة الحالية تمامًا."
-          }
-        },
-        "bn" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "চালিয়ে যাওয়ার আগে দয়া করে সমস্ত BTC প্রত্যাহার করুন। বিদ্যমান ওয়ালেট ডেটা সম্পূর্ণভাবে ওভাররাইট করা হবে।"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Bitte heben Sie alle BTC ab. Bestehende Daten werden überschrieben."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Retira todos los BTC. Los datos de la billetera serán sobrescritos."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Veuillez retirer tous les BTC avant de continuer. Les données du portefeuille existant seront écrasées."
-          }
-        },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "कृपया आगे बढ़ने से पहले सभी BTC निकाल लें। मौजूदा डेटा अधिलेखित हो जाएगा।"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "続行する前にすべてのBTCを引き出してください。既存のウォレットデータは完全に上書きされます。"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Por favor, retire todos os BTC antes de continuar. Os dados existentes da carteira serão sobrescritos."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Пожалуйста, выведите все BTC перед продолжением. Существующие данные кошелька будут перезаписаны."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "请在继续之前提取所有 BTC。现有的钱包数据将被完全覆盖。"
           }
         }
       }
@@ -29798,77 +29687,6 @@
         }
       }
     },
-    "This recovery will restore onchain funds but NOT Lightning channel state. Lightning funds will be lost and may require LSP force-close." : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "سيستعيد هذا الاسترداد أموالك على السلسلة ولكنه لن يستعيد حالة قناة Lightning. ستفقد أموال Lightning وقد يتطلب الأمر إغلاقًا قسريًا من مزود الخدمة (LSP)."
-          }
-        },
-        "bn" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "এই পুনরুদ্ধারটি অনচেইন তহবিলগুলি পুনরুদ্ধার করবে তবে Lightning চ্যানেলের অবস্থা নয়। Lightning তহবিলগুলি হারিয়ে যাবে এবং LSP-কে জোরপূর্বক বন্ধ করার প্রয়োজন হতে পারে।"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Diese Wiederherstellung stellt Onchain-Guthaben wieder her, jedoch NICHT den Lightning-Kanalstatus. Lightning-Guthaben geht verloren und erfordert möglicherweise eine LSP-Zwangsschließung."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This recovery will restore onchain funds but NOT Lightning channel state. Lightning funds will be lost and may require LSP force-close."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Esta recuperación restaurará los fondos onchain, pero NO el estado del canal Lightning. Los fondos Lightning se perderán y pueden requerir un cierre forzoso por parte del LSP."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cette récupération restaurera les fonds onchain mais PAS l'état du canal Lightning. Les fonds Lightning seront perdus et pourraient nécessiter une fermeture forcée du LSP."
-          }
-        },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "यह पुनर्प्राप्ति ऑनचेन फंड को बहाल करेगी लेकिन Lightning चैनल स्थिति को नहीं। Lightning फंड खो जाएंगे और इसके लिए LSP को जबरन बंद करने की आवश्यकता हो सकती है।"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "この復元ではオンチェーン資金は復元されますが、Lightningチャネルのステータスは復元されません。Lightning資金は失われ、LSPによる強制終了が必要になる場合があります。"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Esta recuperação restaurará os fundos on-chain, mas NÃO o estado do canal Lightning. Os fundos da Lightning serão perdidos e podem exigir um fechamento forçado pelo LSP."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Это восстановление вернет ончейн средства, но НЕ состояние канала Lightning. Средства Lightning будут потеряны и могут потребовать принудительного закрытия LSP."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此恢复将恢复链上资金，但不会恢复 Lightning 通道状态。Lightning 资金将丢失，可能需要 LSP 强制关闭。"
-          }
-        }
-      }
-    },
     "Time" : {
       "localizations" : {
         "ar" : {
@@ -31311,77 +31129,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "接收"
-          }
-        }
-      }
-    },
-    "title_restore_seed" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "استعادة الكلمات"
-          }
-        },
-        "bn" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "সীড পুনরুদ্ধার করুন"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Seed wiederherstellen"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Restore Seed"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Restaurar Semilla"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Restaurer la graine"
-          }
-        },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "सीड पुनर्स्थापित करें"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "シードを復元"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Restaurar Semente"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Восстановить из seed-фразы"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "恢复助记词"
           }
         }
       }
