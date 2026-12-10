@@ -123,12 +123,12 @@ struct OnboardingIntroPageView: View {
         case .addFunds:
             String(
                 localized: "onboarding_add_funds_subtitle",
-                defaultValue: "Tap Receive on Home for a Lightning invoice or a bitcoin address"
+                defaultValue: "Tap Receive on Home for a Lightning invoice or a bitcoin address."
             )
         case .stability:
             String(
                 localized: "onboarding_stability_target",
-                defaultValue: "Slide the bar on Home to set your target in dollars"
+                defaultValue: "Slide the bar on Home to set your target in dollars."
             )
         case .control:
             String(
@@ -140,7 +140,7 @@ struct OnboardingIntroPageView: View {
         case .ready:
             String(
                 localized: "onboarding_ready_subtitle",
-                defaultValue: "Create a new wallet, or restore one you already have"
+                defaultValue: "Create a new wallet, or restore one you already have."
             )
         }
     }
@@ -163,10 +163,9 @@ struct OnboardingRestoreSheet: View {
     }
 }
 
-/// The Welcome page's agreement: a rounded box that draws its check mark when tapped, then "I agree to
-/// the privacy policy and terms of service", whose link opens the policy in a sheet without ticking the box. Each rise
-/// of `nudges` (Continue
-/// tapped unticked) shifts the box briefly and shows a one-line hint, also announced to VoiceOver.
+/// The Welcome page's agreement: a box that draws its check mark when tapped, then the policy link, which opens
+/// in a sheet without ticking the box. Each rise of `nudges` (Continue tapped unticked) shifts the box briefly
+/// and shows a one-line hint, also announced to VoiceOver.
 struct OnboardingConsentRow: View {
     @Binding var hasAgreed: Bool
     let nudges: Int
@@ -275,4 +274,27 @@ private struct OnboardingPolicySheet: UIViewControllerRepresentable {
     func makeUIViewController(context _: Context) -> SFSafariViewController { SFSafariViewController(url: url) }
 
     func updateUIViewController(_: SFSafariViewController, context _: Context) {}
+}
+
+/// The last page's help line under the beam, styled like the agreement; hidden, it keeps its room.
+struct OnboardingHelpLine: View {
+    let isShown: Bool
+    private static let text: AttributedString = {
+        let text = String(
+            localized: "onboarding_ready_help",
+            defaultValue: "Need help? Email [\(Constants.supportEmail)](mailto:\(Constants.supportEmail))"
+        )
+        return (try? AttributedString(markdown: text)) ?? AttributedString(text)
+    }()
+
+    var body: some View {
+        Text(Self.text)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .tint(.primary)
+            .multilineTextAlignment(.center)
+            .opacity(isShown ? 1 : 0)
+            .accessibilityHidden(!isShown)
+            .allowsHitTesting(isShown)
+    }
 }

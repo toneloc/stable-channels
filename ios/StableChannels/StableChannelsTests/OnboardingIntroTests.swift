@@ -71,6 +71,13 @@ final class OnboardingIntroTests: XCTestCase {
         }
     }
 
+    func testOnlyTheLastPageOffersHelp() {
+        XCTAssertTrue(OnboardingIntro.showsHelp(on: .ready))
+        for page in OnboardingIntroPage.allCases where page != .ready {
+            XCTAssertFalse(OnboardingIntro.showsHelp(on: page))
+        }
+    }
+
     func testWelcomeWaitsForTheTickedAgreement() {
         XCTAssertFalse(OnboardingIntro.canLeave(.welcome, hasAgreed: false))
         XCTAssertTrue(OnboardingIntro.canLeave(.welcome, hasAgreed: true))

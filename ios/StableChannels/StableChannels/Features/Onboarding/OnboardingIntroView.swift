@@ -116,13 +116,17 @@ struct OnboardingIntroView: View {
             ))
     }
 
-    /// Kept in the layout on every page so the buttons never move.
+    /// Kept in the layout on every page so the buttons never move; the help line shares its slot.
     private var consent: some View {
         let shows = OnboardingIntro.showsConsent(on: selection)
         return OnboardingConsentRow(hasAgreed: $hasAgreed, nudges: consentNudges)
             .opacity(shows ? 1 : 0)
             .accessibilityHidden(!shows)
             .allowsHitTesting(shows)
+            // Centred on the agreement's 44-point row, not on the row plus its hint.
+            .overlay(alignment: .top) {
+                OnboardingHelpLine(isShown: OnboardingIntro.showsHelp(on: selection)).frame(minHeight: 44)
+            }
     }
 
     private var actionButtons: some View {
