@@ -38,6 +38,7 @@
 		4910718D307CF186005314F1 /* SendSuccessStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4910718B307CF186005314F1 /* SendSuccessStatus.swift */; };
 		4910718F307CF1A7005314F1 /* LNURLAvatar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4910718E307CF1A7005314F1 /* LNURLAvatar.swift */; };
 		49107191307CF1B6005314F1 /* SendDomainPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49107190307CF1B6005314F1 /* SendDomainPolicyTests.swift */; };
+		4917BDF430CAFE1200C90718 /* ChannelOpenGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4917BDF330CAFE1200C90718 /* ChannelOpenGateTests.swift */; };
 		491D2E883008F96B0009FADF /* PaymentDetailCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 491D2E873008F96B0009FADF /* PaymentDetailCoordinator.swift */; };
 		49206DF53073A8A200217838 /* SendAmountCalculator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49206DF43073A8A200217838 /* SendAmountCalculator.swift */; };
 		49206DF73073A8D100217838 /* LemniscateBloomIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49206DF63073A8D100217838 /* LemniscateBloomIcon.swift */; };
@@ -281,14 +282,14 @@
 		49E4D8A32FED84B7002AF338 /* BackupServiceProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E4D8A22FED84B7002AF338 /* BackupServiceProtocol.swift */; };
 		49E4D8A62FED9FF3002AF338 /* BackupSettingsSupportBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E4D8A52FED9FF3002AF338 /* BackupSettingsSupportBanner.swift */; };
 		49E4D8A72FED9FF3002AF338 /* BackupSettingsICloudSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E4D8A42FED9FF3002AF338 /* BackupSettingsICloudSection.swift */; };
-		49E6F93030C897DF00E2F83A /* ExplorerBroadcastTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F92F30C897DF00E2F83A /* ExplorerBroadcastTests.swift */; };
-		49E6F93230C897E700E2F83A /* ExplorerPostURLProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F93130C897E700E2F83A /* ExplorerPostURLProtocol.swift */; };
-		49E6F93430C8980800E2F83A /* ExplorerBroadcast.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F93330C8980800E2F83A /* ExplorerBroadcast.swift */; };
 		49E6F92730C8552B00E2F83A /* LogFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F92630C8552B00E2F83A /* LogFile.swift */; };
 		49E6F92830C8553100E2F83A /* LogFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F92630C8552B00E2F83A /* LogFile.swift */; };
 		49E6F92A30C8554200E2F83A /* LogThrottle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F92930C8554200E2F83A /* LogThrottle.swift */; };
 		49E6F92C30C87A7800E2F83A /* BackupImportServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F92B30C87A7800E2F83A /* BackupImportServiceTests.swift */; };
 		49E6F92E30C87A8700E2F83A /* BackupImportService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F92D30C87A8700E2F83A /* BackupImportService.swift */; };
+		49E6F93030C897DF00E2F83A /* ExplorerBroadcastTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F92F30C897DF00E2F83A /* ExplorerBroadcastTests.swift */; };
+		49E6F93230C897E700E2F83A /* ExplorerPostURLProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F93130C897E700E2F83A /* ExplorerPostURLProtocol.swift */; };
+		49E6F93430C8980800E2F83A /* ExplorerBroadcast.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F93330C8980800E2F83A /* ExplorerBroadcast.swift */; };
 		49E6F93630C89AB700E2F83A /* ChannelOpenCancelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F93530C89AB700E2F83A /* ChannelOpenCancelTests.swift */; };
 		49E6F93830C89AD300E2F83A /* ChannelOpenCancel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F93730C89AD300E2F83A /* ChannelOpenCancel.swift */; };
 		49E6F93A30C89AF000E2F83A /* ChannelOpenCancelPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49E6F93930C89AF000E2F83A /* ChannelOpenCancelPolicy.swift */; };
@@ -443,6 +444,7 @@
 		4910718B307CF186005314F1 /* SendSuccessStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendSuccessStatus.swift; sourceTree = "<group>"; };
 		4910718E307CF1A7005314F1 /* LNURLAvatar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LNURLAvatar.swift; sourceTree = "<group>"; };
 		49107190307CF1B6005314F1 /* SendDomainPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendDomainPolicyTests.swift; sourceTree = "<group>"; };
+		4917BDF330CAFE1200C90718 /* ChannelOpenGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelOpenGateTests.swift; sourceTree = "<group>"; };
 		491D2E873008F96B0009FADF /* PaymentDetailCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaymentDetailCoordinator.swift; sourceTree = "<group>"; };
 		49206DF43073A8A200217838 /* SendAmountCalculator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendAmountCalculator.swift; sourceTree = "<group>"; };
 		49206DF63073A8D100217838 /* LemniscateBloomIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LemniscateBloomIcon.swift; sourceTree = "<group>"; };
@@ -675,13 +677,13 @@
 		49E4D8A22FED84B7002AF338 /* BackupServiceProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupServiceProtocol.swift; sourceTree = "<group>"; };
 		49E4D8A42FED9FF3002AF338 /* BackupSettingsICloudSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupSettingsICloudSection.swift; sourceTree = "<group>"; };
 		49E4D8A52FED9FF3002AF338 /* BackupSettingsSupportBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupSettingsSupportBanner.swift; sourceTree = "<group>"; };
-		49E6F92F30C897DF00E2F83A /* ExplorerBroadcastTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorerBroadcastTests.swift; sourceTree = "<group>"; };
-		49E6F93130C897E700E2F83A /* ExplorerPostURLProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorerPostURLProtocol.swift; sourceTree = "<group>"; };
-		49E6F93330C8980800E2F83A /* ExplorerBroadcast.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorerBroadcast.swift; sourceTree = "<group>"; };
 		49E6F92630C8552B00E2F83A /* LogFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogFile.swift; sourceTree = "<group>"; };
 		49E6F92930C8554200E2F83A /* LogThrottle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogThrottle.swift; sourceTree = "<group>"; };
 		49E6F92B30C87A7800E2F83A /* BackupImportServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupImportServiceTests.swift; sourceTree = "<group>"; };
 		49E6F92D30C87A8700E2F83A /* BackupImportService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupImportService.swift; sourceTree = "<group>"; };
+		49E6F92F30C897DF00E2F83A /* ExplorerBroadcastTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorerBroadcastTests.swift; sourceTree = "<group>"; };
+		49E6F93130C897E700E2F83A /* ExplorerPostURLProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorerPostURLProtocol.swift; sourceTree = "<group>"; };
+		49E6F93330C8980800E2F83A /* ExplorerBroadcast.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorerBroadcast.swift; sourceTree = "<group>"; };
 		49E6F93530C89AB700E2F83A /* ChannelOpenCancelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelOpenCancelTests.swift; sourceTree = "<group>"; };
 		49E6F93730C89AD300E2F83A /* ChannelOpenCancel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelOpenCancel.swift; sourceTree = "<group>"; };
 		49E6F93930C89AF000E2F83A /* ChannelOpenCancelPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelOpenCancelPolicy.swift; sourceTree = "<group>"; };
@@ -1422,6 +1424,7 @@
 				49DDD0173054000100B5A146 /* BookRepairPolicyTests.swift */,
 				49DDD00D3054000100B5A146 /* ChannelAllocationTests.swift */,
 				49E6F93530C89AB700E2F83A /* ChannelOpenCancelTests.swift */,
+				4917BDF330CAFE1200C90718 /* ChannelOpenGateTests.swift */,
 				498CE38F30B75912009D89F5 /* ChannelOpenPolicyTests.swift */,
 				498CE39030B75912009D89F5 /* ChannelOpenServiceTests.swift */,
 				498CE36F30B5DC3B009D89F5 /* ChannelPresenceTests.swift */,
@@ -1629,6 +1632,7 @@
 				49C46D3B3080C47C005A2FF5 /* NodeStartupCoordinatorTests.swift in Sources */,
 				4993591830712D1500D6B50E /* AddressVisualChunkerTests.swift in Sources */,
 				4993591930712D1500D6B50E /* Base58CheckTests.swift in Sources */,
+				4917BDF430CAFE1200C90718 /* ChannelOpenGateTests.swift in Sources */,
 				D20000000000000000000037 /* Bech32Tests.swift in Sources */,
 				D20000000000000000000043 /* LNURLServiceTests.swift in Sources */,
 				49206E233073C2F200217838 /* SendMultiStepViewTests.swift in Sources */,
