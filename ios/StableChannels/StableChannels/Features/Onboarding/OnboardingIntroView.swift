@@ -231,7 +231,8 @@ struct OnboardingIntroLayer: View {
 
     init(store: OnboardingIntroStoring = OnboardingIntroStore()) {
         self.store = store
-        _showsIntro = State(initialValue: OnboardingIntro.showsAtLaunch(
+        // Never in the unit-test host: its animations would run on the main thread under timing-sensitive tests.
+        _showsIntro = State(initialValue: NSClassFromString("XCTestCase") == nil && OnboardingIntro.showsAtLaunch(
             store: store,
             hasWallet: WalletFiles.existAtLaunch
         ))
