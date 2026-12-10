@@ -9,11 +9,6 @@ enum WalletFiles {
         }
     }
 
-    /// Whether the app's own wallet folder already holds a wallet.
-    static var existInAppWallet: Bool {
-        exist(in: NodeService.shared.dataDir)
-    }
-
     /// The folder wallets were kept in before the App Group one.
     static let legacyDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("StableChannels").appendingPathComponent("user")
@@ -27,6 +22,12 @@ enum WalletFiles {
 
     /// At launch, before the wallet starts: one in the app's folder, or one the start is about to move there.
     static var existAtLaunch: Bool {
-        existInAppWallet || awaitMove(from: legacyDir, to: NodeService.shared.dataDir)
+        exist(in: NodeService.shared.dataDir, orMovedFrom: legacyDir)
+    }
+
+    /// A wallet in `walletDir`, or one in `legacyDir` that the next start moves there.
+    static func exist(in walletDir: URL, orMovedFrom legacyDir: URL, fileManager: FileManager = .default) -> Bool {
+        exist(in: walletDir, fileManager: fileManager)
+            || awaitMove(from: legacyDir, to: walletDir, fileManager: fileManager)
     }
 }
