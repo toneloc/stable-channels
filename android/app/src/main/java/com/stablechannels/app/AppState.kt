@@ -2403,6 +2403,8 @@ class AppState(private val context: Context) : ViewModel() {
                             if (outcome.sendFailed) _statusMessage.value = outcome.message
                         }
                     recorded?.isStability == true -> {
+                        // A booked debit may have been put back.
+                        synchronized(booksLock) { publishBooksFromDB() }
                         _statusMessage.value =
                             "Stability payment failed. The wallet will retry when ready."
                     }

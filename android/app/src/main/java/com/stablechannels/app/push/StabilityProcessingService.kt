@@ -896,6 +896,7 @@ class StabilityProcessingService : Service() {
         return try {
             val db = SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READWRITE)
             ensureSettlementTable(db)
+            DatabaseService.addPaymentBackingColumns(db)
             // BEGIN IMMEDIATE acquires the write lock before the dedup SELECT.
             db.execSQL("BEGIN IMMEDIATE")
             try {
@@ -946,6 +947,10 @@ class StabilityProcessingService : Service() {
                         btcPrice,
                     ),
                 )
+                val rowId =
+                    db.compileStatement("SELECT last_insert_rowid()").use {
+                        it.simpleQueryForLong()
+                    }
                 if (settlementId != null) {
                     db.execSQL(
                         "INSERT INTO stability_settlements (settlement_id) VALUES (?)",
@@ -1017,6 +1022,15 @@ class StabilityProcessingService : Service() {
                     if (rowsAffected != 1) {
                         throw Exception(
                             "Backing UPDATE affected $rowsAffected rows, expected 1 — rolling back"
+                        )
+                    }
+                    if (paymentType == "stability" && direction == "sent") {
+                        DatabaseService.saveStabilityDebit(
+                            db,
+                            rowId,
+                            userChannelId,
+                            currentBacking,
+                            newBacking,
                         )
                     }
                 }
