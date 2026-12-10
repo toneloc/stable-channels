@@ -138,6 +138,20 @@ class RecoveryPhraseEntryTest {
     }
 
     @Test
+    fun `12 words pasted after a typed first half finish the 24-word phrase`() {
+        val words = phrase24.split(" ")
+        val typed =
+            RecoveryPhraseEntry()
+                .enter(words.take(12).joinToString(" "), at = 0)
+                .entry
+                .withWordCount(24)
+        val result = typed.enter(words.takeLast(12).joinToString(" "), at = 12)
+        assertEquals(RecoveryPhraseEntry.Focus.Done, result.focus)
+        assertEquals(24, result.entry.wordCount)
+        assertEquals(phrase24, result.entry.phrase)
+    }
+
+    @Test
     fun `a numbered paste keeps only the words`() {
         val entry = RecoveryPhraseEntry()
         val result = entry.enter("1. abandon\n2. ability", at = 0)

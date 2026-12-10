@@ -54,6 +54,15 @@ data class RecoveryPhraseEntry(
     fun enter(text: String, at: Int): EditResult {
         if (at !in words.indices) return EditResult(this, Focus.Stay)
         val typed = letterRuns(text)
+        // The second half of a phrase pasted after the first was typed fills only the boxes it
+        // reaches.
+        val finishesTypedPhrase =
+            at > 0 && at + typed.size == wordCount && words.take(at).none { it.isEmpty() }
+        if (typed.size >= MnemonicInput.WORD_COUNT_12 && finishesTypedPhrase) {
+            val updatedWords = words.toMutableList()
+            typed.forEachIndexed { offset, word -> updatedWords[at + offset] = word }
+            return EditResult(copy(words = updatedWords, hasTooManyWords = false), Focus.Done)
+        }
         if (typed.size >= MnemonicInput.WORD_COUNT_12) {
             val filled = fill(separating(words[at], typed))
             if (filled.hasTooManyWords) return EditResult(filled, Focus.Stay)
