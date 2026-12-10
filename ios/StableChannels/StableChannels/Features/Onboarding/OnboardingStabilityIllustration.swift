@@ -38,13 +38,14 @@ struct OnboardingStabilityIllustration: View {
             .onboardingScreenCard()
             .padding(20)
         }
-        .onAppear {
+        .onOnboardingPageShown {
             guard !reduceMotion else { return fraction = Self.endFraction }
             withAnimation(OnboardingMotion.calm.delay(OnboardingMotion.calmSeconds)) {
                 fraction = Self.endFraction
             }
+        } reset: {
+            fraction = Self.startFraction
         }
-        .onDisappear { fraction = Self.startFraction }
     }
 
     /// The Home bar drawn flat: dollars on the left, bitcoin on the right, split at the thumb.

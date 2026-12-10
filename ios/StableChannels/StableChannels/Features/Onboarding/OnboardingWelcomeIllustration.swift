@@ -80,6 +80,7 @@ struct OnboardingWelcomeHero: View {
 /// Motion shows the bell still with both notifications in place.
 struct OnboardingNotificationsIllustration: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.onboardingPageIsVisible) private var isVisible
     @State private var swing: Double = 0
     @State private var arrived = 0
 
@@ -109,10 +110,15 @@ struct OnboardingNotificationsIllustration: View {
                 scene(bellSize: 72)
             }
         }
-        .task {
+        // Rings once its page is on screen, not when the paging view builds it ahead of time. Leaving cancels
+        // the task, and the throwing sleep stops it there before it can set state again.
+        .task(id: isVisible) {
+            guard isVisible else {
+                swing = 0
+                arrived = 0
+                return
+            }
             guard !reduceMotion else { return }
-            // Swiping away cancels the task; the throwing sleep stops it there, so it never sets
-            // state after onDisappear has reset it.
             do {
                 for index in banners.indices {
                     try await Task.sleep(for: .seconds(OnboardingMotion.quickSeconds))
@@ -124,10 +130,6 @@ struct OnboardingNotificationsIllustration: View {
                     try await Task.sleep(for: .seconds(1))
                 }
             } catch {}
-        }
-        .onDisappear {
-            swing = 0
-            arrived = 0
         }
     }
 

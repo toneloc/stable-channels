@@ -50,6 +50,7 @@ struct OnboardingIntroView: View {
             TabView(selection: $selection) {
                 ForEach(pages, id: \.self) { page in
                     OnboardingIntroPageView(page: page)
+                        .environment(\.onboardingPageIsVisible, page == selection)
                         .tag(page)
                 }
             }

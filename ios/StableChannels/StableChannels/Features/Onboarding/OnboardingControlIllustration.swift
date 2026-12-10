@@ -18,13 +18,14 @@ struct OnboardingControlIllustration: View {
             }
             .padding(20)
         }
-        .onAppear {
+        .onOnboardingPageShown {
             guard !reduceMotion else { return isOpen = true }
             withAnimation(OnboardingMotion.calm.delay(OnboardingMotion.quickSeconds)) {
                 isOpen = true
             }
+        } reset: {
+            isOpen = false
         }
-        .onDisappear { isOpen = false }
     }
 
     private var backupRow: some View {
