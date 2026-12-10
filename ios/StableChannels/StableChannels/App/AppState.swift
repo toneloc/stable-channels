@@ -834,8 +834,9 @@ class AppState {
             throw WalletRestoreError.invalidMnemonic
         }
 
+        // The phase stays put through the channel check: .syncing swaps out the screen holding the restore
+        // sheet, whose alerts ask about an open channel.
         let priorPhase = phase
-        phase = .syncing
         isSyncing = true
         statusMessage = "Restoring wallet..."
         nodeFlowInProgress = true
@@ -864,7 +865,6 @@ class AppState {
                     "RESTORE_ACTIVE_CHANNEL_DETECTED",
                     data: ["node_id": derivedNodeId ?? ""]
                 )
-                phase = priorPhase
                 statusMessage = ""
                 throw WalletRestoreError.activeChannelDetected
             case .none:
@@ -875,7 +875,6 @@ class AppState {
                     "RESTORE_GUARD_UNAVAILABLE",
                     data: ["node_id": derivedNodeId ?? "derive_failed"]
                 )
-                phase = priorPhase
                 statusMessage = ""
                 throw WalletRestoreError.channelCheckUnavailable
             case .some(false):
@@ -883,6 +882,7 @@ class AppState {
             }
             statusMessage = "Restoring wallet..."
         }
+        phase = .syncing
 
         // The app stops sending its own close of the old channel (#456), once a step in progress ends:
         // its build stops and restarts the node, and ends the node flow this restore marked.
