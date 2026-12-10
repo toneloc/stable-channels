@@ -54,6 +54,11 @@ pub(crate) enum ForwardSide {
     IntoUser,
 }
 
+/// Whether LDK's per-channel forwarding totals include a forward: ldk-node 179b4b2 (LDK Server d7e7a2e) `ForwardingStore::record_forward` counts one HTLC each way with a known fee and an incoming HTLC id, which the event doesn't carry, and skips the rest.
+pub(crate) fn counted_by_ldk(prev_htlcs: usize, next_htlcs: usize, fee_earned_msat: Option<u64>) -> bool {
+    prev_htlcs == 1 && next_htlcs == 1 && fee_earned_msat.is_some()
+}
+
 /// The msat to book for a forward event and the cursor after it; a forward LDK counts books nothing without its totals, and the catch-up books it from them once they read.
 pub(crate) fn book_forward_event(
     cursor: ForwardCursor,
@@ -265,6 +270,16 @@ pub(crate) fn check_books(
 /// Sats by which native from the books may differ from the stored native before the shadow log names it.
 pub(crate) const BOOKS_NATIVE_TOLERANCE_SATS: u64 = 5;
 
+/// Every forward waiting in the inbox: those LDK counts and those it leaves out.
+pub(crate) fn all_waiting(counted: ForwardCursor, uncounted: ForwardCursor) -> ForwardCursor {
+    ForwardCursor {
+        spent_msat: counted.spent_msat.saturating_add(uncounted.spent_msat),
+        received_msat: counted.received_msat.saturating_add(uncounted.received_msat),
+        spent_count: counted.spent_count.saturating_add(uncounted.spent_count),
+        received_count: counted.received_count.saturating_add(uncounted.received_count),
+    }
+}
+
 /// The books a check compares with the live balance: forwards still waiting in the inbox have already left or reached it.
 pub(crate) fn booked_with_queued(booked_msat: u64, queued: ForwardCursor) -> u64 {
     booked_msat.saturating_sub(queued.spent_msat).saturating_add(queued.received_msat)
@@ -398,6 +413,29 @@ mod tests {
     use crate::stable_manager::tests::FakeLdkServer;
     use ldk_server_client::ldk_server_grpc::types::ChannelForwardingStats;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_forward_ldk_leaves_out_of_its_totals_is_booked_from_its_event_once() {
+        // ldk-node 179b4b2 `record_forward` skips a forward without one HTLC each way and a known fee.
+        assert!(counted_by_ldk(1, 1, Some(0)));
+        assert!(counted_by_ldk(1, 1, Some(1_000)));
+        assert!(!counted_by_ldk(1, 1, None));
+        assert!(!counted_by_ldk(2, 1, Some(1_000)));
+        assert!(!counted_by_ldk(1, 2, Some(1_000)));
+        assert!(!counted_by_ldk(0, 1, Some(1_000)));
+        let cursor = ForwardCursor { spent_msat: 50_000, received_msat: 7_000, spent_count: 3, received_count: 1 };
+        for (prev, next, fee) in [(2, 1, Some(500)), (1, 2, Some(500)), (1, 1, None)] {
+            let (booked, after) = book_forward_event(cursor, Some(cursor), ForwardSide::OutOfUser, 2_000_500, counted_by_ldk(prev, next, fee));
+            assert_eq!((booked, after), (2_000_500, cursor), "booked whole, cursor left at LDK's totals");
+            // LDK's totals don't move for it, so the next catch-up books nothing more.
+            assert_eq!(catch_up(after, cursor, ForwardCursor::default()), None);
+        }
+        // A counted forward is booked only as far as LDK's totals show it.
+        let totals = ForwardCursor { spent_msat: 2_050_500, spent_count: 4, ..cursor };
+        let (booked, after) = book_forward_event(cursor, Some(totals), ForwardSide::OutOfUser, 2_000_500, counted_by_ldk(1, 1, Some(500)));
+        assert_eq!((booked, after), (2_000_500, totals));
+        assert_eq!(catch_up(after, totals, ForwardCursor::default()), None);
+    }
 
     fn stats(id: &str, n: u64) -> ChannelForwardingStats {
         ChannelForwardingStats {

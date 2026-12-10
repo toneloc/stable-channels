@@ -237,24 +237,34 @@ impl Inbox {
             .collect()
     }
 
-    /// Forwards in events not yet started, per channel, counted the way LDK counts them (one prev HTLC, one next HTLC, a fee).
+    /// Forwards in events not yet started, per channel, only those LDK counts in its totals (`books::counted_by_ldk`).
     pub(crate) fn queued_forwards(&self) -> rusqlite::Result<HashMap<String, ForwardCursor>> {
+        Ok(self.waiting_forwards()?.0)
+    }
+
+    /// Forwards in events not yet started, per channel, in one read: those LDK counts in its totals, then those it leaves out, each summed as the forward handler books them: out of the first incoming channel with any fee, into the first outgoing one only with a known fee.
+    pub(crate) fn waiting_forwards(&self) -> rusqlite::Result<(HashMap<String, ForwardCursor>, HashMap<String, ForwardCursor>)> {
         use ldk_server_client::ldk_server_grpc::events::event_envelope::Event as EventVariant;
         let conn = self.lock();
         let mut stmt = conn.prepare("SELECT id, kind, payload, dropped, received_ms, started FROM events WHERE kind = 'event' AND started = 0 ORDER BY id")?;
         let rows = stmt.query_map([], read_row)?;
-        let mut totals: HashMap<String, ForwardCursor> = HashMap::new();
+        let (mut counted, mut uncounted): (HashMap<String, ForwardCursor>, HashMap<String, ForwardCursor>) = (HashMap::new(), HashMap::new());
         for row in rows {
             let Entry::Event(EventEnvelope { event: Some(EventVariant::PaymentForwarded(e)) }) = row?.entry else { continue };
-            let ([prev], [next], Some(fee)) = (e.prev_htlcs.as_slice(), e.next_htlcs.as_slice(), e.total_fee_earned_msat) else { continue };
-            let spent = totals.entry(prev.channel_id.clone()).or_default();
-            spent.spent_msat += e.outbound_amount_forwarded_msat + fee;
-            spent.spent_count += 1;
-            let received = totals.entry(next.channel_id.clone()).or_default();
-            received.received_msat += e.outbound_amount_forwarded_msat;
-            received.received_count += 1;
+            let totals = if crate::books::counted_by_ldk(e.prev_htlcs.len(), e.next_htlcs.len(), e.total_fee_earned_msat) { &mut counted } else { &mut uncounted };
+            let fee = e.total_fee_earned_msat;
+            if let Some(prev) = e.prev_htlcs.first() {
+                let spent = totals.entry(prev.channel_id.clone()).or_default();
+                spent.spent_msat = spent.spent_msat.saturating_add(e.outbound_amount_forwarded_msat.saturating_add(fee.unwrap_or(0)));
+                spent.spent_count += 1;
+            }
+            if let (Some(next), Some(_)) = (e.next_htlcs.first(), fee) {
+                let received = totals.entry(next.channel_id.clone()).or_default();
+                received.received_msat = received.received_msat.saturating_add(e.outbound_amount_forwarded_msat);
+                received.received_count += 1;
+            }
         }
-        Ok(totals)
+        Ok((counted, uncounted))
     }
 
     /// Saved events and their payload bytes, markers excluded.
@@ -494,12 +504,36 @@ mod tests {
     }
 
     #[test]
+    fn uncounted_forwards_are_summed_as_their_events_book_them() {
+        let inbox = Inbox::in_memory();
+        inbox
+            .save(&[
+                (forwarded(&["aa"], &["bb"], 1_000, Some(10)), 0),
+                (forwarded(&["aa", "ee"], &["bb"], 2_000, Some(10)), 0),
+                (forwarded(&["aa"], &["bb", "ff"], 4_000, Some(20)), 0),
+                (forwarded(&["aa"], &["bb"], 3_000, None), 0),
+            ])
+            .unwrap();
+        let (counted, uncounted) = inbox.waiting_forwards().unwrap();
+        // Out of the first incoming channel with any fee; into the first outgoing one only with a known fee.
+        let aa = &uncounted["aa"];
+        assert_eq!((aa.spent_msat, aa.spent_count, aa.received_msat, aa.received_count), (2_010 + 4_020 + 3_000, 3, 0, 0));
+        let bb = &uncounted["bb"];
+        assert_eq!((bb.spent_msat, bb.spent_count, bb.received_msat, bb.received_count), (0, 0, 6_000, 2));
+        assert!(!uncounted.contains_key("ee") && !uncounted.contains_key("ff"));
+        // The counted one is the other sum's alone.
+        assert_eq!((counted.len(), counted["aa"].spent_msat), (2, 1_010));
+        assert_eq!(inbox.queued_forwards().unwrap(), counted);
+    }
+
+    #[test]
     fn started_and_uncounted_rows_are_left_out() {
         let inbox = Inbox::in_memory();
         inbox
             .save(&[
                 (forwarded(&["aa"], &["bb"], 1_000, Some(10)), 0),
                 (forwarded(&["aa", "ee"], &["bb"], 2_000, Some(10)), 0),
+                (forwarded(&["aa"], &["bb", "ff"], 4_000, Some(10)), 0),
                 (forwarded(&["aa"], &["bb"], 3_000, None), 0),
             ])
             .unwrap();

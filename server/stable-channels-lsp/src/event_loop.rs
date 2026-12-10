@@ -1294,7 +1294,7 @@ pub(crate) async fn dispatch_event(
                 e.total_fee_earned_msat,
                 e.skimmed_fee_msat,
                 received_ms,
-                e.prev_htlcs.len() == 1 && e.next_htlcs.len() == 1 && e.total_fee_earned_msat.is_some(),
+                crate::books::counted_by_ldk(e.prev_htlcs.len(), e.next_htlcs.len(), e.total_fee_earned_msat),
                 ldk,
                 btc_price,
             )
