@@ -16,8 +16,11 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
+import com.stablechannels.app.domain.onboarding.OnboardingIntro
 import com.stablechannels.app.services.AppAccessPreferencesManager
 import com.stablechannels.app.services.BiometricService
+import com.stablechannels.app.services.OnboardingIntroStore
+import com.stablechannels.app.services.WalletFiles
 import com.stablechannels.app.ui.ContentView
 import com.stablechannels.app.ui.theme.StableChannelsTheme
 import kotlinx.coroutines.Job
@@ -49,7 +52,12 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         appState = AppState(applicationContext)
-        requestNotificationPermission()
+        val introStore = OnboardingIntroStore.get(this)
+        if (
+            OnboardingIntro.asksNotificationsAtLaunch(introStore, WalletFiles.existAtLaunch(this))
+        ) {
+            requestNotificationPermission()
+        }
 
         // Lock on launch if app unlock is enabled
         if (AppAccessPreferencesManager.isAppUnlockEnabled(this)) {
@@ -108,8 +116,14 @@ class MainActivity : FragmentActivity() {
         pendingBackgroundStopJob = null
         AppState.suppressNextBackgroundCycle = false
         // Returned within the share grace window: the node was never stopped, so skip the
-        // foreground resync that would otherwise refresh the UI.
-        if (!quickReturnFromShare) {
+        // foreground resync that would otherwise refresh the UI. Also wait while the first-launch
+        // intro has not chosen Create or Restore yet.
+        val startsWallet =
+            OnboardingIntro.startsWalletAtLaunch(
+                OnboardingIntroStore.get(this),
+                WalletFiles.existAtLaunch(this),
+            )
+        if (!quickReturnFromShare && startsWallet) {
             appState.restartNodeFromForeground()
         }
         // Checked on every resume, so a share can't skip the next lock check.
