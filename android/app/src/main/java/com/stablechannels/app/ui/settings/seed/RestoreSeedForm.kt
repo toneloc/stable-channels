@@ -59,7 +59,7 @@ internal fun RestoreSeedForm(
 ) {
     var focusedBox by remember { mutableStateOf<Int?>(null) }
     var pendingFocus by remember { mutableStateOf<RecoveryPhraseEntry.Focus?>(null) }
-    val isEditable = !restore.isReadOnly && !restore.isBusy
+    val isEditable = !restore.isBusy
 
     NoLearningTextInput {
         Column(modifier) {
@@ -76,7 +76,7 @@ internal fun RestoreSeedForm(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
-                if (restore.warnsAboutReplacing) ReplaceNote()
+                ReplaceNote()
                 WordCountPicker(
                     selectedCount = restore.entry.wordCount,
                     enabled = isEditable,

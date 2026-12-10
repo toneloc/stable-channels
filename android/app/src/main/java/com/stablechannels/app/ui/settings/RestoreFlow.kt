@@ -37,10 +37,6 @@ internal class RestoreFlow(
     var entry by mutableStateOf(RecoveryPhraseEntry())
         private set
 
-    var isReadOnly by mutableStateOf(false)
-
-    var warnsAboutReplacing by mutableStateOf(true)
-
     var error by mutableStateOf<String?>(null)
         private set
 
@@ -81,8 +77,7 @@ internal class RestoreFlow(
                 null -> null
             }
 
-    fun open(warnsAboutReplacing: Boolean = true) {
-        this.warnsAboutReplacing = warnsAboutReplacing
+    fun open() {
         isOpen = true
     }
 
@@ -196,6 +191,5 @@ internal class RestoreFlow(
 
     private fun clearPhrase() {
         entry = RecoveryPhraseEntry()
-        isReadOnly = false
     }
 }
