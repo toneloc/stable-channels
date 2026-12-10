@@ -48,6 +48,7 @@ import kotlinx.coroutines.withContext
 internal fun RestoreSeedSheet(
     appState: AppState,
     restore: RestoreFlow,
+    onSuccess: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -64,6 +65,7 @@ internal fun RestoreSeedSheet(
                 withContext(Dispatchers.Main) {
                     restore.onApplied()
                     appState.refreshBalances()
+                    onSuccess()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
