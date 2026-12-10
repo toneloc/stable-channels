@@ -32,6 +32,7 @@
     <string name="restore_replace_message">The phrase brings back onchain funds, not Lightning channel state, so Lightning funds can be lost and may need a force close by the LSP. Withdraw all bitcoin first.</string>
     <string name="restore_word_count_option">%1$d words</string>
     <string name="restore_hidden_words">Words 13 to 24 are filled. Switch to 24 words to restore.</string>
+    <string name="restore_invalid_phrase">These words do not make a valid phrase. Check each one against your backup.</string>
     <string name="error_seed_word_count">Seed phrase must be 12 or 24 words</string>
     <string name="button_restore">Restore</string>
     <string name="restoring">Restoring...</string>

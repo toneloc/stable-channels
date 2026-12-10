@@ -107,6 +107,18 @@ class RestoreSeedFormTest {
     }
 
     @Test
+    fun `a full phrase that fails the checksum explains why restore is off`() {
+        showForm()
+        restore.onWordChanged(0, List(12) { "abandon" }.joinToString(" "))
+        compose
+            .onNodeWithText(
+                "These words do not make a valid phrase. Check each one against your backup."
+            )
+            .assertExists()
+        compose.onNodeWithText("Restore").assertIsNotEnabled()
+    }
+
+    @Test
     fun `pasting more than 24 words shows word count error`() {
         showForm()
         restore.onWordChanged(0, "zoo $VALID_TWENTY_FOUR")

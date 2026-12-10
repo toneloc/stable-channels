@@ -16,6 +16,8 @@ internal enum class RestoreWarning {
 internal enum class RestoreInputNote {
     TOO_MANY_WORDS,
     HIDDEN_WORDS,
+    /** Every box holds a list word but the checksum fails, so Restore stays off: say why. */
+    INVALID_PHRASE,
 }
 
 /** One channel check of [phrase]. Compared by identity, so two checks of the same phrase differ. */
@@ -64,6 +66,7 @@ internal class RestoreFlow(
             when {
                 entry.hasTooManyWords -> RestoreInputNote.TOO_MANY_WORDS
                 entry.hasHiddenWords -> RestoreInputNote.HIDDEN_WORDS
+                entry.isFilled && !isValidMnemonic(entry.phrase) -> RestoreInputNote.INVALID_PHRASE
                 else -> null
             }
 
@@ -73,6 +76,8 @@ internal class RestoreFlow(
                 RestoreInputNote.TOO_MANY_WORDS -> "Seed phrase must be 12 or 24 words"
                 RestoreInputNote.HIDDEN_WORDS ->
                     "Words 13 to 24 are filled. Switch to 24 words to restore."
+                RestoreInputNote.INVALID_PHRASE ->
+                    "These words do not make a valid phrase. Check each one against your backup."
                 null -> null
             }
 

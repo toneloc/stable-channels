@@ -113,6 +113,8 @@ internal fun RestoreSeedForm(
                                 stringResource(R.string.error_seed_word_count)
                             RestoreInputNote.HIDDEN_WORDS ->
                                 stringResource(R.string.restore_hidden_words)
+                            RestoreInputNote.INVALID_PHRASE ->
+                                stringResource(R.string.restore_invalid_phrase)
                             null -> null
                         }
                 if (note != null) {
