@@ -3,27 +3,21 @@ import SwiftUI
 /// One numbered word box, as the Reveal Recovery Phrase screen draws it. The restore screen puts a text
 /// field in it and marks a word outside the BIP39 list with a quiet red hairline.
 struct SeedWordCell<Word: View>: View {
-    /// Full size on the phrase screens; miniature in the onboarding picture of Backup.
-    enum Size {
-        case regular, miniature
-    }
-
     let number: Int
     var isInvalid = false
-    var size = Size.regular
     @ViewBuilder let word: () -> Word
 
     var body: some View {
         HStack(spacing: 4) {
             Text("\(number).")
-                .font(numberFont)
+                .font(.system(.caption, design: .monospaced).bold())
                 .foregroundStyle(.secondary)
                 .fixedSize()
             word()
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, size == .regular ? 4 : 0)
-        .frame(minHeight: size == .regular ? 38 : 28)
+        .padding(.vertical, 4)
+        .frame(minHeight: 38)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(uiColor: .systemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -31,13 +25,6 @@ struct SeedWordCell<Word: View>: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(isInvalid ? Color.red.opacity(0.6) : Color.revealHairline, lineWidth: 1)
         )
-    }
-
-    private var numberFont: Font {
-        switch size {
-        case .regular: .system(.caption, design: .monospaced).bold()
-        case .miniature: .system(size: 9, weight: .semibold, design: .monospaced)
-        }
     }
 }
 
@@ -56,9 +43,12 @@ struct SeedWordGridView: View {
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @FocusState private var focusedBox: Int?
+    /// Bumped when an edit leaves the entry unchanged, so the field drops text the entry refused.
+    @State private var redraws = 0
 
     var body: some View {
         let columns = dynamicTypeSize.seedGridColumnCount
+        let _ = redraws
         // Not lazy: every box must exist for focus to move to it.
         VStack(spacing: 8) {
             ForEach(Array(stride(from: 0, to: entry.wordCount, by: columns)), id: \.self) { start in
@@ -79,7 +69,11 @@ struct SeedWordGridView: View {
             if isEditable {
                 TextField("", text: Binding(
                     get: { entry.words[index] },
-                    set: { move(entry.enter($0, at: index)) }
+                    set: { text in
+                        let before = entry
+                        move(entry.enter(text, at: index))
+                        if entry == before { redraws += 1 }
+                    }
                 ))
                 .focused($focusedBox, equals: index)
                 .textInputAutocapitalization(.never)

@@ -85,7 +85,7 @@ struct RecoveryPhraseEntry: Equatable {
         let typed = Self.letterRuns(in: text)
         hasTooManyWords = false
         if typed.count >= SeedConstants.wordCount12 {
-            fill(with: typed)
+            fill(with: Self.separating(words[index], from: typed))
             guard !hasTooManyWords else { return .stay }
             return words.prefix(wordCount).firstIndex(of: "").map(Focus.box) ?? .done
         }
@@ -137,6 +137,22 @@ struct RecoveryPhraseEntry: Equatable {
         }
         words = MnemonicUtils.wordsToFields(typed)
         wordCount = typed.count > SeedConstants.wordCount12 ? SeedConstants.wordCount24 : SeedConstants.wordCount12
+    }
+
+    /// A phrase pasted beside letters already in the box arrives joined to them ("ab" + "abandon ..."). The
+    /// letters are dropped from the end word they joined when that alone turns it into a list word.
+    private static func separating(_ letters: String, from runs: [String]) -> [String] {
+        guard !letters.isEmpty, let first = runs.first, let last = runs.last else { return runs }
+        let splits = { (joined: String, word: Substring) in
+            !MnemonicUtils.isBIP39Word(joined) && MnemonicUtils.isBIP39Word(String(word))
+        }
+        var runs = runs
+        if first.hasPrefix(letters), splits(first, first.dropFirst(letters.count)) {
+            runs[0] = String(first.dropFirst(letters.count))
+        } else if last.hasSuffix(letters), splits(last, last.dropLast(letters.count)) {
+            runs[runs.count - 1] = String(last.dropLast(letters.count))
+        }
+        return runs
     }
 
     private static func letterRuns(in text: String) -> [String] {

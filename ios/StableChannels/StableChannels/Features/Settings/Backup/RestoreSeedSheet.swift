@@ -1,8 +1,7 @@
 import SwiftUI
 
-/// Restore from the recovery phrase, from Settings (replacing this wallet) and from the first-launch intro
-/// (no wallet yet). The words go into numbered boxes like the Reveal screen's; a whole phrase pasted into
-/// any box fills them all.
+/// Restore from the recovery phrase, replacing the wallet on this phone. The words go into numbered boxes like
+/// the Reveal screen's; a whole phrase pasted into any box fills them all.
 struct RestoreSeedSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(AppState.self) private var appState
@@ -10,8 +9,6 @@ struct RestoreSeedSheet: View {
     @Binding var entry: RecoveryPhraseEntry
     /// A phrase from a backup file is shown, not edited.
     var isReadOnly = false
-    /// Settings replaces a wallet that may hold funds; the intro has none yet, so it leaves the note out.
-    var warnsAboutReplacing = true
     let onCancel: () -> Void
     let onSuccess: () -> Void
 
@@ -32,9 +29,7 @@ struct RestoreSeedSheet: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
 
-                    if warnsAboutReplacing {
-                        replaceNote
-                    }
+                    replaceNote
 
                     wordCountPicker
 

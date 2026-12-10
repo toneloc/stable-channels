@@ -198,6 +198,16 @@ final class RecoveryPhraseEntryTests: XCTestCase {
         XCTAssertEqual(Array(entry.words.prefix(2)), ["abandon", "ability"])
     }
 
+    /// A phrase pasted after or before letters already in the box arrives joined to them.
+    func testAPasteBesideLettersInTheBoxDropsThem() {
+        for pasted in ["ab" + phrase12, phrase12 + "ab"] {
+            var entry = RecoveryPhraseEntry()
+            XCTAssertEqual(entry.enter("ab", at: 0), .stay)
+            XCTAssertEqual(entry.enter(pasted, at: 0), .done)
+            XCTAssertEqual(entry.phrase, phrase12)
+        }
+    }
+
     /// A stray space or a dictated pair goes into this box and the next; the other boxes and the length stay.
     func testAFewWordsInOneBoxFillFromThereAndKeepTheRest() {
         var entry = RecoveryPhraseEntry(phrase: phrase24)
