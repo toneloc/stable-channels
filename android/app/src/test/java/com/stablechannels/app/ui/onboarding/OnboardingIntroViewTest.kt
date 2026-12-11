@@ -50,8 +50,7 @@ class OnboardingIntroViewTest {
                 stabilityEnabled = true,
                 asksNotifications = { true },
                 store = TestIntroStore(),
-                hasWallet = { false },
-                createWallet = {},
+                createWallet = { false },
                 onFinish = {},
             )
         }
@@ -76,8 +75,7 @@ class OnboardingIntroViewTest {
                     stabilityEnabled = true,
                     asksNotifications = { true },
                     store = TestIntroStore(),
-                    hasWallet = { false },
-                    createWallet = {},
+                    createWallet = { false },
                     onFinish = {},
                 )
             }
@@ -99,8 +97,7 @@ class OnboardingIntroViewTest {
                 startPage = OnboardingIntroPage.NOTIFICATIONS,
                 asksNotifications = { true },
                 store = TestIntroStore(),
-                hasWallet = { false },
-                createWallet = {},
+                createWallet = { false },
                 onFinish = {},
             )
         }
@@ -117,8 +114,7 @@ class OnboardingIntroViewTest {
                 startPage = OnboardingIntroPage.READY,
                 asksNotifications = { false },
                 store = TestIntroStore(),
-                hasWallet = { false },
-                createWallet = {},
+                createWallet = { false },
                 onFinish = { exit = it },
             )
         }
@@ -139,8 +135,7 @@ class OnboardingIntroViewTest {
                     stabilityEnabled = true,
                     asksNotifications = { false },
                     store = TestIntroStore(),
-                    hasWallet = { false },
-                    createWallet = {},
+                    createWallet = { false },
                     onFinish = {},
                 )
             }

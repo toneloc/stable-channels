@@ -1289,13 +1289,12 @@ class AppState(private val context: Context) : ViewModel() {
             },
         )
 
-    @Volatile private var servicesInitialized = false
+    private val servicesInitialized = AtomicBoolean(false)
 
+    /** The services every start needs, set up once: by the first start, or an intro restore. */
     private fun ensureInitialized() {
-        if (servicesInitialized) return
-        servicesInitialized = true
-        val db = DatabaseService(context)
-        databaseService = db
+        if (!servicesInitialized.compareAndSet(false, true)) return
+        val db = DatabaseService(context).also { databaseService = it }
         viewModelScope.launch(Dispatchers.IO) {
             databaseService?.seedHistoricalPrices()
             _chartUpdateTrigger.value = System.currentTimeMillis()
@@ -1309,14 +1308,14 @@ class AppState(private val context: Context) : ViewModel() {
         _pendingTradePayments.value = db.unresolvedTradePayments()
         refreshAllTradeOutcomes(_tradeOutcomes.value.keys + _pendingTradePayments.value.keys)
         surfaceUnseenTradeFailure()
-
-        val auditPath = File(Constants.userDataDir(context), "audit_log.txt").absolutePath
-        AuditService.setLogPath(auditPath)
+        AuditService.setLogPath(File(Constants.userDataDir(context), "audit_log.txt").absolutePath)
 
         loadChannelFromDB()
         priceService.startAutoRefresh()
         observeConnectivity()
 
+        // Consume LDK events. Each event carries a CompletableDeferred; completing it
+        // unblocks NodeService so it can call n.eventHandled() and fetch the next event.
         viewModelScope.launch(Dispatchers.IO) {
             for ((event, ack) in nodeService.eventChannel) {
                 var succeeded = false
@@ -1332,23 +1331,17 @@ class AppState(private val context: Context) : ViewModel() {
         }
     }
 
-    fun start() {
-        viewModelScope.launch(Dispatchers.IO) { startAndAwait() }
-    }
-
-    suspend fun startAndAwait() {
+    fun start(): Job {
         isInitialized = true
         nodeService.onchainSpendLocked = _pendingChannelOpen.value?.walletSynced == false
-        withContext(Dispatchers.IO) {
+        return viewModelScope.launch(Dispatchers.IO) {
             try {
                 ensureInitialized()
-                val hasExistingWallet = WalletFiles.existInAppWallet(context)
-
-                if (hasExistingWallet) {
+                if (WalletFiles.existInAppWallet(context)) {
                     if (!_isOnline.value) {
                         AuditService.log("STARTUP_ALREADY_OFFLINE", emptyMap())
                         deferNodeStartUntilOnline()
-                        return@withContext
+                        return@launch
                     }
                     chainUrl = resolveChainUrl()
                     val hasCachedChannel = _stableChannel.value.userChannelId.isNotEmpty()
@@ -1361,7 +1354,7 @@ class AppState(private val context: Context) : ViewModel() {
                     if (!waitForBackgroundService()) {
                         _isSyncing.value = false
                         scheduleNodeStartRetry()
-                        return@withContext
+                        return@launch
                     }
                     loadChannelFromDB() // reload — SPS may have incremented backingSats while we
                     // waited
@@ -1409,29 +1402,34 @@ class AppState(private val context: Context) : ViewModel() {
                     if (!_isOnline.value) {
                         AuditService.log("WALLET_CREATE_ALREADY_OFFLINE", emptyMap())
                         _phase.value = Phase.OFFLINE
-                        return@withContext
+                        return@launch
                     }
                     chainUrl = resolveChainUrl()
                     _phase.value = Phase.SYNCING
                     nodeService.start(Network.BITCOIN, chainUrl, null)
-                    cacheNodeId()
-                    resetNodeStartRetryState()
-                    _phase.value = Phase.WALLET
-                    reconcilePendingLightningPayments()
-                    refreshBalances()
-                    pollPaymentConfirmations(force = true)
-                    connectMempoolWebSocket()
-                    reregisterPushTokenIfNeeded()
-                    startStabilityTimer()
-                    coldStartPending = false
-                    viewModelScope.launch(Dispatchers.IO) {
-                        delay(3000)
-                        ensureLSPConnected()
-                    }
+                    onNewNodeStarted()
                 }
             } catch (e: Exception) {
                 handleNodeStartFailure(e, "Unknown error")
             }
+        }
+    }
+
+    /** After a node with no saved state starts: a new wallet, or one restored from its phrase. */
+    private suspend fun onNewNodeStarted() {
+        cacheNodeId()
+        resetNodeStartRetryState()
+        _phase.value = Phase.WALLET
+        reconcilePendingLightningPayments()
+        refreshBalances()
+        pollPaymentConfirmations(force = true)
+        connectMempoolWebSocket()
+        reregisterPushTokenIfNeeded()
+        startStabilityTimer()
+        coldStartPending = false
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(3000)
+            ensureLSPConnected()
         }
     }
 
@@ -1858,8 +1856,6 @@ class AppState(private val context: Context) : ViewModel() {
 
     private val isRetryingConnection = MutableStateFlow(false)
     val isRetrying: StateFlow<Boolean> = isRetryingConnection.asStateFlow()
-
-    fun hasExistingWallet(): Boolean = WalletFiles.existInAppWallet(context)
 
     fun setPhaseWallet() {
         _phase.value = Phase.WALLET
@@ -5632,13 +5628,7 @@ class AppState(private val context: Context) : ViewModel() {
         toRemoteRecovery.startAfterRestore(fundingTxid, fundingVout, repeat = channelMayExist)
         chainUrl = resolveChainUrl()
         nodeService.start(Network.BITCOIN, chainUrl, mnemonic)
-        cacheNodeId()
-        resetNodeStartRetryState()
-        _phase.value = Phase.WALLET
-        connectMempoolWebSocket()
-        reregisterPushTokenIfNeeded()
-        startStabilityTimer()
-        coldStartPending = false
+        onNewNodeStarted()
     }
 
     private fun publishClosedChannelFunds() {

@@ -61,19 +61,6 @@ class OnboardingIntroStoreAndWalletFilesTest {
     }
 
     @Test
-    fun `a wallet in the legacy folder waits to be moved`() {
-        val legacy = createTempDirectory().toFile()
-        val wallet = createTempDirectory().toFile()
-        assertFalse(WalletFiles.awaitMove(from = legacy, to = wallet))
-
-        File(legacy, "keys_seed").writeBytes(byteArrayOf(0x01))
-        assertTrue(WalletFiles.awaitMove(from = legacy, to = wallet))
-
-        File(wallet, "keys_seed").writeBytes(byteArrayOf(0x01))
-        assertFalse(WalletFiles.awaitMove(from = legacy, to = wallet))
-    }
-
-    @Test
     fun `raw seed file of older wallets means a wallet`() {
         val dir = createTempDirectory().toFile()
         File(dir, "keys_seed").writeBytes(byteArrayOf(0x01))

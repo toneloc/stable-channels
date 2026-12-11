@@ -54,7 +54,10 @@ class MainActivity : FragmentActivity() {
         appState = AppState(applicationContext)
         val introStore = OnboardingIntroStore.get(this)
         if (
-            OnboardingIntro.asksNotificationsAtLaunch(introStore, WalletFiles.existAtLaunch(this))
+            OnboardingIntro.asksNotificationsAtLaunch(
+                introStore,
+                WalletFiles.existInAppWallet(this),
+            )
         ) {
             requestNotificationPermission()
         }
@@ -119,11 +122,12 @@ class MainActivity : FragmentActivity() {
         // foreground resync that would otherwise refresh the UI. Also wait while the first-launch
         // intro has not chosen Create or Restore yet.
         val startsWallet =
-            OnboardingIntro.startsWalletAtLaunch(
+            OnboardingIntro.startsWalletOnResume(
                 OnboardingIntroStore.get(this),
-                WalletFiles.existAtLaunch(this),
+                WalletFiles.existInAppWallet(this),
+                isQuickReturnFromShare = quickReturnFromShare,
             )
-        if (!quickReturnFromShare && startsWallet) {
+        if (startsWallet) {
             appState.restartNodeFromForeground()
         }
         // Checked on every resume, so a share can't skip the next lock check.
