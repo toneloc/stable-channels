@@ -38,7 +38,6 @@ import com.stablechannels.app.domain.onboarding.OnboardingIntroExit
 import com.stablechannels.app.domain.onboarding.OnboardingIntroPage
 import com.stablechannels.app.domain.onboarding.OnboardingIntroStoring
 import com.stablechannels.app.services.OnboardingIntroStore
-import com.stablechannels.app.services.WalletFiles
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -55,18 +54,17 @@ internal fun shouldAskNotificationsPermission(context: Context): Boolean {
  */
 @Composable
 internal fun OnboardingIntroView(
-    createWallet: suspend () -> Unit,
+    /** Creates and starts the wallet; true once its node runs. */
+    createWallet: suspend () -> Boolean,
     onFinish: (OnboardingIntroExit) -> Unit,
     modifier: Modifier = Modifier,
     stabilityEnabled: Boolean = BuildFeatures.STABILITY,
     startPage: OnboardingIntroPage? = null,
     store: OnboardingIntroStoring? = null,
-    hasWallet: (() -> Boolean)? = null,
     asksNotifications: (() -> Boolean)? = null,
 ) {
     val context = LocalContext.current
     val resolvedStore = store ?: remember { OnboardingIntroStore.get(context) }
-    val resolvedHasWallet = hasWallet ?: { WalletFiles.existInAppWallet(context) }
     val resolvedAsksNotifications =
         asksNotifications ?: { shouldAskNotificationsPermission(context) }
 
@@ -86,7 +84,6 @@ internal fun OnboardingIntroView(
     var lastSettledPage by remember { mutableIntStateOf(initialIndex) }
     var isFinishing by remember { mutableStateOf(false) }
     var isWalletReady by remember { mutableStateOf(false) }
-    var hasStartEnded by remember { mutableStateOf(false) }
     var hasAgreed by remember { mutableStateOf(false) }
     var consentNudges by remember { mutableIntStateOf(0) }
 
@@ -137,15 +134,10 @@ internal fun OnboardingIntroView(
         }
         resolvedStore.markFinished()
         isFinishing = true
+        // "Creating your wallet" shows until the start ends; a failed or offline start goes
+        // straight to the app's own error or offline screen.
         scope.launch {
-            createWallet()
-            hasStartEnded = true
-        }
-        scope.launch {
-            while (!resolvedHasWallet() && !hasStartEnded) {
-                delay(200L)
-            }
-            if (!OnboardingIntro.showsFinishMoment(exit, resolvedHasWallet())) {
+            if (!OnboardingIntro.showsFinishMoment(exit, isWalletRunning = createWallet())) {
                 onFinish(exit)
                 return@launch
             }

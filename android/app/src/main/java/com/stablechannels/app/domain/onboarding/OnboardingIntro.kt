@@ -30,8 +30,6 @@ enum class OnboardingIntroExit {
     RESTORE,
 }
 
-data class NotificationsCopy(val title: String, val subtitle: String)
-
 /** Where the app remembers the intro is under way or done. */
 interface OnboardingIntroStoring {
     val hasFinished: Boolean
@@ -115,9 +113,12 @@ object OnboardingIntro {
         return inPages.drop(index + 1).firstOrNull { !showsSkip(it) }
     }
 
-    /** "Your wallet is ready" only when a new wallet was chosen and its seed is on disk. */
-    fun showsFinishMoment(after: OnboardingIntroExit, hasWallet: Boolean): Boolean =
-        after == OnboardingIntroExit.CREATE_WALLET && hasWallet
+    /**
+     * "Your wallet is ready" only when it is true: a new wallet was chosen and its node runs. A
+     * seed on disk is not enough, since it is saved before a start that can still fail.
+     */
+    fun showsFinishMoment(after: OnboardingIntroExit, isWalletRunning: Boolean): Boolean =
+        after == OnboardingIntroExit.CREATE_WALLET && isWalletRunning
 
     /**
      * Never once finished or skipped. Shows on a fresh install, and again if closed mid-intro
@@ -137,6 +138,30 @@ object OnboardingIntro {
     fun startsWalletAtLaunch(store: OnboardingIntroStoring, hasWallet: Boolean): Boolean =
         hasWallet || store.hasFinished
 
+    /**
+     * The resume start: as [startsWalletAtLaunch], but not on a quick return from a share sheet.
+     */
+    fun startsWalletOnResume(
+        store: OnboardingIntroStoring,
+        hasWallet: Boolean,
+        isQuickReturnFromShare: Boolean,
+    ): Boolean = !isQuickReturnFromShare && startsWalletAtLaunch(store, hasWallet)
+
+    /**
+     * One wallet start per launch, and none over a node already running: an interrupted restore can
+     * leave one running without the intro.
+     */
+    fun startsWallet(hasStarted: Boolean, isNodeRunning: Boolean): Boolean =
+        !hasStarted && !isNodeRunning
+
+    /**
+     * "I already have a wallet" waits while a node flow runs (a launch start), so restore never
+     * races it, and is dropped once the intro closed: Create wallet ended it, and Home must not get
+     * it.
+     */
+    fun restoreCanOpen(wantsRestore: Boolean, showsIntro: Boolean, isNodeBusy: Boolean): Boolean =
+        wantsRestore && showsIntro && !isNodeBusy
+
     /** Whether the intro shows at this launch, read from the store without mutating it. */
     fun showsAtLaunch(store: OnboardingIntroStoring, hasWallet: Boolean): Boolean =
         shouldShow(
@@ -144,20 +169,4 @@ object OnboardingIntro {
             isPending = store.isPending,
             hasWallet = hasWallet,
         )
-
-    /** Notifications page copy: mentions stability only in builds where stability is enabled. */
-    fun notificationsCopy(stabilityEnabled: Boolean): NotificationsCopy =
-        if (stabilityEnabled) {
-            NotificationsCopy(
-                title = "Stay connected to stay stable",
-                subtitle =
-                    "Small, frequent payments keep your dollar balance steady. Turn on notifications to stay updated.",
-            )
-        } else {
-            NotificationsCopy(
-                title = "Know when bitcoin arrives",
-                subtitle =
-                    "Turn on notifications to hear about payments as they come in, even with the app closed.",
-            )
-        }
 }
