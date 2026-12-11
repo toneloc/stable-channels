@@ -65,9 +65,8 @@ fun PriceChartGraph(
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val w = size.width.toFloat()
                         var lastIndex =
-                            ((down.position.x / w) * (priceHistory.size - 1))
-                                .toInt()
-                                .coerceIn(0, priceHistory.size - 1)
+                            nearestPriceChartSample(down.position.x, w, priceHistory.size)
+                                ?: return@awaitEachGesture
                         onPointSelected(priceHistory[lastIndex])
 
                         val pointerId = down.id
@@ -78,11 +77,9 @@ fun PriceChartGraph(
                                     event.changes.firstOrNull { it.id == pointerId } ?: break
                                 if (change.changedToUpIgnoreConsumed()) break
 
-                                val x = change.position.x
                                 val index =
-                                    ((x / w) * (priceHistory.size - 1))
-                                        .toInt()
-                                        .coerceIn(0, priceHistory.size - 1)
+                                    nearestPriceChartSample(change.position.x, w, priceHistory.size)
+                                        ?: continue
                                 if (lastIndex != index) {
                                     lastIndex = index
                                     onPointSelected(priceHistory[index])
