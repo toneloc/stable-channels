@@ -82,7 +82,8 @@ struct RecoveryPhraseEntry: Equatable {
     /// list word no other word starts with, moves to the next box. Anything but the letters a to z only
     /// separates words.
     mutating func enter(_ text: String, at index: Int) -> Focus {
-        guard words.indices.contains(index) else { return .stay }
+        // The field hands back its unchanged text when focused; that is no edit and must not move the cursor.
+        guard words.indices.contains(index), text != words[index] else { return .stay }
         let typed = Self.letterRuns(in: text)
         hasTooManyWords = false
         // The second half of a phrase pasted after the first was typed fills only the boxes it reaches.

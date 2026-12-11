@@ -140,10 +140,11 @@ final class RecoveryPhraseEntryTests: XCTestCase {
 
     // MARK: - Typing
 
-    func testAWordNoOtherWordStartsWithMovesOn() {
+    func testAWordNoOtherWordStartsWithMovesOnOnce() {
         var entry = RecoveryPhraseEntry()
         XCTAssertEqual(entry.enter("zoo", at: 0), .box(1))
         XCTAssertEqual(entry.words[0], "zoo")
+        XCTAssertEqual(entry.enter("zoo", at: 0), .stay)
     }
 
     func testAWordOtherWordsStartWithStays() {
@@ -243,7 +244,7 @@ final class RecoveryPhraseEntryTests: XCTestCase {
         XCTAssertFalse(entry.isFilled)
         XCTAssertEqual(entry.words, before)
 
-        _ = entry.enter("abandon", at: 0)
+        _ = entry.enter("able", at: 0)
         XCTAssertFalse(entry.hasTooManyWords)
         XCTAssertTrue(entry.isFilled)
 
