@@ -1294,23 +1294,31 @@ class AppState(private val context: Context) : ViewModel() {
     /** The services every start needs, set up once: by the first start, or an intro restore. */
     private fun ensureInitialized() {
         if (!servicesInitialized.compareAndSet(false, true)) return
-        val db = DatabaseService(context).also { databaseService = it }
-        viewModelScope.launch(Dispatchers.IO) {
-            databaseService?.seedHistoricalPrices()
-            _chartUpdateTrigger.value = System.currentTimeMillis()
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            backfillHourlyPrices()
-            backfillDailyPrices()
-        }
-        tradeService = TradeService(nodeService, db)
-        db.markExpiredTradesUncertain()
-        _pendingTradePayments.value = db.unresolvedTradePayments()
-        refreshAllTradeOutcomes(_tradeOutcomes.value.keys + _pendingTradePayments.value.keys)
-        surfaceUnseenTradeFailure()
-        AuditService.setLogPath(File(Constants.userDataDir(context), "audit_log.txt").absolutePath)
+        // A setup that throws must run again on the next start, or no one would consume LDK events.
+        try {
+            val db = DatabaseService(context).also { databaseService = it }
+            viewModelScope.launch(Dispatchers.IO) {
+                databaseService?.seedHistoricalPrices()
+                _chartUpdateTrigger.value = System.currentTimeMillis()
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                backfillHourlyPrices()
+                backfillDailyPrices()
+            }
+            tradeService = TradeService(nodeService, db)
+            db.markExpiredTradesUncertain()
+            _pendingTradePayments.value = db.unresolvedTradePayments()
+            refreshAllTradeOutcomes(_tradeOutcomes.value.keys + _pendingTradePayments.value.keys)
+            surfaceUnseenTradeFailure()
+            AuditService.setLogPath(
+                File(Constants.userDataDir(context), "audit_log.txt").absolutePath
+            )
 
-        loadChannelFromDB()
+            loadChannelFromDB()
+        } catch (t: Throwable) {
+            servicesInitialized.set(false)
+            throw t
+        }
         priceService.startAutoRefresh()
         observeConnectivity()
 
