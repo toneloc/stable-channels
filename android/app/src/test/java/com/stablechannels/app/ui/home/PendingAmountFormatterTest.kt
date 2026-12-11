@@ -1,5 +1,6 @@
 package com.stablechannels.app.ui.home
 
+import com.stablechannels.app.util.usdFormatted
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -66,5 +67,25 @@ class PendingAmountFormatterTest {
         assertTrue(label.contains("BTC"))
         assertTrue(label.endsWith("to Lightning"))
         assertEquals(false, label.contains("$"))
+    }
+
+    @Test
+    fun onchainHeaderShowsUsdWhenPriceIsAvailable() {
+        assertEquals(
+            50.0.usdFormatted(),
+            PendingAmountFormatter.onchainHeaderText(onchainSats = 100_000L, btcPrice = 50_000.0),
+        )
+    }
+
+    @Test
+    fun onchainHeaderShowsPlaceholderWithoutQuote() {
+        // The wallet holds sats and lacks only the quote, so $0.00 would misstate the balance
+        assertEquals("\u2014", PendingAmountFormatter.onchainHeaderText(100_000L, 0.0))
+        assertEquals("\u2014", PendingAmountFormatter.onchainHeaderText(100_000L, -1.0))
+    }
+
+    @Test
+    fun onchainHeaderShowsZeroForEmptyBalanceWithoutQuote() {
+        assertEquals(0.0.usdFormatted(), PendingAmountFormatter.onchainHeaderText(0L, 0.0))
     }
 }

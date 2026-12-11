@@ -302,6 +302,19 @@ final class HomeOnchainRowsTests: XCTestCase {
         )
     }
 
+    func testHeaderUsdTextUsesUsdWhenPriceAvailable() {
+        XCTAssertEqual(HomeOnchainRows.headerUSDText(sats: 100_000, btcPrice: 50000), 50.0.usdFormatted)
+    }
+
+    func testHeaderUsdTextIsNilWithoutQuoteForNonzeroBalance() {
+        XCTAssertNil(HomeOnchainRows.headerUSDText(sats: 100_000, btcPrice: 0))
+        XCTAssertNil(HomeOnchainRows.headerUSDText(sats: 100_000, btcPrice: -1))
+    }
+
+    func testHeaderUsdTextIsZeroForEmptyBalanceWithoutQuote() {
+        XCTAssertEqual(HomeOnchainRows.headerUSDText(sats: 0, btcPrice: 0), 0.0.usdFormatted)
+    }
+
     func testAmountTextHonorsBtcToggle() {
         XCTAssertEqual(
             HomeOnchainRows.amountText(sats: 100_000, btcPrice: 50000, showBTC: true),

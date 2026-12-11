@@ -56,7 +56,6 @@ import com.stablechannels.app.ui.transfer.ReceiveScreen
 import com.stablechannels.app.ui.transfer.SendScreen
 import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.openInAppBrowser
-import com.stablechannels.app.util.usdFormatted
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -338,7 +337,8 @@ fun HomeScreen(
                     isSweeping ||
                     isOpeningChannel
             ) {
-                val onchainUSD = (onchainSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice
+                val onchainHeaderText =
+                    PendingAmountFormatter.onchainHeaderText(onchainSats, btcPrice)
                 val pendingSends = pendingOnchainSends
                 val hasPendingOnchainSend = pendingSends.isNotEmpty()
                 val spliceIsOut = appState.pendingSplice?.direction == "out"
@@ -406,7 +406,7 @@ fun HomeScreen(
                             )
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    onchainUSD.usdFormatted(),
+                                    onchainHeaderText,
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
