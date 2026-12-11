@@ -11,6 +11,8 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.unit.dp
 import com.stablechannels.app.domain.onboarding.FakeOnboardingIntroStore
 import com.stablechannels.app.domain.onboarding.OnboardingIntroExit
@@ -51,6 +53,23 @@ class OnboardingIntroViewTest {
             .performClick()
         compose.onNodeWithText("Continue").performClick()
         compose.onNodeWithText("Add bitcoin").assertIsDisplayed()
+    }
+
+    @Test
+    fun `an unticked welcome cannot be swiped off`() {
+        compose.setContent {
+            OnboardingIntroView(
+                stabilityEnabled = true,
+                asksNotifications = { true },
+                store = FakeOnboardingIntroStore(),
+                createWallet = { false },
+                onFinish = {},
+            )
+        }
+        compose.onNodeWithText("Stable Money.\nYour Bitcoin.").performTouchInput { swipeLeft() }
+        compose.waitForIdle()
+        compose.onNodeWithText("Stable Money.\nYour Bitcoin.").assertIsDisplayed()
+        compose.onNodeWithText("Add bitcoin").assertDoesNotExist()
     }
 
     @Test

@@ -133,6 +133,12 @@ internal fun OnboardingIntroView(
             onFinish(exit)
             return
         }
+        // No wallet without the agreement, however Welcome was left.
+        if (!OnboardingIntro.canLeave(OnboardingIntroPage.WELCOME, hasAgreed)) {
+            consentNudges++
+            scrollTo(OnboardingIntroPage.WELCOME)
+            return
+        }
         resolvedStore.markFinished()
         isFinishing = true
         // "Creating your wallet" shows until the start ends; a failed or offline start goes
@@ -185,6 +191,13 @@ internal fun OnboardingIntroView(
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
+                // A drag outranks the bounce back, so the page that must be answered cannot be
+                // swiped off at all. Keyed on the settled page so a drag never ends between pages.
+                userScrollEnabled =
+                    OnboardingIntro.canLeave(
+                        pages.getOrElse(pagerState.settledPage) { pages.first() },
+                        hasAgreed,
+                    ),
             ) { pageIndex ->
                 OnboardingIntroPageView(
                     page = pages[pageIndex],
