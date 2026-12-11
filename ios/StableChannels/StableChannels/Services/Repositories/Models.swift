@@ -143,11 +143,8 @@ final class RawSQL {
             guard let db = getDB() else {
                 throw DatabaseError.executeFailed("Database handle is nil")
             }
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-            }
-            defer { sqlite3_finalize(stmt) }
+            let stmt = try statement(sql, db: db)
+            defer { release(stmt) }
 
             bindParams(stmt, params: params)
 
@@ -164,11 +161,8 @@ final class RawSQL {
             guard let db = getDB() else {
                 throw DatabaseError.executeFailed("Database handle is nil")
             }
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-            }
-            defer { sqlite3_finalize(stmt) }
+            let stmt = try statement(sql, db: db)
+            defer { release(stmt) }
 
             bindParams(stmt, params: params)
 
@@ -188,6 +182,37 @@ final class RawSQL {
                 rows.append(row)
             }
             return rows
+        }
+    }
+
+    /// Prepared statements by SQL text, used only under `lock`. Dynamic SQL (IN lists, ALTERs)
+    /// can add many texts, so the cache is emptied when full.
+    private var statements: [String: OpaquePointer] = [:]
+    private static let statementCacheLimit = 64
+
+    /// The cached statement for `sql`, prepared on first use. Call under `lock`.
+    private func statement(_ sql: String, db: OpaquePointer) throws -> OpaquePointer {
+        if let cached = statements[sql] { return cached }
+        var prepared: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK, let stmt = prepared else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        if statements.count >= Self.statementCacheLimit { finalizeStatements() }
+        statements[sql] = stmt
+        return stmt
+    }
+
+    /// Resets a statement after use so it holds no read lock and no bound values.
+    private func release(_ stmt: OpaquePointer) {
+        sqlite3_reset(stmt)
+        sqlite3_clear_bindings(stmt)
+    }
+
+    /// Finalizes every cached statement. sqlite3_close fails while any statement is unfinalized.
+    func finalizeStatements() {
+        synchronized {
+            statements.values.forEach { sqlite3_finalize($0) }
+            statements.removeAll()
         }
     }
 
