@@ -93,6 +93,9 @@ object OnboardingIntro {
     /** The agreement to the Privacy Policy sits under the first page only. */
     fun showsConsent(on: OnboardingIntroPage): Boolean = on == OnboardingIntroPage.WELCOME
 
+    /** The last page offers a way to reach a person before choosing create or restore. */
+    fun showsHelp(on: OnboardingIntroPage): Boolean = on == OnboardingIntroPage.READY
+
     /**
      * Continue, Skip and swiping on from Welcome wait for the ticked agreement. It is not stored,
      * so a relaunch mid-intro asks again.

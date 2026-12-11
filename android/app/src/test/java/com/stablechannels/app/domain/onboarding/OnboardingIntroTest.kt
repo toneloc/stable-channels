@@ -127,6 +127,14 @@ class OnboardingIntroTest {
     }
 
     @Test
+    fun `only the last page offers help`() {
+        assertTrue(OnboardingIntro.showsHelp(OnboardingIntroPage.READY))
+        OnboardingIntroPage.entries
+            .filter { it != OnboardingIntroPage.READY }
+            .forEach { assertFalse(OnboardingIntro.showsHelp(it)) }
+    }
+
+    @Test
     fun `welcome waits for the ticked agreement`() {
         assertFalse(OnboardingIntro.canLeave(OnboardingIntroPage.WELCOME, hasAgreed = false))
         assertTrue(OnboardingIntro.canLeave(OnboardingIntroPage.WELCOME, hasAgreed = true))

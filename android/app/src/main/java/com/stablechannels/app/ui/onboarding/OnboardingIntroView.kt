@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -145,6 +146,11 @@ internal fun OnboardingIntroView(
             delay(OnboardingIntro.FINISH_MOMENT_MS)
             onFinish(exit)
         }
+    }
+
+    // Back steps to the previous page; while the wallet is being created it does nothing.
+    BackHandler(enabled = isFinishing || pagerState.currentPage > 0) {
+        if (!isFinishing) pages.getOrNull(pagerState.currentPage - 1)?.let(::scrollTo)
     }
 
     val permissionLauncher =

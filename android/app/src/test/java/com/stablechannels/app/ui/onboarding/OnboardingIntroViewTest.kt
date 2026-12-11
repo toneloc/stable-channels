@@ -12,9 +12,9 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
+import com.stablechannels.app.domain.onboarding.FakeOnboardingIntroStore
 import com.stablechannels.app.domain.onboarding.OnboardingIntroExit
 import com.stablechannels.app.domain.onboarding.OnboardingIntroPage
-import com.stablechannels.app.domain.onboarding.OnboardingIntroStoring
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -22,20 +22,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
-
-private class TestIntroStore : OnboardingIntroStoring {
-    override var hasFinished = false
-    override var isPending = false
-
-    override fun markPending() {
-        isPending = true
-    }
-
-    override fun markFinished() {
-        hasFinished = true
-        isPending = false
-    }
-}
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -49,7 +35,7 @@ class OnboardingIntroViewTest {
             OnboardingIntroView(
                 stabilityEnabled = true,
                 asksNotifications = { true },
-                store = TestIntroStore(),
+                store = FakeOnboardingIntroStore(),
                 createWallet = { false },
                 onFinish = {},
             )
@@ -74,7 +60,7 @@ class OnboardingIntroViewTest {
                 OnboardingIntroView(
                     stabilityEnabled = true,
                     asksNotifications = { true },
-                    store = TestIntroStore(),
+                    store = FakeOnboardingIntroStore(),
                     createWallet = { false },
                     onFinish = {},
                 )
@@ -96,7 +82,7 @@ class OnboardingIntroViewTest {
                 stabilityEnabled = false,
                 startPage = OnboardingIntroPage.NOTIFICATIONS,
                 asksNotifications = { true },
-                store = TestIntroStore(),
+                store = FakeOnboardingIntroStore(),
                 createWallet = { false },
                 onFinish = {},
             )
@@ -113,7 +99,7 @@ class OnboardingIntroViewTest {
                 stabilityEnabled = true,
                 startPage = OnboardingIntroPage.READY,
                 asksNotifications = { false },
-                store = TestIntroStore(),
+                store = FakeOnboardingIntroStore(),
                 createWallet = { false },
                 onFinish = { exit = it },
             )
@@ -121,6 +107,38 @@ class OnboardingIntroViewTest {
         compose.onNodeWithText("Ready when you are").assertIsDisplayed()
         compose.onNodeWithText("I already have a wallet").performClick()
         assertEquals(OnboardingIntroExit.RESTORE, exit)
+    }
+
+    @Test
+    fun `only the ready page offers the support email`() {
+        compose.setContent {
+            OnboardingIntroView(
+                stabilityEnabled = true,
+                startPage = OnboardingIntroPage.READY,
+                asksNotifications = { false },
+                store = FakeOnboardingIntroStore(),
+                createWallet = { false },
+                onFinish = {},
+            )
+        }
+        compose.onNodeWithText("Need help? Email support@stablechannels.com").assertIsDisplayed()
+        compose
+            .onNodeWithText("Create a new wallet, or restore one you already have.")
+            .assertExists()
+    }
+
+    @Test
+    fun `the welcome page has no support email`() {
+        compose.setContent {
+            OnboardingIntroView(
+                stabilityEnabled = true,
+                asksNotifications = { false },
+                store = FakeOnboardingIntroStore(),
+                createWallet = { false },
+                onFinish = {},
+            )
+        }
+        compose.onNodeWithText("Need help? Email support@stablechannels.com").assertDoesNotExist()
     }
 
     @Test
@@ -134,7 +152,7 @@ class OnboardingIntroViewTest {
                 OnboardingIntroView(
                     stabilityEnabled = true,
                     asksNotifications = { false },
-                    store = TestIntroStore(),
+                    store = FakeOnboardingIntroStore(),
                     createWallet = { false },
                     onFinish = {},
                 )
