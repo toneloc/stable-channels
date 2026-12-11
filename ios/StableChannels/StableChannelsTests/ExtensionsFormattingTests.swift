@@ -110,6 +110,37 @@ final class ExtensionsFormattingTests: XCTestCase {
         XCTAssertEqual((2_100_000_000_000_000 as UInt64).btcSpacedFormatted, "21000000.00\u{2009}000\u{2009}000")
     }
 
+    func testBtcSpacedFormattedIsExactBeyondDoublePrecision() {
+        XCTAssertEqual((99_999_999 as UInt64).btcSpacedFormatted, "0.99\u{2009}999\u{2009}999")
+        XCTAssertEqual(UInt64.max.btcSpacedFormatted, "184467440737.09\u{2009}551\u{2009}615")
+        XCTAssertEqual((UInt64.max - 1).btcSpacedFormatted, "184467440737.09\u{2009}551\u{2009}614")
+    }
+
+    func testBtcSpacedFormattedMatchesLegacyDoubleFormatter() {
+        // Under 2^25 BTC a Double holds sats / 1e8 within half a satoshi, so the legacy output is exact there.
+        let values: [UInt64] = [0, 1, 99_999_999, 100_000_000, 2_100_000_000_000_000, 3_355_443_199_999_999]
+            + (0..<50_000).map { _ in UInt64.random(in: 0...3_355_443_199_999_999) }
+            + (0..<50_000).map { _ in UInt64.random(in: 0...1_000_000_000) }
+        var legacy: [String] = []
+        var current: [String] = []
+        let legacyTime = ContinuousClock().measure { legacy = values.map(legacyBtcSpaced) }
+        let currentTime = ContinuousClock().measure { current = values.map(\.btcSpacedFormatted) }
+        print("BENCH btcSpacedFormatted \(values.count) calls: legacy \(legacyTime), integer \(currentTime)")
+        XCTAssertNil(zip(values, zip(current, legacy)).first { $1.0 != $1.1 })
+    }
+
+    /// The Double-based formatter `btcSpacedFormatted` replaced, kept only as the oracle.
+    private func legacyBtcSpaced(_ sats: UInt64) -> String {
+        let raw = String(format: "%.8f", Double(sats) / BitcoinUnits.satsPerBTC)
+        guard let dotIndex = raw.firstIndex(of: ".") else { return raw }
+        let whole = raw[raw.startIndex..<dotIndex]
+        let decimals = raw[raw.index(after: dotIndex)...]
+        let d0 = decimals.startIndex
+        let d2 = decimals.index(d0, offsetBy: 2)
+        let d5 = decimals.index(d0, offsetBy: 5)
+        return "\(whole).\(decimals[d0..<d2])\u{2009}\(decimals[d2..<d5])\u{2009}\(decimals[d5...])"
+    }
+
     func testDateFormatting() {
         let now = Date()
         XCTAssertFalse(now.relativeString.isEmpty)
@@ -123,6 +154,68 @@ final class ExtensionsFormattingTests: XCTestCase {
         let expectedSats = NumberFormatter.localizedString(from: 50_000, number: .decimal)
         XCTAssertEqual(AppFormatters.formatSats(50_000), expectedSats)
         XCTAssertFalse(AppFormatters.formatShortDate(Date()).isEmpty)
+    }
+
+    func testLocaleFormattersMatchFreshFormatters() {
+        let locales = ["en_US", "en_IN", "de_DE", "fr_CH", "ar_EG", "ja_JP"].map(Locale.init(identifier:))
+        let values = [0, 0.004, 1.5, 1234.567, 9_876_543.21]
+        var cached: [String] = []
+        var fresh: [String] = []
+        let cachedTime = ContinuousClock().measure {
+            for _ in 0..<500 {
+                cached = locales.flatMap { locale in values.map { AppFormatters.formatUSD($0, locale: locale) } }
+            }
+        }
+        let freshTime = ContinuousClock().measure {
+            for _ in 0..<500 {
+                fresh = locales.flatMap { locale in values.map { freshUSD($0, locale: locale) } }
+            }
+        }
+        print("BENCH formatUSD(locale:) 15000 calls: fresh formatter \(freshTime), cached \(cachedTime)")
+        XCTAssertEqual(cached, fresh)
+        for locale in locales {
+            XCTAssertEqual(AppFormatters.formatSats(1_234_567, locale: locale), freshSats(1_234_567, locale: locale))
+            XCTAssertEqual(
+                AppFormatters.formatPercent(-1234.5, locale: locale),
+                "-\(freshPercent(1234.5, locale: locale))%"
+            )
+        }
+    }
+
+    func testLocaleFormattersAreSafeAcrossThreads() {
+        let locales = ["en_US", "en_IN", "de_DE"].map(Locale.init(identifier:))
+        DispatchQueue.concurrentPerform(iterations: 3_000) { index in
+            let locale = locales[index % locales.count]
+            XCTAssertEqual(
+                AppFormatters.formatSats(UInt64(index), locale: locale),
+                freshSats(UInt64(index), locale: locale)
+            )
+        }
+    }
+
+    private func freshSats(_ value: UInt64, locale: Locale) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = locale
+        formatter.numberStyle = .decimal
+        return formatter.string(from: NSNumber(value: value)) ?? ""
+    }
+
+    private func freshUSD(_ value: Double, locale: Locale) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = locale
+        formatter.numberStyle = .currency
+        formatter.currencyCode = "USD"
+        formatter.maximumFractionDigits = 2
+        return formatter.string(from: NSNumber(value: value)) ?? ""
+    }
+
+    private func freshPercent(_ value: Double, locale: Locale) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = locale
+        formatter.numberStyle = .decimal
+        formatter.minimumFractionDigits = 2
+        formatter.maximumFractionDigits = 2
+        return formatter.string(from: NSNumber(value: value)) ?? ""
     }
 
     func testCachedDateFormattersRefreshTimezone() throws {

@@ -17,30 +17,37 @@ enum AppFormatters {
         return formatter
     }()
 
-    private static let sats: NumberFormatter = {
+    private static let sats = makeSats(.autoupdatingCurrent)
+    private static let usd = makeUSD(.autoupdatingCurrent)
+    private static let percent = makePercent(.autoupdatingCurrent)
+    private static let localeSats = LocaleFormatterCache(make: makeSats)
+    private static let localeUSD = LocaleFormatterCache(make: makeUSD)
+    private static let localePercent = LocaleFormatterCache(make: makePercent)
+
+    private static func makeSats(_ locale: Locale) -> NumberFormatter {
         let formatter = NumberFormatter()
-        formatter.locale = .autoupdatingCurrent
+        formatter.locale = locale
         formatter.numberStyle = .decimal
         return formatter
-    }()
+    }
 
-    private static let usd: NumberFormatter = {
+    private static func makeUSD(_ locale: Locale) -> NumberFormatter {
         let formatter = NumberFormatter()
-        formatter.locale = .autoupdatingCurrent
+        formatter.locale = locale
         formatter.numberStyle = .currency
         formatter.currencyCode = "USD"
         formatter.maximumFractionDigits = 2
         return formatter
-    }()
+    }
 
-    private static let percent: NumberFormatter = {
+    private static func makePercent(_ locale: Locale) -> NumberFormatter {
         let formatter = NumberFormatter()
-        formatter.locale = .autoupdatingCurrent
+        formatter.locale = locale
         formatter.numberStyle = .decimal
         formatter.minimumFractionDigits = 2
         formatter.maximumFractionDigits = 2
         return formatter
-    }()
+    }
 
     static func formatRelativeDate(_ date: Date, relativeTo: Date = Date()) -> String {
         relativeDate.localizedString(for: date, relativeTo: relativeTo)
@@ -54,39 +61,42 @@ enum AppFormatters {
         guard let locale else {
             return sats.string(from: NSNumber(value: satsValue)) ?? "0"
         }
-        let custom = NumberFormatter()
-        custom.locale = locale
-        custom.numberStyle = .decimal
-        return custom.string(from: NSNumber(value: satsValue)) ?? "\(satsValue)"
+        return localeSats.formatter(for: locale).string(from: NSNumber(value: satsValue)) ?? "\(satsValue)"
     }
 
     static func formatUSD(_ amount: Double, locale: Locale? = nil) -> String {
-        guard let locale else {
-            return usd.string(from: NSNumber(value: amount)) ?? "$0.00"
-        }
-        let custom = NumberFormatter()
-        custom.locale = locale
-        custom.numberStyle = .currency
-        custom.currencyCode = "USD"
-        custom.maximumFractionDigits = 2
-        return custom.string(from: NSNumber(value: amount)) ?? "$0.00"
+        let formatter = locale.map(localeUSD.formatter) ?? usd
+        return formatter.string(from: NSNumber(value: amount)) ?? "$0.00"
     }
 
     static func formatPercent(_ value: Double, locale: Locale? = nil) -> String {
         let sign = value >= 0 ? "+" : "-"
         let absVal = abs(value)
-        let formatted: String
-        if let locale {
-            let custom = NumberFormatter()
-            custom.locale = locale
-            custom.numberStyle = .decimal
-            custom.minimumFractionDigits = 2
-            custom.maximumFractionDigits = 2
-            formatted = custom.string(from: NSNumber(value: absVal)) ?? String(format: "%.2f", absVal)
-        } else {
-            formatted = percent.string(from: NSNumber(value: absVal)) ?? String(format: "%.2f", absVal)
-        }
+        let formatter = locale.map(localePercent.formatter) ?? percent
+        let formatted = formatter.string(from: NSNumber(value: absVal)) ?? String(format: "%.2f", absVal)
         return "\(sign)\(formatted)%"
+    }
+}
+
+/// One formatter per locale, built on first use. Keyed by the whole `Locale`, not its identifier, so
+/// locales that differ only in user overrides never share a formatter. NumberFormatter formats
+/// thread-safely; the lock guards the map.
+private final class LocaleFormatterCache: @unchecked Sendable {
+    private let make: (Locale) -> NumberFormatter
+    private let lock = NSLock()
+    private var formatters: [Locale: NumberFormatter] = [:]
+
+    init(make: @escaping (Locale) -> NumberFormatter) {
+        self.make = make
+    }
+
+    func formatter(for locale: Locale) -> NumberFormatter {
+        lock.withLock {
+            if let cached = formatters[locale] { return cached }
+            let formatter = make(locale)
+            formatters[locale] = formatter
+            return formatter
+        }
     }
 }
 
@@ -121,30 +131,35 @@ extension UInt64 {
 
     /// Format as BTC with spaced digit groups: "0.00 190 079"
     /// Two decimal digits, then groups of three separated by thin spaces.
-    /// Preallocates buffer capacity to minimize intermediate heap reallocations.
+    /// Integer math, written right to left into one buffer: exact for every value.
     var btcSpacedFormatted: String {
-        let btc = Double(self) / BitcoinUnits.satsPerBTC
-        let raw = String(format: "%.8f", btc)
-        guard let dotIndex = raw.firstIndex(of: ".") else { return raw }
-        let whole = raw[raw.startIndex..<dotIndex]
-        let decimals = raw[raw.index(after: dotIndex)...]
-        guard decimals.count >= 8 else { return "\(whole).\(decimals)" }
-
-        let d0 = decimals.startIndex
-        let d2 = decimals.index(d0, offsetBy: 2)
-        let d5 = decimals.index(d0, offsetBy: 5)
-        let d8 = decimals.index(d0, offsetBy: 8)
-
-        var result = String()
-        result.reserveCapacity(raw.count + 4)
-        result.append(contentsOf: whole)
-        result.append(".")
-        result.append(contentsOf: decimals[d0..<d2])
-        result.append("\u{2009}")
-        result.append(contentsOf: decimals[d2..<d5])
-        result.append("\u{2009}")
-        result.append(contentsOf: decimals[d5..<d8])
-        return result
+        var whole = self / Constants.satsInBTC
+        var fraction = self % Constants.satsInBTC
+        var wholeDigits = 1
+        var rest = whole
+        while rest >= 10 {
+            rest /= 10
+            wholeDigits += 1
+        }
+        let length = wholeDigits + 15 // "." + 8 digits + two 3-byte thin spaces
+        return String(unsafeUninitializedCapacity: length) { buffer in
+            var index = length
+            func put(_ byte: UInt8) {
+                index -= 1
+                buffer[index] = byte
+            }
+            for position in 0..<8 {
+                if position == 3 || position == 6 { put(0x89); put(0x80); put(0xE2) } // U+2009, reversed
+                put(UInt8(ascii: "0") + UInt8(fraction % 10))
+                fraction /= 10
+            }
+            put(UInt8(ascii: "."))
+            repeat {
+                put(UInt8(ascii: "0") + UInt8(whole % 10))
+                whole /= 10
+            } while index > 0
+            return length
+        }
     }
 }
 
