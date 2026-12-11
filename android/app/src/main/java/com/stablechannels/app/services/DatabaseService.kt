@@ -60,6 +60,16 @@ data class PendingStabilitySend(
     val plannedPaymentId: String? = null,
 )
 
+/** [restored]: the debit was put back; false when a newer change to the backing was kept. */
+data class StabilityPaymentRollback(val restored: Boolean)
+
+private data class BookedStabilityDebit(
+    val id: Long,
+    val userChannelId: String?,
+    val backingBefore: Long?,
+    val backingAfter: Long?,
+)
+
 class DatabaseService(context: Context) :
     SQLiteOpenHelper(
         context,
@@ -132,6 +142,52 @@ class DatabaseService(context: Context) :
             } catch (e: SQLiteException) {
                 // Another open of this database added it first.
                 if (!pendingSendHasPlannedIdColumn(db)) throw e
+            }
+        }
+
+        /** Saves on payment row [rowId] the backing a sent stability payment debited. */
+        internal fun saveStabilityDebit(
+            db: SQLiteDatabase,
+            rowId: Long,
+            userChannelId: String,
+            backingBefore: Long,
+            backingAfter: Long,
+        ) {
+            db.execSQL(
+                "UPDATE payments SET user_channel_id = ?, backing_sats_before = ?, backing_sats_after = ? WHERE id = ?",
+                arrayOf<Any>(userChannelId, backingBefore, backingAfter, rowId),
+            )
+        }
+
+        /**
+         * A sent stability payment's channel and its backing before and after the debit, so a later
+         * failure can put the debit back. Added on open, like the other new columns, so either
+         * process can add them and an older build still opens the database.
+         */
+        internal fun addPaymentBackingColumns(db: SQLiteDatabase) {
+            val have =
+                db.rawQuery("PRAGMA table_info(payments)", null).use { c ->
+                    buildSet { while (c.moveToNext()) add(c.getString(1)) }
+                }
+            // No payments table: nothing can be booked into it either.
+            if (have.isEmpty()) return
+            for (column in
+                listOf(
+                    "user_channel_id TEXT",
+                    "backing_sats_before INTEGER",
+                    "backing_sats_after INTEGER",
+                )) {
+                if (column.substringBefore(' ') in have) continue
+                try {
+                    db.execSQL("ALTER TABLE payments ADD COLUMN $column")
+                } catch (e: SQLiteException) {
+                    // Another open of this database added it first.
+                    val now =
+                        db.rawQuery("PRAGMA table_info(payments)", null).use { c ->
+                            buildSet { while (c.moveToNext()) add(c.getString(1)) }
+                        }
+                    if (column.substringBefore(' ') !in now) throw e
+                }
             }
         }
 
@@ -321,6 +377,7 @@ class DatabaseService(context: Context) :
         createStabilitySettlementsTable(db)
         createTradeIndexes(db)
         addTradeOldBackingColumn(db)
+        addPaymentBackingColumns(db)
         pruneHistoricalData(db)
     }
 
@@ -1762,7 +1819,7 @@ class DatabaseService(context: Context) :
                     put("counterparty", counterparty)
                     put("status", "completed")
                 }
-            db.insertOrThrow("payments", null, cv)
+            val rowId = db.insertOrThrow("payments", null, cv)
             if (settlementId != null) {
                 db.execSQL(
                     "INSERT INTO stability_settlements (settlement_id) VALUES (?)",
@@ -1824,10 +1881,106 @@ class DatabaseService(context: Context) :
                         "backing UPDATE affected $rows rows for user_channel_id=$ucid"
                     )
                 }
+                if (paymentType == "stability" && direction == "sent") {
+                    saveStabilityDebit(db, rowId, ucid, current, newBacking)
+                }
                 resultingBacking = newBacking
             }
             db.execSQL("COMMIT")
             return PaymentPersistenceResult(true, resultingBacking)
+        } catch (e: Exception) {
+            try {
+                db.execSQL("ROLLBACK")
+            } catch (_: Exception) {}
+            throw e
+        }
+    }
+
+    /**
+     * A sent stability payment failed. If it was booked, marks it failed and puts back the backing
+     * it debited, but only while the channel still holds the backing that debit left; a newer
+     * change to the backing is kept. If it was not booked yet and [unbooked] is its send marker,
+     * saves it as failed, so a booking that comes later is a duplicate and debits nothing. Null
+     * when [paymentId] is neither, or was already marked failed.
+     */
+    fun failStabilityPayment(
+        paymentId: String,
+        unbooked: PendingStabilitySend? = null,
+    ): StabilityPaymentRollback? {
+        val db = writableDatabase
+        db.execSQL("BEGIN IMMEDIATE")
+        try {
+            val row =
+                db.rawQuery(
+                        """
+                        SELECT id, user_channel_id, backing_sats_before, backing_sats_after
+                        FROM payments
+                        WHERE payment_id = ? AND payment_type = 'stability' AND direction = 'sent'
+                          AND status != 'failed'
+                        ORDER BY id DESC LIMIT 1
+                        """
+                            .trimIndent(),
+                        arrayOf(paymentId),
+                    )
+                    .use { c ->
+                        if (!c.moveToFirst()) null
+                        else
+                            BookedStabilityDebit(
+                                c.getLong(0),
+                                c.getStringOrNull(1),
+                                c.getLongOrNull(2),
+                                c.getLongOrNull(3),
+                            )
+                    }
+            if (row == null) {
+                val booked =
+                    db.rawQuery(
+                            "SELECT 1 FROM payments WHERE payment_id = ? LIMIT 1",
+                            arrayOf(paymentId),
+                        )
+                        .use { it.moveToFirst() }
+                if (unbooked == null || booked) {
+                    db.execSQL("ROLLBACK")
+                    return null
+                }
+                val cv =
+                    ContentValues().apply {
+                        put("payment_id", paymentId)
+                        put("payment_type", "stability")
+                        put("direction", "sent")
+                        put("amount_msat", unbooked.amountMsat)
+                        put(
+                            "amount_usd",
+                            unbooked.amountMsat.toDouble() / 1000 / Constants.SATS_IN_BTC *
+                                unbooked.price,
+                        )
+                        put("btc_price", unbooked.price)
+                        put("status", "failed")
+                    }
+                db.insertOrThrow("payments", null, cv)
+                db.execSQL("COMMIT")
+                return StabilityPaymentRollback(restored = false)
+            }
+            db.execSQL("UPDATE payments SET status = 'failed' WHERE id = ?", arrayOf(row.id))
+            val ucid = row.userChannelId
+            val before = row.backingBefore
+            val after = row.backingAfter
+            // Saved by an older build without these: only the status changes, as before.
+            val restored =
+                ucid != null &&
+                    before != null &&
+                    after != null &&
+                    db.compileStatement(
+                            "UPDATE channels SET stable_sats = ?, updated_at = strftime('%s','now') WHERE user_channel_id = ? AND stable_sats = ?"
+                        )
+                        .use {
+                            it.bindLong(1, before)
+                            it.bindString(2, ucid)
+                            it.bindLong(3, after)
+                            it.executeUpdateDelete()
+                        } == 1
+            db.execSQL("COMMIT")
+            return StabilityPaymentRollback(restored)
         } catch (e: Exception) {
             try {
                 db.execSQL("ROLLBACK")
