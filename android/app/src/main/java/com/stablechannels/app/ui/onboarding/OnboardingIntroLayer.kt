@@ -69,6 +69,8 @@ internal fun OnboardingIntroLayer(appState: AppState) {
 
     /** Waits for a running node flow, then starts only if nothing started and no node runs. */
     suspend fun startWallet(): Boolean {
+        // Create wallet answers a queued "I already have a wallet": the sheet must not open later.
+        wantsRestore = false
         while (isNodeBusy(appState.phase.value, appState.isSyncing.value)) delay(200L)
         val isRunning = appState.nodeService.isRunning
         if (!OnboardingIntro.startsWallet(hasStarted, isRunning)) return isRunning
