@@ -4069,6 +4069,7 @@ class AppState(private val context: Context) : ViewModel() {
     private fun startStabilityTimer() {
         LspSpliceHoldBridge.holder = { holdNodeForLspSplice() }
         heartbeatJob?.cancel()
+        stabilityJob?.cancel()
         FCMService.updateHeartbeat(context)
         heartbeatJob =
             viewModelScope.launch(Dispatchers.IO) {
@@ -5618,6 +5619,9 @@ class AppState(private val context: Context) : ViewModel() {
         isInitialized = true
         ensureInitialized()
         ownForceClose.clear()
+        // No tick may sit in a native call while the old node stops.
+        stabilityJob?.cancelAndJoin()
+        heartbeatJob?.cancelAndJoin()
         nodeService.stop()
         // A restored seed is a different node: the old wallet's open and invoice are not its own.
         synchronized(channelOpenLock) { setPendingChannelOpen(null) }
