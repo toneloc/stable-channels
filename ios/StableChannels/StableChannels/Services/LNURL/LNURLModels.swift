@@ -63,7 +63,7 @@ struct LNURLPayParams: Codable, Equatable, Sendable {
     /// LUD-06 requires this hash to match the BOLT11 invoice description_hash (h tag).
     var metadataHashHex: String {
         let digest = SHA256.hash(data: Data(metadata.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return digest.hexString
     }
 
     /// Extracts the first plain text description from metadata JSON array per LUD-06.

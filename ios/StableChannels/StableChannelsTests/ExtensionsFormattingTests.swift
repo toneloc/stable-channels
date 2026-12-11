@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import StableChannels
 
@@ -139,6 +140,25 @@ final class ExtensionsFormattingTests: XCTestCase {
         let d2 = decimals.index(d0, offsetBy: 2)
         let d5 = decimals.index(d0, offsetBy: 5)
         return "\(whole).\(decimals[d0..<d2])\u{2009}\(decimals[d2..<d5])\u{2009}\(decimals[d5...])"
+    }
+
+    func testHexStringMatchesFormatPerByte() {
+        let allBytes = Data(0...255)
+        let digest = SHA256.hash(data: allBytes)
+        XCTAssertEqual(Data().hexString, "")
+        XCTAssertEqual(allBytes.hexString, allBytes.map { String(format: "%02x", $0) }.joined())
+        XCTAssertEqual(digest.hexString, digest.map { String(format: "%02x", $0) }.joined())
+        XCTAssertEqual(allBytes.reversed().hexString, allBytes.reversed().map { String(format: "%02x", $0) }.joined())
+
+        let digests = (0..<10_000).map { SHA256.hash(data: withUnsafeBytes(of: $0) { Data($0) }) }
+        var formatted: [String] = []
+        var current: [String] = []
+        let formatTime = ContinuousClock().measure {
+            formatted = digests.map { $0.map { String(format: "%02x", $0) }.joined() }
+        }
+        let currentTime = ContinuousClock().measure { current = digests.map(\.hexString) }
+        print("BENCH hex 10000 SHA-256 digests: String(format:) \(formatTime), hexString \(currentTime)")
+        XCTAssertEqual(current, formatted)
     }
 
     func testDateFormatting() {
