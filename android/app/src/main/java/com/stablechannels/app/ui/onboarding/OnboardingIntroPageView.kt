@@ -36,7 +36,8 @@ internal fun OnboardingIntroPageView(
     modifier: Modifier = Modifier,
 ) {
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    val textRoom = (150f * fontScale).dp
+    // Room for the tallest page text (two-line title, two lines of text), as on iOS.
+    val textRoom = (232f * fontScale).dp
 
     BoxWithConstraints(modifier.fillMaxSize()) {
         val compact = maxHeight < 360.dp
