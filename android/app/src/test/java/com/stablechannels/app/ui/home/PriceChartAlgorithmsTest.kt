@@ -1,5 +1,6 @@
 package com.stablechannels.app.ui.home
 
+import androidx.compose.ui.geometry.Offset
 import com.stablechannels.app.models.PriceRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -261,5 +262,66 @@ class PriceChartAlgorithmsTest {
                 livePrice = 99000.0,
             )
         )
+    }
+
+    // Issue #567: the curve must not draw highs or lows outside its samples.
+
+    private fun bezierY(p0: Float, c1: Float, c2: Float, p3: Float, t: Float): Float {
+        val u = 1f - t
+        return u * u * u * p0 + 3f * u * u * t * c1 + 3f * u * t * t * c2 + t * t * t * p3
+    }
+
+    /** Lowest and highest y of every segment, sampled along the curve. */
+    private fun segmentRanges(points: List<Offset>): List<Pair<Float, Float>> =
+        PriceChartAlgorithms.monotoneCubicSegments(points).mapIndexed { i, seg ->
+            val start = points[i].y
+            val ys =
+                (0..200).map { step ->
+                    bezierY(start, seg.control1.y, seg.control2.y, seg.end.y, step / 200f)
+                }
+            ys.min() to ys.max()
+        }
+
+    @Test
+    fun testSplineStaysWithinIssueFixture() {
+        // Equally spaced $60,000, $60,000, $80,000, $80,000. Before the fix the curve dipped to
+        // about $57,778 and peaked at about $82,222.
+        val points =
+            listOf(
+                Offset(0f, 60000f),
+                Offset(100f, 60000f),
+                Offset(200f, 80000f),
+                Offset(300f, 80000f),
+            )
+        // Float precision at these prices is about $0.01, so allow $0.10.
+        val ranges = segmentRanges(points)
+        assertEquals(60000f, ranges[0].first, 0.1f)
+        assertEquals(60000f, ranges[0].second, 0.1f)
+        assertTrue(ranges[1].first >= 60000f - 0.1f)
+        assertTrue(ranges[1].second <= 80000f + 0.1f)
+        assertEquals(80000f, ranges[2].first, 0.1f)
+        assertEquals(80000f, ranges[2].second, 0.1f)
+    }
+
+    @Test
+    fun testSplineSegmentsStayBetweenTheirSamples() {
+        val prices = listOf(50f, 52f, 49f, 49f, 60f, 61f, 40f, 45f, 45.5f, 30f, 70f, 69f)
+        val xs = listOf(0f, 10f, 25f, 30f, 50f, 55f, 80f, 90f, 95f, 120f, 130f, 150f)
+        val points = xs.zip(prices) { x, y -> Offset(x, y) }
+        segmentRanges(points).forEachIndexed { i, (lo, hi) ->
+            val a = points[i].y
+            val b = points[i + 1].y
+            assertTrue("segment $i dips to $lo", lo >= minOf(a, b) - 0.001f)
+            assertTrue("segment $i peaks at $hi", hi <= maxOf(a, b) + 0.001f)
+        }
+    }
+
+    @Test
+    fun testSplinePassesThroughEverySample() {
+        val points = listOf(Offset(0f, 5f), Offset(10f, 8f), Offset(20f, 3f), Offset(30f, 9f))
+        val segments = PriceChartAlgorithms.monotoneCubicSegments(points)
+        assertEquals(3, segments.size)
+        segments.forEachIndexed { i, seg -> assertEquals(points[i + 1], seg.end) }
+        assertTrue(PriceChartAlgorithms.monotoneCubicSegments(points.take(1)).isEmpty())
     }
 }

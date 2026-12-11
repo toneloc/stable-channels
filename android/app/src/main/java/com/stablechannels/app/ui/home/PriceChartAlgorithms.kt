@@ -5,8 +5,6 @@ import androidx.compose.ui.graphics.Path
 import com.stablechannels.app.models.PriceRecord
 import com.stablechannels.app.util.lowerBound
 import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
 
 /** Mathematical and sampling helpers for price chart rendering. */
 object PriceChartAlgorithms {
@@ -104,6 +102,51 @@ object PriceChartAlgorithms {
         return sampled
     }
 
+    /** One cubic Bezier segment of the chart line: two control points and its end point. */
+    data class CubicSegment(val control1: Offset, val control2: Offset, val end: Offset)
+
+    /**
+     * Monotone cubic segments through [points] (Fritsch–Butland tangents). Flat runs stay flat and
+     * each segment stays between the y values of its two samples, so the line never draws a high or
+     * low that is not in the data. Points must be sorted by x.
+     */
+    fun monotoneCubicSegments(points: List<Offset>): List<CubicSegment> {
+        if (points.size < 2) return emptyList()
+        val n = points.size
+        val h = FloatArray(n - 1) { points[it + 1].x - points[it].x }
+        val slope =
+            FloatArray(n - 1) {
+                if (h[it] > 0f) (points[it + 1].y - points[it].y) / h[it] else 0f
+            }
+        val tangent = FloatArray(n)
+        tangent[0] = slope[0]
+        tangent[n - 1] = slope[n - 2]
+        for (i in 1 until n - 1) {
+            val d0 = slope[i - 1]
+            val d1 = slope[i]
+            tangent[i] =
+                if (d0 * d1 <= 0f) {
+                    // A local high, low or flat run: a level tangent keeps the curve from
+                    // overshooting the sample.
+                    0f
+                } else {
+                    val h0 = h[i - 1]
+                    val h1 = h[i]
+                    3f * (h0 + h1) / ((2f * h1 + h0) / d0 + (h1 + 2f * h0) / d1)
+                }
+        }
+        return List(n - 1) { i ->
+            val p1 = points[i]
+            val p2 = points[i + 1]
+            val third = h[i] / 3f
+            CubicSegment(
+                control1 = Offset(p1.x + third, p1.y + tangent[i] * third),
+                control2 = Offset(p2.x - third, p2.y - tangent[i + 1] * third),
+                end = p2,
+            )
+        }
+    }
+
     /** Build cubic Bezier line path through projected coordinates. */
     fun buildSplinePath(points: List<Offset>): Path {
         val path = Path()
@@ -111,18 +154,15 @@ object PriceChartAlgorithms {
         path.moveTo(points[0].x, points[0].y)
 
         if (points.size >= 4) {
-            for (i in 0 until points.size - 1) {
-                val p0 = points[max(i - 1, 0)]
-                val p1 = points[i]
-                val p2 = points[min(i + 1, points.size - 1)]
-                val p3 = points[min(i + 2, points.size - 1)]
-
-                val cp1x = p1.x + (p2.x - p0.x) / 4f
-                val cp1y = p1.y + (p2.y - p0.y) / 4f
-                val cp2x = p2.x - (p3.x - p1.x) / 4f
-                val cp2y = p2.y - (p3.y - p1.y) / 4f
-
-                path.cubicTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y)
+            for (segment in monotoneCubicSegments(points)) {
+                path.cubicTo(
+                    segment.control1.x,
+                    segment.control1.y,
+                    segment.control2.x,
+                    segment.control2.y,
+                    segment.end.x,
+                    segment.end.y,
+                )
             }
         } else {
             for (i in 1 until points.size) {
