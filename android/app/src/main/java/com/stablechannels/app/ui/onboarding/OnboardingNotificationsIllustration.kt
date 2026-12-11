@@ -31,7 +31,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -101,7 +100,7 @@ internal fun OnboardingNotificationsIllustration(
     }
 
     val shownCount = if (reduceMotion) banners.size else arrived
-    val swing by
+    val swing =
         animateFloatAsState(
             targetValue = swingTarget,
             animationSpec =
@@ -119,7 +118,7 @@ internal fun OnboardingNotificationsIllustration(
             ) {
                 BellWithBadge(
                     bellSize = bellSize,
-                    swing = swing,
+                    swing = { swing.value },
                     shownCount = shownCount,
                     reduceMotion = reduceMotion,
                 )
@@ -127,13 +126,13 @@ internal fun OnboardingNotificationsIllustration(
                     banners.forEachIndexed { index, (title, body) ->
                         val shown = index < shownCount
                         val animMs = if (reduceMotion) 0 else OnboardingMotion.CALM_MS
-                        val alpha by
+                        val alpha =
                             animateFloatAsState(
                                 if (shown) 1f else 0f,
                                 tween(animMs, easing = EaseInOut),
                                 label = "ba$index",
                             )
-                        val offsetY by
+                        val offsetY =
                             animateFloatAsState(
                                 if (shown) 0f else -12f,
                                 tween(animMs, easing = EaseInOut),
@@ -142,7 +141,11 @@ internal fun OnboardingNotificationsIllustration(
                         NotificationBanner(
                             title = title,
                             message = body,
-                            modifier = Modifier.alpha(alpha).offset(y = offsetY.dp),
+                            modifier =
+                                Modifier.graphicsLayer {
+                                    this.alpha = alpha.value
+                                    translationY = offsetY.value.dp.toPx()
+                                },
                         )
                     }
                 }
@@ -154,11 +157,11 @@ internal fun OnboardingNotificationsIllustration(
 @Composable
 private fun BellWithBadge(
     bellSize: Dp,
-    swing: Float,
+    swing: () -> Float,
     shownCount: Int,
     reduceMotion: Boolean,
 ) {
-    val badgeScale by
+    val badgeScale =
         animateFloatAsState(
             targetValue = if (shownCount > 0) 1f else 0.01f,
             animationSpec =
@@ -169,7 +172,7 @@ private fun BellWithBadge(
         OnboardingBell(
             modifier =
                 Modifier.fillMaxSize().graphicsLayer {
-                    rotationZ = swing
+                    rotationZ = swing()
                     transformOrigin = TransformOrigin(0.5f, 0f)
                 }
         )
@@ -178,7 +181,10 @@ private fun BellWithBadge(
                 Modifier.align(Alignment.TopEnd)
                     .offset(x = 4.dp, y = 6.dp)
                     .size(bellSize * 0.28f)
-                    .scale(badgeScale)
+                    .graphicsLayer {
+                        scaleX = badgeScale.value
+                        scaleY = badgeScale.value
+                    }
                     .solidShadow(CircleShape)
                     .clip(CircleShape)
                     .background(RevealColors.red),

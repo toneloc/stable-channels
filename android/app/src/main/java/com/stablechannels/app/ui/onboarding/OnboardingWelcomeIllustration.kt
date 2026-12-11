@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.stablechannels.app.ui.components.BalanceScaleKinematics
@@ -56,16 +57,21 @@ internal fun OnboardingMark(
 ) {
     val shown = isVisible || reduceMotion
     val animMs = if (reduceMotion) 0 else OnboardingMotion.CALM_MS
-    val alpha by
+    val alpha =
         animateFloatAsState(if (shown) 1f else 0f, tween(animMs, easing = EaseInOut), label = "ma")
-    val offsetY by
+    val offsetY =
         animateFloatAsState(if (shown) 0f else 8f, tween(animMs, easing = EaseInOut), label = "my")
     UnifiedBalanceLaunchView(
         isSyncComplete = true,
         size = size,
         elapsedSeconds = 0f,
         kinematics = BalanceScaleKinematics(settleDuration = 0f),
-        modifier = modifier.alpha(alpha).offset(y = offsetY.dp),
+        // Read in the draw layer, so the fade does not recompose the mark every frame.
+        modifier =
+            modifier.graphicsLayer {
+                this.alpha = alpha.value
+                translationY = offsetY.value.dp.toPx()
+            },
     )
 }
 
@@ -95,9 +101,9 @@ internal fun OnboardingWelcomeHero(
                             delayMillis = if (reduceMotion || !shown) 0 else index * 60,
                             easing = EaseInOut,
                         )
-                    val pieceAlpha by
+                    val pieceAlpha =
                         animateFloatAsState(if (shown) 1f else 0f, animSpec, label = "pa$index")
-                    val pieceScale by
+                    val pieceScale =
                         animateFloatAsState(if (shown) 1f else 0.6f, animSpec, label = "ps$index")
                     OnboardingAccentView(
                         accent = piece.accent,
@@ -105,8 +111,11 @@ internal fun OnboardingWelcomeHero(
                         modifier =
                             Modifier.offset(piece.offsetX, piece.offsetY)
                                 .rotate(piece.rotation)
-                                .scale(pieceScale)
-                                .alpha(pieceAlpha),
+                                .graphicsLayer {
+                                    scaleX = pieceScale.value
+                                    scaleY = pieceScale.value
+                                    alpha = pieceAlpha.value
+                                },
                     )
                 }
                 OnboardingMark(isVisible = shown, reduceMotion = reduceMotion)

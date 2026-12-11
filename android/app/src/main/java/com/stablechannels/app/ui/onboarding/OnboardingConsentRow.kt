@@ -7,7 +7,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +16,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -43,12 +43,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
@@ -57,6 +57,7 @@ import com.stablechannels.app.R
 import com.stablechannels.app.ui.theme.AppColors
 import com.stablechannels.app.ui.theme.AppSizes
 import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.emailSupport
 import com.stablechannels.app.util.openInAppBrowser
 import kotlinx.coroutines.delay
 
@@ -127,11 +128,13 @@ internal fun OnboardingConsentRow(
             modifier =
                 Modifier.fillMaxWidth()
                     .heightIn(min = AppSizes.MinTouchTarget)
-                    .clickable(enabled = enabled, role = Role.Checkbox, onClick = onToggle)
-                    .semantics {
-                        contentDescription = boxDescription
-                        selected = hasAgreed
-                    }
+                    .toggleable(
+                        value = hasAgreed,
+                        enabled = enabled,
+                        role = Role.Checkbox,
+                        onValueChange = { onToggle() },
+                    )
+                    .semantics { contentDescription = boxDescription }
                     .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
@@ -158,6 +161,42 @@ internal fun OnboardingConsentRow(
                         if (showHint) Modifier.semantics { liveRegion = LiveRegionMode.Polite }
                         else Modifier.clearAndSetSemantics {}
                     ),
+        )
+    }
+}
+
+/** The last page's help line in the agreement's slot, styled like it: the address opens email. */
+@Composable
+internal fun OnboardingHelpLine(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val email = Constants.SUPPORT_EMAIL
+    val full = stringResource(R.string.onboarding_ready_help, email)
+    val linkColor = MaterialTheme.colorScheme.onBackground
+    val text =
+        remember(full, linkColor) {
+            val start = full.indexOf(email)
+            buildAnnotatedString {
+                append(full)
+                if (start >= 0) {
+                    addLink(
+                        LinkAnnotation.Clickable(
+                            tag = "support_email",
+                            styles = TextLinkStyles(SpanStyle(color = linkColor)),
+                        ) {
+                            context.emailSupport()
+                        },
+                        start,
+                        start + email.length,
+                    )
+                }
+            }
+        }
+    Box(modifier.heightIn(min = AppSizes.MinTouchTarget), contentAlignment = Alignment.Center) {
+        Text(
+            text = text,
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
         )
     }
 }

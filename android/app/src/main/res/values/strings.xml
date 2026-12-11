@@ -57,9 +57,9 @@
     <string name="onboarding_welcome_title">Stable Money. Your Bitcoin.</string>
     <string name="onboarding_welcome_subtitle">Your keys, your bitcoin. No account needed.</string>
     <string name="onboarding_add_funds_title">Add bitcoin</string>
-    <string name="onboarding_add_funds_subtitle">Tap Receive on Home for a Lightning invoice or a bitcoin address</string>
+    <string name="onboarding_add_funds_subtitle">Tap Receive on Home for a Lightning invoice or a bitcoin address.</string>
     <string name="onboarding_stability_title">Keep some steady</string>
-    <string name="onboarding_stability_target">Slide the bar on Home to set your target in dollars</string>
+    <string name="onboarding_stability_target">Slide the bar on Home to set your target in dollars.</string>
     <string name="onboarding_control_title">You stay in control</string>
     <string name="onboarding_control_subtitle">Back up your recovery phrase in Settings. Anyone with it can spend your bitcoin.</string>
     <string name="onboarding_notifications_title">Stay connected to stay stable</string>
@@ -67,7 +67,8 @@
     <string name="onboarding_notifications_title_payments">Know when bitcoin arrives</string>
     <string name="onboarding_notifications_subtitle_payments">Turn on notifications to hear about payments as they come in, even with the app closed.</string>
     <string name="onboarding_ready_title">Ready when you are</string>
-    <string name="onboarding_ready_subtitle">Create a new wallet, or restore one you already have</string>
+    <string name="onboarding_ready_subtitle">Create a new wallet, or restore one you already have.</string>
+    <string name="onboarding_ready_help">Need help? Email %1$s</string>
     <string name="onboarding_creating_wallet">Creating your wallet</string>
     <string name="onboarding_wallet_ready">Your wallet is ready</string>
     <string name="onboarding_notification_time">now</string>

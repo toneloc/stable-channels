@@ -1,6 +1,7 @@
 package com.stablechannels.app.ui.onboarding
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -86,16 +87,20 @@ internal fun OnboardingIntroFooter(
             reduceMotion = reduceMotion,
             modifier = Modifier.semantics { contentDescription = pageLabel },
         )
-        OnboardingConsentRow(
-            hasAgreed = hasAgreed,
-            onToggle = onToggleAgreed,
-            nudges = consentNudges,
-            enabled = showsConsent && !isFinishing,
-            reduceMotion = reduceMotion,
-            modifier =
-                Modifier.alpha(if (showsConsent) 1f else 0f)
-                    .then(if (showsConsent) Modifier else Modifier.clearAndSetSemantics {}),
-        )
+        // Kept on every page so the buttons never move; the help line shares its slot.
+        Box(contentAlignment = Alignment.TopCenter) {
+            OnboardingConsentRow(
+                hasAgreed = hasAgreed,
+                onToggle = onToggleAgreed,
+                nudges = consentNudges,
+                enabled = showsConsent && !isFinishing,
+                reduceMotion = reduceMotion,
+                modifier =
+                    Modifier.alpha(if (showsConsent) 1f else 0f)
+                        .then(if (showsConsent) Modifier else Modifier.clearAndSetSemantics {}),
+            )
+            if (OnboardingIntro.showsHelp(page)) OnboardingHelpLine()
+        }
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             InkButton(
                 onClick = { onAction(primary) },
