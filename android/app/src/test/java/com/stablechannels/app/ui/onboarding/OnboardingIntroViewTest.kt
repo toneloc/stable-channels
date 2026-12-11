@@ -40,10 +40,10 @@ class OnboardingIntroViewTest {
                 onFinish = {},
             )
         }
-        compose.onNodeWithText("Stable Money. Your Bitcoin.").assertIsDisplayed()
+        compose.onNodeWithText("Stable Money.\nYour Bitcoin.").assertIsDisplayed()
         compose.onNodeWithText("Continue").performClick()
         compose.onNodeWithText("Tick the box to continue").assertIsDisplayed()
-        compose.onNodeWithText("Stable Money. Your Bitcoin.").assertIsDisplayed()
+        compose.onNodeWithText("Stable Money.\nYour Bitcoin.").assertIsDisplayed()
 
         compose
             .onNodeWithContentDescription("I agree to the privacy policy and terms of service")

@@ -54,7 +54,7 @@
     <string name="onboarding_consent_link">privacy policy and terms of service</string>
     <string name="onboarding_consent_period">.</string>
     <string name="onboarding_consent_box">I agree to the privacy policy and terms of service</string>
-    <string name="onboarding_welcome_title">Stable Money. Your Bitcoin.</string>
+    <string name="onboarding_welcome_title">Stable Money.\nYour Bitcoin.</string>
     <string name="onboarding_welcome_subtitle">Your keys, your bitcoin. No account needed.</string>
     <string name="onboarding_add_funds_title">Add bitcoin</string>
     <string name="onboarding_add_funds_subtitle">Tap Receive on Home for a Lightning invoice or a bitcoin address.</string>
