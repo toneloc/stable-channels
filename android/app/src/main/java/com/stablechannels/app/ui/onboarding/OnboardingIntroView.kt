@@ -30,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import com.stablechannels.app.domain.onboarding.BuildFeatures
@@ -181,7 +182,12 @@ internal fun OnboardingIntroView(
     }
 
     Box(
-        modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()
+        modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            // Opaque to touch too: a tap in a gap stops here, not on the app underneath.
+            .pointerInput(Unit) {}
+            .safeDrawingPadding()
     ) {
         Column(Modifier.fillMaxSize()) {
             OnboardingSkipHeader(

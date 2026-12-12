@@ -45,7 +45,7 @@ fun ContentView(appState: AppState) {
     val isRetrying by appState.isRetrying.collectAsState()
     val context = LocalContext.current
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    OnboardingIntroLayer(appState) {
         when (phase) {
             Phase.LOADING,
             Phase.ONBOARDING,
@@ -62,7 +62,6 @@ fun ContentView(appState: AppState) {
                 )
             Phase.ERROR -> ErrorView(errorMessage) { appState.start() }
         }
-        OnboardingIntroLayer(appState)
     }
 }
 

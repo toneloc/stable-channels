@@ -15,6 +15,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import com.stablechannels.app.AppState
 import com.stablechannels.app.Phase
 import com.stablechannels.app.domain.onboarding.OnboardingIntro
@@ -33,7 +34,7 @@ import kotlinx.coroutines.delay
  * and "I already have a wallet" opens the recovery phrase restore, which starts the restored one.
  */
 @Composable
-internal fun OnboardingIntroLayer(appState: AppState) {
+internal fun OnboardingIntroLayer(appState: AppState, content: @Composable () -> Unit) {
     val context = LocalContext.current
     val store = remember { OnboardingIntroStore.get(context) }
     val reduceMotion = rememberReduceMotion()
@@ -80,6 +81,7 @@ internal fun OnboardingIntroLayer(appState: AppState) {
     }
 
     Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().underIntro(showsIntro)) { content() }
         AnimatedVisibility(
             visible = showsIntro,
             exit =
@@ -107,6 +109,10 @@ internal fun OnboardingIntroLayer(appState: AppState) {
         )
     }
 }
+
+/** The app's screens under the intro: out of TalkBack's reach while the intro covers them. */
+internal fun Modifier.underIntro(showsIntro: Boolean): Modifier =
+    if (showsIntro) clearAndSetSemantics {} else this
 
 /** A start or sync is under way: the full-screen sync, or the cached wallet with its indicator. */
 private fun isNodeBusy(phase: Phase, isSyncing: Boolean): Boolean =

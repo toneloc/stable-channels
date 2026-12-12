@@ -99,26 +99,29 @@ internal fun OnboardingConsentRow(
 
     val linkColor = MaterialTheme.colorScheme.onBackground
     val consentText =
-        remember(prefix, linkText, period, linkColor) {
+        remember(prefix, linkText, period, linkColor, enabled) {
             buildAnnotatedString {
                 append(prefix)
-                withLink(
-                    LinkAnnotation.Clickable(
-                        tag = "privacy_policy",
-                        styles =
-                            TextLinkStyles(
-                                style =
-                                    SpanStyle(
-                                        color = linkColor,
-                                        textDecoration = TextDecoration.Underline,
-                                    )
-                            ),
+                // A hidden row is kept for layout only: its link must not take a tap.
+                if (!enabled) append(linkText)
+                else
+                    withLink(
+                        LinkAnnotation.Clickable(
+                            tag = "privacy_policy",
+                            styles =
+                                TextLinkStyles(
+                                    style =
+                                        SpanStyle(
+                                            color = linkColor,
+                                            textDecoration = TextDecoration.Underline,
+                                        )
+                                ),
+                        ) {
+                            context.openInAppBrowser(Constants.PRIVACY_POLICY_URL)
+                        }
                     ) {
-                        context.openInAppBrowser(Constants.PRIVACY_POLICY_URL)
+                        append(linkText)
                     }
-                ) {
-                    append(linkText)
-                }
                 append(period)
             }
         }
