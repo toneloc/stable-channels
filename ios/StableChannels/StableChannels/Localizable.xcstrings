@@ -714,10 +714,70 @@
     "restore_replace_message" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "سيستعيد هذا الاسترداد أموالك على السلسلة ولكنه لن يستعيد حالة قناة Lightning. ستفقد أموال Lightning وقد يتطلب الأمر إغلاقًا قسريًا من مزود الخدمة (LSP). يرجى سحب كل الـ BTC قبل المتابعة."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "এই পুনরুদ্ধারটি অনচেইন তহবিলগুলি পুনরুদ্ধার করবে তবে Lightning চ্যানেলের অবস্থা নয়। Lightning তহবিলগুলি হারিয়ে যাবে এবং LSP-কে জোরপূর্বক বন্ধ করার প্রয়োজন হতে পারে। চালিয়ে যাওয়ার আগে দয়া করে সমস্ত BTC প্রত্যাহার করুন।"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diese Wiederherstellung stellt Onchain-Guthaben wieder her, jedoch NICHT den Lightning-Kanalstatus. Lightning-Guthaben geht verloren und erfordert möglicherweise eine LSP-Zwangsschließung. Bitte heben Sie alle BTC ab."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
             "value" : "The phrase brings back onchain funds, not Lightning channel state, so Lightning funds can be lost and may need a force close by the LSP. Withdraw all bitcoin first."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta recuperación restaurará los fondos onchain, pero NO el estado del canal Lightning. Los fondos Lightning se perderán y pueden requerir un cierre forzoso por parte del LSP. Retira todos los BTC."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cette récupération restaurera les fonds onchain mais PAS l'état du canal Lightning. Les fonds Lightning seront perdus et pourraient nécessiter une fermeture forcée du LSP. Veuillez retirer tous les BTC avant de continuer."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "यह पुनर्प्राप्ति ऑनचेन फंड को बहाल करेगी लेकिन Lightning चैनल स्थिति को नहीं। Lightning फंड खो जाएंगे और इसके लिए LSP को जबरन बंद करने की आवश्यकता हो सकती है। कृपया आगे बढ़ने से पहले सभी BTC निकाल लें।"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この復元ではオンチェーン資金は復元されますが、Lightningチャネルのステータスは復元されません。Lightning資金は失われ、LSPによる強制終了が必要になる場合があります。続行する前にすべてのBTCを引き出してください。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta recuperação restaurará os fundos on-chain, mas NÃO o estado do canal Lightning. Os fundos da Lightning serão perdidos e podem exigir um fechamento forçado pelo LSP. Por favor, retire todos os BTC antes de continuar."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Это восстановление вернет ончейн средства, но НЕ состояние канала Lightning. Средства Lightning будут потеряны и могут потребовать принудительного закрытия LSP. Пожалуйста, выведите все BTC перед продолжением."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此恢复将恢复链上资金，但不会恢复 Lightning 通道状态。Lightning 资金将丢失，可能需要 LSP 强制关闭。请在继续之前提取所有 BTC。"
           }
         }
       }
@@ -725,10 +785,70 @@
     "restore_replace_title" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "سيتم استبدال بيانات المحفظة الحالية تمامًا"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "বিদ্যমান ওয়ালেট ডেটা সম্পূর্ণভাবে ওভাররাইট করা হবে"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bestehende Daten werden überschrieben"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
             "value" : "This replaces the wallet on this phone"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los datos de la billetera serán sobrescritos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les données du portefeuille existant seront écrasées"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "मौजूदा डेटा अधिलेखित हो जाएगा"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "既存のウォレットデータは完全に上書きされます"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Os dados existentes da carteira serão sobrescritos"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Существующие данные кошелька будут перезаписаны"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "现有的钱包数据将被完全覆盖"
           }
         }
       }
