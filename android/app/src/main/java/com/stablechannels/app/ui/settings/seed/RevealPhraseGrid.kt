@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -104,27 +103,10 @@ internal fun PhraseGrid(
 
 @Composable
 private fun WordCell(number: Int, text: String, modifier: Modifier = Modifier) {
-    val shape = RoundedCornerShape(8.dp)
-    Row(
-        modifier =
-            modifier
-                .heightIn(min = 38.dp)
-                .clip(shape)
-                .background(RevealColors.groupedBackground)
-                .border(1.dp, RevealColors.hairline, shape)
-                .padding(horizontal = 8.dp, vertical = 4.dp)
-                .semantics(mergeDescendants = true) {},
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    SeedWordCell(
+        number = number,
+        modifier = modifier.semantics(mergeDescendants = true) {},
     ) {
-        Text(
-            "$number.",
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 12.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            softWrap = false,
-        )
         var scale by remember(text) { mutableFloatStateOf(1f) }
         val atFloor = scale <= MIN_WORD_SCALE
         // A clipped word would be written down wrong; past the floor it wraps instead.

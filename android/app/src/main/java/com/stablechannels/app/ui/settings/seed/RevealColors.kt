@@ -3,6 +3,7 @@ package com.stablechannels.app.ui.settings.seed
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import com.stablechannels.app.ui.theme.AppColors
 import com.stablechannels.app.ui.theme.LocalDarkTheme
 
 /** Recovery phrase reveal tones; they invert with the system appearance, as on iOS. */
@@ -45,5 +46,7 @@ internal object RevealColors {
         @Composable get() = if (LocalDarkTheme.current) Color(0xFF0A84FF) else Color(0xFF007AFF)
 
     /** iOS stablePrimary: the Learn more links and illustration accents. */
-    val stablePrimary = Color(0xFF00A3E0)
+    val stablePrimary = AppColors.StablePrimary
+
+    val brandOrange = AppColors.BrandOrange
 }

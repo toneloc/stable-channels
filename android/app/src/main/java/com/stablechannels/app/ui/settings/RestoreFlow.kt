@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.stablechannels.app.domain.seed.MnemonicInput
+import com.stablechannels.app.domain.seed.RecoveryPhraseEntry
 
 /** Which warning the restore guard shows before a seed-only restore. */
 internal enum class RestoreWarning {
@@ -11,7 +12,13 @@ internal enum class RestoreWarning {
     UNVERIFIED,
 }
 
-private val EMPTY_FIELDS = MnemonicInput.toFields(emptyList())
+/** Why Restore is off for what is currently in the boxes. */
+internal enum class RestoreInputNote {
+    TOO_MANY_WORDS,
+    HIDDEN_WORDS,
+    /** Every box holds a list word but the checksum fails, so Restore stays off: say why. */
+    INVALID_PHRASE,
+}
 
 /** One channel check of [phrase]. Compared by identity, so two checks of the same phrase differ. */
 internal class RestoreCheck(val phrase: String)
@@ -21,18 +28,13 @@ internal class RestoreCheck(val phrase: String)
  * the app always drops the typed phrase and closes the sheet, as iOS does; only a restore already
  * applying keeps its spinner, since it holds its own copy of the phrase.
  */
-internal class RestoreFlow(private val isValidMnemonic: (String) -> Boolean) {
+internal class RestoreFlow(
+    private val isValidMnemonic: (String) -> Boolean = MnemonicInput::isValidBIP39
+) {
     var isOpen by mutableStateOf(false)
         private set
 
-    var phrase by mutableStateOf("")
-        private set
-
-    var wordFields by mutableStateOf(EMPTY_FIELDS)
-        private set
-
-    /** The cells mirror a non-empty phrase read-only; typing in a cell keeps them editable. */
-    var isWordFieldsReadOnly by mutableStateOf(false)
+    var entry by mutableStateOf(RecoveryPhraseEntry())
         private set
 
     var error by mutableStateOf<String?>(null)
@@ -46,39 +48,56 @@ internal class RestoreFlow(private val isValidMnemonic: (String) -> Boolean) {
     private var warnedCheck: RestoreCheck? = null
     private var isApplying by mutableStateOf(false)
 
+    val phrase: String
+        get() = entry.phrase
+
     val isBusy: Boolean
         get() = activeCheck != null || isApplying
 
     val canRestore: Boolean
-        get() =
-            !isBusy &&
-                MnemonicInput.isComplete(wordFields) &&
-                MnemonicInput.hasValidCharacterFormat(phrase)
+        get() = !isBusy && entry.isFilled && isValidMnemonic(entry.phrase)
 
-    /** Shown while the words hold more than letters, e.g. a numbered paste ("1. abandon"). */
-    val formatError: String?
+    val inputNoteKind: RestoreInputNote?
         get() =
-            if (phrase.isBlank() || MnemonicInput.hasValidCharacterFormat(phrase)) null
-            else "Enter only the words, without numbers or punctuation"
+            when {
+                entry.hasTooManyWords -> RestoreInputNote.TOO_MANY_WORDS
+                entry.hasHiddenWords -> RestoreInputNote.HIDDEN_WORDS
+                entry.isFilled && !isValidMnemonic(entry.phrase) -> RestoreInputNote.INVALID_PHRASE
+                else -> null
+            }
+
+    val inputNote: String?
+        get() =
+            when (inputNoteKind) {
+                RestoreInputNote.TOO_MANY_WORDS -> "Seed phrase must be 12 or 24 words"
+                RestoreInputNote.HIDDEN_WORDS ->
+                    "Words 13 to 24 are filled. Switch to 24 words to restore."
+                RestoreInputNote.INVALID_PHRASE ->
+                    "These words do not make a valid phrase. Check each one against your backup."
+                null -> null
+            }
 
     fun open() {
         isOpen = true
     }
 
-    fun onPhraseChanged(text: String) {
-        phrase = text
-        wordFields = MnemonicInput.toFields(MnemonicInput.parse(text))
-        isWordFieldsReadOnly = text.isNotEmpty()
+    fun onWordCountChanged(count: Int) {
+        error = null
+        entry = entry.withWordCount(count)
     }
 
-    /** A phrase pasted into one cell spreads across the cells from that cell on, as on iOS. */
-    fun onWordChanged(index: Int, word: String) {
-        val pasted = MnemonicInput.parse(word)
-        wordFields =
-            if (pasted.size > 1) MnemonicInput.toFields(wordFields.take(index) + pasted)
-            else wordFields.toMutableList().also { it[index] = word.filterNot(Char::isWhitespace) }
-        phrase = MnemonicInput.fromFields(wordFields)
-        isWordFieldsReadOnly = false
+    fun onWordChanged(index: Int, text: String): RecoveryPhraseEntry.Focus {
+        error = null
+        val result = entry.enter(text, at = index)
+        entry = result.entry
+        return result.focus
+    }
+
+    fun onSuggestionChosen(index: Int, word: String): RecoveryPhraseEntry.Focus {
+        error = null
+        val result = entry.choose(word, at = index)
+        entry = result.entry
+        return result.focus
     }
 
     fun close() {
@@ -101,11 +120,11 @@ internal class RestoreFlow(private val isValidMnemonic: (String) -> Boolean) {
     fun startCheck(): RestoreCheck? {
         // A second tap while a check runs would ask the LSP twice.
         if (isBusy) return null
-        if (!MnemonicInput.isValidWordCount(phrase)) {
-            error = "Seed phrase must be 12 or 24 words"
+        if (!entry.isFilled) {
+            error = inputNote ?: "Seed phrase must be 12 or 24 words"
             return null
         }
-        val input = MnemonicInput.format(phrase)
+        val input = entry.phrase
         if (!isValidMnemonic(input)) {
             error = "Invalid seed words"
             return null
@@ -116,9 +135,7 @@ internal class RestoreFlow(private val isValidMnemonic: (String) -> Boolean) {
 
     /**
      * Ends the channel check: the phrase to restore now, or null when a warning opened or the check
-     * is stale (the app was left, or a newer check started). A stale check leaves a newer one alone
-     * without modifying active state or warnings. [onWarning] runs only when this check opens a
-     * warning.
+     * is stale (the app was left, or a newer check started).
      */
     fun onChecked(
         check: RestoreCheck,
@@ -128,7 +145,7 @@ internal class RestoreFlow(private val isValidMnemonic: (String) -> Boolean) {
         if (check !== activeCheck) return null
         activeCheck = null
         // The phrase was edited during the check: the answer is for other words, so nothing opens.
-        if (MnemonicInput.format(phrase) != check.phrase) return null
+        if (entry.phrase != check.phrase) return null
         return when (channelExists) {
             false -> check.phrase
             true -> null.also { warn(RestoreWarning.OPEN_CHANNEL, check, onWarning) }
@@ -173,8 +190,6 @@ internal class RestoreFlow(private val isValidMnemonic: (String) -> Boolean) {
     }
 
     private fun clearPhrase() {
-        phrase = ""
-        wordFields = EMPTY_FIELDS
-        isWordFieldsReadOnly = false
+        entry = RecoveryPhraseEntry()
     }
 }
