@@ -316,7 +316,9 @@ class DatabaseService(context: Context) :
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_payments_created ON payments(created_at)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_trades_created ON trades(created_at)")
         createTradeIndexes(db)
+        PriceBackfill.ensureIndexes(db)
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_onchain_txs_created ON onchain_txs(created_at)")
+        PriceBackfill.ensureIndexes(db)
         pruneHistoricalData(db)
     }
 
@@ -376,6 +378,7 @@ class DatabaseService(context: Context) :
         createPendingStabilitySendTable(db)
         createStabilitySettlementsTable(db)
         createTradeIndexes(db)
+        PriceBackfill.ensureIndexes(db)
         addTradeOldBackingColumn(db)
         addPaymentBackingColumns(db)
         pruneHistoricalData(db)
@@ -3225,19 +3228,20 @@ class DatabaseService(context: Context) :
 
         db.beginTransaction()
         try {
-            val stmt =
-                db.compileStatement(
+            db.compileStatement(
                     "INSERT OR IGNORE INTO daily_prices (date, open, high, low, close, source) VALUES (?, ?, ?, ?, ?, 'seed')"
                 )
-            for (p in HistoricalPrices.seedPrices) {
-                stmt.clearBindings()
-                stmt.bindString(1, p.date)
-                stmt.bindDouble(2, p.open)
-                stmt.bindDouble(3, p.high)
-                stmt.bindDouble(4, p.low)
-                stmt.bindDouble(5, p.close)
-                stmt.executeInsert()
-            }
+                .use { stmt ->
+                    for (p in HistoricalPrices.seedPrices) {
+                        stmt.clearBindings()
+                        stmt.bindString(1, p.date)
+                        stmt.bindDouble(2, p.open)
+                        stmt.bindDouble(3, p.high)
+                        stmt.bindDouble(4, p.low)
+                        stmt.bindDouble(5, p.close)
+                        stmt.executeInsert()
+                    }
+                }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -3262,41 +3266,8 @@ class DatabaseService(context: Context) :
         return cursor.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null }
     }
 
-    fun backfillHourlyPrices(candles: List<Pair<Long, Double>>): Int {
-        if (candles.isEmpty()) return 0
-        val db = writableDatabase
-        var count = 0
-        db.beginTransaction()
-        try {
-            val checkStmt =
-                db.compileStatement(
-                    "SELECT COUNT(*) FROM price_history WHERE timestamp BETWEEN ? AND ?"
-                )
-            val insertStmt =
-                db.compileStatement(
-                    "INSERT OR IGNORE INTO price_history (price, source, timestamp) VALUES (?, 'kraken_ohlc', ?)"
-                )
-            for ((ts, price) in candles) {
-                checkStmt.clearBindings()
-                checkStmt.bindLong(1, ts - 1800)
-                checkStmt.bindLong(2, ts + 1800)
-                val exists = checkStmt.simpleQueryForLong() > 0
-                if (!exists) {
-                    insertStmt.clearBindings()
-                    insertStmt.bindDouble(1, price)
-                    insertStmt.bindLong(2, ts)
-                    val rowId = insertStmt.executeInsert()
-                    if (rowId != -1L) {
-                        count++
-                    }
-                }
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-        return count
-    }
+    fun backfillHourlyPrices(candles: List<Pair<Long, Double>>): Int =
+        PriceBackfill.backfillHourlyPrices(writableDatabase, candles)
 
     fun recordDailyPrice(
         date: String,
@@ -3334,43 +3305,8 @@ class DatabaseService(context: Context) :
         return cursor.use { if (it.moveToFirst() && !it.isNull(0)) it.getString(0) else null }
     }
 
-    fun backfillDailyPrices(prices: List<DailyPriceRecord>): Int {
-        if (prices.isEmpty()) return 0
-        val db = writableDatabase
-        var count = 0
-        db.beginTransaction()
-        try {
-            val checkStmt = db.compileStatement("SELECT COUNT(*) FROM daily_prices WHERE date = ?")
-            val stmt =
-                db.compileStatement(
-                    "INSERT OR REPLACE INTO daily_prices (date, open, high, low, close, volume, source) VALUES (?, ?, ?, ?, ?, ?, 'kraken_ohlc')"
-                )
-            for (p in prices) {
-                checkStmt.clearBindings()
-                checkStmt.bindString(1, p.date)
-                val exists = checkStmt.simpleQueryForLong() > 0L
-                if (!exists) {
-                    count++
-                }
-                stmt.clearBindings()
-                stmt.bindString(1, p.date)
-                stmt.bindDouble(2, p.open)
-                stmt.bindDouble(3, p.high)
-                stmt.bindDouble(4, p.low)
-                stmt.bindDouble(5, p.close)
-                if (p.volume != null) {
-                    stmt.bindDouble(6, p.volume)
-                } else {
-                    stmt.bindNull(6)
-                }
-                stmt.executeInsert()
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-        return count
-    }
+    fun backfillDailyPrices(prices: List<DailyPriceRecord>): Int =
+        PriceBackfill.backfillDailyPrices(writableDatabase, prices)
 }
 
 // Cursor extension helpers

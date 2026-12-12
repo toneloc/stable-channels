@@ -1,6 +1,7 @@
 package com.stablechannels.app.services
 
 import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.toHex
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.security.SecureRandom
@@ -31,8 +32,7 @@ object StabilityPaymentProtocol {
     const val DIRECTION_USER_TO_LSP = "user_to_lsp"
     const val DIRECTION_LSP_TO_USER = "lsp_to_user"
 
-    fun newSettlementId(): String =
-        ByteArray(32).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+    fun newSettlementId(): String = ByteArray(32).also { SecureRandom().nextBytes(it) }.toHex()
 
     fun buildPayload(
         settlementId: String,

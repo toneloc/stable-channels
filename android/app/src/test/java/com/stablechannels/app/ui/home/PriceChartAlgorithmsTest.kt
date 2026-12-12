@@ -262,4 +262,25 @@ class PriceChartAlgorithmsTest {
             )
         )
     }
+
+    @Test
+    fun testFindPlottedIndexMatchesLinearScanIncludingDuplicateTimestamps() {
+        val records =
+            listOf(
+                PriceRecord(id = 10L, price = 50_000.0, source = "a", timestamp = 100L),
+                PriceRecord(id = 20L, price = 51_000.0, source = "a", timestamp = 200L),
+                PriceRecord(id = 21L, price = 51_500.0, source = "b", timestamp = 200L),
+                PriceRecord(id = 22L, price = 51_800.0, source = "c", timestamp = 200L),
+                PriceRecord(id = 30L, price = 52_000.0, source = "a", timestamp = 300L),
+            )
+
+        for (record in records) {
+            val expected = records.indexOfFirst { it.id == record.id }.takeIf { it >= 0 }
+            assertEquals(expected, PriceChartAlgorithms.findPlottedIndex(records, record))
+        }
+
+        val missing = PriceRecord(id = 99L, price = 51_000.0, source = "a", timestamp = 200L)
+        assertNull(PriceChartAlgorithms.findPlottedIndex(records, missing))
+        assertNull(PriceChartAlgorithms.findPlottedIndex(emptyList(), records.first()))
+    }
 }

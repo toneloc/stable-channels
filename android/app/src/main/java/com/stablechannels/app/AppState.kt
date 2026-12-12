@@ -4620,40 +4620,30 @@ class AppState(private val context: Context) : ViewModel() {
                         val kind = p.kind as? PaymentKind.Onchain ?: return@mapNotNull null
                         val msat = p.amountMsat?.toLong() ?: return@mapNotNull null
                         if (p.direction != PaymentDirection.INBOUND) return@mapNotNull null
-                        Triple(kind.txid, msat, p.latestUpdateTimestamp.toLong())
+                        TxidlessReceiveResolver.InboundTx(
+                            kind.txid,
+                            msat,
+                            p.latestUpdateTimestamp.toLong(),
+                        )
                     }
                 } catch (e: Exception) {
                     Log.w("AppState", "listPayments failed resolving receive txids: ${e.message}")
                     return@launch
                 }
-            val paying = mutableMapOf<Long, MutableList<String>>()
-            inbound.forEach { (txid, msat, seenAtSecs) ->
-                for (candidate in db.findTxidlessReceives(txid, msat, seenAtSecs)) {
-                    val rejection = candidate.id to txid
-                    if (rejection in rejectedTxidAdoptions) continue
-                    // Amount alone is ambiguous (the wallet history can hold old transactions of
-                    // the same size), so only a txid that pays the row's address qualifies.
-                    when (paymentConfirmationPass.paysToAddress(txid, candidate.address.trim())) {
-                        true -> paying.getOrPut(candidate.id) { mutableListOf() }.add(txid)
-                        false -> rejectedTxidAdoptions.add(rejection)
-                        null -> {}
-                    }
-                }
+            val adopted =
+                TxidlessReceiveResolver.resolve(
+                    inbound = inbound,
+                    db = db,
+                    rejected = rejectedTxidAdoptions,
+                    paysToAddress = paymentConfirmationPass::paysToAddress,
+                )
+            adopted.forEach { (rowId, txid) ->
+                AuditService.log(
+                    "ONCHAIN_RECEIVE_TXID_RESOLVED",
+                    mapOf("txid" to txid, "row" to rowId),
+                )
             }
-            var resolved = false
-            paying.forEach { (rowId, txids) ->
-                // A reused address can hold several same-amount payments; without a way to tell
-                // them apart, leave the row unresolved rather than guess.
-                val txid = txids.distinct().singleOrNull() ?: return@forEach
-                if (db.adoptTxidForRow(rowId, txid)) {
-                    resolved = true
-                    AuditService.log(
-                        "ONCHAIN_RECEIVE_TXID_RESOLVED",
-                        mapOf("txid" to txid, "row" to rowId),
-                    )
-                }
-            }
-            if (resolved) notifyPaymentRecorded()
+            if (adopted.isNotEmpty()) notifyPaymentRecorded()
         }
     }
 

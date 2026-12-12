@@ -16,6 +16,13 @@ internal object AppFormatters {
         NumberFormat.getCurrencyInstance(Locale.US)
     }
 
+    private val percentInstance: ThreadLocal<NumberFormat> = ThreadLocal.withInitial {
+        NumberFormat.getNumberInstance(Locale.US).apply {
+            minimumFractionDigits = 2
+            maximumFractionDigits = 2
+        }
+    }
+
     private val relativeDayMonth: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
         SimpleDateFormat("MMM d", Locale.US)
     }
@@ -30,6 +37,12 @@ internal object AppFormatters {
 
     fun formatUsd(amount: Double): String {
         return currencyInstance.get()?.format(amount) ?: "$0.00"
+    }
+
+    fun formatPercent(amount: Double): String {
+        val sign = if (amount >= 0) "+" else "-"
+        val formatted = percentInstance.get()?.format(kotlin.math.abs(amount)) ?: "0.00"
+        return "$sign$formatted%"
     }
 
     fun formatRelativeDayMonth(date: Date): String {
@@ -55,27 +68,37 @@ fun Long.btcFormatted(): String {
 }
 
 /**
- * Format as BTC with spaced digit groups: "0.00 190 079" (matches iOS). Preallocates buffer
- * capacity to minimize intermediate allocations.
+ * Format as BTC with spaced digit groups: "0.00 190 079" (matches iOS). Integer math, written right
+ * to left into one char array: exact for every value.
  */
 fun Long.btcSpacedFormatted(): String {
-    val btc = this.toDouble() / Constants.SATS_IN_BTC
-    val raw = String.format(Locale.US, "%.8f", btc)
-    val dotIndex = raw.indexOf('.')
-    if (dotIndex < 0) return raw
-
-    val whole = raw.substring(0, dotIndex)
-    val decimals = raw.substring(dotIndex + 1)
-    if (decimals.length < 8) return "$whole.$decimals"
-
-    val sb = java.lang.StringBuilder(raw.length + 4)
-    sb.append(whole).append('.')
-    sb.append(decimals, 0, 2)
-    sb.append('\u2009')
-    sb.append(decimals, 2, 5)
-    sb.append('\u2009')
-    sb.append(decimals, 5, 8)
-    return sb.toString()
+    val isNegative = this < 0L
+    val absSats = if (isNegative) (-this).toULong() else this.toULong()
+    val satsPerBtc = Constants.SATS_IN_BTC.toULong()
+    var whole = absSats / satsPerBtc
+    var fraction = (absSats % satsPerBtc).toInt()
+    var wholeDigits = 1
+    var rest = whole
+    while (rest >= 10uL) {
+        rest /= 10uL
+        wholeDigits++
+    }
+    val signLen = if (isNegative) 1 else 0
+    val length = signLen + wholeDigits + 11 // "." + 8 digits + two thin spaces
+    val chars = CharArray(length)
+    var index = length
+    for (position in 0 until 8) {
+        if (position == 3 || position == 6) chars[--index] = '\u2009'
+        chars[--index] = ('0'.code + (fraction % 10)).toChar()
+        fraction /= 10
+    }
+    chars[--index] = '.'
+    do {
+        chars[--index] = ('0'.code + (whole % 10uL).toInt()).toChar()
+        whole /= 10uL
+    } while (whole > 0uL)
+    if (isNegative) chars[0] = '-'
+    return String(chars)
 }
 
 fun Double.usdFormatted(): String {
@@ -84,11 +107,7 @@ fun Double.usdFormatted(): String {
 
 /** Format a signed percentage with thousands separators, e.g. "+1,234.56%" or "-2.34%". */
 fun Double.percentFormatted(): String {
-    val nf = NumberFormat.getNumberInstance(Locale.US)
-    nf.minimumFractionDigits = 2
-    nf.maximumFractionDigits = 2
-    val sign = if (this >= 0) "+" else "-"
-    return "$sign${nf.format(kotlin.math.abs(this))}%"
+    return AppFormatters.formatPercent(this)
 }
 
 fun Date.relativeString(): String {
@@ -108,3 +127,16 @@ fun Date.shortString(): String {
 }
 
 fun Long.toDate(): Date = Date(this * 1000)
+
+private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+/** Lowercase hex, two digits per byte. */
+fun ByteArray.toHex(): String {
+    val chars = CharArray(size * 2)
+    for (i in indices) {
+        val v = this[i].toInt() and 0xFF
+        chars[i * 2] = HEX_CHARS[v ushr 4]
+        chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+    }
+    return String(chars)
+}
