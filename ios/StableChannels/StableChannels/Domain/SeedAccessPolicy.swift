@@ -21,6 +21,15 @@ enum SeedAccessPolicy {
     }
 }
 
+/// What a restore from the recovery phrase may do while it runs, from Settings and from the intro alike.
+enum WalletRestorePolicy {
+    /// A running restore wipes the wallet and starts the restored one, so its screen stays up until it
+    /// ends: Cancel and the swipe down both wait.
+    static func canLeave(isRestoring: Bool) -> Bool {
+        !isRestoring
+    }
+}
+
 /// The app lifecycle states seed screens react to, kept free of SwiftUI so the rule stays testable.
 enum AppLifecyclePhase {
     case active

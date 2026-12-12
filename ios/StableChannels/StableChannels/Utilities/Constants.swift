@@ -180,6 +180,11 @@ enum SeedConstants {
 }
 
 extension Constants {
+    /// The app's audit log, beside the wallet; restore's wipe leaves it in place.
+    static var auditLogPath: String {
+        userDataDir.appendingPathComponent("audit_log.txt").path
+    }
+
     /// Size at which the LDK node log rotates at the next node start.
     static let ldkLogMaxBytes: UInt64 = 10 * 1024 * 1024
 

@@ -815,10 +815,6 @@ class AppState {
                 await self?.feeRateService.updateRecommendedFees(rec)
             }
         }
-
-        // Set audit log path
-        let auditPath = Constants.userDataDir.appendingPathComponent("audit_log.txt").path
-        AuditService.setLogPath(auditPath)
     }
 
     /// Replace the active wallet with a restored seed in one app-owned flow.
@@ -833,6 +829,8 @@ class AppState {
         guard MnemonicUtils.isValidBIP39(words) else {
             throw WalletRestoreError.invalidMnemonic
         }
+        // The intro's restore runs before any start(), and its channel check logs.
+        AuditService.setLogPath(Constants.auditLogPath)
 
         let priorPhase = phase
         phase = .syncing
@@ -1112,12 +1110,8 @@ class AppState {
         nodeFlowInProgress = true
         defer { finishNodeFlow() }
 
-        // Logging must be live before the startup prologue: chain resolution and
-        // the wallet-dir lock both emit audit events, and both run before
-        // initializeDatabaseServices() sets the path.
-        AuditService.setLogPath(
-            Constants.userDataDir.appendingPathComponent("audit_log.txt").path
-        )
+        // Logging must be live before the startup prologue: chain resolution and the wallet-dir lock both log.
+        AuditService.setLogPath(Constants.auditLogPath)
 
         // The launch screen (phase == .loading) is shown for this entire prologue,
         // so every step below is measured — several of them previously logged only

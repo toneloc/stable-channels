@@ -70,6 +70,7 @@ struct RestoreSeedSheet: View {
                         onCancel()
                         dismiss()
                     }
+                    .disabled(!WalletRestorePolicy.canLeave(isRestoring: isRestoring))
                 }
             }
             .alert(
@@ -107,7 +108,7 @@ struct RestoreSeedSheet: View {
                 ))
             }
         }
-        .interactiveDismissDisabled(isRestoring)
+        .interactiveDismissDisabled(!WalletRestorePolicy.canLeave(isRestoring: isRestoring))
         // The words leave memory with the screen; a running restore keeps its own copy.
         .onDisappear { entry = RecoveryPhraseEntry() }
     }
