@@ -1,89 +1,64 @@
 import SwiftUI
 
+/// Restore from the recovery phrase, replacing the wallet on this phone. The words go into numbered boxes like
+/// the Reveal screen's; a whole phrase pasted into any box fills them all.
 struct RestoreSeedSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(AppState.self) private var appState
 
-    @Binding var restoreMnemonic: String
-    @Binding var wordFields: [String]
-    @Binding var isWordFieldsReadOnly: Bool
-    @Binding var isImportingSeed: Bool
-    @Binding var isRestoring: Bool
-    @Binding var restoreError: String?
+    @Binding var entry: RecoveryPhraseEntry
+    /// A phrase from a backup file is shown, not edited.
+    var isReadOnly = false
     let onCancel: () -> Void
     let onSuccess: () -> Void
 
+    @State private var isRestoring = false
+    @State private var restoreError: String?
     @State private var showForceCloseConfirm = false
     @State private var showGuardUnavailableConfirm = false
-
-    private var wordCount: Int {
-        MnemonicUtils.detectWordCount(restoreMnemonic)
-    }
-
-    private var restoreValid: Bool {
-        MnemonicUtils.isValidWordCount(wordFields.filter { !$0.isEmpty }.count)
-    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 20) {
-                    headerSection
+                VStack(spacing: 24) {
+                    Text(String(
+                        localized: "restore_phrase_instruction",
+                        defaultValue: "Type each word in order, or paste the whole phrase into any box"
+                    ))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
 
-                    seedTextField
-                        .onTapGesture {
-                            UIApplication.shared.sendAction(
-                                #selector(UIResponder.resignFirstResponder),
-                                to: nil,
-                                from: nil,
-                                for: nil
-                            )
-                        }
+                    replaceNote
 
-                    SeedWordGridView(
-                        wordFields: wordFields,
-                        isReadOnly: isWordFieldsReadOnly,
-                        isDisabled: isRestoring,
-                        wordCount: wordCount,
-                        onWordChanged: { index, word in
-                            wordFields[index] = word
-                            syncMnemonicFromFields()
-                        }
-                    )
+                    wordCountPicker
 
-                    if let error = restoreError {
-                        Text(error)
-                            .font(.caption)
+                    SeedWordGridView(entry: $entry, isEditable: !isReadOnly && !isRestoring)
+                        .padding(14)
+                        .background(
+                            Color(uiColor: .secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .stroke(Color.revealHairline, lineWidth: 1)
+                        )
+
+                    if let message = restoreError ?? inputNote {
+                        Text(message)
+                            .font(.footnote)
                             .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
                     }
 
-                    Button {
-                        Task { await restoreWallet() }
-                    } label: {
-                        if isRestoring {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                Text(String(localized: "restoring", defaultValue: "Restoring..."))
-                            }
-                        } else {
-                            Text(String(localized: "button_restore", defaultValue: "Restore"))
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .background(.ultraThinMaterial)
-                    .foregroundStyle(restoreValid ? .blue : .secondary)
-                    .clipShape(.rect(cornerRadius: 14))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14)
-                            .strokeBorder(restoreValid ? Color.blue.opacity(0.3) : Color.clear, lineWidth: 1)
-                    )
-                    .disabled(!restoreValid || isRestoring)
-
-                    Spacer()
+                    restoreButton
                 }
-                .padding()
+                .padding(.horizontal, 20)
+                .padding(.vertical, 24)
             }
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle(String(localized: "restore_phrase_title", defaultValue: "Restore wallet"))
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(String(localized: "button_cancel", defaultValue: "Cancel")) {
@@ -127,112 +102,103 @@ struct RestoreSeedSheet: View {
                 ))
             }
         }
+        .interactiveDismissDisabled(isRestoring)
+        // The words leave memory with the screen; a running restore keeps its own copy.
+        .onDisappear { entry = RecoveryPhraseEntry() }
     }
 
     // MARK: - Subviews
 
-    private var headerSection: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "arrow.uturn.backward.circle.fill")
-                .font(.system(size: 48))
-                .foregroundStyle(.orange)
-
-            Text(String(localized: "title_restore_seed", defaultValue: "Restore from Seed"))
-                .font(.title2.bold())
-
-            warningBanner
-
-            Text(String(
-                localized: "instruction_restore",
-                defaultValue: "Enter your 12 or 24-word seed phrase."
-            ))
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-        }
-    }
-
-    private var warningBanner: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                Text("Partial Recovery Warning")
-                    .font(.headline)
-                Spacer()
-            }
-
-            Text(
-                "This recovery will restore onchain funds but NOT Lightning channel state. Lightning funds will be lost and may require LSP force-close."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-
-            Text("Please withdraw all BTC before proceeding. Existing wallet data will be completely overwritten.")
-                .font(.caption)
-                .foregroundStyle(.red)
-                .fontWeight(.semibold)
+    private var replaceNote: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle")
+                .foregroundStyle(Color.brandOrange)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(String(
+                    localized: "restore_replace_title",
+                    defaultValue: "This replaces the wallet on this phone"
+                ))
+                .font(.subheadline.weight(.semibold))
+                Text(String(
+                    localized: "restore_replace_message",
+                    defaultValue: "The phrase brings back onchain funds, not Lightning channel state, so Lightning funds can be lost and may need a force close by the LSP. Withdraw all bitcoin first."
+                ))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding()
-        .background(.orange.opacity(0.1))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-
-    private var seedTextField: some View {
-        TextField(
-            String(localized: "placeholder_seed", defaultValue: "Paste your seed phrase here"),
-            text: $restoreMnemonic,
-            axis: .vertical
-        )
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
-        .lineLimit(5...10)
-        .font(.system(.body, design: .monospaced))
-        .padding()
-        .background(Color(uiColor: .secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .onChange(of: restoreMnemonic) { _, newValue in
-            if isImportingSeed {
-                isImportingSeed = false
-                return
             }
-            syncWordFields(from: newValue)
         }
-        .disabled(isRestoring)
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.revealHairline, lineWidth: 1)
+        )
+        .accessibilityElement(children: .combine)
     }
 
-    private func syncWordFields(from text: String) {
-        wordFields = MnemonicUtils.wordsToFields(MnemonicUtils.parseMnemonic(text))
-        isWordFieldsReadOnly = true
+    private var wordCountPicker: some View {
+        Picker(
+            String(localized: "restore_word_count", defaultValue: "Phrase length"),
+            selection: Binding(get: { entry.wordCount }, set: { entry.setWordCount($0) })
+        ) {
+            ForEach(RecoveryPhraseEntry.wordCounts, id: \.self) { count in
+                Text(String(localized: "restore_word_count_option", defaultValue: "\(count) words")).tag(count)
+            }
+        }
+        .pickerStyle(.segmented)
+        .disabled(isReadOnly || isRestoring)
     }
 
-    private func syncMnemonicFromFields() {
-        isWordFieldsReadOnly = false
-        restoreMnemonic = wordFields.filter { !$0.isEmpty }.joined(separator: " ")
+    /// Why Restore is off for what is in the boxes, when the boxes alone explain it.
+    private var inputNote: String? {
+        if entry.hasTooManyWords {
+            return String(localized: "error_seed_word_count")
+        }
+        if entry.hasHiddenWords {
+            return String(
+                localized: "restore_hidden_words",
+                defaultValue: "Words 13 to 24 are filled. Switch to 24 words to restore."
+            )
+        }
+        return nil
+    }
+
+    private var restoreButton: some View {
+        Button {
+            Task { await restoreWallet() }
+        } label: {
+            HStack(spacing: 8) {
+                if isRestoring {
+                    ProgressView()
+                        .tint(Color.revealButtonLabel)
+                }
+                Text(isRestoring
+                    ? String(localized: "restoring", defaultValue: "Restoring...")
+                    : String(localized: "button_restore", defaultValue: "Restore"))
+            }
+            .revealPrimaryButton()
+        }
+        .disabled(!entry.isFilled || isRestoring)
+        .opacity(entry.isFilled ? 1 : 0.4)
     }
 
     private func restoreWallet(acknowledgeForceClose: Bool = false) async {
         isRestoring = true
         restoreError = nil
 
-        let input = restoreMnemonic.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard MnemonicUtils.isValidWordCount(input) else {
-            isRestoring = false
-            restoreError = String(localized: "error_seed_word_count")
-            return
-        }
+        let input = entry.phrase
 
         do {
             try await appState.restoreWalletFromMnemonic(
                 input,
                 acknowledgeForceClose: acknowledgeForceClose
             )
-            restoreMnemonic = ""
-            wordFields = Array(repeating: "", count: SeedConstants.maxWordCount)
-            isWordFieldsReadOnly = false
+            entry = RecoveryPhraseEntry()
             isRestoring = false
             onSuccess()
             dismiss()
@@ -245,7 +211,7 @@ struct RestoreSeedSheet: View {
             isRestoring = false
             showForceCloseConfirm = true
         } catch AppState.WalletRestoreError.channelCheckUnavailable {
-            // Guard couldn't run — fail-warn instead of silently proceeding.
+            // Guard couldn't run: fail-warn instead of silently proceeding.
             isRestoring = false
             showGuardUnavailableConfirm = true
         } catch AppState.WalletRestoreError.interrupted {
