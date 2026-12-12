@@ -12,6 +12,8 @@ final class MockTxConfirmationProvider: TxConfirmationProvider, BlockHeightProvi
     var mismatchedTxids: Set<String> = []
     var currentHeightFails = false
     var lookupDelayNanoseconds: UInt64 = 0
+    /// Per-txid lookup latency, overriding `lookupDelayNanoseconds`.
+    var delayByTxid: [String: UInt64] = [:]
     /// When set, every tx lookup suspends until the stream finishes.
     var lookupGate: AsyncStream<Void>?
     private let lock = NSLock()
@@ -36,8 +38,9 @@ final class MockTxConfirmationProvider: TxConfirmationProvider, BlockHeightProvi
             for await _ in lookupGate {}
         }
         try Task.checkCancellation()
-        if lookupDelayNanoseconds > 0 {
-            try await Task.sleep(nanoseconds: lookupDelayNanoseconds)
+        let delay = delayByTxid[txid] ?? lookupDelayNanoseconds
+        if delay > 0 {
+            try await Task.sleep(nanoseconds: delay)
         }
         if fails {
             return .unavailable
@@ -441,6 +444,61 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
             txid: txid
         )
         return try XCTUnwrap(db.paymentRepo.getRecentPayments(limit: 1).first).id
+    }
+
+    private func recordConfirmedPayment(txid: String, height: UInt32) throws -> Int64 {
+        let id = try recordPendingPayment(txid: txid)
+        try db.paymentRepo.updateConfirmations(paymentId: id, txBlockHeight: height, currentBlockHeight: 105)
+        return id
+    }
+
+    func testRevalidationAppliesOutcomesInPaymentOrderWhateverFinishesFirst() async throws {
+        let moved = try recordConfirmedPayment(txid: "moved", height: 100)
+        _ = try recordConfirmedPayment(txid: "failing", height: 99)
+        let gone = try recordConfirmedPayment(txid: "gone", height: 98)
+        _ = try recordConfirmedPayment(txid: "same", height: 97)
+        let movedLate = try recordConfirmedPayment(txid: "moved_late", height: 96)
+        let goneLate = try recordConfirmedPayment(txid: "gone_late", height: 95)
+        mockProvider.mockCurrentHeight = 105
+        mockProvider.heightMap = ["moved": 101, "same": 97, "moved_late": 99]
+        mockProvider.failingTxids = ["failing"]
+        mockProvider.notFoundTxids = ["gone", "gone_late"]
+        // The first payment answers last, so a completion-ordered apply would write it last.
+        mockProvider.delayByTxid = ["moved": 150_000_000, "gone": 80_000_000]
+        try db.rawSQL.execute("CREATE TABLE update_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER)")
+        try db.rawSQL.execute("""
+            CREATE TRIGGER log_update AFTER UPDATE ON payments
+            BEGIN INSERT INTO update_log(pid) VALUES (NEW.id); END
+        """)
+        var results: [ConfirmationRefreshResult] = []
+        pollingService.onRefreshResult = { results.append($0) }
+
+        await pollingService.revalidateRecentPayments()
+
+        let logged = try db.rawSQL.query("SELECT pid FROM update_log ORDER BY seq").map { $0.int64(0) }
+        let order = logged.reduce(into: [Int64]()) { if $0.last != $1 { $0.append($1) } }
+        XCTAssertEqual(order, [moved, gone, movedLate, goneLate])
+        XCTAssertEqual(results, [.completed(failedLookups: 1)])
+        XCTAssertEqual(try db.paymentRepo.getPayment(byId: moved)?.txBlockHeight, 101)
+        XCTAssertEqual(try db.paymentRepo.getPayment(byId: gone)?.status, "pending")
+        XCTAssertEqual(updateCount, 1)
+    }
+
+    func testRevalidationChecksPaymentsAFewAtATime() async throws {
+        for index in 0..<20 {
+            _ = try recordConfirmedPayment(txid: "timed_\(index)", height: 100)
+            mockProvider.heightMap["timed_\(index)"] = 100
+        }
+        mockProvider.mockCurrentHeight = 105
+        mockProvider.lookupDelayNanoseconds = 50_000_000
+
+        let start = ContinuousClock.now
+        await pollingService.revalidateRecentPayments()
+        let elapsed = ContinuousClock.now - start
+
+        print("PERF revalidate 20 x 50ms lookups: \(elapsed)")
+        XCTAssertEqual(mockProvider.lookupCount, 20)
+        XCTAssertLessThan(elapsed, .milliseconds(600), "one by one takes ~1000 ms")
     }
 
     func testRefreshFetchesTipAndUpdatesConfirmations() async throws {

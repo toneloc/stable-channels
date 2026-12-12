@@ -57,3 +57,30 @@ final class StaggeredTaskLauncher {
         generations.removeAll()
     }
 }
+
+extension Array {
+    /// Maps every element with at most `maxConcurrent` transforms in flight and returns the results
+    /// in input order, so callers can apply them exactly as a sequential loop would.
+    @MainActor
+    func boundedConcurrentMap<T: Sendable>(
+        maxConcurrent: Int = Constants.esploraMaxConcurrentLookups,
+        _ transform: @escaping @MainActor (Element) async -> T
+    ) async -> [T] {
+        guard !isEmpty else { return [] }
+        // At least one in flight: a limit of zero or less would otherwise start them all at once.
+        let limit = Swift.max(1, maxConcurrent)
+        return await withTaskGroup(of: (Int, T).self) { group in
+            var results = [T?](repeating: nil, count: count)
+            for (index, element) in enumerated() {
+                if index >= limit, let finished = await group.next() {
+                    results[finished.0] = finished.1
+                }
+                group.addTask { @MainActor in await (index, transform(element)) }
+            }
+            for await (done, value) in group {
+                results[done] = value
+            }
+            return results.compactMap { $0 }
+        }
+    }
+}

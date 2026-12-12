@@ -3197,12 +3197,11 @@ class AppState {
         isCheckingSpliceFailures = true
         defer { isCheckingSpliceFailures = false }
         do {
-            for check in try databaseService.spliceRepo.pendingFailureChecks() {
-                let capturedGeneration = spliceGeneration
-                let status = await spliceBroadcastChecker.checkStatus(
-                    txid: check.txid,
-                    endpointURLs: chainLookupURLs
-                )
+            let checks = try databaseService.spliceRepo.pendingFailureChecks()
+            let results = await checks.boundedConcurrentMap { [self, urls = chainLookupURLs] in
+                await (spliceGeneration, spliceBroadcastChecker.checkStatus(txid: $0.txid, endpointURLs: urls))
+            }
+            for (check, (capturedGeneration, status)) in zip(checks, results) {
                 // A reset or a new splice can happen across the await. Leave the obligation
                 // intact for a later pass; this result must not tear down newer state.
                 guard !Task.isCancelled, self.databaseService === databaseService,

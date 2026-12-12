@@ -537,6 +537,45 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
 /// The one "outputs paying an address" rule, shared by recovery, txid resolution and the
 /// confirmation address check.
 final class AddressOutputMatchingTests: XCTestCase {
+    /// The one-pass sum gives what the old filter, map and check gave, for every awkward body.
+    func testOnePassSumMatchesTheListBasedRule() {
+        func old(_ tx: [String: Any], _ address: String) -> Int64 {
+            let values = (EsploraTransaction.outputsPaying(tx, address: address) ?? [])
+                .map { $0["value"] as? Int64 ?? 0 }
+            guard !values.contains(where: { $0 <= 0 }) else { return 0 }
+            return OnchainAmount.total(of: values) ?? 0
+        }
+        let a = "bc1qaddr"
+        let bodies: [[String: Any]] = [
+            [:],
+            ["vout": [[String: Any]]()],
+            ["vout": [
+                ["scriptpubkey_address": "BC1QADDR", "value": Int64(5000)],
+                ["scriptpubkey_address": "bc1qother", "value": Int64(7)]
+            ]],
+            ["vout": [["scriptpubkey_address": a, "value": Int64(1)], ["scriptpubkey_address": a, "value": Int64(2)]]],
+            ["vout": [["scriptpubkey_address": a, "value": Int64(0)], ["scriptpubkey_address": a, "value": Int64(9)]]],
+            ["vout": [["scriptpubkey_address": a, "value": Int64(-3)]]],
+            ["vout": [["scriptpubkey_address": a]]],
+            ["vout": [["scriptpubkey_address": a, "value": "5000"]]],
+            ["vout": [["scriptpubkey_address": a, "value": Int64.max], ["scriptpubkey_address": a, "value": Int64(1)]]],
+            ["vout": [
+                ["scriptpubkey_address": a, "value": OnchainAmount.maxSats],
+                ["scriptpubkey_address": a, "value": Int64(1)]
+            ]],
+            ["vout": [["value": Int64(5)]]]
+        ]
+        for (index, tx) in bodies.enumerated() {
+            for address in [a, " BC1QADDR ", "", "bc1qnone"] {
+                XCTAssertEqual(
+                    EsploraTransaction.satsPaidTo(tx, address: address),
+                    old(tx, address),
+                    "body \(index) \(address)"
+                )
+            }
+        }
+    }
+
     func testAddressCaseAndWhitespaceDoNotChangeTheMatch() {
         let tx: [String: Any] = ["vout": [["scriptpubkey_address": "BC1QADDR", "value": Int64(5000)]]]
         XCTAssertEqual(EsploraTransaction.satsPaidTo(tx, address: "bc1qaddr"), 5000)
