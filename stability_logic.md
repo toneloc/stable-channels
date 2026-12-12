@@ -33,12 +33,12 @@ Both the server and mobile app independently check for drift:
 
 ```
 drift = stable_usd_value - expected_usd
-percent = abs(drift / expected_usd) * 100
+percent = abs(drift) / max(expected_usd, 0.01) * 100
 ```
 
-If `percent < 0.1%` or `abs(drift) < $0.10` → **STABLE**, do nothing.
+The position stays **STABLE** if `percent < 0.1` or `abs(drift) < 0.25` USD. In other words, the drift magnitude must reach both the $0.25 floor and 0.1% of the target. The one-cent denominator floor keeps the percentage defined for a zero target.
 
-If drift exceeds threshold → **PAY**:
+For a $50 target, the threshold is $0.25; for a $500 target, it is $0.50. Reaching the threshold makes the drift eligible for settlement; other checks, such as the cooldown, can still defer it. When settlement proceeds:
 - Price went **up** → user pays LSP the excess (user is above par)
 - Price went **down** → LSP pays user the shortfall (user is below par)
 
@@ -92,7 +92,7 @@ When the user receives a Lightning payment from an external sender:
 ## Safety Mechanisms
 
 - **120-second cooldown** after any stability payment or forwarded payment reconciliation — prevents rapid-fire payments from price micro-ticks
-- **Threshold** (0.1% or $0.10) — filters out noise
+- **Threshold** (the larger of $0.25 and 0.1% of the target) — filters out noise
 - **No optimistic reset** — `backing_sats` is never reset until the actual channel balance confirms the payment landed, preventing silent state corruption from failed in-flight payments
 
 ## Future: Multiple Positions
