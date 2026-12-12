@@ -29,8 +29,10 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.stablechannels.app.AppState
 import com.stablechannels.app.R
+import com.stablechannels.app.domain.seed.FailedRestore
 import com.stablechannels.app.services.AuditService
 import com.stablechannels.app.services.NodeService
+import com.stablechannels.app.services.WalletFiles
 import com.stablechannels.app.ui.components.DialogEdgeToEdgeEffect
 import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.settings.RestoreFlow
@@ -48,6 +50,7 @@ import kotlinx.coroutines.withContext
 internal fun RestoreSeedSheet(
     appState: AppState,
     restore: RestoreFlow,
+    onSuccess: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -59,13 +62,19 @@ internal fun RestoreSeedSheet(
     fun performRestore(input: String, channelMayExist: Boolean) {
         if (!restore.startApply(input)) return
         scope.launch(Dispatchers.IO) {
+            // Read before the restore wipes and saves its own seed.
+            val hadWallet = WalletFiles.existInAppWallet(context)
             try {
                 appState.startRestoredNode(input, channelMayExist)
                 withContext(Dispatchers.Main) {
                     restore.onApplied()
                     appState.refreshBalances()
+                    onSuccess()
                 }
             } catch (e: Exception) {
+                if (FailedRestore.removesSavedWallet(hadWallet, appState.nodeService.isRunning)) {
+                    NodeService.wipeWalletData(context)
+                }
                 withContext(Dispatchers.Main) {
                     restore.onApplyFailed(e.message ?: "Restore failed")
                 }

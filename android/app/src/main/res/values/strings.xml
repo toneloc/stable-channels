@@ -39,4 +39,47 @@
     <string name="button_cancel">Cancel</string>
     <string name="restore_word_label">Word %1$d</string>
     <string name="restore_word_invalid">not in the word list</string>
+
+    <!-- First-launch onboarding intro -->
+    <string name="app_name">Stable Channels</string>
+    <string name="onboarding_skip">Skip</string>
+    <string name="button_continue">Continue</string>
+    <string name="onboarding_enable_notifications">Turn on notifications</string>
+    <string name="button_not_now">Not now</string>
+    <string name="onboarding_create_wallet">Create wallet</string>
+    <string name="onboarding_have_wallet">I already have a wallet</string>
+    <string name="onboarding_page_position">Page %1$d of %2$d</string>
+    <string name="onboarding_consent_hint">Tick the box to continue</string>
+    <string name="onboarding_consent_prefix">I agree to the&#160;</string>
+    <string name="onboarding_consent_link">privacy policy and terms of service</string>
+    <string name="onboarding_consent_period">.</string>
+    <string name="onboarding_consent_box">I agree to the privacy policy and terms of service</string>
+    <string name="onboarding_welcome_title">Stable Money.\nYour Bitcoin.</string>
+    <string name="onboarding_welcome_subtitle">Your keys, your bitcoin. No account needed.</string>
+    <string name="onboarding_add_funds_title">Add bitcoin</string>
+    <string name="onboarding_add_funds_subtitle">Tap Receive on Home for a Lightning invoice or a bitcoin address.</string>
+    <string name="onboarding_stability_title">Keep some steady</string>
+    <string name="onboarding_stability_target">Slide the bar on Home to set your target in dollars.</string>
+    <string name="onboarding_control_title">You stay in control</string>
+    <string name="onboarding_control_subtitle">Back up your recovery phrase in Settings. Anyone with it can spend your bitcoin.</string>
+    <string name="onboarding_notifications_title">Stay connected to stay stable</string>
+    <string name="onboarding_notifications_subtitle">Small, frequent payments keep your dollar balance steady. Turn on notifications to stay updated.</string>
+    <string name="onboarding_notifications_title_payments">Know when bitcoin arrives</string>
+    <string name="onboarding_notifications_subtitle_payments">Turn on notifications to hear about payments as they come in, even with the app closed.</string>
+    <string name="onboarding_ready_title">Ready when you are</string>
+    <string name="onboarding_ready_subtitle">Create a new wallet, or restore one you already have.</string>
+    <string name="onboarding_ready_help">Need help? Email %1$s</string>
+    <string name="onboarding_creating_wallet">Creating your wallet</string>
+    <string name="onboarding_wallet_ready">Your wallet is ready</string>
+    <string name="onboarding_notification_time">now</string>
+    <string name="label_total_balance">Total Balance</string>
+    <string name="label_usd">USD</string>
+    <string name="label_btc">BTC</string>
+    <string name="payment_type_lightning">Lightning</string>
+    <string name="payment_type_on_chain">Onchain</string>
+    <string name="title_receive">Receive</string>
+    <string name="title_on_chain_receive">Onchain Receive</string>
+    <string name="label_your_invoice">Your Lightning Invoice</string>
+    <string name="label_your_address">Your Bitcoin Address</string>
+    <string name="link_backup">Backup</string>
 </resources>

@@ -67,6 +67,15 @@ class RestoreFlowTest {
     }
 
     @Test
+    fun `cancel or back while a restore applies keeps the sheet open`() {
+        val (flow, check) = checking()
+        assertTrue(flow.startApply(check.phrase))
+        flow.close()
+        assertTrue(flow.isOpen)
+        assertTrue(flow.isBusy)
+    }
+
+    @Test
     fun `a restore that finishes after the app was left closes its dialog`() {
         val (flow, check) = checking()
         assertTrue(flow.startApply(check.phrase))

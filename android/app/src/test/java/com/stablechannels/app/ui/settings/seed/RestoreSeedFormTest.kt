@@ -40,7 +40,8 @@ class RestoreSeedFormTest {
     private val restore = RestoreFlow()
     private var restores = 0
 
-    private fun showForm() {
+    private fun showForm(warnsAboutReplacing: Boolean = true) {
+        restore.warnsAboutReplacing = warnsAboutReplacing
         compose.setContent { RestoreSeedForm(restore = restore, onRestore = { restores++ }) }
     }
 
@@ -144,11 +145,17 @@ class RestoreSeedFormTest {
 
     @Test
     fun `the copy matches the iOS strings`() {
-        showForm()
+        showForm(warnsAboutReplacing = true)
         compose
             .onNodeWithText("Type each word in order, or paste the whole phrase into any box")
             .assertExists()
         compose.onNodeWithText("This replaces the wallet on this phone").assertExists()
+    }
+
+    @Test
+    fun `replace note is hidden during onboarding`() {
+        showForm(warnsAboutReplacing = false)
+        compose.onNodeWithText("This replaces the wallet on this phone").assertDoesNotExist()
     }
 
     @Test
