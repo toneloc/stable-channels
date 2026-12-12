@@ -24,22 +24,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.stablechannels.app.AppState
 import com.stablechannels.app.Phase
+import com.stablechannels.app.services.WalletFiles
 import com.stablechannels.app.ui.components.BalanceScaleKinematics
 import com.stablechannels.app.ui.components.BalanceScaleKinematics.Stage
 import com.stablechannels.app.ui.components.InkButton
 import com.stablechannels.app.ui.components.OfflinePageView
 import com.stablechannels.app.ui.components.UnifiedBalanceLaunchView
+import com.stablechannels.app.ui.onboarding.OnboardingIntroLayer
 
 @Composable
 fun ContentView(appState: AppState) {
     val phase by appState.phase.collectAsState()
     val errorMessage by appState.errorMessage.collectAsState()
     val isRetrying by appState.isRetrying.collectAsState()
+    val context = LocalContext.current
 
     Box(modifier = Modifier.fillMaxSize()) {
         when (phase) {
@@ -52,12 +56,13 @@ fun ContentView(appState: AppState) {
                     isRetrying = isRetrying,
                     onRetry = { appState.retryConnection() },
                     onGoToHome =
-                        if (appState.hasExistingWallet()) {
+                        if (WalletFiles.existInAppWallet(context)) {
                             { appState.setPhaseWallet() }
                         } else null,
                 )
             Phase.ERROR -> ErrorView(errorMessage) { appState.start() }
         }
+        OnboardingIntroLayer(appState)
     }
 }
 

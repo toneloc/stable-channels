@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.NetworkInfo
 import com.stablechannels.app.AppState.Companion.BalanceCacheKey
+import com.stablechannels.app.services.WalletFiles
 import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.OfflineMessages
 import com.stablechannels.app.util.isOnline
@@ -130,27 +131,24 @@ class OfflineHandlingTest {
     }
 
     @Test
-    fun `hasExistingWallet returns false when no seed files exist`() {
-        val appState = AppState(context)
-        assertFalse(appState.hasExistingWallet())
+    fun `the app wallet folder has no wallet without seed files`() {
+        assertFalse(WalletFiles.existInAppWallet(context))
     }
 
     @Test
-    fun `hasExistingWallet returns true when keys_seed exists`() {
+    fun `the app wallet folder holds a wallet with keys_seed`() {
         val userDir = Constants.userDataDir(context)
         File(userDir, "keys_seed").writeBytes(ByteArray(32))
 
-        val appState = AppState(context)
-        assertTrue(appState.hasExistingWallet())
+        assertTrue(WalletFiles.existInAppWallet(context))
     }
 
     @Test
-    fun `hasExistingWallet returns true when seed_phrase exists`() {
+    fun `the app wallet folder holds a wallet with seed_phrase`() {
         val userDir = Constants.userDataDir(context)
         File(userDir, "seed_phrase").writeText("abandon abandon abandon")
 
-        val appState = AppState(context)
-        assertTrue(appState.hasExistingWallet())
+        assertTrue(WalletFiles.existInAppWallet(context))
     }
 
     @Test
