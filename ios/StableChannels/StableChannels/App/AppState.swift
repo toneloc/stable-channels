@@ -932,6 +932,9 @@ class AppState {
             // The restored words replace the wiped seed at once, so no later start can create a new wallet.
             try nodeService.saveSeedPhrase(words)
             try initializeDatabaseServices()
+            // The intro's restore runs before any start(), so it sets up what start() would have.
+            networkMonitor.start()
+            startPriceAndListeners()
             seedHistoricalPrices()
             Task {
                 await backfillHourlyPrices()
@@ -948,11 +951,7 @@ class AppState {
             )
             try await startNodeWithFailover(mnemonic: words)
 
-            let nodeId = nodeService.nodeId
-            if !nodeId.isEmpty {
-                UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                    .set(nodeId, forKey: "node_id")
-            }
+            saveNodeIdForExtension()
 
             phase = .wallet
             refreshBalances()
@@ -1196,20 +1195,9 @@ class AppState {
             priceService.seedDisplayPrice(stableChannel.latestPrice)
         }
 
-        // Start price fetching
-        priceService.startAutoRefresh()
+        startPriceAndListeners()
 
-        // Subscribe to LDK events
-        subscribeToEvents()
-
-        // Subscribe to push notifications (background wake)
-        subscribeToPushNotifications()
-
-        // Check for existing wallet (keys_seed from default path, OR seed_phrase from mnemonic path)
-        let seedPath = walletDir.appendingPathComponent("keys_seed")
-        let seedPhrasePath = walletDir.appendingPathComponent("seed_phrase")
-        if FileManager.default.fileExists(atPath: seedPath.path)
-            || FileManager.default.fileExists(atPath: seedPhrasePath.path) {
+        if WalletFiles.exist(in: walletDir) {
             if !networkMonitor.isOnline {
                 AuditService.log("STARTUP_ALREADY_OFFLINE", data: [:])
                 await transitionToOfflineAfterSplash(since: prologueStart)
@@ -1227,11 +1215,7 @@ class AppState {
             do {
                 try await startNodeWithFailover(mnemonic: "")
                 // Store node_id in shared UserDefaults for NSE and push registration
-                let nodeId = nodeService.nodeId
-                if !nodeId.isEmpty {
-                    UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                        .set(nodeId, forKey: "node_id")
-                }
+                saveNodeIdForExtension()
 
                 await MainActor.run {
                     isSyncing = false
@@ -1280,11 +1264,7 @@ class AppState {
             }
             do {
                 try await startNodeWithFailover(mnemonic: "")
-                let nodeId = nodeService.nodeId
-                if !nodeId.isEmpty {
-                    UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                        .set(nodeId, forKey: "node_id")
-                }
+                saveNodeIdForExtension()
                 await MainActor.run {
                     isSyncing = false
                     hasCompletedInitialSync = true
@@ -1373,11 +1353,7 @@ class AppState {
             defer { isSyncing = false }
             do {
                 try await startNodeWithFailover(mnemonic: "")
-                let nodeId = nodeService.nodeId
-                if !nodeId.isEmpty {
-                    UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                        .set(nodeId, forKey: "node_id")
-                }
+                saveNodeIdForExtension()
                 // The NSE may have written the wallet DB while this start waited; reload it now
                 // that this process holds the lock, before stability work resumes.
                 reloadStateWrittenWhileSuspended()
@@ -1569,14 +1545,10 @@ class AppState {
     /// Migrate LDK data from old Application Support directory to shared App Group container.
     /// This is needed so the Notification Service Extension can access the node data.
     private func migrateDataDirIfNeeded() {
-        let oldDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("StableChannels").appendingPathComponent("user")
+        let oldDir = WalletFiles.legacyDir
         let newDir = walletDir
         let fm = FileManager.default
-
-        // Only migrate if old seed exists and new seed does not
-        guard fm.fileExists(atPath: oldDir.appendingPathComponent("keys_seed").path),
-              !fm.fileExists(atPath: newDir.appendingPathComponent("keys_seed").path) else { return }
+        guard WalletFiles.awaitMove(from: oldDir, to: newDir, fileManager: fm) else { return }
 
         try? fm.createDirectory(at: newDir, withIntermediateDirectories: true)
         if let contents = try? fm.contentsOfDirectory(atPath: oldDir.path) {
@@ -1948,6 +1920,19 @@ class AppState {
             // Keep marker set so foreground or startup can retry
             shared?.set(true, forKey: "pending_push_payment")
         }
+    }
+
+    /// The notification extension and push registration read the node_id from the shared defaults.
+    private func saveNodeIdForExtension() {
+        guard !nodeService.nodeId.isEmpty else { return }
+        UserDefaults(suiteName: Constants.appGroupIdentifier)?.set(nodeService.nodeId, forKey: "node_id")
+    }
+
+    /// Price refresh and the LDK event and push wake listeners; each replaces any it had before.
+    private func startPriceAndListeners() {
+        priceService.startAutoRefresh()
+        subscribeToEvents()
+        subscribeToPushNotifications()
     }
 
     // MARK: - Push Notification Handling

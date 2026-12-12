@@ -7,7 +7,7 @@ struct TactileKeycapButtonStyle: ButtonStyle {
 
     var pulse: Bool = false
     var isBreathing: Bool = false
-    var pulseColor: Color = .init(red: 0.25, green: 0.85, blue: 0.55)
+    var pulseColor: Color = .receiveGreen
 
     func makeBody(configuration: Configuration) -> some View {
         let isPressed = configuration.isPressed
