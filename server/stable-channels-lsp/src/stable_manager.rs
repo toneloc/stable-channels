@@ -15886,6 +15886,45 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
+        async fn a_proven_pay_back_refused_while_its_booking_cannot_be_written_stays_pending_until_it_can() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Each refusal after the signature is proven: too late, an allocation in memory that cannot take it, and a saved one that cannot.
+            for (case, settlement_id, payment_id, reason) in [
+                ("expired", "ad65693084b75192d6f4ef987f4f289e02186da2b123d8ac115a4cc8b4944e91", "c46479a1bf8df44f7ee1f2bdd75ff2d0c093078e05eee5f01e13bd66d2f1f623", "expired"),
+                ("memory", "db523f63dcbc6406e6b1aeddf27c9ad4c91135a2759d1f8d819302327ee4ca0d", "615ee058f16bd0b2649b3b723124e3b6835976f5c30f5cdd2df9f32dab8caf0b", "allocation"),
+                ("saved", "a4d7d370cbe1f7548aeaf5b09cb9251601a36193892385d2ef8b3551471753a6", "6c2642e9c59c4c01c14db9e94ed0a16160f993fc43745490507c63ca7f1d1c24", "allocation"),
+            ] {
+                let mut mgr = anchored_at_par().await;
+                let record = match case {
+                    "expired" => expired_signed_pay_back(settlement_id, 909_000),
+                    _ => signed_pay_back(settlement_id, CHANNEL_ID_HEX, 909_000),
+                };
+                match case {
+                    "memory" => mgr.stable_channels[0].expected_usd = USD::from_f64(-1.0),
+                    "saved" => {
+                        mgr.db.save_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, -1.0, 9_999, 40_001, None).unwrap();
+                    }
+                    _ => {}
+                }
+                let fake = user_paid_lsp(909);
+                let refused = refuse_book_changes(&mgr);
+                mgr.handle_payment_received(vec![record], Some(payment_id.to_owned()), Some(909_000), &fake, 110_000.0).await;
+                assert_eq!(settlement_state(&mgr, settlement_id).as_deref(), Some("pending"), "{case}: not refused before its money is booked");
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").is_empty(), "{case}");
+                refused.execute_batch("DROP TRIGGER refuse_book_changes;").unwrap();
+                for _ in 0..2 {
+                    mgr.retry_pending_signed_stability(&fake, 110_000.0).await;
+                }
+                assert_eq!(settlement_state(&mgr, settlement_id).as_deref(), Some("invalid"), "{case}");
+                let saved_reason: Option<String> = save_test_connection(&mgr)
+                    .query_row("SELECT reason FROM inbound_stability_settlements WHERE settlement_id = ?1", [settlement_id], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(saved_reason.as_deref(), Some(reason), "{case}");
+                assert_eq!(booked_as(&mgr), vec![(serde_json::json!("signed_pay_back"), serde_json::json!(payment_id), serde_json::json!(-909_000))], "{case}");
+            }
+        }
+
+        #[tokio::test]
         async fn a_pay_back_the_saved_allocation_cannot_take_is_booked_alone_and_refused() {
             let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut mgr = anchored_at_par().await;

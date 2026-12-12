@@ -3334,7 +3334,12 @@ mod tests {
         };
         let id = save_only(&inbox, &envelope);
         let recover = async {
-            tokio::time::sleep(Duration::from_secs(1_800)).await;
+            tokio::time::sleep(Duration::from_secs(900)).await;
+            // Mid-hold the row is queued, not started, so a crash now replays it rather than taking it as interrupted.
+            let waiting = inbox.oldest().unwrap().unwrap();
+            assert!(waiting.id == id && !waiting.started, "a held event is cleared from started while it waits");
+            assert!(inbox.interrupted().unwrap().is_empty());
+            tokio::time::sleep(Duration::from_secs(900)).await;
             ldk.stats_fail.store(false, Ordering::SeqCst);
         };
         let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
