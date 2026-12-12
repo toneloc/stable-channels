@@ -912,6 +912,8 @@ class AppState(private val context: Context) : ViewModel() {
         get() = _nativeSats
 
     init {
+        // Before any start: the restore guard logs before an intro restore sets up the services.
+        AuditService.setLogPath(File(Constants.userDataDir(context), "audit_log.txt").absolutePath)
         val prefs = context.getSharedPreferences(BalanceCacheKey.PREFS_NAME, Context.MODE_PRIVATE)
         val cachedLightning = prefs.getLong(BalanceCacheKey.LIGHTNING, 0L)
         val cachedOnchain = prefs.getLong(BalanceCacheKey.ONCHAIN, 0L)
@@ -1310,9 +1312,6 @@ class AppState(private val context: Context) : ViewModel() {
             _pendingTradePayments.value = db.unresolvedTradePayments()
             refreshAllTradeOutcomes(_tradeOutcomes.value.keys + _pendingTradePayments.value.keys)
             surfaceUnseenTradeFailure()
-            AuditService.setLogPath(
-                File(Constants.userDataDir(context), "audit_log.txt").absolutePath
-            )
 
             loadChannelFromDB()
         } catch (t: Throwable) {
