@@ -2592,14 +2592,20 @@ impl Database {
         payment_ids
     }
 
+    /// Marks a trade response delivered; true when the payment is one, delivered now or before, so a success handled again is still known.
     pub fn mark_trade_response_delivered(&self, response_payment_id: &str, now: i64) -> SqliteResult<bool> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.execute(
+        conn.execute(
             "UPDATE trade_decisions SET response_status = 'delivered',
              delivered_at = COALESCE(delivered_at, ?2)
              WHERE response_payment_id = ?1 AND response_status <> 'delivered'",
             params![response_payment_id, now],
-        )? > 0)
+        )?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM trade_decisions WHERE response_payment_id = ?1 AND response_status = 'delivered')",
+            params![response_payment_id],
+            |row| row.get(0),
+        )
     }
 
     pub fn mark_trade_response_failed(&self, response_payment_id: &str, now: i64) -> SqliteResult<bool> {
@@ -4261,11 +4267,12 @@ impl Database {
             backing_delta_sats,
             None,
             None,
+            None,
         )
     }
 
     /// Atomically record an authenticated inbound stability payment, apply its complete local
-    /// allocation transition, classify the payment, and consume its settlement id.
+    /// allocation transition, book it, classify the payment, and consume its settlement id.
     #[allow(clippy::too_many_arguments)]
     pub fn record_signed_stability_payment_and_update_allocation(
         &self,
@@ -4278,6 +4285,7 @@ impl Database {
         backing_sats_before: u64,
         backing_sats_after: u64,
         native_sats_after: u64,
+        book: Option<&booked_balance::BookChange>,
     ) -> SqliteResult<PaymentPersistence> {
         if amount_msat > i64::MAX as u64
             || backing_sats_before > i64::MAX as u64
@@ -4304,6 +4312,7 @@ impl Database {
                 native_sats_after,
             )),
             Some(settlement_id),
+            book,
         )
     }
 
@@ -4321,10 +4330,12 @@ impl Database {
         backing_delta_sats: Option<i64>,
         absolute_allocation: Option<(u64, u64, u64)>,
         inbound_settlement_id: Option<&str>,
+        book: Option<&booked_balance::BookChange>,
     ) -> SqliteResult<PaymentPersistence> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let mut mirror = None;
+        let mut booked = None;
         let result: SqliteResult<PaymentPersistence> = (|| {
             if let Some(settlement_id) = inbound_settlement_id {
                 let pid = payment_id.ok_or_else(|| {
@@ -4489,6 +4500,9 @@ impl Database {
                     ));
                 }
             }
+            if let Some(change) = book {
+                booked = booked_balance::book_and_capture(&conn, change, Utc::now().timestamp_millis())?.1;
+            }
             let after_backing = new_backing.and_then(|value| u64::try_from(value).ok());
             let before_snapshot = channel_before.map(|(expected, backing, native)| AccountingSnapshot {
                 expected_usd: Some(expected),
@@ -4577,6 +4591,7 @@ impl Database {
             if let Some((draft, event_id)) = mirror {
                 crate::audit::mirror_committed_ledger_event(&draft, event_id);
             }
+            booked_balance::mirror(booked);
         }
         committed
     }
@@ -6477,6 +6492,7 @@ mod tests {
                 10_000,
                 9_091,
                 40_000,
+                None,
             )
             .unwrap();
         assert!(first.is_new);
@@ -6501,6 +6517,7 @@ mod tests {
                 10_000,
                 9_091,
                 40_000,
+                None,
             )
             .unwrap();
         assert!(!replay.is_new);
@@ -7574,6 +7591,8 @@ mod tests {
         assert!(db
             .mark_trade_response_delivered(&response_payment_id, 116)
             .unwrap());
+        assert!(db.mark_trade_response_delivered(&response_payment_id, 117).unwrap(), "handled again, still a trade response");
+        assert!(!db.mark_trade_response_delivered(&"0f".repeat(32), 117).unwrap());
         assert!(db.due_trade_responses(i64::MAX / 2, 10).unwrap().is_empty());
     }
 

@@ -597,8 +597,9 @@ fn weigh_mark(conn: &Connection, uid: &str, before_msat: u64, spent_msat: u64, l
     let (uncut_spent, uncut_overflow) = (to_u64(uncut_spent), to_u64(uncut_overflow));
     let row_backing_sats = super::channel_books(conn, uid)?.map_or(0, |row| to_u64(row.3));
     let backing_sats = row_backing_sats.saturating_sub(uncut_overflow.div_ceil(1000));
-    // Rounded as the cut from a live balance is: the balance floored and the spend rounded up to whole sats.
-    let overflow_sats = crate::stable::stable_overflow_sats(balance_before_msat / 1000, spent_msat.div_ceil(1000), backing_sats);
+    // Spare BTC covers the spend to the msat; the stable part gives up the whole sats the rest takes.
+    let native_msat = balance_before_msat.saturating_sub(backing_sats.saturating_mul(1000));
+    let overflow_sats = spent_msat.saturating_sub(native_msat).div_ceil(1000);
     let overflow_msat = overflow_sats.saturating_mul(1000);
     let uncut = UncutSpends { spent_msat: uncut_spent.saturating_add(spent_msat), overflow_msat: uncut_overflow.saturating_add(overflow_msat) };
     Ok(Mark { overflow_msat, balance_before_msat, backing_sats, uncut })
@@ -836,6 +837,56 @@ impl Database {
         tx.commit()?;
         mirror(entry);
         Ok(outcome)
+    }
+
+    /// Books every change in one transaction, so either all of them land or none does; their outcomes in order.
+    pub fn book_all(&self, changes: &[&BookChange]) -> SqliteResult<Vec<BookOutcome>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut outcomes = Vec::with_capacity(changes.len());
+        let mut entries = Vec::with_capacity(changes.len());
+        for change in changes {
+            let (outcome, entry) = book_and_capture(&tx, change, now_ms)?;
+            outcomes.push(outcome);
+            entries.push(entry);
+        }
+        tx.commit()?;
+        entries.into_iter().for_each(mirror);
+        Ok(outcomes)
+    }
+
+    /// Books a payment to the LSP and saves the channel's new allocation in one transaction; a payment already booked saves nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn book_with_allocation(
+        &self,
+        change: &BookChange,
+        channel_id: &str,
+        expected_usd: f64,
+        backing_sats: u64,
+        native_sats: u64,
+        note: Option<&str>,
+    ) -> SqliteResult<BookOutcome> {
+        let committed: std::cell::RefCell<Committed> = std::cell::RefCell::new(None);
+        let outcome: std::cell::Cell<Option<BookOutcome>> = std::cell::Cell::new(None);
+        let book = |conn: &Connection| {
+            let (booked, entry) = book_and_capture(conn, change, chrono::Utc::now().timestamp_millis())?;
+            outcome.set(Some(booked));
+            if booked == BookOutcome::AlreadyBooked {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            *committed.borrow_mut() = entry;
+            Ok(())
+        };
+        let uid = change.user_channel_id.to_string();
+        match self.save_channel_inner(channel_id, &uid, expected_usd, backing_sats, native_sats, note, false, false, Some(&book)) {
+            Ok(_) => {
+                mirror(committed.into_inner());
+                Ok(outcome.get().unwrap_or(BookOutcome::NotAnchored))
+            }
+            Err(_) if outcome.get() == Some(BookOutcome::AlreadyBooked) => Ok(BookOutcome::AlreadyBooked),
+            Err(e) => Err(e),
+        }
     }
 
     /// Writes the check columns; a transition, when given, is appended to the ledger in the same transaction.
@@ -1146,6 +1197,56 @@ mod tests {
         db.save_channel("abcd", &UID.to_string(), 45.0, 45_000, 5_000, None).unwrap();
         db.book(&spend(-10_000_000, "after-upgrade")).unwrap();
         assert_eq!(db.booked_balance(UID).unwrap().unwrap().uncut, Some(UncutSpends { spent_msat: 10_000_000, overflow_msat: 5_000_000 }));
+    }
+
+    #[test]
+    fn spare_btc_below_a_sat_covers_a_spend_to_the_msat() {
+        let (_dir, db) = open();
+        // 900 msat of spare BTC beside 50,000 sats of backing.
+        anchor(&db, 50_000_900);
+        db.save_channel("abcd", &UID.to_string(), 50.0, 50_000, 0, None).unwrap();
+        db.book(&spend(-100, "within-spare")).unwrap();
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().uncut, Some(UncutSpends { spent_msat: 100, overflow_msat: 0 }));
+        // 800 msat are left, so a 1,000-msat spend takes 200 msat of the stable part: one whole sat.
+        db.book(&spend(-1_000, "past-spare")).unwrap();
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().uncut, Some(UncutSpends { spent_msat: 1_100, overflow_msat: 1_000 }));
+    }
+
+    #[test]
+    fn changes_booked_together_land_together_or_not_at_all() {
+        let (_dir, db) = open();
+        anchor(&db, 50_000_000);
+        let (out, into) = (spend(-10_000, "out"), change(4_000, "in"));
+        assert_eq!(
+            db.book_all(&[&out, &into]).unwrap(),
+            [BookOutcome::Applied { before_msat: 50_000_000, after_msat: 49_990_000 }, BookOutcome::Applied { before_msat: 49_990_000, after_msat: 49_994_000 }]
+        );
+        assert_eq!(db.book_all(&[&out, &into]).unwrap(), [BookOutcome::AlreadyBooked, BookOutcome::AlreadyBooked]);
+        // The second write is refused, so the first is undone with it.
+        db.conn.lock().unwrap().execute_batch("CREATE TRIGGER refuse_second BEFORE INSERT ON ledger_events WHEN NEW.detail_json LIKE '%\"evidence\":\"in-2\"%' BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        assert!(db.book_all(&[&spend(-10_000, "out-2"), &change(4_000, "in-2")]).is_err());
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().booked_user_msat, 49_994_000);
+        assert!(!db.has_booking(UID, BookReason::LspPayment, "out-2").unwrap());
+        assert_eq!(events(&db, "BOOKED_BALANCE_CHANGED").len(), 2);
+    }
+
+    #[test]
+    fn a_payment_to_the_lsp_and_its_allocation_are_saved_together() {
+        let (_dir, db) = open();
+        anchor(&db, 50_000_000);
+        db.save_channel("abcd", &UID.to_string(), 10.0, 10_000, 40_000, None).unwrap();
+        let paid = BookChange { reason: BookReason::InferredPayBack, ..change(-909_000, "pay-back") };
+        assert_eq!(db.book_with_allocation(&paid, "abcd", 10.0, 9_091, 40_000, None).unwrap(), BookOutcome::Applied { before_msat: 50_000_000, after_msat: 49_091_000 });
+        assert_eq!(db.load_channel(&UID.to_string()).unwrap().unwrap().backing_sats, 9_091);
+        // Handled again, it books and saves nothing.
+        assert_eq!(db.book_with_allocation(&paid, "abcd", 10.0, 8_000, 40_000, None).unwrap(), BookOutcome::AlreadyBooked);
+        assert_eq!(db.load_channel(&UID.to_string()).unwrap().unwrap().backing_sats, 9_091);
+        // A booking refused keeps the allocation as it was.
+        db.conn.lock().unwrap().execute_batch("CREATE TRIGGER refuse_books BEFORE INSERT ON ledger_events WHEN NEW.event_type = 'BOOKED_BALANCE_CHANGED' BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        let next = BookChange { reason: BookReason::InferredPayBack, ..change(-1_000_000, "pay-back-2") };
+        assert!(db.book_with_allocation(&next, "abcd", 10.0, 8_000, 40_000, None).is_err());
+        assert_eq!(db.load_channel(&UID.to_string()).unwrap().unwrap().backing_sats, 9_091);
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().booked_user_msat, 49_091_000);
     }
 
     #[test]
