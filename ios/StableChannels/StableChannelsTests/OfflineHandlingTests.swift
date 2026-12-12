@@ -170,19 +170,17 @@ final class OfflineHandlingTests: XCTestCase {
         await fulfillment(of: [expectation], timeout: 1.0)
     }
 
-    func testEffectiveTradePriceFallback() {
+    func testTradesUseOnlyTheTrustedPrice() {
         let mockMonitor = MockNetworkMonitor(initialStatus: .offline)
         let appState = AppState(networkMonitor: mockMonitor)
 
-        // When accounting price is 0, effectiveTradePrice falls back to btcPrice
+        // A cached display price alone does not price a trade.
+        appState.priceService.currentPrice = 100_000
         XCTAssertEqual(appState.accountingBTCPrice, 0.0)
-        XCTAssertGreaterThan(appState.btcPrice, 0.0)
-        XCTAssertEqual(appState.effectiveTradePrice, appState.btcPrice)
+        XCTAssertEqual(appState.effectiveTradePrice, 0.0)
 
         #if DEBUG
-            // When accounting price is trusted and positive, effectiveTradePrice uses accounting price
             appState.priceService.setPriceForTesting(68_500)
-            XCTAssertEqual(appState.accountingBTCPrice, 68_500)
             XCTAssertEqual(appState.effectiveTradePrice, 68_500)
         #endif
     }

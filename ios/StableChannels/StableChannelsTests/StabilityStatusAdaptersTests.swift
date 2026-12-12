@@ -1,4 +1,5 @@
 import XCTest
+import LDKNode
 @testable import StableChannels
 
 final class StabilityStatusAdaptersTests: XCTestCase {
@@ -90,5 +91,26 @@ final class StabilityStatusAdaptersTests: XCTestCase {
             status: "pending"
         )
         XCTAssertTrue(adapter.hasPendingOutgoingPayments())
+    }
+
+    func testOnlyAnOutgoingPaymentInFlightCountsAsPending() {
+        func payment(_ direction: PaymentDirection, _ status: PaymentStatus) -> PaymentDetails {
+            PaymentDetails(
+                id: UUID().uuidString,
+                kind: .spontaneous(hash: "h", preimage: nil),
+                amountMsat: 1_000,
+                feePaidMsat: nil,
+                direction: direction,
+                status: status,
+                latestUpdateTimestamp: 0
+            )
+        }
+        // An unpaid invoice is an incoming payment that stays pending.
+        XCTAssertFalse(LDKPaymentStatusAdapter.hasOutgoingInFlight([payment(.inbound, .pending)]))
+        XCTAssertFalse(LDKPaymentStatusAdapter.hasOutgoingInFlight([payment(.outbound, .succeeded)]))
+        XCTAssertTrue(LDKPaymentStatusAdapter.hasOutgoingInFlight([
+            payment(.inbound, .pending),
+            payment(.outbound, .pending)
+        ]))
     }
 }

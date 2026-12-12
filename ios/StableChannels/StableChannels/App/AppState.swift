@@ -231,10 +231,10 @@ class AppState {
     var btcPrice: Double { priceService.currentPrice }
     var accountingBTCPrice: Double { priceService.accountingPrice }
 
-    /// Single source of truth for trade quote pricing: uses validated accounting consensus when available,
-    /// falling back to the last cached display price when consensus is warming up or during offline inspection.
+    /// Single source of truth for trade quote pricing: the trusted accounting price only, read fresh each
+    /// time. Zero while there is none, so the trade screen waits instead of quoting a cached display price.
     var effectiveTradePrice: Double {
-        StabilityService.firstPositivePrice(accountingBTCPrice, btcPrice)
+        accountingBTCPrice
     }
 
     /// Live spot price, falling back to the channel's last booked price.
@@ -2579,7 +2579,7 @@ class AppState {
 
     // MARK: - Payment Successful
 
-    private func handlePaymentSuccessful(
+    func handlePaymentSuccessful(
         paymentId: PaymentId?,
         paymentHash: PaymentHash,
         feePaidMsat: UInt64?
@@ -2660,7 +2660,16 @@ class AppState {
         refreshBalances()
         updateStableBalances()
 
-        let price = stableChannel.latestPrice
+        // The deduction is priced only at a trusted price. Without one it waits: the books stay
+        // above the live balance until the LSP's sync for this send, or the stability check's
+        // repair at the next trusted price, books it.
+        let price = accountingBTCPrice
+        if price <= 0, stableChannel.backingSats > stableChannel.stableReceiverBTC.sats {
+            AuditService.log("OUTGOING_RECONCILE_DEFERRED", data: [
+                "payment_hash": paymentHashStr,
+                "reason": "untrusted_price"
+            ])
+        }
 
         // Reconcile: if outgoing payment exceeded native BTC, deduct from stable
         let oldExpected = stableChannel.expectedUSD.amount

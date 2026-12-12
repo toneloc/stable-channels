@@ -1203,6 +1203,15 @@ class StabilityProcessingService : Service() {
             return
         }
 
+        val price = fetchMedianPrice()
+        if (price <= 0) {
+            Log.w(TAG, "Could not fetch BTC price")
+            return
+        }
+        // The LSP's books first: a sync the app kept for a trusted price would otherwise wait for
+        // the app's next stability check.
+        DatabaseService(this).use { it.applyKeptSyncs(price) }
+
         // Price rose — user owes LSP sats. Read channel state and send keysend.
         val channelState =
             loadChannelStateFromDB()
@@ -1210,12 +1219,6 @@ class StabilityProcessingService : Service() {
                     Log.w(TAG, "No channel state in DB")
                     return
                 }
-
-        val price = fetchMedianPrice()
-        if (price <= 0) {
-            Log.w(TAG, "Could not fetch BTC price")
-            return
-        }
 
         val expectedUsd = channelState.expectedUsd
 

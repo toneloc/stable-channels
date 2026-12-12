@@ -1,4 +1,5 @@
 import Foundation
+import LDKNode
 
 /// Adapts LDK Node and SQLite database checks to PaymentStatusProviding.
 final class LDKPaymentStatusAdapter: PaymentStatusProviding {
@@ -14,14 +15,14 @@ final class LDKPaymentStatusAdapter: PaymentStatusProviding {
         self.nodeService = nodeService
         self.databaseService = databaseService
         self.hasPendingNodePaymentCheck = hasPendingNodePaymentCheck ?? {
-            if let payments = nodeService.node?.listPayments(), payments.contains(where: {
-                if case .pending = $0.status { return true }
-                return false
-            }) {
-                return true
-            }
-            return false
+            nodeService.node.map { Self.hasOutgoingInFlight($0.listPayments()) } ?? false
         }
+    }
+
+    /// Only an outgoing payment in flight lowers the balance for a while. An incoming one, such as
+    /// an unpaid invoice, stays pending with nothing taken from the balance.
+    static func hasOutgoingInFlight(_ payments: [PaymentDetails]) -> Bool {
+        payments.contains { $0.status == .pending && $0.direction == .outbound }
     }
 
     func hasPendingOutgoingPayments() -> Bool {
