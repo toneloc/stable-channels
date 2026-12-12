@@ -248,7 +248,10 @@ final class OnChainConfirmationPolicyTests: XCTestCase {
     }
 
     func testTotalBalanceOpeningChannelIncludesLightningOrOnchain() {
-        let saved = PendingChannelOpen(startedAt: Date(), amountSats: 60_000)
+        // Funded, so the new channel exists and the wallet may still hold the coins the funding spent.
+        let saved = PendingChannelOpen(
+            startedAt: Date(), amountSats: 60_000, userChannelId: "u1", fundingTxid: "tx1", fundedAt: Date()
+        )
         let appState = AppState(channelOpenStore: InMemoryChannelOpenStore(pendingOpen: saved))
         appState.hasReadyChannel = false
         appState.isChannelClosing = false

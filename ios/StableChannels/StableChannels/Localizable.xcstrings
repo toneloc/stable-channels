@@ -25,10 +25,668 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "pending confirmation" } }
       }
     },
+    "channel_open_below_minimum" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Opening an account from onchain funds needs at least %@ after the network fee."
+          }
+        }
+      }
+    },
+    "channel_open_button" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Open account"
+          }
+        }
+      }
+    },
+    "channel_open_cancel_button" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Cancel"
+          }
+        }
+      }
+    },
+    "channel_open_cancel_confirm" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Cancel opening"
+          }
+        }
+      }
+    },
+    "channel_open_cancel_dismiss" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Not now"
+          }
+        }
+      }
+    },
+    "channel_open_cancel_text" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "The account's transaction has not reached the network. Your bitcoin is still onchain, and you can open an account again."
+          }
+        }
+      }
+    },
+    "channel_open_cancel_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Cancel opening the account?"
+          }
+        }
+      }
+    },
+    "channel_open_cancelled" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Opening the account was cancelled. Your bitcoin is still onchain."
+          }
+        }
+      }
+    },
+    "channel_open_closed_funds_settling" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Opening an account from onchain funds is available once your closed account's funds have settled."
+          }
+        }
+      }
+    },
+    "channel_open_deposit_confirming" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Opening an account from onchain funds is available once your latest deposit has %lld confirmations."
+          }
+        }
+      }
+    },
+    "channel_open_fee" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Network fee (estimate)"
+          }
+        }
+      }
+    },
+    "channel_open_fee_high" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Network fees are currently high relative to your balance. You may want to wait for lower fees."
+          }
+        }
+      }
+    },
+    "channel_open_from" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "From Onchain Account"
+          }
+        }
+      }
+    },
+    "channel_open_invoice_live" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Opening an account from onchain funds is available in about %llu min, once your open Lightning invoice has expired."
+          }
+        }
+      }
+    },
+    "channel_open_note_all_funds" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "This uses all of your onchain bitcoin. It can't be sped up, and can be cancelled only if its transaction doesn't reach the network."
+          }
+        }
+      }
+    },
+    "channel_open_note_close_app" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "You can close the app. Your account is ready the next time you open the app after the confirmations."
+          }
+        }
+      }
+    },
+    "channel_open_note_receive" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "At first you can send over Lightning but not receive. Receiving and BTC → USD turn on once Stable Channels adds its side of your account."
+          }
+        }
+      }
+    },
+    "channel_open_note_receive_only" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "At first you can send over Lightning but not receive. Receiving turns on once Stable Channels adds its side of your account."
+          }
+        }
+      }
+    },
+    "channel_open_ready_in" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Ready in"
+          }
+        }
+      }
+    },
+    "channel_open_ready_in_value" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Usually under an hour"
+          }
+        }
+      }
+    },
+    "channel_open_row" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "No Lightning account yet"
+          }
+        }
+      }
+    },
+    "channel_open_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Open account"
+          }
+        }
+      }
+    },
+    "channel_open_to" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "To Lightning Account"
+          }
+        }
+      }
+    },
+    "channel_open_unseen_row" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Transaction not on the network"
+          }
+        }
+      }
+    },
+    "error_channel_open_already_opening" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "An account is already being opened."
+          }
+        }
+      }
+    },
+    "error_channel_open_auth_required" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Authentication required to open an account"
+          }
+        }
+      }
+    },
+    "error_channel_open_balance_changed" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Your onchain balance changed. Check the amount and try again."
+          }
+        }
+      }
+    },
+    "error_channel_open_cancel_failed" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Opening could not be cancelled right now. Try again later."
+          }
+        }
+      }
+    },
+    "error_channel_open_cancel_too_late" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "The transaction has reached the network, so the account is still being opened."
+          }
+        }
+      }
+    },
+    "error_channel_open_failed_funded" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Your account is being opened. Your bitcoin is in the opening channel."
+          }
+        }
+      }
+    },
+    "error_channel_open_no_fee" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "The network fee could not be estimated. Try again later."
+          }
+        }
+      }
+    },
+    "error_channel_open_not_available" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Opening an account is not available right now."
+          }
+        }
+      }
+    },
+    "error_channel_open_quote_changed" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "The amount or network fee changed. Check it and tap Open account again."
+          }
+        }
+      }
+    },
+    "error_channel_open_unreachable" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Couldn't reach the provider. Nothing was moved."
+          }
+        }
+      }
+    },
+    "hint_activate_account" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "استلم عبر Lightning لإنشاء Stable Wallet الخاصة بك"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "আপনার Stable Wallet তৈরি করতে Lightning-এর মাধ্যমে গ্রহণ করুন"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Empfangen Sie über Lightning, um Ihre Stable Wallet zu erstellen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "To activate your account, receive a payment over Lightning or open it with confirmed onchain bitcoin."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Recibe a través de Lightning para crear tu Stable Wallet"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Recevez via Lightning pour créer votre Stable Wallet"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "अपना Stable Wallet बनाने के लिए Lightning के माध्यम से प्राप्त करें"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Lightningで受け取ってStable Walletを作成します"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Receba via Lightning para criar sua Stable Wallet"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Получите через Lightning, чтобы создать свой Stable Wallet"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "通过 Lightning 接收以创建您的 Stable Wallet"
+          }
+        }
+      }
+    },
+    "info_activate_account" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "قم بإجراء الدفعة الأولى لتنشيط القناة"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "চ্যানেলটি সক্রিয় করতে আপনার প্রথম পেমেন্ট করুন"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Machen Sie Ihre erste Zahlung, um den Kanal zu aktivieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Receive a payment over Lightning to activate your account. You can also deposit onchain and open it from Home."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Haz tu primer pago para activar el canal"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Effectuez votre premier paiement pour activer le canal"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "चैनल सक्रिय करने के लिए अपना पहला भुगतान करें"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "最初の支払いを行ってチャネルをアクティブにする"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Faça seu primeiro pagamento para ativar o canal"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Сделайте свой первый платеж, чтобы активировать канал"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "进行您的首次付款以激活通道"
+          }
+        }
+      }
+    },
+    "info_no_channel_how_to_open" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "لم يتم فتح أي قناة بعد."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "এখনো কোনো চ্যানেল খোলা হয়নি।"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Noch kein Kanal geöffnet."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "To open your first channel, receive bitcoin over Lightning or use confirmed onchain bitcoin from Home."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se ha abierto un canal todavía."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aucun canal ouvert pour le moment."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "अभी तक कोई चैनल नहीं खुला है।"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "まだチャネルが開かれていません。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nenhum canal aberto ainda."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Каналы пока не открыты."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "尚未开启通道。"
+          }
+        }
+      }
+    },
     "move_amount_to_lightning" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Move %@ to Lightning" } }
+      }
+    },
+    "status_account_opening" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "جارٍ فتح القناة"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "চ্যানেল খোলা হচ্ছে"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kanal wird geöffnet"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Opening account onchain..."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abriendo canal"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ouverture du canal"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "चैनल खुल रहा है"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "チャネルを開いています"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Canal abrindo"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Канал открывается"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通道开启中"
+          }
+        }
       }
     },
     "status_channel_is_ready" : {

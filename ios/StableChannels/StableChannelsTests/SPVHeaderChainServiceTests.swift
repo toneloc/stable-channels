@@ -321,6 +321,45 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
         }
     }
 
+    /// End to end through the real resolver: `/tx/:txid` 404s for a transaction the explorer dropped, even
+    /// while `/tx/:txid/status` still answers 200, so the pending send fails.
+    func testADroppedSendFailsThroughTheRealPresenceLookup() async throws {
+        let txid = String(repeating: "e", count: 64)
+        _ = try db.paymentRepo.recordPayment(
+            paymentId: "send-dropped",
+            paymentType: "onchain",
+            direction: "sent",
+            amountMsat: 50_000_000,
+            amountUSD: nil,
+            btcPrice: nil,
+            counterparty: nil,
+            status: "pending",
+            txid: txid
+        )
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        MockURLProtocol.requestHandler = { req in
+            let status = req.url?.path.hasSuffix("/status") == true ? 200 : 404
+            let resp = HTTPURLResponse(url: req.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"confirmed":false}"#.utf8))
+        }
+        defer { MockURLProtocol.requestHandler = nil }
+        let resolver = TxConfirmationResolver(
+            chainURLs: ["https://primary.local"],
+            urlSession: URLSession(configuration: config)
+        )
+        let service = ConfirmationPollingService(
+            databaseService: db,
+            blockHeightService: blockHeightService,
+            confirmationService: ConfirmationService(provider: mockProvider),
+            presenceProvider: resolver
+        )
+
+        await service.failIfDropped(txid: txid)
+
+        XCTAssertEqual(db.paymentRepo.payment(paymentId: "send-dropped")?.status, "failed")
+    }
+
     func testUnansweredRemovalIsRetriedByTheNextPoll() async throws {
         let txid = String(repeating: "d", count: 64)
         _ = try db.paymentRepo.recordPayment(

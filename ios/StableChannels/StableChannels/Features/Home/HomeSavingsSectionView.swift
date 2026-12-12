@@ -6,6 +6,8 @@ struct HomeSavingsSectionView: View {
     let showBTC: Bool
 
     @State private var isExpanded = false
+    @State private var showOpenSheet = false
+    @State private var confirmCancelOpen = false
 
     private var onchainUSD: Double {
         appState.btcPrice > 0
@@ -28,10 +30,28 @@ struct HomeSavingsSectionView: View {
             if !card.isExpandable || isExpanded {
                 VStack(spacing: 8) {
                     if let moveButton = card.moveButton {
-                        moveRow(moveButton)
+                        actionRow(
+                            moveLabel(moveButton),
+                            button: String(localized: "button_swap", defaultValue: "Move")
+                        ) { appState.sweepToChannel() }
                     }
                     ForEach(Array(card.rows.enumerated()), id: \.offset) { _, row in
                         pendingRow(row)
+                    }
+                    if card.showsCancelOpen {
+                        actionRow(
+                            String(
+                                localized: "channel_open_unseen_row",
+                                defaultValue: "Transaction not on the network"
+                            ),
+                            button: String(localized: "channel_open_cancel_button", defaultValue: "Cancel")
+                        ) { confirmCancelOpen = true }
+                    }
+                    if card.offersOpen {
+                        actionRow(
+                            String(localized: "channel_open_row", defaultValue: "No Lightning account yet"),
+                            button: String(localized: "channel_open_button", defaultValue: "Open account")
+                        ) { showOpenSheet = true }
                     }
                 }
                 .transition(.opacity.combined(with: .move(edge: .top)))
@@ -39,11 +59,16 @@ struct HomeSavingsSectionView: View {
 
             if card.showsActivationHint {
                 Text(String(
-                    localized: "hint_create_wallet",
-                    defaultValue: "Get your first payment over Lightning to activate your account"
+                    localized: "hint_activate_account",
+                    defaultValue: "To activate your account, receive a payment over Lightning or open it with confirmed onchain bitcoin."
                 ))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+            }
+            if let note = card.openNote {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             ForEach(Array(card.sendRows.enumerated()), id: \.offset) { _, row in
@@ -58,6 +83,31 @@ struct HomeSavingsSectionView: View {
             withAnimation(.easeInOut(duration: 0.2)) { isExpanded.toggle() }
         }
         .accessibilityAddTraits(card.isExpandable ? .isButton : [])
+        .sheet(isPresented: $showOpenSheet) {
+            ChannelOpenSheet(model: ChannelOpenSheetModel(actions: .live(appState)), showBTC: showBTC)
+        }
+        .alert(
+            String(localized: "channel_open_cancel_title", defaultValue: "Cancel opening the account?"),
+            isPresented: $confirmCancelOpen
+        ) {
+            Button(String(localized: "channel_open_cancel_dismiss", defaultValue: "Not now"), role: .cancel) {}
+            Button(
+                String(localized: "channel_open_cancel_confirm", defaultValue: "Cancel opening"),
+                role: .destructive
+            ) {
+                Task {
+                    let outcome = await appState.channelOpenService.cancel(chainURLs: appState.chainLookupURLs)
+                    // The cancel synced the wallet, so the open and balances are read again.
+                    appState.refreshBalances()
+                    if let message = outcome.message { appState.statusMessage = message }
+                }
+            }
+        } message: {
+            Text(String(
+                localized: "channel_open_cancel_text",
+                defaultValue: "The account's transaction has not reached the network. Your bitcoin is still onchain, and you can open an account again."
+            ))
+        }
     }
 
     private var header: some View {
@@ -82,16 +132,15 @@ struct HomeSavingsSectionView: View {
         }
     }
 
-    private func moveRow(_ moveButton: HomeOnchainCard.MoveButton) -> some View {
+    /// A label with a small tonal button, like the Move row.
+    private func actionRow(_ label: String, button: String, action: @escaping () -> Void) -> some View {
         HStack {
-            Text(moveLabel(moveButton))
+            Text(label)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             Spacer()
-            Button {
-                appState.sweepToChannel()
-            } label: {
-                Text(String(localized: "button_swap", defaultValue: "Move"))
+            Button(action: action) {
+                Text(button)
                     .font(.caption.bold())
                     .padding(.horizontal, 16)
                     .padding(.vertical, 6)
@@ -151,7 +200,7 @@ struct HomeSavingsSectionView: View {
         case .channelClosingNoLink:
             String(localized: "info_close_pending_confirmation", defaultValue: "Channel closing - pending confirmation")
         case .channelOpening:
-            String(localized: "status_channel_opening", defaultValue: "Deposit confirming...")
+            String(localized: "status_account_opening", defaultValue: "Opening account onchain...")
         }
     }
 

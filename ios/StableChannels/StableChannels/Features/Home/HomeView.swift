@@ -53,8 +53,18 @@ struct HomeView: View {
                         HomeOwnForceCloseView(closeTxid: closeTxid)
                     }
 
-                    if let onchainCard {
-                        HomeSavingsSectionView(card: onchainCard, showBTC: showBTC)
+                    // Ticks while a live first-payment invoice holds the open back, so its minutes stay current.
+                    // Only with a card, so an empty timeline adds no gap to the stack.
+                    if onchainCard != nil {
+                        TimelineView(.periodic(
+                            from: .now,
+                            by: ChannelOpenPolicy
+                                .noteRedrawSecs(invoiceSecsLeft: appState.channelOpenService.invoiceSecsLeft())
+                        )) { _ in
+                            if let onchainCard {
+                                HomeSavingsSectionView(card: onchainCard, showBTC: showBTC)
+                            }
+                        }
                     }
 
                     PriceChartCard(compact: true)
@@ -86,9 +96,13 @@ struct HomeView: View {
             .navigationBarHidden(true)
             .refreshable {
                 await appState.userInitiatedRefresh()
+                await appState.channelOpenService.refreshFee(balanceSats: appState.spendableOnchainSats)
             }
         }
-        .task(id: pendingOnchainReloadKey) { loadPendingOnchain() }
+        .task(id: HomeOnchainReloadKey(appState)) { loadPendingOnchain() }
+        .task(id: appState.spendableOnchainSats) {
+            await appState.channelOpenService.refreshFee(balanceSats: appState.spendableOnchainSats)
+        }
         .task { await presentEmailPromptIfDue() }
         .onAppear {
             checkNotifications()
@@ -99,6 +113,7 @@ struct HomeView: View {
             if scenePhase == .active {
                 checkNotifications()
                 Task.detached { [appState] in appState.ensureLSPConnected() }
+                Task { await appState.channelOpenService.refreshFee(balanceSats: appState.spendableOnchainSats) }
             }
         }
         .sheet(isPresented: $showSendSheet) { SendView() }
@@ -241,24 +256,6 @@ struct HomeView: View {
     // MARK: - Onchain Account
 
     /// Pending onchain rows reload whenever a payment is saved or confirms, or the onchain balance moves.
-    private struct PendingOnchainReloadKey: Hashable {
-        let confirmationEpoch: Int
-        let paymentFlash: Bool
-        let onchainSats: UInt64
-        let spendableSats: UInt64
-        let spliceTxid: String?
-    }
-
-    private var pendingOnchainReloadKey: PendingOnchainReloadKey {
-        PendingOnchainReloadKey(
-            confirmationEpoch: appState.confirmationUpdateEpoch,
-            paymentFlash: appState.paymentFlash,
-            onchainSats: appState.onchainBalanceSats,
-            spendableSats: appState.spendableOnchainSats,
-            spliceTxid: appState.spliceTxid
-        )
-    }
-
     private func loadPendingOnchain() {
         (pendingOnchainReceives, pendingOnchainSends) = appState.paymentQueries.pendingOnchainActivity()
         pendingSpliceRow = appState.spliceTxid.flatMap(appState.paymentQueries.payment(txid:))
@@ -266,19 +263,8 @@ struct HomeView: View {
 
     private var onchainCard: HomeOnchainCard? {
         HomeOnchainRows.card(HomeOnchainRows.Inputs(
-            onchainBalanceSats: appState.onchainBalanceSats,
-            spendableOnchainSats: appState.spendableOnchainSats,
-            hasReadyChannel: appState.hasReadyChannel,
-            canMoveToChannel: appState.canMoveToChannel,
-            isSweeping: appState.isSweeping,
-            spliceTxid: appState.spliceTxid,
-            pendingSplice: appState.pendingSplice,
+            appState,
             spliceRow: pendingSpliceRow,
-            isChannelClosing: appState.isChannelClosing,
-            lastCloseTxid: appState.transactionLinkService.lastCloseTxid,
-            isOpeningChannel: appState.isOpeningChannel,
-            fundingTxid: appState.fundingTxid,
-            lastReceiveTxid: appState.transactionLinkService.lastReceiveTxid,
             pendingReceives: pendingOnchainReceives,
             pendingSends: pendingOnchainSends
         ))

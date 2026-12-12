@@ -31,8 +31,14 @@ enum ChannelPresence: Equatable {
         self == .readyConfirmed
     }
 
-    /// A saved open is an opening account before the node lists its channel.
+    /// A saved open is an opening account before the node lists its channel. Kept past its channel's ready, it
+    /// holds Move back: the wallet may still count the coins the funding spent.
     func withSavedOpen(_ hasSavedOpen: Bool) -> ChannelPresence {
-        self == .none && hasSavedOpen ? .opening : self
+        guard hasSavedOpen else { return self }
+        switch self {
+        case .none: return .opening
+        case .readyConfirmed: return .readyUnconfirmed
+        default: return self
+        }
     }
 }
