@@ -209,3 +209,18 @@ extension UIFont {
         return base
     }
 }
+
+/// The app's JSON coders, configured once. Every encode and decode uses the default settings, so one pair
+/// serves them all; they are private, so no caller can change a strategy under another.
+enum JSONCoding {
+    private static let encoder = JSONEncoder()
+    private static let decoder = JSONDecoder()
+
+    static func encode(_ value: some Encodable) throws -> Data {
+        try encoder.encode(value)
+    }
+
+    static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        try decoder.decode(type, from: data)
+    }
+}

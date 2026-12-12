@@ -255,4 +255,15 @@ final class ExtensionsFormattingTests: XCTestCase {
 
         XCTAssertNotEqual(utcShort, laShort)
     }
+
+    /// The shared coders round-trip a value the same way fresh default coders do.
+    func testSharedJSONCodersMatchFreshDefaultCoders() throws {
+        struct Sample: Codable, Equatable { let name: String; let sats: UInt64; let at: Date; let note: String? }
+        let value = Sample(name: "a", sats: 21, at: Date(timeIntervalSince1970: 1_700_000_000), note: nil)
+        let data = try JSONCoding.encode(value)
+        // Key order in JSON output is not fixed, so compare what each side decodes to, not the bytes.
+        XCTAssertEqual(try JSONDecoder().decode(Sample.self, from: data), value)
+        XCTAssertEqual(try JSONCoding.decode(Sample.self, from: JSONEncoder().encode(value)), value)
+        XCTAssertEqual(try JSONCoding.decode(Sample.self, from: data), value)
+    }
 }
