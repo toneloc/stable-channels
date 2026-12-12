@@ -922,6 +922,7 @@ class AppState {
         // Kept for the recovery below: the reset clears it.
         let lostFundingTxid = fundingTxid
         let lostFundingVout = lostFundingTxid.flatMap(savedFundingVout(for:))
+        let hadWallet = WalletFiles.exist(in: walletDir, orMovedFrom: WalletFiles.legacyDir)
         resetInMemoryWalletState()
         dropDatabaseServices()
         wipeWalletPersistence()
@@ -969,6 +970,10 @@ class AppState {
             endStartPaused("WALLET_RESTORE_PAUSED", data: ["wiped": "true"])
             throw WalletRestoreError.interrupted
         } catch {
+            if WalletRestorePolicy.removesFailedRestore(hadWallet: hadWallet, isNodeRunning: nodeService.isRunning) {
+                dropDatabaseServices()
+                wipeWalletPersistence()
+            }
             // If we failed before the node came up (e.g. DB init threw), no
             // node owns the wallet dir — release so the NSE isn't blocked.
             // (startNodeWithFailover releases on its own failures; a second

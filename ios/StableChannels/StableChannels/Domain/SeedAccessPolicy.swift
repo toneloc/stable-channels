@@ -28,6 +28,13 @@ enum WalletRestorePolicy {
     static func canLeave(isRestoring: Bool) -> Bool {
         !isRestoring
     }
+
+    /// A failed restore removes the phrase and files it saved only when the phone had no wallet before it and
+    /// no node runs: the user still holds the words, and the next start makes a new wallet, not the typed
+    /// one. Over a wallet it replaced, the phrase stays, so no later start makes a new wallet in its place.
+    static func removesFailedRestore(hadWallet: Bool, isNodeRunning: Bool) -> Bool {
+        !hadWallet && !isNodeRunning
+    }
 }
 
 /// The app lifecycle states seed screens react to, kept free of SwiftUI so the rule stays testable.
