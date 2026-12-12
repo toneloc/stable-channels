@@ -125,9 +125,7 @@ struct EmailPromptSheet: View {
                         .font(.headline)
                 }
             }
-            .foregroundStyle(Color.revealButtonLabel)
-            .frame(maxWidth: .infinity, minHeight: Constants.emailPrimaryButtonMinHeight)
-            .background(Color.revealButtonFill, in: Capsule())
+            .revealPrimaryButton()
             .opacity(model.isInputValid ? 1 : 0.4)
         }
         .disabled(!model.canSave)

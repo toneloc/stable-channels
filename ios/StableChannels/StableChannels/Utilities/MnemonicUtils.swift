@@ -3,12 +3,6 @@ import Foundation
 
 /// Mnemonic word parsing and BIP39 validation utilities
 enum MnemonicUtils {
-    /// Regex pattern for validating mnemonic word format (alphabetic only)
-    private static let wordPattern: NSRegularExpression? = try? NSRegularExpression(
-        pattern: "^[a-z]+$",
-        options: .caseInsensitive
-    )
-
     // MARK: - Word Parsing
 
     /// Parse mnemonic string into array of words, trimmed, lowercased and filtered
@@ -31,37 +25,9 @@ enum MnemonicUtils {
 
     // MARK: - Validation
 
-    /// Detect word count from mnemonic string (12 or 24, defaults based on input)
-    static func detectWordCount(_ mnemonic: String) -> Int {
-        let count = parseMnemonic(mnemonic).count
-        if count <= SeedConstants.wordCount12 {
-            return SeedConstants.wordCount12
-        }
-        return SeedConstants.wordCount24
-    }
-
-    /// Check if mnemonic has valid word count (12 or 24)
-    static func isValidWordCount(_ mnemonic: String) -> Bool {
-        isValidWordCount(parseMnemonic(mnemonic).count)
-    }
-
     /// Whether `count` is a supported phrase length (12 or 24)
     static func isValidWordCount(_ count: Int) -> Bool {
         count == SeedConstants.wordCount12 || count == SeedConstants.wordCount24
-    }
-
-    /// Check if all words contain only alphabetic characters (basic format check)
-    /// Note: `isValidBIP39` also checks the wordlist and checksum
-    static func hasValidCharacterFormat(_ mnemonic: String) -> Bool {
-        let words = parseMnemonic(mnemonic)
-        guard !words.isEmpty else { return false }
-        return words.allSatisfy { word in
-            wordPattern?.firstMatch(
-                in: word,
-                options: [],
-                range: NSRange(word.startIndex..., in: word)
-            ) != nil
-        }
     }
 
     /// Whether the phrase is 12 or 24 words of the BIP39 English list with a valid checksum.
@@ -82,9 +48,15 @@ enum MnemonicUtils {
         return Array(bits[entropyCount...]) == checksum
     }
 
-    private static let bip39Indices = Dictionary(
-        uniqueKeysWithValues: bip39English.split(whereSeparator: \.isWhitespace).enumerated().map { (String($1), $0) }
-    )
+    /// Whether `word` is one of the BIP39 English words.
+    static func isBIP39Word(_ word: String) -> Bool {
+        bip39Indices[word] != nil
+    }
+
+    /// The 2048 BIP39 English words, in order.
+    static let bip39Words = bip39English.split(whereSeparator: \.isWhitespace).map(String.init)
+
+    private static let bip39Indices = Dictionary(uniqueKeysWithValues: bip39Words.enumerated().map { ($1, $0) })
 
     /// The 2048-word BIP39 English list, in order.
     private static let bip39English = """

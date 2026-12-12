@@ -78,7 +78,7 @@ enum Constants {
     static let emailFieldFocusBorderWidth: CGFloat = 1.5
     static let emailBadgeSize: CGFloat = 56
     static let emailBadgeFillOpacity: Double = 0.12
-    static let emailPrimaryButtonMinHeight: CGFloat = 52
+    static let primaryButtonMinHeight: CGFloat = 52
     static let emailSecondaryButtonMinHeight: CGFloat = 44
 
     static func txExplorerLink(for txid: String) -> URL? {

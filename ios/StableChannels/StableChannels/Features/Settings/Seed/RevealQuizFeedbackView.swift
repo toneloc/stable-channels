@@ -57,11 +57,7 @@ struct RevealQuizFeedbackView: View {
                     Text(isCorrect
                         ? String(localized: "button_continue", defaultValue: "Continue")
                         : String(localized: "button_try_again", defaultValue: "Try again"))
-                        .font(.headline)
-                        .foregroundStyle(Color.revealButtonLabel)
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                        .background(Color.revealButtonFill)
-                        .clipShape(Capsule())
+                        .revealPrimaryButton()
                 }
 
                 Button(action: onLearnMore) {
