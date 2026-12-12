@@ -1,5 +1,6 @@
 package com.stablechannels.app.services
 
+import com.stablechannels.app.util.toHex
 import java.security.MessageDigest
 import java.security.SecureRandom
 
@@ -25,7 +26,5 @@ class KeysendPreimage private constructor(bytes: ByteArray) {
             require(bytes.size == 32) { "A preimage is 32 bytes" }
             return KeysendPreimage(bytes.copyOf())
         }
-
-        private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
     }
 }
