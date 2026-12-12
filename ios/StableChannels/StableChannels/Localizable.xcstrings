@@ -618,6 +618,292 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Move %@ to Lightning" } }
       }
     },
+    "onboarding_add_funds_subtitle" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Tap Receive on Home for a Lightning invoice or a bitcoin address."
+          }
+        }
+      }
+    },
+    "onboarding_add_funds_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Add bitcoin"
+          }
+        }
+      }
+    },
+    "onboarding_consent" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "I agree to the [privacy policy and terms of service](%@)."
+          }
+        }
+      }
+    },
+    "onboarding_consent_box" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "I agree to the privacy policy and terms of service"
+          }
+        }
+      }
+    },
+    "onboarding_consent_hint" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Tick the box to continue"
+          }
+        }
+      }
+    },
+    "onboarding_control_subtitle" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Back up your recovery phrase in Settings. Anyone with it can spend your bitcoin."
+          }
+        }
+      }
+    },
+    "onboarding_control_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "You stay in control"
+          }
+        }
+      }
+    },
+    "onboarding_create_wallet" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Create wallet"
+          }
+        }
+      }
+    },
+    "onboarding_creating_wallet" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Creating your wallet"
+          }
+        }
+      }
+    },
+    "onboarding_enable_notifications" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Turn on notifications"
+          }
+        }
+      }
+    },
+    "onboarding_have_wallet" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "I already have a wallet"
+          }
+        }
+      }
+    },
+    "onboarding_notification_time" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "now"
+          }
+        }
+      }
+    },
+    "onboarding_notifications_subtitle" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Small, frequent payments keep your dollar balance steady. Turn on notifications to stay updated."
+          }
+        }
+      }
+    },
+    "onboarding_notifications_subtitle_payments" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Turn on notifications to hear about payments as they come in, even with the app closed."
+          }
+        }
+      }
+    },
+    "onboarding_notifications_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Stay connected to stay stable"
+          }
+        }
+      }
+    },
+    "onboarding_notifications_title_payments" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Know when bitcoin arrives"
+          }
+        }
+      }
+    },
+    "onboarding_page_position" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Page %lld of %lld"
+          }
+        }
+      }
+    },
+    "onboarding_ready_help" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Need help? Email [%@](mailto:%@)"
+          }
+        }
+      }
+    },
+    "onboarding_ready_subtitle" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Create a new wallet, or restore one you already have."
+          }
+        }
+      }
+    },
+    "onboarding_ready_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Ready when you are"
+          }
+        }
+      }
+    },
+    "onboarding_skip" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Skip"
+          }
+        }
+      }
+    },
+    "onboarding_stability_target" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Slide the bar on Home to set your target in dollars."
+          }
+        }
+      }
+    },
+    "onboarding_stability_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Keep some steady"
+          }
+        }
+      }
+    },
+    "onboarding_wallet_ready" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Your wallet is ready"
+          }
+        }
+      }
+    },
+    "onboarding_welcome_subtitle" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Your keys, your bitcoin. No account needed."
+          }
+        }
+      }
+    },
+    "onboarding_welcome_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Stable Money. Your Bitcoin."
+          }
+        }
+      }
+    },
     "restore_hidden_words" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {

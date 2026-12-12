@@ -3,21 +3,27 @@ import SwiftUI
 /// One numbered word box, as the Reveal Recovery Phrase screen draws it. The restore screen puts a text
 /// field in it and marks a word outside the BIP39 list with a quiet red hairline.
 struct SeedWordCell<Word: View>: View {
+    /// Full size on the phrase screens; miniature in the onboarding picture of Backup.
+    enum Size {
+        case regular, miniature
+    }
+
     let number: Int
     var isInvalid = false
+    var size = Size.regular
     @ViewBuilder let word: () -> Word
 
     var body: some View {
         HStack(spacing: 4) {
             Text("\(number).")
-                .font(.system(.caption, design: .monospaced).bold())
+                .font(numberFont)
                 .foregroundStyle(.secondary)
                 .fixedSize()
             word()
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .frame(minHeight: 38)
+        .padding(.vertical, size == .regular ? 4 : 0)
+        .frame(minHeight: size == .regular ? 38 : 28)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(uiColor: .systemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -25,6 +31,13 @@ struct SeedWordCell<Word: View>: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(isInvalid ? Color.red.opacity(0.6) : Color.revealHairline, lineWidth: 1)
         )
+    }
+
+    private var numberFont: Font {
+        switch size {
+        case .regular: .system(.caption, design: .monospaced).bold()
+        case .miniature: .system(size: 9, weight: .semibold, design: .monospaced)
+        }
     }
 }
 

@@ -60,6 +60,7 @@ enum Constants {
 
     static let lspPushRegisterURL = "https://stablechannels.com/api/register-push"
     static let lspChannelExistsURL = "https://stablechannels.com/api/channel-exists"
+    /// One page, "Privacy Policy & Terms of Service", so the intro's agreement links both here.
     static let privacyPolicyURL = "https://stablechannels.com/privacy.html"
     static let supportEmail = "support@stablechannels.com"
     /// Optional email the user chooses to share; each request is signed with the node key.
@@ -179,6 +180,11 @@ enum SeedConstants {
 }
 
 extension Constants {
+    /// The app's audit log, beside the wallet; restore's wipe leaves it in place.
+    static var auditLogPath: String {
+        userDataDir.appendingPathComponent("audit_log.txt").path
+    }
+
     /// Size at which the LDK node log rotates at the next node start.
     static let ldkLogMaxBytes: UInt64 = 10 * 1024 * 1024
 

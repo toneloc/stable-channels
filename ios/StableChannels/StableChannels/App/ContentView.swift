@@ -57,6 +57,8 @@ struct ContentView: View {
                     .transition(.opacity)
             }
 
+            OnboardingIntroLayer()
+
             // Auth overlay: shown only when locked and biometric is enabled
             if appState.isAppLocked {
                 Color.black

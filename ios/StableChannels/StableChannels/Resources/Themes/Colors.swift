@@ -6,6 +6,9 @@ extension Color {
     static let brandOrange = Color(red: 247/255, green: 147/255, blue: 26/255)
     static let trendPositive = Color(red: 0.06, green: 0.73, blue: 0.51)
     static let trendNegative = Color(red: 0.94, green: 0.27, blue: 0.27)
+    static let receiveGreen = Color(red: 0.25, green: 0.85, blue: 0.55)
+    /// The tile behind the mark on the app icon.
+    static let appIconCharcoal = Color(red: 45/255, green: 45/255, blue: 45/255)
     static let sendBlue = Color.blue
     static let deepSendBlue = Color(red: 0.08, green: 0.35, blue: 0.78)
     static let deepSendNavy = Color(red: 0.05, green: 0.22, blue: 0.55)

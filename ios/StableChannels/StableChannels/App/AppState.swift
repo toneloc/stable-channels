@@ -815,10 +815,6 @@ class AppState {
                 await self?.feeRateService.updateRecommendedFees(rec)
             }
         }
-
-        // Set audit log path
-        let auditPath = Constants.userDataDir.appendingPathComponent("audit_log.txt").path
-        AuditService.setLogPath(auditPath)
     }
 
     /// Replace the active wallet with a restored seed in one app-owned flow.
@@ -833,6 +829,8 @@ class AppState {
         guard MnemonicUtils.isValidBIP39(words) else {
             throw WalletRestoreError.invalidMnemonic
         }
+        // The intro's restore runs before any start(), and its channel check logs.
+        AuditService.setLogPath(Constants.auditLogPath)
 
         let priorPhase = phase
         phase = .syncing
@@ -924,6 +922,7 @@ class AppState {
         // Kept for the recovery below: the reset clears it.
         let lostFundingTxid = fundingTxid
         let lostFundingVout = lostFundingTxid.flatMap(savedFundingVout(for:))
+        let hadWallet = WalletFiles.exist(in: walletDir, orMovedFrom: WalletFiles.legacyDir)
         resetInMemoryWalletState()
         dropDatabaseServices()
         wipeWalletPersistence()
@@ -932,6 +931,9 @@ class AppState {
             // The restored words replace the wiped seed at once, so no later start can create a new wallet.
             try nodeService.saveSeedPhrase(words)
             try initializeDatabaseServices()
+            // The intro's restore runs before any start(), so it sets up what start() would have.
+            networkMonitor.start()
+            startPriceAndListeners()
             seedHistoricalPrices()
             Task {
                 await backfillHourlyPrices()
@@ -948,11 +950,7 @@ class AppState {
             )
             try await startNodeWithFailover(mnemonic: words)
 
-            let nodeId = nodeService.nodeId
-            if !nodeId.isEmpty {
-                UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                    .set(nodeId, forKey: "node_id")
-            }
+            saveNodeIdForExtension()
 
             phase = .wallet
             refreshBalances()
@@ -972,6 +970,10 @@ class AppState {
             endStartPaused("WALLET_RESTORE_PAUSED", data: ["wiped": "true"])
             throw WalletRestoreError.interrupted
         } catch {
+            if WalletRestorePolicy.removesFailedRestore(hadWallet: hadWallet, isNodeRunning: nodeService.isRunning) {
+                dropDatabaseServices()
+                wipeWalletPersistence()
+            }
             // If we failed before the node came up (e.g. DB init threw), no
             // node owns the wallet dir — release so the NSE isn't blocked.
             // (startNodeWithFailover releases on its own failures; a second
@@ -1113,12 +1115,8 @@ class AppState {
         nodeFlowInProgress = true
         defer { finishNodeFlow() }
 
-        // Logging must be live before the startup prologue: chain resolution and
-        // the wallet-dir lock both emit audit events, and both run before
-        // initializeDatabaseServices() sets the path.
-        AuditService.setLogPath(
-            Constants.userDataDir.appendingPathComponent("audit_log.txt").path
-        )
+        // Logging must be live before the startup prologue: chain resolution and the wallet-dir lock both log.
+        AuditService.setLogPath(Constants.auditLogPath)
 
         // The launch screen (phase == .loading) is shown for this entire prologue,
         // so every step below is measured — several of them previously logged only
@@ -1196,20 +1194,9 @@ class AppState {
             priceService.seedDisplayPrice(stableChannel.latestPrice)
         }
 
-        // Start price fetching
-        priceService.startAutoRefresh()
+        startPriceAndListeners()
 
-        // Subscribe to LDK events
-        subscribeToEvents()
-
-        // Subscribe to push notifications (background wake)
-        subscribeToPushNotifications()
-
-        // Check for existing wallet (keys_seed from default path, OR seed_phrase from mnemonic path)
-        let seedPath = walletDir.appendingPathComponent("keys_seed")
-        let seedPhrasePath = walletDir.appendingPathComponent("seed_phrase")
-        if FileManager.default.fileExists(atPath: seedPath.path)
-            || FileManager.default.fileExists(atPath: seedPhrasePath.path) {
+        if WalletFiles.exist(in: walletDir) {
             if !networkMonitor.isOnline {
                 AuditService.log("STARTUP_ALREADY_OFFLINE", data: [:])
                 await transitionToOfflineAfterSplash(since: prologueStart)
@@ -1227,11 +1214,7 @@ class AppState {
             do {
                 try await startNodeWithFailover(mnemonic: "")
                 // Store node_id in shared UserDefaults for NSE and push registration
-                let nodeId = nodeService.nodeId
-                if !nodeId.isEmpty {
-                    UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                        .set(nodeId, forKey: "node_id")
-                }
+                saveNodeIdForExtension()
 
                 await MainActor.run {
                     isSyncing = false
@@ -1280,11 +1263,7 @@ class AppState {
             }
             do {
                 try await startNodeWithFailover(mnemonic: "")
-                let nodeId = nodeService.nodeId
-                if !nodeId.isEmpty {
-                    UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                        .set(nodeId, forKey: "node_id")
-                }
+                saveNodeIdForExtension()
                 await MainActor.run {
                     isSyncing = false
                     hasCompletedInitialSync = true
@@ -1373,11 +1352,7 @@ class AppState {
             defer { isSyncing = false }
             do {
                 try await startNodeWithFailover(mnemonic: "")
-                let nodeId = nodeService.nodeId
-                if !nodeId.isEmpty {
-                    UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                        .set(nodeId, forKey: "node_id")
-                }
+                saveNodeIdForExtension()
                 // The NSE may have written the wallet DB while this start waited; reload it now
                 // that this process holds the lock, before stability work resumes.
                 reloadStateWrittenWhileSuspended()
@@ -1569,14 +1544,10 @@ class AppState {
     /// Migrate LDK data from old Application Support directory to shared App Group container.
     /// This is needed so the Notification Service Extension can access the node data.
     private func migrateDataDirIfNeeded() {
-        let oldDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("StableChannels").appendingPathComponent("user")
+        let oldDir = WalletFiles.legacyDir
         let newDir = walletDir
         let fm = FileManager.default
-
-        // Only migrate if old seed exists and new seed does not
-        guard fm.fileExists(atPath: oldDir.appendingPathComponent("keys_seed").path),
-              !fm.fileExists(atPath: newDir.appendingPathComponent("keys_seed").path) else { return }
+        guard WalletFiles.awaitMove(from: oldDir, to: newDir, fileManager: fm) else { return }
 
         try? fm.createDirectory(at: newDir, withIntermediateDirectories: true)
         if let contents = try? fm.contentsOfDirectory(atPath: oldDir.path) {
@@ -1948,6 +1919,19 @@ class AppState {
             // Keep marker set so foreground or startup can retry
             shared?.set(true, forKey: "pending_push_payment")
         }
+    }
+
+    /// The notification extension and push registration read the node_id from the shared defaults.
+    private func saveNodeIdForExtension() {
+        guard !nodeService.nodeId.isEmpty else { return }
+        UserDefaults(suiteName: Constants.appGroupIdentifier)?.set(nodeService.nodeId, forKey: "node_id")
+    }
+
+    /// Price refresh and the LDK event and push wake listeners; each replaces any it had before.
+    private func startPriceAndListeners() {
+        priceService.startAutoRefresh()
+        subscribeToEvents()
+        subscribeToPushNotifications()
     }
 
     // MARK: - Push Notification Handling
