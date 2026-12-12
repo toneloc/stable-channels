@@ -1,24 +1,34 @@
 package com.stablechannels.app.ui.settings.seed
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.stablechannels.app.AppState
+import com.stablechannels.app.R
 import com.stablechannels.app.services.AuditService
 import com.stablechannels.app.services.NodeService
 import com.stablechannels.app.ui.components.DialogEdgeToEdgeEffect
@@ -33,8 +43,12 @@ import kotlinx.coroutines.withContext
  * Full-screen secure restore sheet. Call it always, not only while open: its scope then outlives
  * the sheet, as the restore did when it ran from BackupView.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun RestoreSeedSheet(appState: AppState, restore: RestoreFlow) {
+internal fun RestoreSeedSheet(
+    appState: AppState,
+    restore: RestoreFlow,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -76,8 +90,6 @@ internal fun RestoreSeedSheet(appState: AppState, restore: RestoreFlow) {
             withContext(Dispatchers.Main) {
                 restore
                     .onChecked(check, exists) { warning ->
-                        // Logged only when the warning really opens, never for a stale check; the
-                        // write stays off the main thread.
                         if (warning == RestoreWarning.OPEN_CHANNEL) {
                             scope.launch(Dispatchers.IO) {
                                 AuditService.log(
@@ -105,14 +117,36 @@ internal fun RestoreSeedSheet(appState: AppState, restore: RestoreFlow) {
     ) {
         DialogEdgeToEdgeEffect()
         Surface(Modifier.fillMaxSize(), color = RevealColors.groupedBackground) {
-            Column(Modifier.safeDrawingPadding()) {
-                TextButton(
-                    onClick = restore::close,
-                    enabled = !restore.isBusy,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                ) {
-                    Text("Cancel", fontSize = 17.sp, color = RevealColors.blue)
-                }
+            Column(Modifier.safeDrawingPadding().imePadding()) {
+                CenterAlignedTopAppBar(
+                    title = {
+                        Text(
+                            stringResource(R.string.restore_phrase_title),
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    navigationIcon = {
+                        TextButton(
+                            onClick = restore::close,
+                            enabled = !restore.isBusy,
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                        ) {
+                            Text(
+                                stringResource(R.string.button_cancel),
+                                fontSize = 17.sp,
+                                color = RevealColors.blue,
+                            )
+                        }
+                    },
+                    windowInsets = WindowInsets(0),
+                    colors =
+                        TopAppBarDefaults.centerAlignedTopAppBarColors(
+                            containerColor = Color.Transparent
+                        ),
+                )
                 RestoreSeedForm(restore, onRestore = ::checkAndRestore, Modifier.weight(1f))
             }
         }
