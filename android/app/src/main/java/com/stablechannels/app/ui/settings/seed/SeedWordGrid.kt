@@ -20,7 +20,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,10 +36,12 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -163,9 +168,17 @@ private fun SeedWordBox(
 
     SeedWordCell(number = index + 1, modifier = modifier, isInvalid = isInvalid) {
         if (isEditable) {
+            // Edits are compared with the shown word, not the last text sent: the entry drops a
+            // typed space, so a second space would otherwise look unchanged and never be sent.
+            var field by remember { mutableStateOf(TextFieldValue(word, TextRange(word.length))) }
+            val shown =
+                if (field.text == word) field else TextFieldValue(word, TextRange(word.length))
             BasicTextField(
-                value = word,
-                onValueChange = onWordChanged,
+                value = shown,
+                onValueChange = {
+                    field = it
+                    if (it.text != word) onWordChanged(it.text)
+                },
                 modifier =
                     Modifier.weight(1f)
                         .focusRequester(focusRequester)
