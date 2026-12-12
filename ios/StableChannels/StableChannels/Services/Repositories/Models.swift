@@ -144,12 +144,14 @@ final class RawSQL {
                 throw DatabaseError.executeFailed("Database handle is nil")
             }
             let stmt = try statement(sql, db: db)
-            defer { release(stmt) }
+            var failed = false
+            defer { release(stmt, sql: sql, failed: failed) }
 
             bindParams(stmt, params: params)
 
             let result = sqlite3_step(stmt)
             guard result == SQLITE_DONE || result == SQLITE_ROW else {
+                failed = true
                 throw DatabaseError.executeFailed(String(cString: sqlite3_errmsg(db)))
             }
             return read(db)
@@ -162,13 +164,15 @@ final class RawSQL {
                 throw DatabaseError.executeFailed("Database handle is nil")
             }
             let stmt = try statement(sql, db: db)
-            defer { release(stmt) }
+            var failed = false
+            defer { release(stmt, sql: sql, failed: failed) }
 
             bindParams(stmt, params: params)
 
             var rows: [[Any?]] = []
             let colCount = sqlite3_column_count(stmt)
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            var step = sqlite3_step(stmt)
+            while step == SQLITE_ROW {
                 var row: [Any?] = []
                 for col in 0..<colCount {
                     switch sqlite3_column_type(stmt, col) {
@@ -180,13 +184,18 @@ final class RawSQL {
                     }
                 }
                 rows.append(row)
+                step = sqlite3_step(stmt)
+            }
+            // A cached statement can outlive its table: the error then comes from the step, not the prepare.
+            guard step == SQLITE_DONE else {
+                failed = true
+                throw DatabaseError.executeFailed(String(cString: sqlite3_errmsg(db)))
             }
             return rows
         }
     }
 
-    /// Prepared statements by SQL text, used only under `lock`. Dynamic SQL (IN lists, ALTERs)
-    /// can add many texts, so the cache is emptied when full.
+    /// Prepared statements by SQL text, used only under `lock`; emptied when full (dynamic SQL adds many).
     private var statements: [String: OpaquePointer] = [:]
     private static let statementCacheLimit = 64
 
@@ -202,10 +211,13 @@ final class RawSQL {
         return stmt
     }
 
-    /// Resets a statement after use so it holds no read lock and no bound values.
-    private func release(_ stmt: OpaquePointer) {
+    /// Resets a statement after use; one that failed leaves the cache, to be prepared again next time.
+    private func release(_ stmt: OpaquePointer, sql: String, failed: Bool) {
         sqlite3_reset(stmt)
         sqlite3_clear_bindings(stmt)
+        guard failed else { return }
+        statements[sql] = nil
+        sqlite3_finalize(stmt)
     }
 
     /// Finalizes every cached statement. sqlite3_close fails while any statement is unfinalized.
