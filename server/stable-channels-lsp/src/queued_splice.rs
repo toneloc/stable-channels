@@ -55,7 +55,7 @@ use ldk_server_client::ldk_server_grpc::api::{
 use ldk_server_client::ldk_server_grpc::types::{Channel, PaymentDirection};
 use serde_json::{json, Value};
 use stable_channels::audit::audit_event;
-use stable_channels::db::{Database, ManualNoteOutcome, ManualSplice, QueueSpliceOutcome, QueuedSplice};
+use stable_channels::db::{Database, ManualNoteOutcome, ManualSplice, QueueSpliceOutcome, QueuedSplice, SpliceDirection};
 use tokio::sync::Mutex;
 use tokio::time::{timeout, MissedTickBehavior};
 use tracing::{info, warn};
@@ -476,7 +476,7 @@ pub(crate) async fn release(db: &Database, ldk: &dyn LdkServerCalls, user_channe
         Ok(None) => match db.load_queued_splice(&key) {
             // The call changed between the check above and the write.
             Ok(Some(row)) if row.pending_on_node && row.status != "locked" => (false, RELEASE_CALL_CHANGED.into()),
-            _ if manual_released => (true, "released the splice-in made by hand on this channel; a new request may go out".into()),
+            _ if manual_released => (true, "released the splice made by hand on this channel; a new request may go out".into()),
             _ => (false, "this channel has no queued splice that can be cancelled".into()),
         },
         Err(error) => {
@@ -1148,12 +1148,12 @@ fn released_by_a_failure_event(row: &QueuedSplice, now: i64) -> bool {
 /// Why a request is refused while a splice made by hand is still on the channel.
 fn manual_refusal(manual: &ManualSplice) -> String {
     format!(
-        "a splice-in made by hand on this channel at {} has not locked yet (the channel is still on {}); queue once the channel shows its new funding, or cancel with force once you have checked that the node holds no splice for it",
+        "a splice made by hand on this channel at {} has not locked yet (the channel is still on {}); queue once the channel shows its new funding, or cancel with force once you have checked that the node holds no splice for it",
         manual.made_at, manual.channel_funding_txo
     )
 }
 
-/// Whether a splice-in call's error is the node's own answer. An internal error is the answer lost in transport, or the request never arriving: the node may hold the call.
+/// Whether a splice call's error is the node's own answer. An internal error is the answer lost in transport, or the request never arriving: the node may hold the call.
 fn node_answered(error: &LdkServerError) -> bool {
     !matches!(error.error_code, LdkServerErrorCode::InternalError)
 }
@@ -1239,8 +1239,8 @@ fn held_refusal(open: &QueuedSplice) -> String {
     )
 }
 
-/// Before the operator's manual Splice+ call: note the channel's funding, so a queued request waits until the channel has moved past it. The check for a queued row that holds the channel and the note are one transaction, so a request saved while the channels were being listed is seen. Ok says whether an earlier note was replaced; an error is the reason the call must not go out.
-pub(crate) async fn before_manual_splice(db: &Database, ldk: &dyn LdkServerCalls, user_channel_id: &str, now: i64) -> Result<bool, String> {
+/// Before the operator's splice in or out by hand: note the channel's funding, so a queued request waits until the channel has moved past it. The check for a queued row that holds the channel and the note are one transaction, so a request saved while the channels were being listed is seen. Ok says whether an earlier note was replaced; an error is the reason the call must not go out.
+pub(crate) async fn before_manual_splice(db: &Database, ldk: &dyn LdkServerCalls, user_channel_id: &str, direction: SpliceDirection, now: i64) -> Result<bool, String> {
     let Some(key) = row_key(user_channel_id) else {
         return Err(format!("{user_channel_id:?} is not a channel id"));
     };
@@ -1252,15 +1252,18 @@ pub(crate) async fn before_manual_splice(db: &Database, ldk: &dyn LdkServerCalls
     let Some(channel) = channels.iter().find(|c| row_key(&c.user_channel_id).as_deref() == Some(key.as_str())) else {
         return Err("no open channel has that id".into());
     };
-    match wallet_not_synced(db, ldk).await {
-        Ok(false) => {}
-        Ok(true) => return Err(format!("{WALLET_NOT_SYNCED}; try again in a few minutes")),
-        Err(()) => return Err("the node could not report when its on-chain wallet last synced".into()),
+    // Only a splice-in spends the LSP's wallet funds.
+    if direction == SpliceDirection::In {
+        match wallet_not_synced(db, ldk).await {
+            Ok(false) => {}
+            Ok(true) => return Err(format!("{WALLET_NOT_SYNCED}; try again in a few minutes")),
+            Err(()) => return Err("the node could not report when its on-chain wallet last synced".into()),
+        }
     }
     let funding = channel_funding_txo(channel).unwrap_or_default();
-    match db.note_manual_splice_unless(&key, &funding, now, holds_channel) {
+    match db.note_manual_splice_unless(&key, &funding, direction, now, holds_channel) {
         Ok(ManualNoteOutcome::Noted { existed }) => {
-            info!("[queued_splice] a splice-in by hand on {key} noted on funding {funding} (replacing an earlier note: {existed})");
+            info!("[queued_splice] a splice by hand on {key} noted on funding {funding} (replacing an earlier note: {existed})");
             Ok(existed)
         }
         Ok(ManualNoteOutcome::Blocked(open)) => Err(held_refusal(&open)),
@@ -1268,11 +1271,11 @@ pub(crate) async fn before_manual_splice(db: &Database, ldk: &dyn LdkServerCalls
     }
 }
 
-/// The operator's manual Splice+ call failed. The note is cleared only when the node's answer is its own and this press made the note: an answer lost in transport may leave the call on the node, and a refused second press says nothing about the earlier splice the note is for. Otherwise the note stays until the channel moves past it or the operator cancels with force.
+/// The operator's splice by hand failed. The note is cleared only when the node's answer is its own and this press made the note: an answer lost in transport may leave the call on the node, and a refused second press says nothing about the earlier splice the note is for. Otherwise the note stays until the channel moves past it or the operator cancels with force.
 pub(crate) fn after_manual_splice_failed(db: &Database, user_channel_id: &str, replaced_a_note: bool, error: &LdkServerError) {
     let Some(key) = row_key(user_channel_id) else { return };
     if replaced_a_note || !node_answered(error) {
-        info!("[queued_splice] the splice-in by hand on {key} failed ({error}); its note stays until the channel moves past it");
+        info!("[queued_splice] the splice by hand on {key} failed ({error}); its note stays until the channel moves past it");
         return;
     }
     if let Err(error) = db.clear_manual_splice(&key) {
@@ -2439,14 +2442,14 @@ mod tests {
         let push = service(FakeSender::new(true), dir.path(), &[]);
         locked_once(&db, &ldk, &push).await;
 
-        let refused = before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, 102).await.unwrap_err();
+        let refused = before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 102).await.unwrap_err();
         assert!(refused.starts_with(WALLET_NOT_SYNCED), "{refused}");
         assert!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().is_none(), "nothing noted for a call that is not made");
         assert_eq!(db.last_lsp_wallet_splice_at().unwrap(), Some(100), "and the wallet's last splice-in is still the first");
 
         *ldk.onchain_synced_at.lock().unwrap() = Some((100 + WALLET_SYNC_MARGIN_SECS) as u64);
         let at = 100 + WALLET_SYNC_MARGIN_SECS + 1;
-        assert!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, at).await.is_ok());
+        assert!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, at).await.is_ok());
         assert_eq!(db.last_lsp_wallet_splice_at().unwrap(), Some(at), "the splice by hand holds back the next one");
     }
 
@@ -3258,7 +3261,7 @@ mod tests {
         let db = database();
         let ldk = node(true);
         // The operator splices by hand; the channel still shows the funding that call was made on.
-        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, 100).await, Ok(false));
+        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 100).await, Ok(false));
         assert_eq!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().map(|note| note.channel_funding_txo), Some(txo(TX_A, 0)));
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 101).await;
         assert!(!ok && status.contains("made by hand"), "{status}");
@@ -3277,33 +3280,33 @@ mod tests {
         // A hand-made call whose answer is lost may be on the node: its note stays.
         let lost = LdkServerError::new(LdkServerErrorCode::InternalError, "gRPC request failed");
         let refused = LdkServerError::new(LdkServerErrorCode::LightningError, "no such peer");
-        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, 104).await, Ok(false));
+        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 104).await, Ok(false));
         after_manual_splice_failed(&db, USER_CHANNEL_ID_DECIMAL, false, &lost);
         assert_eq!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().map(|note| note.made_at), Some(104));
         // A second press the node refuses says nothing about the first splice: the note stays too, and a request still waits.
-        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, 105).await, Ok(true));
+        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 105).await, Ok(true));
         after_manual_splice_failed(&db, USER_CHANNEL_ID_DECIMAL, true, &refused);
         assert_eq!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().map(|note| note.made_at), Some(105));
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 106).await;
         assert!(!ok && status.contains("made by hand"), "{status}");
         // Only a first press the node refuses outright leaves nothing on the channel.
         assert!(db.clear_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap());
-        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, 104).await, Ok(false));
+        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 104).await, Ok(false));
         after_manual_splice_failed(&db, USER_CHANNEL_ID_DECIMAL, false, &refused);
         assert!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().is_none());
         // One that never moves the funding is released by the operator's forced cancel, row or no row.
-        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, 105).await, Ok(false));
+        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 105).await, Ok(false));
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 106).await;
         assert!(!ok && status.contains("made by hand"), "{status}");
         let (ok, status) = release_shown(&db, &ldk, 107).await;
         assert!(ok && status.contains("made by hand"), "{status}");
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 108).await;
         assert!(ok, "{status}");
-        assert!(before_manual_splice(&db, &ldk, "not a channel", 109).await.is_err());
+        assert!(before_manual_splice(&db, &ldk, "not a channel", SpliceDirection::In, 109).await.is_err());
         // The channel closing takes the note with it.
         let (ok, _) = release_shown(&db, &ldk, 110).await;
         assert!(ok);
-        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, 111).await, Ok(false));
+        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 111).await, Ok(false));
         on_channel_closed(&db, USER_CHANNEL_ID_DECIMAL, 112);
         assert!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().is_none());
     }
@@ -3315,7 +3318,7 @@ mod tests {
         let ldk = node(true);
         // A request saved while the manual route lists the channels is seen when the note is made.
         queued(&db, 100);
-        let held = before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, 101).await;
+        let held = before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 101).await;
         assert!(held.as_ref().is_err_and(|message| message.contains("queued splice-in (queued)")), "{held:?}");
         assert!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().is_none());
         let (ok, _) = release_shown(&db, &ldk, 102).await;
@@ -3323,7 +3326,7 @@ mod tests {
         // A splice by hand noted while a request reads the wallet is seen when the request is saved.
         let noted = Arc::clone(&db);
         *ldk.balances_hook.lock().unwrap() = Some(Box::new(move || {
-            noted.note_manual_splice_unless(USER_CHANNEL_ID_DECIMAL, &txo(TX_A, 0), 103, |_| false).unwrap();
+            noted.note_manual_splice_unless(USER_CHANNEL_ID_DECIMAL, &txo(TX_A, 0), SpliceDirection::In, 103, |_| false).unwrap();
         }));
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 103).await;
         assert!(!ok && status.contains("made by hand"), "{status}");

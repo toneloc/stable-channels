@@ -595,6 +595,8 @@ pub(crate) enum DispatchOutcome {
     Reconcile,
     /// LDK Server didn't answer a read this event needs: handle it again after a pause, keeping the stream.
     Retry,
+    /// A booking this event makes couldn't be read or written, and nothing of it was kept: handle it again after a pause before any later event, never giving up, so the books take every movement in order.
+    Hold,
 }
 
 /// Build the audit `data` for a claimable (unclaimed inbound) payment; no user_channel_id exists yet.
@@ -748,7 +750,7 @@ async fn requeued_before(inbox: &Inbox, id: i64) -> bool {
     }
 }
 
-/// Before its decision, a correlated trade request's handler writes only audit rows and the idempotent settlement marker, and it looks for a saved decision first, so handling it again decides it once and answers the wallet, which otherwise waits for an answer forever.
+/// Before its decision, a correlated trade request's handler writes only audit rows, the idempotent settlement marker and a waiting cut that a second run finds already made, and it looks for a saved decision first, so handling it again decides it once and answers the wallet, which otherwise waits for an answer forever.
 fn handled_again(row: &Row) -> bool {
     match &row.entry {
         Entry::Event(EventEnvelope { event: Some(EventVariant::PaymentReceived(received)) }) => {
@@ -835,6 +837,7 @@ fn resubscribe_delay(read_an_event: bool, lived: Duration, backoff: &mut Duratio
 async fn run(state: AppState) {
     let mut backoff = Duration::from_secs(1);
     let inbox = start_inbox(&state.data_dir).await;
+    state.stable_manager.lock().await.attach_event_inbox(inbox.clone());
     // Reload the durable boundary, including unresolved gaps surviving earlier processes. The
     // compatibility AppState timestamp is never used as a substitute for a failed database read.
     let mut health = StreamHealth::new(begin_gap_with_retry(state.db.as_ref()).await);
@@ -914,7 +917,7 @@ async fn run(state: AppState) {
     }
 }
 
-/// Longest wait between reconciliation passes while terminal settlement outcomes can't be applied, and between tries of an event LDK Server didn't answer for.
+/// Longest wait between reconciliation passes while terminal settlement outcomes can't be applied, and between tries of an event LDK Server didn't answer for or whose booking is held.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
 /// Handle saved rows oldest first, each deleted once handled, until the reader ends; rows left then wait for the next subscription.
@@ -998,6 +1001,7 @@ async fn handle(
     let mut started = tokio::time::Instant::now();
     let mut retry = Duration::from_secs(1);
     let mut unmarked = Duration::from_secs(1);
+    let mut held = Duration::from_secs(1);
     loop {
         let attempt = tokio::time::Instant::now();
         let (outcome, marking) = dispatch(envelope.clone(), received_ms, manager, db, ldk, || off_worker(inbox, move |inbox| inbox.set_started(id, true))).await;
@@ -1014,11 +1018,34 @@ async fn handle(
                 reconcile_in_place(manager, db, ldk, health, "dispatch_write_failed").await;
                 return;
             },
+            DispatchOutcome::Hold => {
+                // Nothing of it was kept, so a crash while it waits replays it.
+                if let Err(error) = off_worker(inbox, move |inbox| inbox.set_started(id, false)).await {
+                    inbox_write_failed("clear_event_started", Some(id), &error);
+                }
+                // One record a day while events wait behind it: their bookings, and the top-ups they would allow, wait too.
+                stable_channels::audit::audit_event(
+                    "EVENT_BOOKING_HELD",
+                    serde_json::json!({
+                        "event": event_name(&envelope),
+                        "payment_id": payment_of(&envelope),
+                        "row_id": id,
+                        "dedup_key": format!("lsp:event-booking-held:{}", utc_day()),
+                    }),
+                );
+                warn!("[event_loop] a booking for saved event {} couldn't be read or written; handling it again in {:?}", id, held);
+                tokio::time::sleep(held).await;
+                held = std::cmp::min(held * 2, MAX_RETRY_WAIT);
+            },
             DispatchOutcome::Retry => {
                 // Writes to the inbox, however slow, aren't waits for LDK Server, so they don't count toward giving up on it either.
                 started += marking;
                 if started.elapsed() >= MAX_EVENT_RETRY {
                     warn!("[event_loop] LDK Server didn't answer for an event within {:?}; moving on", MAX_EVENT_RETRY);
+                    // A trade request given up on can never be decided, so its fee is refused for good.
+                    if let Some(payment_id) = payment_of(&envelope) {
+                        StableChannelManager::lock_for_event(manager, ldk).await.give_up_trade(payment_id);
+                    }
                     stable_channels::audit::audit_event(
                         "EVENT_RETRY_ABANDONED",
                         serde_json::json!({ "payment_id": payment_of(&envelope), "waited_secs": started.elapsed().as_secs() }),
@@ -1026,7 +1053,7 @@ async fn handle(
                     return;
                 }
                 let clearing = tokio::time::Instant::now();
-                // Nothing of it was applied, so a crash while it waits replays it.
+                // Nothing of it was decided (a waiting cut it made is found made on a replay), so a crash while it waits replays it.
                 if let Err(error) = off_worker(inbox, move |inbox| inbox.set_started(id, false)).await {
                     inbox_write_failed("clear_event_started", Some(id), &error);
                 }
@@ -1078,6 +1105,17 @@ async fn reconcile_in_place(
     reconcile_until_safe(manager, db, ldk, health, trigger).await;
 }
 
+/// One reconcile pass over a gap opened now, as a reconnect runs it.
+#[cfg(test)]
+pub(crate) async fn reconcile_after_reconnect(
+    manager: &tokio::sync::Mutex<StableChannelManager>,
+    db: &stable_channels::db::Database,
+    ldk: &dyn LdkServerCalls,
+) -> bool {
+    let mut health = StreamHealth::new(begin_gap_with_retry(db).await);
+    reconcile(manager, db, ldk, &mut health, "stream_connected").await
+}
+
 /// Reconcile until every terminal settlement outcome is applied, waiting up to a minute between passes; the subscription keeps reading meanwhile.
 async fn reconcile_until_safe(
     manager: &tokio::sync::Mutex<StableChannelManager>,
@@ -1118,6 +1156,8 @@ async fn reconcile(
     // The books need no price, so the list is reloaded whatever the price cache holds.
     let btc_price = stable_channels::price_feeds::get_fresh_cached_price_no_fetch();
     mgr.reconcile_from_grpc(ldk, btc_price).await;
+    // A forward whose event the gap lost is booked from LDK's totals before the events after it are handled.
+    mgr.catch_up_forwards_after_reconnect(ldk, btc_price).await;
     drop(mgr);
     let counts = crate::backfill::reconcile_event_history(ldk, db, health.gap.as_ref().map(|gap| gap.0)).await;
     let reconciliation_complete = reconciliation_allows_health(&counts);
@@ -1193,7 +1233,7 @@ pub(crate) async fn dispatch_event(
     match event {
         Some(EventVariant::ChannelStateChanged(e)) => {
             if e.state == ChannelState::Ready as i32 {
-                mgr.handle_channel_ready(
+                let booking = mgr.handle_channel_ready(
                     e.channel_id.clone(),
                     e.user_channel_id.clone(),
                     e.funding_txo.clone(),
@@ -1201,6 +1241,9 @@ pub(crate) async fn dispatch_event(
                     btc_price,
                 )
                 .await;
+                if booking == crate::stable_manager::Booking::Hold {
+                    return DispatchOutcome::Hold;
+                }
             } else if e.state == ChannelState::Closed as i32 {
                 mgr.handle_channel_closed(
                     e.channel_id.clone(),
@@ -1265,7 +1308,7 @@ pub(crate) async fn dispatch_event(
             let next = e.next_htlcs.first();
             let prev_channel_id = prev.map(|h| h.channel_id.clone()).unwrap_or_default();
             let next_channel_id = next.map(|h| h.channel_id.clone()).unwrap_or_default();
-            mgr.handle_payment_forwarded_at(
+            let booking = mgr.handle_payment_forwarded_at(
                 prev.and_then(|h| h.user_channel_id.clone()).unwrap_or_default(),
                 next.and_then(|h| h.user_channel_id.clone()),
                 prev_channel_id,
@@ -1273,13 +1316,17 @@ pub(crate) async fn dispatch_event(
                 prev.and_then(|h| h.node_id.clone()).unwrap_or_default(),
                 next.and_then(|h| h.node_id.clone()).unwrap_or_default(),
                 e.outbound_amount_forwarded_msat,
-                e.total_fee_earned_msat.unwrap_or(0),
+                e.total_fee_earned_msat,
                 e.skimmed_fee_msat,
                 received_ms,
+                crate::books::counted_by_ldk(e.prev_htlcs.len(), e.next_htlcs.len(), e.total_fee_earned_msat),
                 ldk,
                 btc_price,
             )
             .await;
+            if booking == crate::stable_manager::Booking::Hold {
+                return DispatchOutcome::Hold;
+            }
         },
         Some(EventVariant::PaymentSuccessful(e)) => {
             let payment_id = e.payment.as_ref().map(|p| p.payment_id.clone());
@@ -1346,6 +1393,10 @@ pub(crate) async fn dispatch_event(
                         );
                         return DispatchOutcome::Reconcile;
                     },
+                }
+                // Raises the user's books by what arrived; a top-up was already booked by its claim above. A held event handled again finds the steps above already done.
+                if mgr.book_lsp_payment(payment_id, amount_msat) == crate::stable_manager::Booking::Hold {
+                    return DispatchOutcome::Hold;
                 }
             }
             if !settlement_handled {
@@ -3254,6 +3305,104 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_held_booking_is_handled_again_until_it_lands_and_never_given_up() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        use crate::stable_manager::tests::books_pass::{anchor, fixture, money, totals_after_spending, user_holds};
+        use crate::stable_manager::tests::{CHANNEL_ID_HEX, OTHER_USER_CHANNEL_ID_DECIMAL, ROUTING_CHANNEL_HEX, USER_CHANNEL_ID_DECIMAL};
+        use ldk_server_client::ldk_server_grpc::events::PaymentForwarded;
+        use ldk_server_client::ldk_server_grpc::types::HtlcLocator;
+        // $50 at $100k on the user's 50,000 sats, with books.
+        let (mut mgr, ldk, inbox) = fixture(50.0).await;
+        anchor(&mut mgr, &ldk).await;
+        let db = stable_channels::db::Database::open(mgr.data_dir()).unwrap();
+        let manager = tokio::sync::Mutex::new(mgr);
+        // A 10,000-sat spend whose totals can't be read for half an hour, twice as long as an event waits for LDK Server before it is given up.
+        *ldk.forwarding_stats.lock().unwrap() = totals_after_spending(10_000_000);
+        user_holds(&ldk, 40_000_000);
+        ldk.stats_fail.store(true, Ordering::SeqCst);
+        let locator = |channel_id: &str, user_channel_id: &str| {
+            vec![HtlcLocator { channel_id: channel_id.to_owned(), user_channel_id: Some(user_channel_id.to_owned()), ..Default::default() }]
+        };
+        let envelope = EventEnvelope {
+            event: Some(EventVariant::PaymentForwarded(PaymentForwarded {
+                prev_htlcs: locator(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL),
+                next_htlcs: locator(ROUTING_CHANNEL_HEX, OTHER_USER_CHANNEL_ID_DECIMAL),
+                outbound_amount_forwarded_msat: 10_000_000,
+                total_fee_earned_msat: Some(0),
+                ..Default::default()
+            })),
+        };
+        let id = save_only(&inbox, &envelope);
+        let recover = async {
+            tokio::time::sleep(Duration::from_secs(1_800)).await;
+            ldk.stats_fail.store(false, Ordering::SeqCst);
+        };
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        stable_channels::audit::enable_test_capture();
+        let started = tokio::time::Instant::now();
+        tokio::join!(handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health), recover);
+        let waited = tokio::time::Instant::now() - started;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(waited >= Duration::from_secs(1_800) && waited < Duration::from_secs(1_800) + MAX_RETRY_WAIT, "{waited:?}");
+        assert!(rows.iter().all(|(name, _)| name != "EVENT_RETRY_ABANDONED"), "a held booking is never given up");
+        let held: Vec<_> = rows.iter().filter(|(name, _)| name == "EVENT_BOOKING_HELD").map(|(_, data)| data).collect();
+        assert!(held.len() > 1);
+        let key = format!("lsp:event-booking-held:{}", utc_day());
+        assert!(held.iter().all(|data| data["event"] == "payment_forwarded" && data["row_id"] == id && data["dedup_key"] == key.as_str()), "{held:?}");
+        // With no price cached the cut waits for the tick, but the books take the spend once its totals read.
+        let books = db.booked_balance(USER_CHANNEL_ID_DECIMAL.parse().unwrap()).unwrap().unwrap();
+        assert_eq!((books.booked_user_msat, books.uncut.map(|uncut| uncut.spent_msat)), (40_000_000, Some(10_000_000)));
+        assert_eq!(money(&*manager.lock().await), ((50.0, 50_000, 0), (50.0, 50_000, 0)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_event_saved_behind_a_held_booking_waits_for_it() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        use crate::stable_manager::tests::books_pass::{anchor, fixture, totals};
+        use crate::stable_manager::tests::{CHANNEL_ID_HEX, OTHER_USER_CHANNEL_ID_DECIMAL, ROUTING_CHANNEL_HEX, USER_CHANNEL_ID_DECIMAL};
+        use ldk_server_client::ldk_server_grpc::events::PaymentForwarded;
+        use ldk_server_client::ldk_server_grpc::types::HtlcLocator;
+        let (mut mgr, ldk, inbox) = fixture(50.0).await;
+        anchor(&mut mgr, &ldk).await;
+        let db = stable_channels::db::Database::open(mgr.data_dir()).unwrap();
+        let manager = tokio::sync::Mutex::new(mgr);
+        let forward = |from: (&str, &str), to: (&str, &str)| {
+            let locator = |(channel_id, user_channel_id): (&str, &str)| vec![HtlcLocator { channel_id: channel_id.to_owned(), user_channel_id: Some(user_channel_id.to_owned()), ..Default::default() }];
+            EventEnvelope {
+                event: Some(EventVariant::PaymentForwarded(PaymentForwarded {
+                    prev_htlcs: locator(from),
+                    next_htlcs: locator(to),
+                    outbound_amount_forwarded_msat: 10_000_000,
+                    total_fee_earned_msat: Some(0),
+                    ..Default::default()
+                })),
+            }
+        };
+        // A 10,000-sat spend, then a 10,000-sat receive, both counted by LDK, saved in that order while its totals can't be read.
+        let (user, routing) = ((CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL), (ROUTING_CHANNEL_HEX, OTHER_USER_CHANNEL_ID_DECIMAL));
+        inbox.save(&[(Entry::Event(forward(user, routing)), 0), (Entry::Event(forward(routing, user)), 0)]).unwrap();
+        *ldk.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 17_350_000, 4, 14_125_500, 3), totals(ROUTING_CHANNEL_HEX, 14_127_100, 3, 17_342_650, 4)];
+        ldk.stats_fail.store(true, Ordering::SeqCst);
+        let recover = async {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            ldk.stats_fail.store(false, Ordering::SeqCst);
+        };
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let asks = Arc::new(AtomicUsize::new(0));
+        let (_reader, mut events, active) = buffer_events_with_health(CountingSource(receiver, Arc::clone(&asks)), Arc::clone(&inbox), LIMITS);
+        let (handled_at, ()) = tokio::join!(serve_until_handled(&mut events, &active, &asks, 0, sender, &manager, &db, &ldk, &mut health), recover);
+        assert!(handled_at.elapsed() < Duration::from_secs(3_600));
+        // The receive was booked only after the spend, so the spend was weighed against the books before it.
+        let changes = crate::stable_manager::tests::books_pass::ledger_rows(&*manager.lock().await, "BOOKED_BALANCE_CHANGED");
+        let reasons: Vec<_> = changes.iter().map(|row| (row["reason"].clone(), row["booked_before_msat"].clone())).collect();
+        assert_eq!(reasons, [(serde_json::json!("forward_out"), serde_json::json!(50_000_000)), (serde_json::json!("forward_in"), serde_json::json!(40_000_000))]);
+        let books = db.booked_balance(USER_CHANNEL_ID_DECIMAL.parse().unwrap()).unwrap().unwrap();
+        assert_eq!((books.booked_user_msat, books.uncut.map(|uncut| uncut.overflow_msat)), (50_000_000, Some(10_000_000)));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_event_ldk_server_never_answers_for_is_given_up_after_fifteen_minutes() {
         let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(MAX_EVENT_RETRY, Duration::from_secs(stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS));
@@ -3278,6 +3427,85 @@ mod tests {
         assert_eq!(abandoned.len(), 1);
         assert_eq!(abandoned[0].1["payment_id"], payment_id.as_str());
         assert!(db.trade_decision_by_payment(&payment_id).unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trade_given_up_after_its_retries_has_its_fee_refused_once() {
+        use crate::stable_manager::tests::USER_CHANNEL_ID_DECIMAL;
+        use crate::stable_manager::TickScope;
+        use ldk_server_client::ldk_server_grpc::types::{Payment, PaymentDirection, PaymentStatus};
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let (ldk, request, fee) = crate::stable_manager::tests::trade_request(&mut *manager.lock().await);
+        // $50 on 50,000 sats of backing with 50,000 spare, the books anchored on the user's 100,000 sats by two regular ticks.
+        {
+            let mut channels = ldk.channels.lock().unwrap();
+            (channels[0].outbound_capacity_msat, channels[0].inbound_capacity_msat) = (200_000_000, 100_000_000);
+            channels[0].next_outbound_htlc_limit_msat = channels[0].outbound_capacity_msat;
+        }
+        let inbox = Arc::new(Inbox::in_memory());
+        manager.lock().await.attach_event_inbox(Arc::clone(&inbox));
+        let tick = || async { manager.lock().await.run_tick_plan(&ldk, 100_000.0, TickScope::All).await };
+        for _ in 0..2 {
+            tick().await;
+        }
+        let uid: u128 = USER_CHANNEL_ID_DECIMAL.parse().unwrap();
+        assert_eq!(db.booked_balance(uid).unwrap().map(|books| books.booked_user_msat), Some(100_000_000));
+        // The trade's fee arrives, and every signature its decision needs goes unanswered until the event loop gives it up.
+        let payment_id = "7c0f3b6e9d2a5c8f1b4e7a0d3c6f9b2e5a8d1c4f7b0e3a6d9c2f5b8e1a4d7c0f";
+        ldk.payments.lock().unwrap().push(Payment {
+            payment_id: payment_id.to_owned(),
+            amount_msat: Some(fee),
+            direction: PaymentDirection::Inbound as i32,
+            status: PaymentStatus::Succeeded as i32,
+            ..Default::default()
+        });
+        {
+            let mut channels = ldk.channels.lock().unwrap();
+            channels[0].inbound_capacity_msat -= fee;
+            channels[0].outbound_capacity_msat += fee;
+            channels[0].next_outbound_htlc_limit_msat = channels[0].outbound_capacity_msat;
+        }
+        ldk.sign_failures.store(usize::MAX, Ordering::SeqCst);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let envelope = paid_request(payment_id, &request, fee);
+        let id = save_only(&inbox, &envelope);
+        tokio::time::timeout(Duration::from_secs(3_600), handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health))
+            .await
+            .expect("handling gives up");
+        inbox.finish(id).unwrap();
+        ldk.sign_failures.store(0, Ordering::SeqCst);
+
+        // Given up, the request is refused for good, and its fee is booked once, marked for the tick to cut.
+        assert_eq!(db.trade_decision_summary(payment_id).unwrap().map(|decision| decision.outcome).as_deref(), Some("rejected"));
+        let books = db.booked_balance(uid).unwrap().unwrap();
+        assert_eq!((books.booked_user_msat, books.uncut.map(|uncut| uncut.spent_msat)), (100_000_000 - fee, Some(fee)));
+        let path = manager.lock().await.data_dir().join(stable_channels::db::DB_FILENAME);
+        let fee_bookings = || {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM ledger_events WHERE event_type = 'BOOKED_BALANCE_CHANGED' AND json_extract(detail_json, '$.reason') = 'trade_fee'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(fee_bookings(), 1);
+        // The next tick cuts it from the spare BTC once, and the ticks after it cut nothing more.
+        let saved = || db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().map(|row| (row.expected_usd, row.backing_sats, row.native_sats));
+        tick().await;
+        let cut = Some((50.0, 50_000, (100_000_000 - fee) / 1000 - 50_000));
+        assert_eq!(saved(), cut);
+        assert_eq!(db.booked_balance(uid).unwrap().unwrap().uncut, None);
+        for _ in 0..2 {
+            tick().await;
+        }
+        assert_eq!(saved(), cut);
+        assert_eq!(fee_bookings(), 1);
+        // The refused fee is a rejected trade's fee the operator can refund.
+        let refunded = crate::revenue::refund_trade_fee(&Arc::new(db.clone()), &ldk, payment_id, crate::revenue::now_secs()).await;
+        assert_eq!(refunded.map(|(_, amount_msat)| amount_msat).ok(), Some(fee));
     }
 
     #[tokio::test(start_paused = true)]

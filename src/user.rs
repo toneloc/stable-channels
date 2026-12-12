@@ -2930,6 +2930,7 @@ impl UserApp {
                     backing_sats_before,
                     backing_sats_after,
                     native_sats_after,
+                    None,
                 )
         };
         let mut reloaded_expected_usd = None;

@@ -1,6 +1,7 @@
 mod access;
 mod auth;
 mod backfill;
+mod books;
 mod channel_audit;
 mod channel_close;
 mod config;
@@ -45,7 +46,7 @@ use sc_protos::stable::{
     AUDIT_LOG_PATH, CANCEL_QUEUED_SPLICE_PATH, EDIT_STABLE_CHANNEL_PATH, GET_PRICE_PATH,
     LDK_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH, LIST_QUEUED_SPLICES_PATH,
     LIST_SETTLEMENT_PAYMENTS_PATH, LIST_STABLE_CHANNELS_PATH, QUEUE_SPLICE_IN_PATH,
-    REGISTER_PUSH_PATH, RELEASE_STABILITY_PAYMENT_PATH,
+    REGISTER_PUSH_PATH, RELEASE_STABILITY_PAYMENT_PATH, RESOLVE_BOOKS_GAP_PATH,
 };
 use ldk_server_client::ldk_server_grpc::endpoints::{
     BOLT11_RECEIVE_PATH, BOLT11_SEND_PATH, BOLT12_RECEIVE_PATH, BOLT12_SEND_PATH,
@@ -282,6 +283,7 @@ const ROUTES: &[(&str, fn() -> MethodRouter<AppState>)] = &[
     (GET_PRICE_PATH, || post(handlers::price::get_price)),
     (LIST_STABLE_CHANNELS_PATH, || post(handlers::stable_channels::list_stable_channels)),
     (EDIT_STABLE_CHANNEL_PATH, || post(handlers::stable_channels::edit_stable_channel)),
+    (RESOLVE_BOOKS_GAP_PATH, || post(handlers::stable_channels::resolve_books_gap)),
     (RELEASE_STABILITY_PAYMENT_PATH, || post(handlers::stable_channels::release_stability_payment)),
     (REGISTER_PUSH_PATH, || post(handlers::register_push::register_push)),
     (AUDIT_LOG_PATH, || post(handlers::audit_log::audit_log)),
@@ -516,6 +518,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn resolve_books_gap_answers_only_behind_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeLdk::new();
+        let readonly = fake.add(10, "readonly", &READONLY_PERMISSIONS);
+        let operator = fake.add(11, "operator", &["channels:manage"]);
+        let router = build_router(offline_state(dir.path(), &fake));
+        let body = sc_protos::stable::ResolveBooksGapRequest { channel_id: "7c3e9a".into(), choice: 1, ..Default::default() }.encode_to_vec();
+
+        let (status, _) = post(&router, &format!("/{RESOLVE_BOOKS_GAP_PATH}"), None, body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, bytes) = signed_post(&router, &readonly, RESOLVE_BOOKS_GAP_PATH, body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refusal(&bytes), (ErrorCode::AuthError, "this token lacks channels:manage".to_string()));
+        let (status, bytes) = signed_post(&router, &operator, RESOLVE_BOOKS_GAP_PATH, body).await;
+        assert_eq!(status, StatusCode::OK, "{:?}", refusal(&bytes));
+        let response = sc_protos::stable::ResolveBooksGapResponse::decode(&bytes[..]).unwrap();
+        // The manager has not loaded its channels, so it answers without asking the node.
+        assert!(!response.ok && response.status.contains("still loading"), "{}", response.status);
     }
 
     fn route_names() -> impl Iterator<Item = &'static str> {

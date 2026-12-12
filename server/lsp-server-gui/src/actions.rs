@@ -36,9 +36,9 @@ use sc_rest_client::sc_protos::stable::{
 	CancelQueuedSpliceRequest, CancelQueuedSpliceResponse, EditStableChannelRequest, GetPriceRequest,
 	ListChannelLedgerEventsRequest, ListChannelLedgerEventsResponse, ListQueuedSplicesRequest,
 	ListQueuedSplicesResponse, ListSettlementPaymentsRequest, ListStableChannelsRequest, LogRequest,
-	QueueSpliceInRequest, ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse, AUDIT_LOG_PATH,
-	GET_PRICE_PATH, LDK_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH, LIST_QUEUED_SPLICES_PATH,
-	LIST_SETTLEMENT_PAYMENTS_PATH, LIST_STABLE_CHANNELS_PATH,
+	QueueSpliceInRequest, ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse, ResolveBooksGapRequest,
+	ResolveBooksGapResponse, AUDIT_LOG_PATH, GET_PRICE_PATH, LDK_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH,
+	LIST_QUEUED_SPLICES_PATH, LIST_SETTLEMENT_PAYMENTS_PATH, LIST_STABLE_CHANNELS_PATH,
 };
 
 use crate::ledger::{checked_next_cursor, merge_ledger_events};
@@ -623,11 +623,16 @@ where
 
 /// Query one newest-selected ledger page (or the next older one when `appending`); each page is chronological.
 /// Channel history asks for linked, state-only rows; the technical view's filters apply only while it is shown.
-pub(crate) fn ledger_request(form: &ChannelLedgerForm, cursor: String, page_size: u32) -> ListChannelLedgerEventsRequest {
+/// None while no channel or ID is chosen, which the daemon refuses, so there is nothing to load.
+pub(crate) fn ledger_request(form: &ChannelLedgerForm, cursor: String, page_size: u32) -> Option<ListChannelLedgerEventsRequest> {
+	let identifier = form.identifier.trim();
+	if identifier.is_empty() {
+		return None;
+	}
 	let technical = form.show_technical;
 	let filter = |value: &String| if technical { value.clone() } else { String::new() };
-	ListChannelLedgerEventsRequest {
-		identifier: form.identifier.trim().to_owned(),
+	Some(ListChannelLedgerEventsRequest {
+		identifier: identifier.to_owned(),
 		category: filter(&form.category),
 		status: filter(&form.status),
 		completeness: filter(&form.completeness),
@@ -636,7 +641,7 @@ pub(crate) fn ledger_request(form: &ChannelLedgerForm, cursor: String, page_size
 		include_linked: true,
 		state_changes_only: !technical,
 		all_channels: false,
-	}
+	})
 }
 
 /// The Overview feed: newest state events across every channel, or the next older page when `more`.
@@ -718,15 +723,11 @@ pub fn fetch_channel_ledger(ctx: AppCtx, appending: bool) {
 	let request = ChannelLedgerRequestKey::from(&form);
 	let cursor =
 		if appending { ctx.data.peek().channel_ledger_cursor.clone().unwrap_or_default() } else { String::new() };
+	let Some(page_request) = ledger_request(&form, cursor, 50) else { return };
 	run_ledger(
 		ctx,
 		Op::ChannelLedger,
-		async move {
-			client
-				.list_channel_ledger_events(ledger_request(&form, cursor, 50))
-				.await
-				.map_err(|e| e.to_string())
-		},
+		async move { client.list_channel_ledger_events(page_request).await.map_err(|e| e.to_string()) },
 		move |ctx, v: ListChannelLedgerEventsResponse| {
 			if request != ChannelLedgerRequestKey::from(&ctx.forms.peek().channel_ledger) {
 				return;
@@ -752,6 +753,9 @@ pub fn fetch_channel_ledger(ctx: AppCtx, appending: bool) {
 pub fn export_channel_ledger(ctx: AppCtx) {
 	let Some(client) = client_for(ctx, LIST_CHANNEL_LEDGER_EVENTS_PATH) else { return };
 	let form = ctx.forms.peek().channel_ledger.clone();
+	if ledger_request(&form, String::new(), 200).is_none() {
+		return;
+	}
 	let request = ChannelLedgerRequestKey::from(&form);
 	run_ledger(
 		ctx,
@@ -762,10 +766,8 @@ pub fn export_channel_ledger(ctx: AppCtx) {
 			let mut events = Vec::new();
 			let mut overview = None;
 			loop {
-				let page = client
-					.list_channel_ledger_events(ledger_request(&form, cursor.clone(), 200))
-					.await
-					.map_err(|error| error.to_string())?;
+				let page_request = ledger_request(&form, cursor.clone(), 200).ok_or_else(|| "Pick a channel or paste an ID".to_owned())?;
+				let page = client.list_channel_ledger_events(page_request).await.map_err(|error| error.to_string())?;
 				if overview.is_none() {
 					overview = page.overview.clone();
 				}
@@ -1747,6 +1749,82 @@ fn release_answered(ctx: AppCtx, v: ReleaseStabilityPaymentResponse, requested_p
 	}
 }
 
+/// The request for the dialog's choice: a preview asks for the figures, and a confirm echoes the figures previewed for that same choice; None until a choice is picked.
+pub(crate) fn books_resolution_request(form: &crate::state::ResolveBooksGapForm, confirm: bool) -> Option<ResolveBooksGapRequest> {
+	let choice = form.choice?;
+	let shown = form.preview.as_ref().filter(|preview| confirm && preview.choice == choice).map(|preview| &preview.figures);
+	Some(ResolveBooksGapRequest {
+		channel_id: form.channel_id.clone(),
+		choice,
+		acknowledged: shown.is_some(),
+		reason: Some(form.reason.trim().to_owned()).filter(|reason| !reason.is_empty()),
+		expected_actual_sats: shown.map(|figures| figures.actual_sats),
+		expected_gap_sats: shown.map(|figures| figures.gap_sats),
+		expected_new_expected_usd: shown.and_then(|figures| figures.new_expected_usd),
+		expected_new_backing_sats: shown.and_then(|figures| figures.new_backing_sats),
+	})
+}
+
+/// Show the daemon's figures for a choice, unless the dialog has moved on to another channel or choice since they were asked for.
+pub(crate) fn preview_books_resolution(
+	form: &mut crate::state::ResolveBooksGapForm, requested_channel_id: &str, choice: i32, figures: ResolveBooksGapResponse,
+) -> bool {
+	if form.channel_id != requested_channel_id || form.choice != Some(choice) {
+		return false;
+	}
+	form.preview = Some(crate::state::BooksPreview { choice, figures });
+	true
+}
+
+/// Reset the dialog after a resolution went through, unless it has moved on to another channel since; returns whether it should close.
+pub(crate) fn finish_books_resolution(form: &mut crate::state::ResolveBooksGapForm, requested_channel_id: &str) -> bool {
+	if form.channel_id != requested_channel_id {
+		return false;
+	}
+	*form = Default::default();
+	true
+}
+
+/// Sends the operator's choice for a paused channel's gap; the daemon first returns the figures, and applies the choice only to the figures a confirm echoes.
+pub fn resolve_books_gap(ctx: AppCtx, confirm: bool) {
+	if busy(ctx, Op::ResolveBooksGap) {
+		return;
+	}
+	let Some(client) = client(ctx) else { return };
+	let form = ctx.forms.peek().resolve_books_gap.clone();
+	let Some(request) = books_resolution_request(&form, confirm) else { return };
+	let (requested_channel_id, choice) = (form.channel_id, request.choice);
+	run_action(
+		ctx,
+		Op::ResolveBooksGap,
+		async move { client.resolve_books_gap(request).await },
+		move |ctx, v, current| books_resolution_answered(ctx, v, &requested_channel_id, choice, current),
+	);
+}
+
+/// Applies the daemon's answer about `requested_channel_id`'s gap: figures to confirm, the resolution, or a refusal.
+fn books_resolution_answered(ctx: AppCtx, v: ResolveBooksGapResponse, requested_channel_id: &str, choice: i32, current: bool) {
+	let mut forms = ctx.forms;
+	if v.needs_acknowledgement {
+		// Nothing changed: these figures, fresh when they moved since the preview, are the ones to confirm, but never from an ended session.
+		if current {
+			preview_books_resolution(&mut forms.write().resolve_books_gap, requested_channel_id, choice, v);
+		}
+	} else if v.ok {
+		ctx.success(v.status);
+		// The dialog may by now be open for another channel, which this resolution must not close.
+		if finish_books_resolution(&mut forms.write().resolve_books_gap, requested_channel_id) {
+			close_dialog(ctx);
+		}
+		// Reload the table and the history so the resolution shows.
+		fetch_stable_channels(ctx);
+		invalidate_channel_ledger(ctx);
+		fetch_channel_ledger(ctx, false);
+	} else {
+		ctx.error(v.status);
+	}
+}
+
 pub fn fetch_settlement_payments(ctx: AppCtx) {
 	let Some(client) = client_for(ctx, LIST_SETTLEMENT_PAYMENTS_PATH) else { return };
 	run(
@@ -2496,7 +2574,7 @@ NHhGIw==
 		let actions = [
 			Op::OnchainSend, Op::Bolt11Send, Op::Bolt12Send, Op::SpontaneousSend, Op::OpenChannel, Op::CloseChannel,
 			Op::ForceCloseChannel, Op::SpliceIn, Op::SpliceOut, Op::UpdateChannelConfig, Op::EditStableChannel,
-			Op::ReleaseStabilityPayment, Op::RefundTradeFee, Op::CreateToken, Op::RevokeToken,
+			Op::ReleaseStabilityPayment, Op::ResolveBooksGap, Op::RefundTradeFee, Op::CreateToken, Op::RevokeToken,
 		];
 		for op in actions {
 			assert!(op.must_report(), "{op:?} moves money or changes a channel or a token");
