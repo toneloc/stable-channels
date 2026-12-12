@@ -129,8 +129,7 @@ final class LNURLService: LNURLServiceProtocol {
 
         try throwIfErrorResponse(data: data)
 
-        let decoder = JSONDecoder()
-        guard let params = try? decoder.decode(LNURLPayParams.self, from: data) else {
+        guard let params = try? JSONCoding.decode(LNURLPayParams.self, from: data) else {
             throw LNURLError.invalidResponse
         }
 
@@ -264,8 +263,7 @@ final class LNURLService: LNURLServiceProtocol {
 
         try throwIfErrorResponse(data: data)
 
-        let decoder = JSONDecoder()
-        guard let invoiceResponse = try? decoder.decode(LNURLPayInvoiceResponse.self, from: data) else {
+        guard let invoiceResponse = try? JSONCoding.decode(LNURLPayInvoiceResponse.self, from: data) else {
             throw LNURLError.invalidResponse
         }
 

@@ -143,16 +143,15 @@ final class RawSQL {
             guard let db = getDB() else {
                 throw DatabaseError.executeFailed("Database handle is nil")
             }
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-            }
-            defer { sqlite3_finalize(stmt) }
+            let stmt = try statement(sql, db: db)
+            var failed = false
+            defer { release(stmt, sql: sql, failed: failed) }
 
             bindParams(stmt, params: params)
 
             let result = sqlite3_step(stmt)
             guard result == SQLITE_DONE || result == SQLITE_ROW else {
+                failed = true
                 throw DatabaseError.executeFailed(String(cString: sqlite3_errmsg(db)))
             }
             return read(db)
@@ -164,17 +163,16 @@ final class RawSQL {
             guard let db = getDB() else {
                 throw DatabaseError.executeFailed("Database handle is nil")
             }
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-            }
-            defer { sqlite3_finalize(stmt) }
+            let stmt = try statement(sql, db: db)
+            var failed = false
+            defer { release(stmt, sql: sql, failed: failed) }
 
             bindParams(stmt, params: params)
 
             var rows: [[Any?]] = []
             let colCount = sqlite3_column_count(stmt)
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            var step = sqlite3_step(stmt)
+            while step == SQLITE_ROW {
                 var row: [Any?] = []
                 for col in 0..<colCount {
                     switch sqlite3_column_type(stmt, col) {
@@ -186,8 +184,47 @@ final class RawSQL {
                     }
                 }
                 rows.append(row)
+                step = sqlite3_step(stmt)
+            }
+            // A cached statement can outlive its table: the error then comes from the step, not the prepare.
+            guard step == SQLITE_DONE else {
+                failed = true
+                throw DatabaseError.executeFailed(String(cString: sqlite3_errmsg(db)))
             }
             return rows
+        }
+    }
+
+    /// Prepared statements by SQL text, used only under `lock`; emptied when full (dynamic SQL adds many).
+    private var statements: [String: OpaquePointer] = [:]
+    private static let statementCacheLimit = 64
+
+    /// The cached statement for `sql`, prepared on first use. Call under `lock`.
+    private func statement(_ sql: String, db: OpaquePointer) throws -> OpaquePointer {
+        if let cached = statements[sql] { return cached }
+        var prepared: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK, let stmt = prepared else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        if statements.count >= Self.statementCacheLimit { finalizeStatements() }
+        statements[sql] = stmt
+        return stmt
+    }
+
+    /// Resets a statement after use; one that failed leaves the cache, to be prepared again next time.
+    private func release(_ stmt: OpaquePointer, sql: String, failed: Bool) {
+        sqlite3_reset(stmt)
+        sqlite3_clear_bindings(stmt)
+        guard failed else { return }
+        statements[sql] = nil
+        sqlite3_finalize(stmt)
+    }
+
+    /// Finalizes every cached statement. sqlite3_close fails while any statement is unfinalized.
+    func finalizeStatements() {
+        synchronized {
+            statements.values.forEach { sqlite3_finalize($0) }
+            statements.removeAll()
         }
     }
 

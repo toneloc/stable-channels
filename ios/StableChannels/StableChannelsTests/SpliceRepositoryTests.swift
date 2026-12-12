@@ -418,6 +418,16 @@ private struct CallbackSpliceChecker: SpliceBroadcastChecking {
     func checkStatus(txid _: String, endpointURLs _: [String]) async -> TxBroadcastStatus { await check() }
 }
 
+/// Answers per txid after a per-txid delay (50 ms by default).
+private struct DelayedSpliceChecker: SpliceBroadcastChecking {
+    var statuses: [String: TxBroadcastStatus] = [:]
+    var delaysMs: [String: UInt64] = [:]
+    func checkStatus(txid: String, endpointURLs _: [String]) async -> TxBroadcastStatus {
+        try? await Task.sleep(nanoseconds: (delaysMs[txid] ?? 50) * 1_000_000)
+        return statuses[txid] ?? .inconclusive
+    }
+}
+
 @MainActor
 final class SpliceFailureRecoveryTests: XCTestCase {
     private var dataDir: URL!
@@ -441,7 +451,11 @@ final class SpliceFailureRecoveryTests: XCTestCase {
     }
 
     private func makeApp(_ status: TxBroadcastStatus) -> AppState {
-        let value = AppState(spliceBroadcastChecker: RecoverySpliceChecker(result: status))
+        makeApp(checker: RecoverySpliceChecker(result: status))
+    }
+
+    private func makeApp(checker: any SpliceBroadcastChecking) -> AppState {
+        let value = AppState(spliceBroadcastChecker: checker)
         value.databaseService = db
         value.lspSpliceDefaults = UserDefaults(suiteName: defaultsSuite)
         return value
@@ -689,6 +703,48 @@ final class SpliceFailureRecoveryTests: XCTestCase {
         await app.retryPendingSpliceFailureChecks()
         XCTAssertEqual(try status(txid), "failed")
         XCTAssertFalse(app.isSweeping)
+    }
+
+    func testChecksApplyInQueueOrderWhateverAnswersFirst() async throws {
+        let stale = (0..<3).map { String(repeating: "c\($0)", count: 32) }
+        app = makeApp(checker: DelayedSpliceChecker(
+            statuses: [stale[0]: .exists, stale[1]: .inconclusive, stale[2]: .notFound, txid: .notFound],
+            delaysMs: [stale[0]: 120, stale[1]: 60, stale[2]: 30, txid: 0]
+        ))
+        try beginNegotiatedSplice()
+        for check in stale {
+            try db.spliceRepo.deferFailureCheck(txid: check, channelId: "channel", userChannelId: "7")
+        }
+        try queueFailure()
+        try db.rawSQL.execute("CREATE TABLE check_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, txid TEXT)")
+        try db.rawSQL.execute("""
+            CREATE TRIGGER log_check AFTER DELETE ON pending_splice_failure_checks
+            BEGIN INSERT INTO check_log(txid) VALUES (OLD.txid); END
+        """)
+
+        await app.retryPendingSpliceFailureChecks()
+
+        let cleared = try db.rawSQL.query("SELECT txid FROM check_log ORDER BY seq").map { $0.string(0) }
+        XCTAssertEqual(cleared, [stale[0], stale[2], txid])
+        XCTAssertEqual(try db.spliceRepo.pendingFailureChecks().map(\.txid), [stale[1]])
+        XCTAssertEqual(try status(txid), "failed")
+        XCTAssertFalse(app.isSweeping)
+    }
+
+    func testTwentyChecksRunAFewAtATime() async throws {
+        app = makeApp(checker: DelayedSpliceChecker())
+        for index in 0..<20 {
+            let check = String(format: "%064x", index)
+            try db.spliceRepo.deferFailureCheck(txid: check, channelId: "channel", userChannelId: "7")
+        }
+
+        let start = ContinuousClock.now
+        await app.retryPendingSpliceFailureChecks()
+        let elapsed = ContinuousClock.now - start
+
+        print("PERF splice failure checks 20 x 50ms: \(elapsed)")
+        XCTAssertEqual(try db.spliceRepo.pendingFailureChecks().count, 20)
+        XCTAssertLessThan(elapsed, .milliseconds(600), "one by one takes ~1000 ms")
     }
 
     func testNewSpliceDuringCheckIsNotFailedOrTornDown() async throws {

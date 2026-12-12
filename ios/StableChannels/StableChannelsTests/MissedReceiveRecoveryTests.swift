@@ -481,11 +481,101 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
         XCTAssertFalse(try repo.attachTxid(rowId: id, txid: "tx1", address: "addr", amountMsat: 2_323_000))
         XCTAssertEqual(try pending(), [Pending(txid: "tx1", sats: 2_323), Pending(txid: nil, sats: 2_323)])
     }
+
+    // MARK: - Bulk candidates
+
+    private func candidateTxids(_ paymentId: String) throws -> Set<String> {
+        Set(try service.rawSQL.query(
+            "SELECT txid FROM onchain_deposit_candidates WHERE payment_id = ?",
+            params: [.text(paymentId)]
+        ).map { $0.string(0) })
+    }
+
+    func testRecordDepositCandidatesStoresEachTxidOnceAndKeepsEarlierOnes() throws {
+        let first = Set((0..<200).map { "tx\($0)" })
+        let second = Set((150..<250).map { "tx\($0)" })
+        try repo.recordDepositCandidates(paymentId: "dep", txids: first)
+        try repo.recordDepositCandidates(paymentId: "dep", txids: second)
+        try repo.recordDepositCandidates(paymentId: "dep", txids: [])
+        try repo.recordDepositCandidates(paymentId: "other", txids: ["tx1"])
+
+        XCTAssertEqual(try candidateTxids("dep"), first.union(second))
+        XCTAssertEqual(try candidateTxids("other"), ["tx1"])
+    }
+
+    func testRecordedReceiveSatsAndStaleCompletionMatchAnyTxidInALargeSet() throws {
+        for index in 0..<200 {
+            try missed("rx\(index)", Int64(1000 + index))
+        }
+        let asked = Set((100..<300).map { "rx\($0)" })
+        let expected = Dictionary(uniqueKeysWithValues: (100..<200).map { ("rx\($0)", Int64(1000 + $0)) })
+        XCTAssertEqual(try repo.recordedReceiveSats(txids: asked), expected)
+
+        try placeholder(7_000, candidates: ["rx250", "rx260"])
+        XCTAssertEqual(try repo.completeStalePlaceholders(createdBefore: .max, walletTxids: asked), 1)
+    }
+
+    /// Benchmark: 200 candidate txids for one deposit, then a 200-txid recorded-sats lookup.
+    func testPerfRecordDepositCandidatesAndRecordedSats() throws {
+        let txids = Set((0..<200).map { "tx\($0)" })
+        let insert = try medianRunTime(reset: {
+            try service.rawSQL.execute("DELETE FROM onchain_deposit_candidates")
+        }, {
+            try repo.recordDepositCandidates(paymentId: "dep", txids: txids)
+        })
+        for index in 0..<200 {
+            try missed("tx\(index)", 1000)
+        }
+        let lookup = try medianRunTime(reset: {}, {
+            XCTAssertEqual(try repo.recordedReceiveSats(txids: txids).count, 200)
+        })
+        print("PERF recordDepositCandidates 200 txids: \(insert)")
+        print("PERF recordedReceiveSats 200 txids: \(lookup)")
+    }
 }
 
 /// The one "outputs paying an address" rule, shared by recovery, txid resolution and the
 /// confirmation address check.
 final class AddressOutputMatchingTests: XCTestCase {
+    /// The one-pass sum gives what the old filter, map and check gave, for every awkward body.
+    func testOnePassSumMatchesTheListBasedRule() {
+        func old(_ tx: [String: Any], _ address: String) -> Int64 {
+            let values = (EsploraTransaction.outputsPaying(tx, address: address) ?? [])
+                .map { $0["value"] as? Int64 ?? 0 }
+            guard !values.contains(where: { $0 <= 0 }) else { return 0 }
+            return OnchainAmount.total(of: values) ?? 0
+        }
+        let a = "bc1qaddr"
+        let bodies: [[String: Any]] = [
+            [:],
+            ["vout": [[String: Any]]()],
+            ["vout": [
+                ["scriptpubkey_address": "BC1QADDR", "value": Int64(5000)],
+                ["scriptpubkey_address": "bc1qother", "value": Int64(7)]
+            ]],
+            ["vout": [["scriptpubkey_address": a, "value": Int64(1)], ["scriptpubkey_address": a, "value": Int64(2)]]],
+            ["vout": [["scriptpubkey_address": a, "value": Int64(0)], ["scriptpubkey_address": a, "value": Int64(9)]]],
+            ["vout": [["scriptpubkey_address": a, "value": Int64(-3)]]],
+            ["vout": [["scriptpubkey_address": a]]],
+            ["vout": [["scriptpubkey_address": a, "value": "5000"]]],
+            ["vout": [["scriptpubkey_address": a, "value": Int64.max], ["scriptpubkey_address": a, "value": Int64(1)]]],
+            ["vout": [
+                ["scriptpubkey_address": a, "value": OnchainAmount.maxSats],
+                ["scriptpubkey_address": a, "value": Int64(1)]
+            ]],
+            ["vout": [["value": Int64(5)]]]
+        ]
+        for (index, tx) in bodies.enumerated() {
+            for address in [a, " BC1QADDR ", "", "bc1qnone"] {
+                XCTAssertEqual(
+                    EsploraTransaction.satsPaidTo(tx, address: address),
+                    old(tx, address),
+                    "body \(index) \(address)"
+                )
+            }
+        }
+    }
+
     func testAddressCaseAndWhitespaceDoNotChangeTheMatch() {
         let tx: [String: Any] = ["vout": [["scriptpubkey_address": "BC1QADDR", "value": Int64(5000)]]]
         XCTAssertEqual(EsploraTransaction.satsPaidTo(tx, address: "bc1qaddr"), 5000)

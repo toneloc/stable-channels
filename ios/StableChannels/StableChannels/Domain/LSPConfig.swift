@@ -20,7 +20,7 @@ struct LSPConfig: Codable, Equatable {
     static func load() -> LSPConfig {
         let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
         guard let data = shared?.data(forKey: userDefaultsKey),
-              let config = try? JSONDecoder().decode(LSPConfig.self, from: data)
+              let config = try? JSONCoding.decode(LSPConfig.self, from: data)
         else {
             return .default
         }
@@ -31,7 +31,7 @@ struct LSPConfig: Codable, Equatable {
         let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
         if isDefault {
             shared?.removeObject(forKey: Self.userDefaultsKey)
-        } else if let data = try? JSONEncoder().encode(self) {
+        } else if let data = try? JSONCoding.encode(self) {
             shared?.set(data, forKey: Self.userDefaultsKey)
         }
     }

@@ -172,6 +172,54 @@ final class Bech32Tests: XCTestCase {
         }
     }
 
+    func testParseErrorsAndCasing() throws {
+        let cases: [(input: String, error: Bech32.Error)] = [
+            ("1pzry9x0s0muk", .missingHrp),
+            ("qpzry9x8gf2tvdw0", .missingHrp),
+            ("abcdefg1qqqqq", .invalidLength),
+            ("ABC1BQQQQQQ", .invalidCharacter("b")),
+            ("\u{7F}1axkwrx", .invalidCharacter("\u{7F}")),
+            ("\u{80}1eym55h", .invalidCharacter("\u{80}")),
+            ("a\r\n1qqqqqqqq", .invalidCharacter("\r\n")),
+            ("a1qqqqqq\u{00E9}", .invalidCharacter("\u{00E9}")),
+            ("a12uel5m", .invalidChecksum)
+        ]
+        for item in cases {
+            XCTAssertThrowsError(try Bech32.decode(item.input), item.input) { error in
+                XCTAssertEqual(error as? Bech32.Error, item.error, item.input)
+            }
+        }
+        XCTAssertEqual(Bech32.verifyChecksum(bechString: "A12UEL5L"), "a")
+        let upper = Bech32.segwitScriptPubKey("BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4", expectedHrp: "bc")
+        let lower = Bech32.segwitScriptPubKey("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", expectedHrp: "bc")
+        XCTAssertEqual(upper, lower)
+        XCTAssertEqual(lower?.count, 22) // OP_0, push 20, 20-byte program: checksum stripped
+        let lnurl = "lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxjtmkxyhkcmn4wfkz7urp0yvwqajv"
+        XCTAssertEqual(
+            try Bech32.decodeLNURL(lnurl.uppercased()).absoluteString,
+            "https://service.com/api/v1/lnurl/pay"
+        )
+    }
+
+    func testParseBenchmark() {
+        let inputs = [
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4",
+            "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
+            "lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxjtmkxyhkcmn4wfkz7urp0yvwqajv"
+        ]
+        var parsed = 0
+        let time = ContinuousClock().measure {
+            for _ in 0..<5_000 {
+                for input in inputs where Bech32.verifyChecksum(bechString: input, limitLength: false) != nil {
+                    parsed += 1
+                }
+            }
+        }
+        print("BENCH Bech32.parse 20000 calls: \(time)")
+        XCTAssertEqual(parsed, 20_000)
+    }
+
     func testDecodeLNURL_missingScheme_throwsInvalidURL() throws {
         // Valid Bech32 encoding for payload "service.com/pay" (no scheme)
         let noSchemeLNURL = "lnurl1wdjhyanfvdjjucm0d5hhqcte4z2zax"

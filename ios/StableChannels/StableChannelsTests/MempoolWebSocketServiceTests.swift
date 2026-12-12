@@ -1357,6 +1357,127 @@ final class MempoolWebSocketServiceTests: XCTestCase {
         XCTAssertTrue(text.contains("\"count\":2"))
     }
 
+    /// The check every audit value used to take: box it and ask `JSONSerialization`.
+    private static func boxedJsonSafe(_ data: [String: Any]) -> [String: Any] {
+        data.mapValues { JSONSerialization.isValidJSONObject(["value": $0]) ? $0 : String(describing: $0) }
+    }
+
+    private static let jsonSafeSample: [String: Any] = {
+        struct Custom { let id = 7 }
+        let none: Int? = nil
+        let someDate: Date? = Date(timeIntervalSince1970: 0)
+        return [
+            "string": "abc", "substring": "abc".dropFirst(), "int": 42, "int64": Int64.min, "uint64": UInt64.max,
+            "int32": Int32(-3), "double": 1.5, "nan": Double.nan, "inf": Double.infinity, "float": Float(2.5),
+            "bool": true, "decimal": Decimal(string: "1.25") as Any, "none": none as Any,
+            "someInt": Int?.some(3) as Any,
+            "someDate": someDate as Any, "date": Date(timeIntervalSince1970: 0), "data": Data([1, 2]),
+            "url": URL(string: "https://example.com") as Any,
+            "uuid": UUID(uuidString: "E621E1F8-C36C-495A-93FC-0C247A3E6E5F") as Any,
+            "custom": Custom(), "ints": [1, 2], "dates": [Date(timeIntervalSince1970: 0)], "nested": [
+                "a": 1,
+                "b": ["c": "d"]
+            ],
+            "nestedDate": ["a": Date(timeIntervalSince1970: 0)], "intKeys": [1: "x"], "nsNumber": NSNumber(value: 9),
+            "nsNull": NSNull(), "set": Set([1]), "nanArray": [Double.nan], "error": URLError(.timedOut)
+        ]
+    }()
+
+    /// The fast type switch keeps each value or turns it to text exactly as the boxed check did.
+    func testJsonSafeMatchesBoxedCheck() throws {
+        func encoded(_ data: [String: Any]) throws -> String {
+            try XCTUnwrap(String(
+                data: JSONSerialization.data(withJSONObject: data, options: .sortedKeys),
+                encoding: .utf8
+            ))
+        }
+        XCTAssertEqual(
+            try encoded(AuditService.jsonSafe(Self.jsonSafeSample)),
+            try encoded(Self.boxedJsonSafe(Self.jsonSafeSample))
+        )
+    }
+
+    func testJsonSafeBenchmark() {
+        let typical: [String: Any] = ["txid": "ab12", "amount_msat": 1_000_000, "error": "timeout", "ok": true]
+        let boxed = Self.seconds { for _ in 0 ..< 10000 {
+            _ = Self.boxedJsonSafe(typical)
+        } }
+        let switched = Self.seconds { for _ in 0 ..< 10000 {
+            _ = AuditService.jsonSafe(typical)
+        } }
+        print("BENCH jsonSafe x10000: boxed \(boxed)s, current \(switched)s")
+    }
+
+    private static func seconds(_ body: () -> Void) -> Double {
+        let start = CFAbsoluteTimeGetCurrent()
+        body()
+        return CFAbsoluteTimeGetCurrent() - start
+    }
+
+    /// Lines to several paths in turn all land, in order, in their own files.
+    func testLogFileKeepsEveryLineInOrderAcrossPaths() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = dir.appendingPathComponent("a/one.log").path
+        let second = dir.appendingPathComponent("b/two.log").path
+
+        for index in 0 ..< 300 {
+            LogFile.append("\(index)\n", to: index % 3 == 0 ? second : first, maxBytes: 10_000_000)
+        }
+
+        let all = Array(0 ..< 300)
+        XCTAssertEqual(
+            try String(contentsOfFile: first, encoding: .utf8),
+            all.filter { $0 % 3 != 0 }.map { "\($0)\n" }.joined()
+        )
+        XCTAssertEqual(
+            try String(contentsOfFile: second, encoding: .utf8),
+            all.filter { $0 % 3 == 0 }.map { "\($0)\n" }.joined()
+        )
+    }
+
+    /// Appends rotate at the limit, and a rotation by `rotateIfFull` sends the next line to a fresh file.
+    func testLogFileRotatesWhileAppending() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("audit_log.txt").path
+        let rotated = LogFile.rotatedPath(for: path)
+        let line = { (index: Int) in String(format: "line-%04d\n", index) } // 10 bytes
+
+        for index in 0 ..< 25 {
+            LogFile.append(line(index), to: path, maxBytes: 100)
+        }
+        XCTAssertEqual(try String(contentsOfFile: rotated, encoding: .utf8), (10 ..< 20).map(line).joined())
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), (20 ..< 25).map(line).joined())
+
+        LogFile.rotateIfFull(path, maxBytes: 50)
+        LogFile.append(line(25), to: path, maxBytes: 100)
+        XCTAssertEqual(try String(contentsOfFile: rotated, encoding: .utf8), (20 ..< 25).map(line).joined())
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), line(25))
+    }
+
+    func testAuditLogBenchmark() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("audit_log.txt").path
+        AuditService.setLogPath(path)
+        let data: [String: Any] = ["txid": "ab12", "amount_msat": 1_000_000, "error": "timeout", "ok": true]
+
+        let audit = Self.seconds { for _ in 0 ..< 10000 {
+            AuditService.log("BENCH", data: data)
+        } }
+        let raw = Self.seconds { for index in 0 ..< 10000 {
+            LogFile.append(
+                "line \(index)\n",
+                to: path,
+                maxBytes: 100_000_000
+            )
+        } }
+
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n").count, 20000)
+        print("BENCH x10000: AuditService.log \(audit)s, LogFile.append \(raw)s")
+    }
+
     /// A burst of undecodable messages leaves one audit line, not one per message.
     func testRepeatedDecodeFailuresAreThrottled() {
         var logged: [[String: Any]] = []

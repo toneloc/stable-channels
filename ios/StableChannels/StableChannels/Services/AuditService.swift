@@ -36,6 +36,18 @@ enum AuditService {
     /// `JSONSerialization` raises, and the app crashes, on a value it cannot encode such as a `Date`;
     /// such values are logged as text.
     static func jsonSafe(_ data: [String: Any]) -> [String: Any] {
-        data.mapValues { JSONSerialization.isValidJSONObject(["value": $0]) ? $0 : String(describing: $0) }
+        data.mapValues { isJSONValue($0) ? $0 : String(describing: $0) }
+    }
+
+    /// Plain strings, integers, flags and their collections skip boxing the value for `isValidJSONObject`;
+    /// anything else still takes that check, so each value is kept or turned to text exactly as before.
+    private static func isJSONValue(_ value: Any) -> Bool {
+        switch value {
+        case is String, is Int, is Int64, is UInt64, is Int32, is UInt32, is Bool: true
+        case let number as Double: number.isFinite
+        case let array as [Any]: array.allSatisfy(isJSONValue)
+        case let dictionary as [String: Any]: dictionary.values.allSatisfy(isJSONValue)
+        default: JSONSerialization.isValidJSONObject(["value": value])
+        }
     }
 }
