@@ -209,6 +209,56 @@ class StabilityProcessingService : Service() {
      */
     private var nodeMetricsReset = false
 
+    /**
+     * Whether this run sent a payment or saw one complete. Only then does the run wait for HTLCs
+     * to settle before stopping the node, so a channel holding some unrelated stuck HTLC does not
+     * make every run wait out the cap.
+     */
+    @Volatile private var paymentActivity = false
+
+    private fun notePaymentActivity(event: Event) {
+        if (
+            event is Event.PaymentReceived ||
+                event is Event.PaymentSuccessful ||
+                event is Event.PaymentFailed
+        ) {
+            paymentActivity = true
+        }
+    }
+
+    /**
+     * Wait for this run's payments to settle off the LSP channel before the node stops (see
+     * [SettleWait]). Best effort: never throws, so the node is always stopped afterwards.
+     */
+    private fun waitForSettleBeforeStop(node: Node) {
+        if (!paymentActivity) return
+        try {
+            val lspPubkey = LspPreferencesManager.getLspPubkey(this)
+            val outcome =
+                SettleWait.await(
+                    unsettled = {
+                        SettleWait.unsettledMsat(node.listBalances().lightningBalances, lspPubkey)
+                    }
+                )
+            when (outcome) {
+                is SettleWait.Outcome.Settled ->
+                    Log.d(TAG, "HTLCs settled before stop (${outcome.waitedMs} ms)")
+                is SettleWait.Outcome.TimedOut -> {
+                    Log.w(TAG, "HTLCs still unsettled at stop: ${outcome.unsettledMsat} msat")
+                    AuditService.log(
+                        "BACKGROUND_SETTLE_TIMEOUT",
+                        mapOf(
+                            "waited_ms" to outcome.waitedMs,
+                            "unsettled_msat" to (outcome.unsettledMsat ?: -1L),
+                        ),
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Settle wait failed: ${e.message}")
+        }
+    }
+
     /** Every channel as last listed before the event at hand, for the value before a splice. */
     private var channelsSeen: Map<Pair<String, String>, ChannelValue> = emptyMap()
 
@@ -391,6 +441,7 @@ class StabilityProcessingService : Service() {
 
     private fun processStability(direction: String) {
         Log.d(TAG, "Processing stability: direction=$direction")
+        paymentActivity = false
 
         val dataDir = Constants.userDataDir(this)
         // AuditService is a process-wide singleton with no path until set, so audit calls from
@@ -486,6 +537,7 @@ class StabilityProcessingService : Service() {
             }
         } finally {
             try {
+                node?.let(::waitForSettleBeforeStop)
                 node?.stop()
             } finally {
                 LdkNodeOwner.release(LdkNodeOwner.STABILITY_SERVICE)
@@ -505,6 +557,7 @@ class StabilityProcessingService : Service() {
                 val event =
                     try {
                         runBlocking { withTimeout(1000L) { node.nextEventAsync() } }
+                            .also(::notePaymentActivity)
                     } catch (e: TimeoutCancellationException) {
                         continue
                     }
@@ -789,6 +842,7 @@ class StabilityProcessingService : Service() {
                 val event =
                     try {
                         runBlocking { withTimeout(1000L) { node.nextEventAsync() } }
+                            .also(::notePaymentActivity)
                     } catch (e: TimeoutCancellationException) {
                         continue
                     }
@@ -1064,6 +1118,7 @@ class StabilityProcessingService : Service() {
                 val event =
                     try {
                         runBlocking { withTimeout(1000L) { node.nextEventAsync() } }
+                            .also(::notePaymentActivity)
                     } catch (e: TimeoutCancellationException) {
                         continue
                     }
@@ -1367,6 +1422,8 @@ class StabilityProcessingService : Service() {
                         signedEnvelope.toByteArray(Charsets.UTF_8),
                     )
                 )
+            // Set before the call: LDK may add the HTLC even when the call then throws.
+            paymentActivity = true
             val paymentId =
                 node
                     .spontaneousPayment()
