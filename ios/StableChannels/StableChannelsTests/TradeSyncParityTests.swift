@@ -609,6 +609,19 @@ extension TradeSyncParityTests {
         // After a repair at $110,000 ($45 / 50,000) the LSP's sync raises the target: still its backing.
         XCTAssertEqual(backing(45, 50, 50_000, true), 50_000)
         XCTAssertEqual(backing(45, 50, 50_000, false), 54_545)
+        // The price returned 10% lower instead: today's price alone would keep only 44,444.
+        let afterFall: (Bool) -> UInt64? = { answers in
+            TradeProtocol.uncorrelatedSyncBacking(
+                receiverSats: 50_000,
+                currentBackingSats: 100_000,
+                currentExpectedUSD: 100,
+                sync: self.correctionSync(50, backing: 50_000),
+                price: 90_000,
+                answersWaitingSend: answers
+            )
+        }
+        XCTAssertEqual(afterFall(true), 50_000)
+        XCTAssertEqual(afterFall(false), 44_444)
     }
 
     func testUncorrelatedSyncBackingAtZeroTargetKeepsOnlyWhatTheLspBooks() {

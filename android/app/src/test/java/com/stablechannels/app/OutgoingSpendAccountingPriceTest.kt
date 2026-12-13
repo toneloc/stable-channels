@@ -6,6 +6,7 @@ import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.models.USD
 import com.stablechannels.app.services.DatabaseService
 import com.stablechannels.app.services.NodeService
+import com.stablechannels.app.services.TradeControlMessage
 import com.stablechannels.app.util.Constants
 import java.io.File
 import java.util.Date
@@ -475,6 +476,55 @@ class OutgoingSpendAccountingPriceTest {
         stabilityCheck(state)
 
         assertEquals(listOf(4_545_000L), sentMsat)
+    }
+
+    @Test
+    fun afterAPriceFallTheLspsBooksSetTheBacking() {
+        val state = appAfterSend()
+        displayOnlyPrice(state, 100_000.0)
+        paymentSucceeded(state)
+
+        // The price returns 10% lower: the repair books the send at $90,000.
+        trustedPrice(state, 90_000.0)
+        stabilityCheck(state)
+
+        // The LSP booked the 50,000 sats at $100,000: $50 backed by 50,000 sats.
+        assertTrue(syncArrives(state, lspSync(50.0, 50_000L, 1L), "12".repeat(32)))
+        assertEquals(50_000L, db.loadChannel("7")!!.backingSats)
+
+        // At $110,000 the LSP is owed $5, as its books say.
+        trustedPrice(state, 110_000.0)
+        stabilityCheck(state)
+        assertEquals(listOf(4_545_000L), sentMsat)
+    }
+
+    private fun sync(expectedUsd: Double, backingSats: Long, version: Long) =
+        TradeControlMessage.Sync(channelId, "lsp-id", expectedUsd, backingSats, version, null)
+
+    @Test
+    fun aLaterCorrectionKeepsTheWalletsOwnBacking() {
+        db.saveChannel(channelId, "7", 50.0, 50_000L, null, 110_000L, 100_000.0)
+        db.markAwaitingLspBooks("send", "7")
+        db.applyUncorrelatedSyncIfNewer(sync(50.0, 50_000L, 1L), 100_000.0)
+
+        // The send's mark is answered, though still stored: no payment check has dropped it.
+        db.applyUncorrelatedSyncIfNewer(sync(60.0, 30_000L, 2L), 100_000.0)
+
+        // $10 more at $100,000 on the wallet's own 50,000 (the rule rounds a sat down), not the
+        // LSP's 30,000.
+        assertEquals(59_999L, db.loadChannel("7")!!.backingSats)
+    }
+
+    @Test
+    fun aSyncAfterTheHourKeepsTheWalletsOwnBacking() {
+        db.saveChannel(channelId, "7", 50.0, 50_000L, null, 110_000L, 100_000.0)
+        val now = System.currentTimeMillis() / 1000
+        db.markAwaitingLspBooks("send", "7", nowSecs = now - Constants.AWAIT_LSP_BOOKS_MAX_SECS - 1)
+
+        db.applyUncorrelatedSyncIfNewer(sync(40.0, 30_000L, 1L), 100_000.0)
+
+        // $10 less at $100,000 is 10,000 fewer sats.
+        assertEquals(40_000L, db.loadChannel("7")!!.backingSats)
     }
 
     @Test

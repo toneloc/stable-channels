@@ -778,8 +778,11 @@ final class SQLitePaymentDatabase: PaymentDatabase {
             return false
         }
         defer { sqlite3_finalize(stmt) }
+        let now = Int64(Date().timeIntervalSince1970)
         bindText(stmt, 1, sync.userChannelId)
         sqlite3_bind_int64(stmt, 2, Int64(sync.syncVersion))
+        sqlite3_bind_int64(stmt, 3, now - SharedPaymentSQL.awaitLspBooksMaxSecs)
+        sqlite3_bind_int64(stmt, 4, now)
         return sqlite3_step(stmt) == SQLITE_ROW
     }
 

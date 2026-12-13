@@ -73,10 +73,13 @@ enum SharedPaymentSQL {
     (SELECT payment_id FROM awaiting_lsp_books a WHERE \(lspBooksOutOfTime) OR NOT \(lspBooksUnanswered))
     """
 
-    /// ?1 user channel id, ?2 the sync's version. Whether a sync answers a send on that channel
-    /// still waiting for the LSP's books.
-    static let syncAnswersWaitingSend =
-        "SELECT 1 FROM awaiting_lsp_books WHERE user_channel_id = ?1 AND sync_version < ?2 LIMIT 1"
+    /// ?1 user channel id, ?2 the sync's version, ?3 the oldest mark still waiting, ?4 now. Whether
+    /// a sync answers a send on that channel still waiting for the LSP's books: a mark from before
+    /// the sync's version, unanswered and inside its hour, as `anyAwaitingLspBooks` counts.
+    static let syncAnswersWaitingSend = """
+    SELECT 1 FROM awaiting_lsp_books a WHERE a.user_channel_id = ?1 AND a.sync_version < ?2 \
+    AND a.created_at >= ?3 AND a.created_at <= ?4 AND \(lspBooksUnanswered) LIMIT 1
+    """
 
     // MARK: - Channels
 

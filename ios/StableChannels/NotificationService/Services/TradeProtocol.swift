@@ -568,25 +568,26 @@ enum TradeProtocol {
         if normalizeExpectedUSD(sync.expectedUSD) == 0 {
             return min(currentBackingSats, sync.backingSats, receiverSats)
         }
+        // A sync that answers a send still waiting for the LSP's books carries the backing the LSP
+        // booked for that send, at its own price. Worked out from the target change at today's
+        // price instead, the backing ends off the LSP's whenever the price moved, and the next
+        // stability payment pays or claims the gap. The LSP's figure may lower the backing to what
+        // it booked, never raise it past what the wallet held or the channel holds. Other
+        // corrections keep the wallet's own backing, as before.
+        if answersWaitingSend, sync.backingSats > 0 {
+            let backing = min(currentBackingSats, sync.backingSats, receiverSats)
+            return backing > 0 ? backing : nil
+        }
         if currentBackingSats > 0, sync.expectedUSD == currentExpectedUSD {
             return min(currentBackingSats, receiverSats)
         }
-        guard let backing = syncBackingAfterDelta(
+        return syncBackingAfterDelta(
             receiverSats: receiverSats,
             currentBackingSats: currentBackingSats,
             currentExpectedUSD: currentExpectedUSD,
             newExpectedUSD: sync.expectedUSD,
             price: price
-        ) else { return nil }
-        // A sync that answers a send still waiting for the LSP's books carries the backing the LSP
-        // booked for it, at its own price. Worked out from the target change at today's price
-        // instead, the backing ends above the LSP's whenever the price moved (also after a repair at
-        // a higher price, when the sync raises the target), and the next payment to it pays the
-        // gap. Other corrections keep the wallet's own backing, as before.
-        if answersWaitingSend, sync.backingSats > 0 {
-            return min(backing, sync.backingSats)
-        }
-        return backing
+        )
     }
 
     /// Size, strict UTF-8 and field validation all run before signature work, so oversize or

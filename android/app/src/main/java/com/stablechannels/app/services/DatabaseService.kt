@@ -81,6 +81,11 @@ class DatabaseService(context: Context) :
         DB_VERSION,
     ) {
     companion object {
+        /** No newer sync or trade result has reached the mark's channel (table alias `a`). */
+        private const val LSP_BOOKS_UNANSWERED =
+            "EXISTS (SELECT 1 FROM channels c WHERE c.user_channel_id = a.user_channel_id " +
+                "AND c.sync_version <= a.sync_version)"
+
         private const val DB_FILENAME = "stablechannels.db"
         internal const val DB_VERSION = 4
         internal const val PENDING_SPLICE_WITHOUT_TXID_TIMEOUT_SECS = 10 * 60L
@@ -557,9 +562,7 @@ class DatabaseService(context: Context) :
         // A mark stamped while the clock ran ahead counts as run out, not as waiting longer.
         val outOfTime = "(a.created_at < ? OR a.created_at > ?)"
         val times = arrayOf(cutoff, nowSecs.toString())
-        val unanswered =
-            "EXISTS (SELECT 1 FROM channels c WHERE c.user_channel_id = a.user_channel_id " +
-                "AND c.sync_version <= a.sync_version)"
+        val unanswered = LSP_BOOKS_UNANSWERED
         val db = writableDatabase
         db.execSQL("BEGIN IMMEDIATE")
         try {
@@ -592,6 +595,30 @@ class DatabaseService(context: Context) :
             throw e
         }
     }
+
+    /**
+     * Whether a mark still waits on [userChannelId] from before [syncVersion]: unanswered (no sync
+     * or trade result has moved the channel past it) and inside its hour, as [awaitsLspBooks]
+     * counts.
+     */
+    private fun syncAnswersWaitingSend(
+        db: SQLiteDatabase,
+        userChannelId: String,
+        syncVersion: Long,
+        nowSecs: Long = System.currentTimeMillis() / 1000,
+    ): Boolean =
+        db.rawQuery(
+                "SELECT 1 FROM awaiting_lsp_books a WHERE a.user_channel_id = ? " +
+                    "AND a.sync_version < ? AND a.created_at >= ? AND a.created_at <= ? " +
+                    "AND $LSP_BOOKS_UNANSWERED LIMIT 1",
+                arrayOf(
+                    userChannelId,
+                    syncVersion.toString(),
+                    (nowSecs - Constants.AWAIT_LSP_BOOKS_MAX_SECS).toString(),
+                    nowSecs.toString(),
+                ),
+            )
+            .use { it.moveToFirst() }
 
     /** Refreshes a channel's saved balance without touching its books. */
     fun updateReceiverSats(channelId: String, receiverSats: Long) {
@@ -1781,6 +1808,14 @@ class DatabaseService(context: Context) :
             // The LSP serialises its raw target, and its reconcile can leave a sub-cent remainder;
             // that is a zero target, as the desktop's normalize_trade_expected_usd treats it.
             val syncExpected = TradeProtocol.normalizeExpectedUsd(sync.expectedUsd)
+            // A sync that answers a send still waiting for the LSP's books carries the backing the
+            // LSP booked for that send, at its own price. Worked out from the target change at
+            // today's price instead, the backing ends off the LSP's whenever the price moved, and
+            // the next stability payment pays or claims the gap. Other corrections keep the
+            // wallet's own backing, as before.
+            val answersWaitingSend =
+                sync.backingSats > 0L &&
+                    syncAnswersWaitingSend(db, localUserChannelId, sync.syncVersion)
             val localBacking =
                 // A zero-target sync keeps leftover backing only up to what the LSP still
                 // books: its signed residue settles via the stability machinery (#322), while
@@ -1788,35 +1823,21 @@ class DatabaseService(context: Context) :
                 // pre-exit allocation must be released, not paid away as phantom surplus.
                 if (syncExpected == 0.0) {
                     currentBacking.coerceAtMost(sync.backingSats).coerceAtMost(receiverSats)
+                } else if (answersWaitingSend) {
+                    // The LSP's figure may lower the backing to what it booked, never raise it
+                    // past what the wallet held or the channel holds.
+                    minOf(currentBacking, sync.backingSats, receiverSats).takeIf { it > 0L }
+                        ?: return rollbackResult(db, TradeControlApplyStatus.RETRY)
                 } else if (currentBacking > 0L && sync.expectedUsd == currentExpected) {
                     currentBacking.coerceAtMost(receiverSats)
                 } else {
-                    val backing =
-                        TradeProtocol.syncBackingAfterDelta(
-                            receiverSats,
-                            currentBacking,
-                            currentExpected,
-                            sync.expectedUsd,
-                            trustedPrice,
-                        ) ?: return rollbackResult(db, TradeControlApplyStatus.RETRY)
-                    // A sync that answers a send still waiting for the LSP's books carries the
-                    // backing the LSP booked for it, at its own price. Worked out from the target
-                    // change at today's price instead, the backing ends above the LSP's whenever
-                    // the price moved (also after a repair at a higher price, when the sync raises
-                    // the target), and the next payment to it pays the gap. Other corrections keep
-                    // the wallet's own backing, as before.
-                    val answersWaitingSend =
-                        db.rawQuery(
-                                "SELECT 1 FROM awaiting_lsp_books " +
-                                    "WHERE user_channel_id = ? AND sync_version < ? LIMIT 1",
-                                arrayOf(localUserChannelId, sync.syncVersion.toString()),
-                            )
-                            .use { it.moveToFirst() }
-                    if (answersWaitingSend && sync.backingSats > 0L) {
-                        minOf(backing, sync.backingSats)
-                    } else {
-                        backing
-                    }
+                    TradeProtocol.syncBackingAfterDelta(
+                        receiverSats,
+                        currentBacking,
+                        currentExpected,
+                        sync.expectedUsd,
+                        trustedPrice,
+                    ) ?: return rollbackResult(db, TradeControlApplyStatus.RETRY)
                 }
             val cv =
                 ContentValues().apply {

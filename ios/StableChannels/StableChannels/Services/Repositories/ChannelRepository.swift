@@ -806,9 +806,13 @@ final class ChannelRepository {
                 }
                 let currentBacking = UInt64(currentBackingSigned)
                 let receiver = UInt64(receiverSigned)
+                let nowSecs = Int64(Date().timeIntervalSince1970)
                 let answersWaitingSend = try !rawSQL.query(
                     SharedPaymentSQL.syncAnswersWaitingSend,
-                    params: [.text(channel.string(5)), .integer(Int64(sync.syncVersion))]
+                    params: [
+                        .text(channel.string(5)), .integer(Int64(sync.syncVersion)),
+                        .integer(nowSecs - SharedPaymentSQL.awaitLspBooksMaxSecs), .integer(nowSecs)
+                    ]
                 ).isEmpty
                 guard let localBacking = TradeProtocol.uncorrelatedSyncBacking(
                     receiverSats: receiver,

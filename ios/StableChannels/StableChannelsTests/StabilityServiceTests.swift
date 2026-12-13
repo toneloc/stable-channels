@@ -1766,14 +1766,14 @@ final class StabilityServiceTests: XCTestCase {
         return { sentMsat }
     }
 
-    /// The LSP's sync for the send ($50 backed by 50,000 sats) lands at $110,000.
+    /// The LSP's sync for the send ($50 backed by 50,000 sats) lands at [price].
     @MainActor
-    private func lspBooksLand(_ app: AppState, _ db: DatabaseService) throws {
+    private func lspBooksLand(_ app: AppState, _ db: DatabaseService, at price: Double = 110_000) throws {
         let sync = TradeControlMessage.Sync(
             channelId: Self.sendChannelId, userChannelId: "7", expectedUSD: 50, backingSats: 50_000,
             syncVersion: 1, correlation: nil
         )
-        XCTAssertEqual(db.channelRepo.applyUncorrelatedSyncIfNewer(sync, trustedPrice: 110_000).status, .applied)
+        XCTAssertEqual(db.channelRepo.applyUncorrelatedSyncIfNewer(sync, trustedPrice: price).status, .applied)
         let books = try XCTUnwrap(db.channelRepo.loadChannel(userChannelId: "7"))
         app.stableChannel.expectedUSD = USD(amount: books.expectedUSD)
         app.stableChannel.backingSats = books.backingSats
@@ -1841,6 +1841,51 @@ final class StabilityServiceTests: XCTestCase {
         app.runStabilityCheck()
 
         XCTAssertEqual(sent(), [4_545_000])
+    }
+
+    @MainActor
+    func testAfterAPriceFallTheLspsBooksSetTheBacking() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        let sent = recordPayments(app)
+        app.priceService.currentPrice = 100_000
+        app.handlePaymentSuccessful(paymentId: "send-1", paymentHash: "hash-1", feePaidMsat: 0)
+
+        // The price returns 10% lower: the repair books the send at $90,000.
+        app.priceService.setPriceForTesting(90_000)
+        app.runStabilityCheck()
+
+        try lspBooksLand(app, db, at: 90_000)
+        XCTAssertEqual(app.stableChannel.backingSats, 50_000)
+
+        // At $110,000 the LSP is owed $5, as its books say.
+        app.priceService.setPriceForTesting(110_000)
+        app.runStabilityCheck()
+        XCTAssertEqual(sent(), [4_545_000])
+    }
+
+    @MainActor
+    func testALaterCorrectionKeepsTheWalletsOwnBacking() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        try db.channelRepo.markAwaitingLspBooks(paymentId: "send", userChannelId: "7")
+        try lspBooksLand(app, db, at: 100_000)
+
+        // The send's mark is answered, though still stored: no payment check has dropped it.
+        let correction = TradeControlMessage.Sync(
+            channelId: Self.sendChannelId, userChannelId: "7", expectedUSD: 60, backingSats: 30_000,
+            syncVersion: 2, correlation: nil
+        )
+        XCTAssertEqual(db.channelRepo.applyUncorrelatedSyncIfNewer(correction, trustedPrice: 100_000).status, .applied)
+
+        // $10 more at $100,000 on the wallet's own 50,000, not the LSP's 30,000.
+        XCTAssertGreaterThan(try XCTUnwrap(db.channelRepo.loadChannel(userChannelId: "7")).backingSats, 59_000)
     }
 
     @MainActor
