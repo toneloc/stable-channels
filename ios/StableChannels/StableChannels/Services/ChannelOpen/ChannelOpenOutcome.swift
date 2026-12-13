@@ -7,7 +7,7 @@ enum ChannelOpenFailure: Error, Equatable {
     static let fallbackMessage = "The account could not be opened. Nothing was spent. Try again."
     static let fundedMessage = String(
         localized: "error_channel_open_failed_funded",
-        defaultValue: "Your account is being opened. Your bitcoin is in the opening channel."
+        defaultValue: "Your bitcoin is being used to open the account. Check Home for progress."
     )
 
     /// Once funded the coins are in the opening channel, whatever failed after that. Before, any failure
@@ -95,7 +95,7 @@ enum ChannelOpenCancelOutcome: Equatable {
         case .tooLate:
             String(
                 localized: "error_channel_open_cancel_too_late",
-                defaultValue: "The transaction has reached the network, so the account is still being opened."
+                defaultValue: "We can’t cancel opening right now. Check Home for the latest status."
             )
         case .failed:
             String(

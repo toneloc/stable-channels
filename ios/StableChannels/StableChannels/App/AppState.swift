@@ -706,7 +706,7 @@ class AppState {
             case .walletBusy:
                 return "Wallet is busy in another process. Please try again."
             case .interrupted:
-                return "Restore was interrupted when the app went to the background. Please try again."
+                return "Restore stopped when you left the app. Try again and keep the app open."
             }
         }
     }

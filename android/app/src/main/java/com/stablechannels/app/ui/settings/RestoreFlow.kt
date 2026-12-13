@@ -71,11 +71,11 @@ internal class RestoreFlow(
     val inputNote: String?
         get() =
             when (inputNoteKind) {
-                RestoreInputNote.TOO_MANY_WORDS -> "Seed phrase must be 12 or 24 words"
+                RestoreInputNote.TOO_MANY_WORDS -> "Enter a recovery phrase with 12 or 24 words."
                 RestoreInputNote.HIDDEN_WORDS ->
                     "Words 13 to 24 are filled. Switch to 24 words to restore."
                 RestoreInputNote.INVALID_PHRASE ->
-                    "These words do not make a valid phrase. Check each one against your backup."
+                    "This recovery phrase is not valid. Check the words and their order against your backup."
                 null -> null
             }
 
@@ -124,12 +124,13 @@ internal class RestoreFlow(
         // A second tap while a check runs would ask the LSP twice.
         if (isBusy) return null
         if (!entry.isFilled) {
-            error = inputNote ?: "Seed phrase must be 12 or 24 words"
+            error = inputNote ?: "Enter a recovery phrase with 12 or 24 words."
             return null
         }
         val input = entry.phrase
         if (!isValidMnemonic(input)) {
-            error = "Invalid seed words"
+            error =
+                "This recovery phrase is not valid. Check the words and their order against your backup."
             return null
         }
         error = null

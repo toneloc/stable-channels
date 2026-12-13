@@ -115,7 +115,7 @@ enum OnboardingIntro {
         !hasStarted && !isNodeRunning
     }
 
-    /// "I already have a wallet" waits while a node flow runs (a launch start), so restore never races it,
+    /// "Restore wallet" waits while a node flow runs (a launch start), so restore never races it,
     /// and is dropped once the intro closed: Create wallet ended it, and Home must not get the sheet.
     static func restoreCanOpen(wantsRestore: Bool, showsIntro: Bool, isNodeBusy: Bool) -> Bool {
         wantsRestore && showsIntro && !isNodeBusy

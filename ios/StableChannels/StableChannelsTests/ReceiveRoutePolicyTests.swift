@@ -96,7 +96,7 @@ final class ReceiveRoutePolicyTests: XCTestCase {
         )
         XCTAssertEqual(
             ReceiveRoutePolicy.message(.accountOpening, price: 100_000),
-            "Your account is being opened. Receiving over Lightning turns on once Stable Channels adds its side."
+            "Your Lightning account is still opening. Receiving isn’t available yet."
         )
     }
 }

@@ -64,7 +64,7 @@ enum ReceiveRoutePolicy {
         case .accountOpening:
             return String(
                 localized: "error_receive_account_opening",
-                defaultValue: "Your account is being opened. Receiving over Lightning turns on once Stable Channels adds its side."
+                defaultValue: "Your Lightning account is still opening. Receiving isn’t available yet."
             )
         case .accountClosing:
             return String(

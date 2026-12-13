@@ -31,7 +31,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Opening an account from onchain funds needs at least %@ after the network fee."
+            "value" : "You need at least %@ after the network fee to open a Lightning account."
           }
         }
       }
@@ -86,7 +86,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "The account's transaction has not reached the network. Your bitcoin is still onchain, and you can open an account again."
+            "value" : "The opening transaction hasn’t been found on the Bitcoin network. We’ll check again before cancelling. If cancellation succeeds, your bitcoin stays in your Onchain Account."
           }
         }
       }
@@ -130,7 +130,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Opening an account from onchain funds is available once your latest deposit has %lld confirmations."
+            "value" : "Your deposit needs %lld Bitcoin confirmations before you can open a Lightning account."
           }
         }
       }
@@ -141,7 +141,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Network fee (estimate)"
+            "value" : "Estimated network fee"
           }
         }
       }
@@ -174,7 +174,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Opening an account from onchain funds is available in about %llu min, once your open Lightning invoice has expired."
+            "value" : "Wait for your current Lightning invoice to expire (about %llu min) before opening an account with onchain bitcoin."
           }
         }
       }
@@ -196,7 +196,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "You can close the app. Your account is ready the next time you open the app after the confirmations."
+            "value" : "You can close the app while the opening transaction confirms. Check Home for progress when you return."
           }
         }
       }
@@ -207,7 +207,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "At first you can send over Lightning but not receive. Receiving and BTC → USD turn on once Stable Channels adds its side of your account."
+            "value" : "Once the account opens, you can send over Lightning. Receiving payments and using BTC → USD may take longer to become available."
           }
         }
       }
@@ -218,7 +218,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "At first you can send over Lightning but not receive. Receiving turns on once Stable Channels adds its side of your account."
+            "value" : "Once the account opens, you can send over Lightning. Receiving payments may take longer to become available."
           }
         }
       }
@@ -240,7 +240,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Usually under an hour"
+            "value" : "Usually under an hour."
           }
         }
       }
@@ -284,7 +284,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Transaction not on the network"
+            "value" : "Opening transaction not found"
           }
         }
       }
@@ -339,7 +339,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "The transaction has reached the network, so the account is still being opened."
+            "value" : "We can’t cancel opening right now. Check Home for the latest status."
           }
         }
       }
@@ -350,7 +350,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Your account is being opened. Your bitcoin is in the opening channel."
+            "value" : "Your bitcoin is being used to open the account. Check Home for progress."
           }
         }
       }
@@ -384,6 +384,28 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "The amount or network fee changed. Check it and tap Open account again."
+          }
+        }
+      }
+    },
+    "error_receive_account_opening" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Your Lightning account is still opening. Receiving isn’t available yet."
+          }
+        }
+      }
+    },
+    "error_channel_open_spend_locked" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Your Lightning account is still opening. Check Home for progress before trying again."
           }
         }
       }
@@ -734,7 +756,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "I already have a wallet"
+            "value" : "Restore wallet"
           }
         }
       }
@@ -822,7 +844,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Create a new wallet, or restore one you already have."
+            "value" : "Create or restore your wallet."
           }
         }
       }
@@ -855,7 +877,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Slide the bar on Home to set your target in dollars."
+            "value" : "On Home, move the slider to set your dollar target."
           }
         }
       }
@@ -866,7 +888,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Keep some steady"
+            "value" : "Set a dollar target"
           }
         }
       }
@@ -888,7 +910,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Your keys, your bitcoin. No account needed."
+            "value" : "Your keys, your bitcoin."
           }
         }
       }
@@ -921,9 +943,15 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Type each word in order, or paste the whole phrase into any box"
+            "value" : "Enter each word in order, or paste your full recovery phrase into any box."
           }
         }
+      }
+    },
+    "restore_phrase_review_instruction" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "new", "value" : "Review the recovery phrase from your backup, then tap Restore." } }
       }
     },
     "restore_phrase_title" : {
@@ -1021,7 +1049,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "The phrase brings back onchain funds, not Lightning channel state, so Lightning funds can be lost and may need a force close by the LSP. Withdraw all bitcoin first."
+            "value" : "Withdraw all bitcoin from the wallet on this phone before continuing. Your recovery phrase restores onchain funds, but not open Lightning channels. Recovering Lightning funds may require your provider to close the channel, and funds may be lost."
           }
         },
         "es" : {
@@ -1207,7 +1235,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Opening account onchain..."
+            "value" : "Opening your Lightning account…"
           }
         },
         "es" : {
@@ -10706,6 +10734,7 @@
     },
     "error_restore_failed" : {
       "localizations" : {
+        "en" : { "stringUnit" : { "state" : "new", "value" : "Couldn’t restore your wallet: " } },
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
@@ -10792,7 +10821,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Restore was interrupted when the app went to the background. Please try again."
+            "value" : "Restore stopped when you left the app. Try again and keep the app open."
           }
         },
         "es" : {
@@ -10863,7 +10892,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Seed phrase must be 12 or 24 words"
+            "value" : "Enter a recovery phrase with 12 or 24 words."
           }
         },
         "es" : {
@@ -10934,7 +10963,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Invalid seed words"
+            "value" : "This recovery phrase is not valid. Check the words and their order against your backup."
           }
         },
         "es" : {

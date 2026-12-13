@@ -135,7 +135,7 @@ class StabilizationPolicyTest {
     @Test
     fun overLimitFeedbackNamesWhatLimitsTheTrade() {
         assertEquals(
-            "Maximum additional trade: $0.00\nThat is what Stable Channels can back right now.",
+            "Maximum additional trade: $0.00\nLimited by Stable Channels’ available funding.",
             StabilizationPolicy.limitExceededMessage(0, lspLimited = true),
         )
         assertEquals(StabilizationPolicy.RESERVE_NOTE, StabilizationPolicy.limitNote(false))

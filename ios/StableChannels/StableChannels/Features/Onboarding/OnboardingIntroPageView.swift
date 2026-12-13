@@ -81,7 +81,7 @@ struct OnboardingIntroPageView: View {
         case .addFunds:
             String(localized: "onboarding_add_funds_title", defaultValue: "Add bitcoin")
         case .stability:
-            String(localized: "onboarding_stability_title", defaultValue: "Keep some steady")
+            String(localized: "onboarding_stability_title", defaultValue: "Set a dollar target")
         case .control:
             String(localized: "onboarding_control_title", defaultValue: "You stay in control")
         case .notifications:
@@ -118,7 +118,7 @@ struct OnboardingIntroPageView: View {
         case .welcome:
             String(
                 localized: "onboarding_welcome_subtitle",
-                defaultValue: "Your keys, your bitcoin. No account needed."
+                defaultValue: "Your keys, your bitcoin."
             )
         case .addFunds:
             String(
@@ -128,7 +128,7 @@ struct OnboardingIntroPageView: View {
         case .stability:
             String(
                 localized: "onboarding_stability_target",
-                defaultValue: "Slide the bar on Home to set your target in dollars."
+                defaultValue: "On Home, move the slider to set your dollar target."
             )
         case .control:
             String(
@@ -140,13 +140,13 @@ struct OnboardingIntroPageView: View {
         case .ready:
             String(
                 localized: "onboarding_ready_subtitle",
-                defaultValue: "Create a new wallet, or restore one you already have."
+                defaultValue: "Create or restore your wallet."
             )
         }
     }
 }
 
-/// "I already have a wallet": only the recovery phrase screen, with the state it needs, not all of Backup.
+/// "Restore wallet": only the recovery phrase screen, with the state it needs, not all of Backup.
 /// It opens before any wallet exists; cancelling it leaves nothing behind.
 struct OnboardingRestoreSheet: View {
     let onSuccess: () -> Void

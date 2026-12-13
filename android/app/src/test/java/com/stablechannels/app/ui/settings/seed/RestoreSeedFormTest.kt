@@ -112,7 +112,7 @@ class RestoreSeedFormTest {
         restore.onWordChanged(0, List(12) { "abandon" }.joinToString(" "))
         compose
             .onNodeWithText(
-                "These words do not make a valid phrase. Check each one against your backup."
+                "This recovery phrase is not valid. Check the words and their order against your backup."
             )
             .assertExists()
         compose.onNodeWithText("Restore").assertIsNotEnabled()
@@ -122,7 +122,7 @@ class RestoreSeedFormTest {
     fun `pasting more than 24 words shows word count error`() {
         showForm()
         restore.onWordChanged(0, "zoo $VALID_TWENTY_FOUR")
-        compose.onNodeWithText("Seed phrase must be 12 or 24 words").assertExists()
+        compose.onNodeWithText("Enter a recovery phrase with 12 or 24 words.").assertExists()
         compose.onNodeWithText("Restore").assertIsNotEnabled()
     }
 
@@ -147,7 +147,9 @@ class RestoreSeedFormTest {
     fun `the copy matches the iOS strings`() {
         showForm(warnsAboutReplacing = true)
         compose
-            .onNodeWithText("Type each word in order, or paste the whole phrase into any box")
+            .onNodeWithText(
+                "Enter each word in order, or paste your full recovery phrase into any box."
+            )
             .assertExists()
         compose.onNodeWithText("This replaces the wallet on this phone").assertExists()
     }

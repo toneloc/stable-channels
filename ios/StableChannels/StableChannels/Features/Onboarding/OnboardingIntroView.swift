@@ -158,7 +158,7 @@ struct OnboardingIntroView: View {
         case .createWallet:
             String(localized: "onboarding_create_wallet", defaultValue: "Create wallet")
         case .restore:
-            String(localized: "onboarding_have_wallet", defaultValue: "I already have a wallet")
+            String(localized: "onboarding_have_wallet", defaultValue: "Restore wallet")
         }
     }
 

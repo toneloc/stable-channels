@@ -47,7 +47,7 @@ data class StabilityNotificationCopy(val stabilityEnabled: Boolean) {
         if (stabilityEnabled) "Stability Payment Received" else "Payment Received"
     val sentTitle: String = if (stabilityEnabled) "Stability Payment Sent" else "Payment Sent"
     private val sentBodySuffix: String =
-        if (stabilityEnabled) " to maintain stable position" else ""
+        if (stabilityEnabled) " to help keep your dollar balance steady." else ""
 
     fun sentBody(sats: Long, dollars: Double): String =
         String.format(java.util.Locale.US, "Sent %d sats ($%.2f)", sats, dollars) + sentBodySuffix
@@ -158,9 +158,8 @@ object OnboardingIntro {
         !hasStarted && !isNodeRunning
 
     /**
-     * "I already have a wallet" waits while a node flow runs (a launch start), so restore never
-     * races it, and is dropped once the intro closed: Create wallet ended it, and Home must not get
-     * it.
+     * "Restore wallet" waits while a node flow runs (a launch start), so restore never races it,
+     * and is dropped once the intro closed: Create wallet ended it, and Home must not get it.
      */
     fun restoreCanOpen(wantsRestore: Boolean, showsIntro: Boolean, isNodeBusy: Boolean): Boolean =
         wantsRestore && showsIntro && !isNodeBusy

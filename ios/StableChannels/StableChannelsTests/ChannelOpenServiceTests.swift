@@ -150,7 +150,7 @@ final class ChannelOpenServiceTests: XCTestCase {
         XCTAssertEqual(outcome, .failed(.refused(ChannelOpenFailure.fundedMessage)))
         XCTAssertEqual(
             ChannelOpenFailure.fundedMessage,
-            "Your account is being opened. Your bitcoin is in the opening channel."
+            "Your bitcoin is being used to open the account. Check Home for progress."
         )
         XCTAssertEqual(store.pendingOpen?.fundingTxid, "tx1")
         XCTAssertEqual(service.pendingOpen?.fundingTxid, "tx1")
@@ -720,7 +720,7 @@ final class ChannelOpenServiceTests: XCTestCase {
         XCTAssertNil(ChannelOpenCancelOutcome.requested.message)
         XCTAssertEqual(
             ChannelOpenCancelOutcome.tooLate.message,
-            "The transaction has reached the network, so the account is still being opened."
+            "We can’t cancel opening right now. Check Home for the latest status."
         )
         XCTAssertEqual(
             ChannelOpenCancelOutcome.failed.message,

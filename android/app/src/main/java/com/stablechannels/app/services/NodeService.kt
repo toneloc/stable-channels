@@ -97,7 +97,9 @@ class NodeService(private val context: Context) {
             throw AlreadyRunningException()
         }
         // A restore phrase that fails BIP39 is rejected before the wallet is wiped or overwritten.
-        require(mnemonic == null || isValidMnemonic(mnemonic)) { "Invalid seed words" }
+        require(mnemonic == null || isValidMnemonic(mnemonic)) {
+            "This recovery phrase is not valid. Check the words and their order against your backup."
+        }
         if (!LdkNodeOwner.tryAcquire(LdkNodeOwner.MAIN_APP)) {
             throw IllegalStateException(
                 "LDK node data is already owned by ${LdkNodeOwner.currentOwner() ?: "another owner"}"
