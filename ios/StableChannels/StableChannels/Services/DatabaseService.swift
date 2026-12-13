@@ -53,6 +53,7 @@ final class DatabaseService {
     }
 
     deinit {
+        rawSQL.finalizeStatements()
         sqlite3_close(db)
     }
 

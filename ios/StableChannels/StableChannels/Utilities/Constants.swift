@@ -26,6 +26,8 @@ enum Constants {
     static let fallbackChainURL = "https://mempool.space/api"
     static let esploraChainURLs: [String] = [primaryChainURL, fallbackChainURL]
 
+    /// Most explorer lookups one batch keeps in flight: public Esplora endpoints rate-limit bursts.
+    static let esploraMaxConcurrentLookups = 4
     /// Explorer lookup order: the user's configured chain first, then the defaults, deduplicated.
     static func chainLookupURLs(preferred: String) -> [String] {
         ([preferred] + esploraChainURLs).reduce(into: []) { urls, url in

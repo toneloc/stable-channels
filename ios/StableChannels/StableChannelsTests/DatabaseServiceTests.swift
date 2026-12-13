@@ -873,6 +873,72 @@ final class DatabaseServiceTests: XCTestCase {
         XCTAssertEqual(newDayCount, 1)
     }
 
+    func testBackfillHourlyPricesKeepsThirtyMinuteDedupAcrossStoredAndBatchRows() throws {
+        let base: Int64 = 1_700_000_000
+        for ts in [base, base + 7200] {
+            try service.rawSQL.execute(
+                "INSERT INTO price_history (price, source, timestamp) VALUES (1, 'live', ?)",
+                params: [.integer(ts)]
+            )
+        }
+        let candles: [(timestamp: Int64, price: Double)] = [
+            (base + 10800, 4), // new
+            (base + 1800, 2), // exactly 30 min from a stored row: skipped
+            (base + 3601, 3), // 1801 s from both stored rows: new
+            (base + 4000, 3), // within 30 min of the candle above: skipped
+            (base - 1801, 1), // new
+            (base + 10800, 4) // duplicate of the first candle in the batch: skipped
+        ]
+
+        XCTAssertEqual(try service.priceRepo.backfillHourlyPrices(candles), 3)
+        let stamps = try service.rawSQL.query("SELECT timestamp FROM price_history ORDER BY timestamp")
+            .map { $0.int64(0) }
+        XCTAssertEqual(stamps, [base - 1801, base, base + 3601, base + 7200, base + 10800])
+    }
+
+    func testBackfillDailyPricesCountsADateRepeatedInTheBatchOnce() throws {
+        let candles: [(date: String, open: Double, high: Double, low: Double, close: Double, volume: Double?)] = [
+            ("2026-01-02", 1, 1, 1, 1, nil),
+            ("2026-01-01", 2, 2, 2, 2, nil),
+            ("2026-01-02", 3, 3, 3, 3, 9)
+        ]
+        XCTAssertEqual(try service.priceRepo.backfillDailyPrices(candles), 2)
+        let rows = try service.rawSQL.query("SELECT date, close, volume FROM daily_prices ORDER BY date")
+        XCTAssertEqual(rows.map { $0.string(0) }, ["2026-01-01", "2026-01-02"])
+        XCTAssertEqual(rows.map { $0.double(1) }, [2, 3], "the last candle for a date wins")
+        XCTAssertEqual(rows.last?.optDouble(2), 9)
+    }
+
+    /// Benchmark: 1,440 hourly candles over a table already holding every other hour.
+    func testPerfBackfillHourlyPrices() throws {
+        let base: Int64 = 1_700_000_000
+        for size in [720, 1440] {
+            let candles = (0..<size).map { (timestamp: base + Int64($0) * 3600, price: Double($0)) }
+            let time = try medianRunTime(reset: {
+                try service.rawSQL.execute("DELETE FROM price_history")
+                _ = try service.priceRepo
+                    .backfillHourlyPrices(candles.enumerated().filter { $0.offset.isMultiple(of: 2) }.map(\.element))
+            }, {
+                XCTAssertEqual(try service.priceRepo.backfillHourlyPrices(candles), size / 2)
+            })
+            print("PERF backfillHourlyPrices \(size) candles: \(time)")
+        }
+    }
+
+    /// Benchmark: 720 daily candles over a table already holding half of them.
+    func testPerfBackfillDailyPrices() throws {
+        let day = Date(timeIntervalSince1970: 1_600_000_000)
+        let candles: [(date: String, open: Double, high: Double, low: Double, close: Double, volume: Double?)] =
+            (0..<720).map { (DailyPriceKey.string(from: day.addingTimeInterval(Double($0) * 86400)), 1, 1, 1, 1, nil) }
+        let time = try medianRunTime(reset: {
+            try service.rawSQL.execute("DELETE FROM daily_prices")
+            _ = try service.priceRepo.backfillDailyPrices(Array(candles.prefix(360)))
+        }, {
+            XCTAssertEqual(try service.priceRepo.backfillDailyPrices(candles), 360)
+        })
+        print("PERF backfillDailyPrices 720 candles: \(time)")
+    }
+
     // MARK: - Query Indexes & Deduplication Tests
 
     func testCustomQueryIndexesAndUniquePaymentIdCreated() throws {
@@ -1051,6 +1117,68 @@ final class DatabaseServiceTests: XCTestCase {
         try sql.execute("CREATE TABLE race (grp INTEGER)")
         try sql.execute("INSERT INTO race (grp) VALUES (1), (2), (2)")
         return (sql, { fetchesSinceArmed = 0 })
+    }
+
+    // MARK: - Statement reuse
+
+    /// Statements are reused per SQL text: each call must leave none running (a running statement
+    /// holds a read lock the notification extension would wait on), and closing must succeed.
+    func testRawSQLReusedStatementsLeaveNoneRunningAndCloseCleanly() throws {
+        var handle: OpaquePointer?
+        guard sqlite3_open(":memory:", &handle) == SQLITE_OK, let db = handle else {
+            throw DatabaseError.openFailed("in-memory database")
+        }
+        let sql = RawSQL(getDB: { db })
+        func assertNoneRunning(line: UInt = #line) {
+            var stmt = sqlite3_next_stmt(db, nil)
+            while let current = stmt {
+                XCTAssertEqual(sqlite3_stmt_busy(current), 0, "statement left running", line: line)
+                stmt = sqlite3_next_stmt(db, current)
+            }
+        }
+        let insert = "INSERT INTO t (a, b) VALUES (?, ?)"
+        try sql.execute("CREATE TABLE t (a INTEGER UNIQUE, b TEXT)")
+        try sql.execute(insert, params: [.integer(1), .text("x")])
+        XCTAssertThrowsError(try sql.execute(insert, params: [.integer(1), .text("y")]))
+        assertNoneRunning()
+        XCTAssertEqual(try sql.executeReturningRowId(insert, params: [.integer(2), .null]), 2)
+        try sql.execute("SELECT a FROM t ORDER BY a")
+        assertNoneRunning()
+        let select = "SELECT b FROM t WHERE a = ?"
+        XCTAssertEqual(try sql.query(select, params: [.integer(1)]).first?.optString(0), "x")
+        XCTAssertEqual(try sql.query(select, params: [.integer(2)]).first?.count, 1)
+        XCTAssertNil(try sql.query(select, params: [.integer(2)]).first?.optString(0))
+        XCTAssertEqual(try sql.query("SELECT a, b FROM t ORDER BY a").count, 2)
+        assertNoneRunning()
+
+        sql.finalizeStatements()
+        XCTAssertNil(sqlite3_next_stmt(db, nil))
+        XCTAssertEqual(sqlite3_close(db), SQLITE_OK)
+    }
+
+    /// Benchmark: 1,000 single-row reads and 1,000 inserts in one transaction through RawSQL.
+    func testPerfRawSQLRepeatedStatements() throws {
+        let rawSQL = service.rawSQL
+        let reads = try medianRunTime(reset: {}, {
+            for index in 0..<1000 {
+                _ = try rawSQL.query(
+                    "SELECT price FROM price_history WHERE timestamp > ? LIMIT 1",
+                    params: [.integer(Int64(index))]
+                )
+            }
+        })
+        let writes = try medianRunTime(reset: { try rawSQL.execute("DELETE FROM price_history") }, {
+            try rawSQL.inTransaction {
+                for index in 0..<1000 {
+                    try rawSQL.execute(
+                        "INSERT INTO price_history (price, source, timestamp) VALUES (?, 'bench', ?)",
+                        params: [.real(1), .integer(Int64(index))]
+                    )
+                }
+            }
+        })
+        print("PERF RawSQL 1000 queries: \(reads)")
+        print("PERF RawSQL 1000 inserts: \(writes)")
     }
 
     // MARK: - Mobile trade-result protocol
@@ -3114,4 +3242,15 @@ extension DatabaseServiceTests {
         XCTAssertFalse(service.onchainRepo.isOwnReceiveAddress("bc1qexternal", currentReceiveAddress: "bc1qnew"))
         XCTAssertFalse(service.onchainRepo.isOwnReceiveAddress(nil, currentReceiveAddress: "bc1qnew"))
     }
+}
+
+/// Median wall time of `work` over `runs` runs on the monotonic clock, calling `reset` before each.
+func medianRunTime(runs: Int = 5, reset: () throws -> Void, _ work: () throws -> Void) rethrows -> Duration {
+    let clock = ContinuousClock()
+    var times: [Duration] = []
+    for _ in 0..<runs {
+        try reset()
+        times.append(try clock.measure(work))
+    }
+    return times.sorted()[runs / 2]
 }

@@ -93,7 +93,7 @@ enum CryptoService {
     // MARK: - Checksum
 
     static func checksum(of data: Data) -> String {
-        SHA256.hash(data: data).compactMap { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: data).hexString
     }
 
     // MARK: - File Export Encryption (passphrase-based)
@@ -110,7 +110,7 @@ enum CryptoService {
         let key = try deriveKey(passphrase: passphrase, salt: salt)
 
         let payload = EncryptedPayload(version: FileHeader.currentVersion, mnemonic: mnemonic, createdAt: Date())
-        let payloadData = try JSONEncoder().encode(payload)
+        let payloadData = try JSONCoding.encode(payload)
 
         let sealedBox = try AES.GCM.seal(payloadData, using: key)
 
@@ -150,7 +150,7 @@ enum CryptoService {
         let sealedBox = try AES.GCM.SealedBox(combined: encrypted)
         let decryptedData = try AES.GCM.open(sealedBox, using: key)
 
-        let payload = try JSONDecoder().decode(EncryptedPayload.self, from: decryptedData)
+        let payload = try JSONCoding.decode(EncryptedPayload.self, from: decryptedData)
         return BackupFile(
             metadata: BackupMetadata(version: payload.version, checksum: "", timestamp: payload.createdAt,
                                      network: .bitcoin, cipher: .aes256gcm),
@@ -163,7 +163,7 @@ enum CryptoService {
 
     static func encrypt(mnemonic: String, key: SymmetricKey) throws -> (data: Data, checksum: String) {
         let payload = EncryptedPayload(version: FileHeader.currentVersion, mnemonic: mnemonic, createdAt: Date())
-        let payloadData = try JSONEncoder().encode(payload)
+        let payloadData = try JSONCoding.encode(payload)
 
         let sealedBox = try AES.GCM.seal(payloadData, using: key)
 
@@ -197,7 +197,7 @@ enum CryptoService {
         let sealedBox = try AES.GCM.SealedBox(combined: encrypted)
         let decryptedData = try AES.GCM.open(sealedBox, using: key)
 
-        let payload = try JSONDecoder().decode(EncryptedPayload.self, from: decryptedData)
+        let payload = try JSONCoding.decode(EncryptedPayload.self, from: decryptedData)
         return BackupFile(
             metadata: BackupMetadata(version: payload.version, checksum: "", timestamp: payload.createdAt,
                                      network: .bitcoin, cipher: .aes256gcm),

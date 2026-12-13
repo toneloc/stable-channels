@@ -75,7 +75,7 @@ extension ChannelOpenStore {
     func readPendingOpen(log: (String, [String: Any]) -> Void) -> PendingChannelOpen? {
         guard let data = pendingOpenData else { return nil }
         do {
-            return try JSONDecoder().decode(PendingChannelOpen.self, from: data)
+            return try JSONCoding.decode(PendingChannelOpen.self, from: data)
         } catch {
             log("CHANNEL_OPEN_UNREADABLE", ["error": "\(error)"])
             return .unreadable
@@ -88,7 +88,7 @@ extension ChannelOpenStore {
             pendingOpenData = nil
             return
         }
-        do { pendingOpenData = try JSONEncoder().encode(open) } catch {
+        do { pendingOpenData = try JSONCoding.encode(open) } catch {
             log("CHANNEL_OPEN_UNSAVED", ["error": "\(error)"])
         }
     }
@@ -131,12 +131,12 @@ final class UserDefaultsChannelOpenStore: ChannelOpenStore {
         get {
             guard let data = defaults?.data(forKey: Self.endedOpenKey) else { return nil }
             do {
-                return try JSONDecoder().decode(EndedOpen.self, from: data)
+                return try JSONCoding.decode(EndedOpen.self, from: data)
             } catch {
                 AuditService.log("CHANNEL_OPEN_ENDED_UNREADABLE", data: ["error": "\(error)"])
                 return nil
             }
         }
-        set { defaults?.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: Self.endedOpenKey) }
+        set { defaults?.set(newValue.flatMap { try? JSONCoding.encode($0) }, forKey: Self.endedOpenKey) }
     }
 }
