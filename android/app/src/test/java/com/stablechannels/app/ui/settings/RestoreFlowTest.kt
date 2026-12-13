@@ -99,7 +99,7 @@ class RestoreFlowTest {
         flow.onWordChanged(0, "abandon")
         flow.onWordChanged(1, "about")
         assertNull(flow.startCheck())
-        assertEquals("Seed phrase must be 12 or 24 words", flow.error)
+        assertEquals("Enter a recovery phrase with 12 or 24 words.", flow.error)
         assertFalse(flow.isBusy)
     }
 
@@ -108,7 +108,10 @@ class RestoreFlowTest {
         val flow = RestoreFlow { it != PHRASE }
         flow.onWordChanged(0, PHRASE)
         assertNull(flow.startCheck())
-        assertEquals("Invalid seed words", flow.error)
+        assertEquals(
+            "This recovery phrase is not valid. Check the words and their order against your backup.",
+            flow.error,
+        )
         assertFalse(flow.isBusy)
         assertNull(flow.warning)
     }
@@ -150,7 +153,7 @@ class RestoreFlowTest {
         val flow = RestoreFlow { true }
         flow.onWordChanged(0, "zoo $PHRASE_24")
         assertFalse(flow.canRestore)
-        assertEquals("Seed phrase must be 12 or 24 words", flow.inputNote)
+        assertEquals("Enter a recovery phrase with 12 or 24 words.", flow.inputNote)
     }
 
     @Test

@@ -42,7 +42,7 @@ struct HomeSavingsSectionView: View {
                         actionRow(
                             String(
                                 localized: "channel_open_unseen_row",
-                                defaultValue: "Transaction not on the network"
+                                defaultValue: "Opening transaction not found"
                             ),
                             button: String(localized: "channel_open_cancel_button", defaultValue: "Cancel")
                         ) { confirmCancelOpen = true }
@@ -105,7 +105,7 @@ struct HomeSavingsSectionView: View {
         } message: {
             Text(String(
                 localized: "channel_open_cancel_text",
-                defaultValue: "The account's transaction has not reached the network. Your bitcoin is still onchain, and you can open an account again."
+                defaultValue: "The opening transaction hasn’t been found on the Bitcoin network. We’ll check again before cancelling. If cancellation succeeds, your bitcoin stays in your Onchain Account."
             ))
         }
     }
@@ -200,7 +200,7 @@ struct HomeSavingsSectionView: View {
         case .channelClosingNoLink:
             String(localized: "info_close_pending_confirmation", defaultValue: "Channel closing - pending confirmation")
         case .channelOpening:
-            String(localized: "status_account_opening", defaultValue: "Opening account onchain...")
+            String(localized: "status_account_opening", defaultValue: "Opening your Lightning account…")
         }
     }
 

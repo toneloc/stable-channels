@@ -24,16 +24,16 @@ struct ChannelOpenSheet: View {
             ),
             String(
                 localized: "channel_open_note_close_app",
-                defaultValue: "You can close the app. Your account is ready the next time you open the app after the confirmations."
+                defaultValue: "You can close the app while the opening transaction confirms. Check Home for progress when you return."
             ),
             StabilitySurface.current.showsStablePosition
                 ? String(
                     localized: "channel_open_note_receive",
-                    defaultValue: "At first you can send over Lightning but not receive. Receiving and BTC \u{2192} USD turn on once Stable Channels adds its side of your account."
+                    defaultValue: "Once the account opens, you can send over Lightning. Receiving payments and using BTC → USD may take longer to become available."
                 )
                 : String(
                     localized: "channel_open_note_receive_only",
-                    defaultValue: "At first you can send over Lightning but not receive. Receiving turns on once Stable Channels adds its side of your account."
+                    defaultValue: "Once the account opens, you can send over Lightning. Receiving payments may take longer to become available."
                 )
         ]
     }
@@ -49,7 +49,7 @@ struct ChannelOpenSheet: View {
                         )
                         Divider()
                         row(
-                            String(localized: "channel_open_fee", defaultValue: "Network fee (estimate)"),
+                            String(localized: "channel_open_fee", defaultValue: "Estimated network fee"),
                             model.quote?.feeSats
                         )
                         Divider()
@@ -62,7 +62,7 @@ struct ChannelOpenSheet: View {
                             String(localized: "channel_open_ready_in", defaultValue: "Ready in"),
                             text: String(
                                 localized: "channel_open_ready_in_value",
-                                defaultValue: "Usually under an hour"
+                                defaultValue: "Usually under an hour."
                             )
                         )
                     }
@@ -105,7 +105,9 @@ struct ChannelOpenSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     // While opening this only closes the sheet: the saved open goes on and Home shows it.
-                    Button(String(localized: "button_cancel", defaultValue: "Cancel")) { dismiss() }
+                    Button(model.isOpening
+                        ? String(localized: "button_close", defaultValue: "Close")
+                        : String(localized: "button_cancel", defaultValue: "Cancel")) { dismiss() }
                 }
             }
         }

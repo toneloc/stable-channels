@@ -542,7 +542,7 @@ final class ChannelOpenLifecycleTests: XCTestCase {
         XCTAssertTrue(open(id: "u1", funding: "tx1").locksOnchainSpend)
         XCTAssertEqual(
             PendingChannelOpen.spendLockedMessage,
-            "Your account is being opened. On-chain sends are paused until it's ready."
+            "Your Lightning account is still opening. Check Home for progress before trying again."
         )
     }
 
@@ -701,7 +701,7 @@ final class ChannelOpenCopyTests: XCTestCase {
     func testHomeExplainsOnlyTheBlocksTheUserCanWaitOut() {
         XCTAssertEqual(
             ChannelOpenPolicy.blockedNote(.belowMinimum, invoiceSecsLeft: 0),
-            "Opening an account from onchain funds needs at least \(UInt64(10_000).satsFormatted) after the network fee."
+            "You need at least \(UInt64(10_000).satsFormatted) after the network fee to open a Lightning account."
         )
         let others: [ChannelOpenPolicy.Reason] = [
             .noFunds, .opening, .waitingForConfirmation, .closing, .moveInFlight, .channelExists,
@@ -712,7 +712,7 @@ final class ChannelOpenCopyTests: XCTestCase {
         }
         XCTAssertEqual(
             ChannelOpenPolicy.blockedNote(.depositSettling, invoiceSecsLeft: 0),
-            "Opening an account from onchain funds is available once your latest deposit has 3 confirmations."
+            "Your deposit needs 3 Bitcoin confirmations before you can open a Lightning account."
         )
     }
 
@@ -722,8 +722,8 @@ final class ChannelOpenCopyTests: XCTestCase {
         for (secs, minutes) in rows {
             XCTAssertEqual(
                 ChannelOpenPolicy.blockedNote(.invoiceLive, invoiceSecsLeft: secs),
-                "Opening an account from onchain funds is available in about \(minutes) min, "
-                    + "once your open Lightning invoice has expired.",
+                "Wait for your current Lightning invoice to expire (about \(minutes) min) "
+                    + "before opening an account with onchain bitcoin.",
                 "\(secs)s"
             )
         }

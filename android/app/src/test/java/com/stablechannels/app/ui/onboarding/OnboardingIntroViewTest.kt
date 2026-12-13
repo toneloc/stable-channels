@@ -111,7 +111,7 @@ class OnboardingIntroViewTest {
     }
 
     @Test
-    fun `ready page triggers restore exit when I already have a wallet is tapped`() {
+    fun `ready page triggers restore exit when Restore wallet is tapped`() {
         var exit: OnboardingIntroExit? = null
         compose.setContent {
             OnboardingIntroView(
@@ -124,7 +124,7 @@ class OnboardingIntroViewTest {
             )
         }
         compose.onNodeWithText("Ready when you are").assertIsDisplayed()
-        compose.onNodeWithText("I already have a wallet").performClick()
+        compose.onNodeWithText("Restore wallet").performClick()
         assertEquals(OnboardingIntroExit.RESTORE, exit)
     }
 
@@ -141,9 +141,7 @@ class OnboardingIntroViewTest {
             )
         }
         compose.onNodeWithText("Need help? Email support@stablechannels.com").assertIsDisplayed()
-        compose
-            .onNodeWithText("Create a new wallet, or restore one you already have.")
-            .assertExists()
+        compose.onNodeWithText("Create or restore your wallet.").assertExists()
     }
 
     @Test
@@ -182,7 +180,7 @@ class OnboardingIntroViewTest {
             compose.onNodeWithText("Continue").performClick()
             compose.onNodeWithText("Add bitcoin").assertIsDisplayed()
             compose.onNodeWithText("Continue").performClick()
-            compose.onNodeWithText("Keep some steady").assertIsDisplayed()
+            compose.onNodeWithText("Set a dollar target").assertIsDisplayed()
         } finally {
             Settings.Global.putFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, previous)
         }

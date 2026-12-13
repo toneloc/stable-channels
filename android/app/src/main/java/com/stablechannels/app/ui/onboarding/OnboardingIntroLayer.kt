@@ -31,7 +31,7 @@ import kotlinx.coroutines.delay
 /**
  * First-launch onboarding layer over the startup screens. MainActivity starts the wallet at launch
  * as before, except while the intro waits for the wallet choice: then "Create wallet" starts it,
- * and "I already have a wallet" opens the recovery phrase restore, which starts the restored one.
+ * and "Restore wallet" opens the recovery phrase restore, which starts the restored one.
  */
 @Composable
 internal fun OnboardingIntroLayer(appState: AppState, content: @Composable () -> Unit) {
@@ -70,7 +70,7 @@ internal fun OnboardingIntroLayer(appState: AppState, content: @Composable () ->
 
     /** Waits for a running node flow, then starts only if nothing started and no node runs. */
     suspend fun startWallet(): Boolean {
-        // Create wallet answers a queued "I already have a wallet": the sheet must not open later.
+        // Create wallet answers a queued "Restore wallet": the sheet must not open later.
         wantsRestore = false
         while (isNodeBusy(appState.phase.value, appState.isSyncing.value)) delay(200L)
         val isRunning = appState.nodeService.isRunning

@@ -24,10 +24,15 @@ struct RestoreSeedSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 24) {
-                    Text(String(
-                        localized: "restore_phrase_instruction",
-                        defaultValue: "Type each word in order, or paste the whole phrase into any box"
-                    ))
+                    Text(isReadOnly
+                        ? String(
+                            localized: "restore_phrase_review_instruction",
+                            defaultValue: "Review the recovery phrase from your backup, then tap Restore."
+                        )
+                        : String(
+                            localized: "restore_phrase_instruction",
+                            defaultValue: "Enter each word in order, or paste your full recovery phrase into any box."
+                        ))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -127,7 +132,7 @@ struct RestoreSeedSheet: View {
                 .font(.subheadline.weight(.semibold))
                 Text(String(
                     localized: "restore_replace_message",
-                    defaultValue: "The phrase brings back onchain funds, not Lightning channel state, so Lightning funds can be lost and may need a force close by the LSP. Withdraw all bitcoin first."
+                    defaultValue: "Withdraw all bitcoin from the wallet on this phone before continuing. Your recovery phrase restores onchain funds, but not open Lightning channels. Recovering Lightning funds may require your provider to close the channel, and funds may be lost."
                 ))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -225,7 +230,7 @@ struct RestoreSeedSheet: View {
             restoreError = String(localized: "error_restore_interrupted")
             isRestoring = false
         } catch {
-            restoreError = String(localized: "error_restore_failed") + error.localizedDescription
+            restoreError = String(localized: "error_restore_failed", defaultValue: "Couldn’t restore your wallet: ") + error.localizedDescription
             isRestoring = false
         }
     }

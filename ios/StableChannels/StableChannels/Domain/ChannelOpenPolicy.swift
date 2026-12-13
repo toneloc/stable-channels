@@ -227,12 +227,12 @@ extension ChannelOpenPolicy {
             let minimum = minimumChannelSats.satsFormatted
             return String(
                 localized: "channel_open_below_minimum",
-                defaultValue: "Opening an account from onchain funds needs at least \(minimum) after the network fee."
+                defaultValue: "You need at least \(minimum) after the network fee to open a Lightning account."
             )
         case .depositSettling:
             return String(
                 localized: "channel_open_deposit_confirming",
-                defaultValue: "Opening an account from onchain funds is available once your latest deposit has \(minDepositConfirmations) confirmations."
+                defaultValue: "Your deposit needs \(minDepositConfirmations) Bitcoin confirmations before you can open a Lightning account."
             )
         case .closedFundsSettling:
             return String(
@@ -243,7 +243,7 @@ extension ChannelOpenPolicy {
             let minutes = max((invoiceSecsLeft + 59) / 60, 1)
             return String(
                 localized: "channel_open_invoice_live",
-                defaultValue: "Opening an account from onchain funds is available in about \(minutes) min, once your open Lightning invoice has expired."
+                defaultValue: "Wait for your current Lightning invoice to expire (about \(minutes) min) before opening an account with onchain bitcoin."
             )
         default:
             return nil

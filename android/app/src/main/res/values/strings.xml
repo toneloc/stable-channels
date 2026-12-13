@@ -27,13 +27,13 @@
 
     <!-- Recovery phrase restore -->
     <string name="restore_phrase_title">Restore wallet</string>
-    <string name="restore_phrase_instruction">Type each word in order, or paste the whole phrase into any box</string>
+    <string name="restore_phrase_instruction">Enter each word in order, or paste your full recovery phrase into any box.</string>
     <string name="restore_replace_title">This replaces the wallet on this phone</string>
-    <string name="restore_replace_message">The phrase brings back onchain funds, not Lightning channel state, so Lightning funds can be lost and may need a force close by the LSP. Withdraw all bitcoin first.</string>
+    <string name="restore_replace_message">Withdraw all bitcoin from the wallet on this phone before continuing. Your recovery phrase restores onchain funds, but not open Lightning channels. Recovering Lightning funds may require your provider to close the channel, and funds may be lost.</string>
     <string name="restore_word_count_option">%1$d words</string>
     <string name="restore_hidden_words">Words 13 to 24 are filled. Switch to 24 words to restore.</string>
-    <string name="restore_invalid_phrase">These words do not make a valid phrase. Check each one against your backup.</string>
-    <string name="error_seed_word_count">Seed phrase must be 12 or 24 words</string>
+    <string name="restore_invalid_phrase">This recovery phrase is not valid. Check the words and their order against your backup.</string>
+    <string name="error_seed_word_count">Enter a recovery phrase with 12 or 24 words.</string>
     <string name="button_restore">Restore</string>
     <string name="restoring">Restoring...</string>
     <string name="button_cancel">Cancel</string>
@@ -47,7 +47,7 @@
     <string name="onboarding_enable_notifications">Turn on notifications</string>
     <string name="button_not_now">Not now</string>
     <string name="onboarding_create_wallet">Create wallet</string>
-    <string name="onboarding_have_wallet">I already have a wallet</string>
+    <string name="onboarding_have_wallet">Restore wallet</string>
     <string name="onboarding_page_position">Page %1$d of %2$d</string>
     <string name="onboarding_consent_hint">Tick the box to continue</string>
     <string name="onboarding_consent_prefix">I agree to the&#160;</string>
@@ -55,11 +55,11 @@
     <string name="onboarding_consent_period">.</string>
     <string name="onboarding_consent_box">I agree to the privacy policy and terms of service</string>
     <string name="onboarding_welcome_title">Stable Money.\nYour Bitcoin.</string>
-    <string name="onboarding_welcome_subtitle">Your keys, your bitcoin. No account needed.</string>
+    <string name="onboarding_welcome_subtitle">Your keys, your bitcoin.</string>
     <string name="onboarding_add_funds_title">Add bitcoin</string>
     <string name="onboarding_add_funds_subtitle">Tap Receive on Home for a Lightning invoice or a bitcoin address.</string>
-    <string name="onboarding_stability_title">Keep some steady</string>
-    <string name="onboarding_stability_target">Slide the bar on Home to set your target in dollars.</string>
+    <string name="onboarding_stability_title">Set a dollar target</string>
+    <string name="onboarding_stability_target">On Home, move the slider to set your dollar target.</string>
     <string name="onboarding_control_title">You stay in control</string>
     <string name="onboarding_control_subtitle">Back up your recovery phrase in Settings. Anyone with it can spend your bitcoin.</string>
     <string name="onboarding_notifications_title">Stay connected to stay stable</string>
@@ -67,7 +67,7 @@
     <string name="onboarding_notifications_title_payments">Know when bitcoin arrives</string>
     <string name="onboarding_notifications_subtitle_payments">Turn on notifications to hear about payments as they come in, even with the app closed.</string>
     <string name="onboarding_ready_title">Ready when you are</string>
-    <string name="onboarding_ready_subtitle">Create a new wallet, or restore one you already have.</string>
+    <string name="onboarding_ready_subtitle">Create or restore your wallet.</string>
     <string name="onboarding_ready_help">Need help? Email %1$s</string>
     <string name="onboarding_creating_wallet">Creating your wallet</string>
     <string name="onboarding_wallet_ready">Your wallet is ready</string>

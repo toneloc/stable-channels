@@ -4,7 +4,7 @@ import Foundation
 struct PendingChannelOpen: Codable, Equatable {
     static let spendLockedMessage = String(
         localized: "error_channel_open_spend_locked",
-        defaultValue: "Your account is being opened. On-chain sends are paused until it's ready."
+        defaultValue: "Your Lightning account is still opening. Check Home for progress before trying again."
     )
 
     /// A saved open that cannot be read: held as funded, so receive, a second open and on-chain sends stay
