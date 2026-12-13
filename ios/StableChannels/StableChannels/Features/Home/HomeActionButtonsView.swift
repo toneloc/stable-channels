@@ -11,7 +11,6 @@ struct HomeActionButtonsView: View {
 
     // Sophisticated accent tints for the colored circular badges
     private let sendBlue = Color(red: 0.35, green: 0.65, blue: 1.0)
-    private let receiveGreen = Color(red: 0.25, green: 0.85, blue: 0.55)
     private let buyAmber = Color(red: 1.0, green: 0.62, blue: 0.25)
     private let sellPlum = Color(red: 0.78, green: 0.55, blue: 1.0)
 
@@ -28,7 +27,7 @@ struct HomeActionButtonsView: View {
                 ActionButton(
                     title: String(localized: "button_receive", defaultValue: "Receive"),
                     icon: "arrow.down",
-                    color: receiveGreen,
+                    color: .receiveGreen,
                     textColor: .primary,
                     pulse: pulseReceive && !isOffline,
                     action: onReceive

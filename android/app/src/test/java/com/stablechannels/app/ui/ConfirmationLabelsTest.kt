@@ -31,7 +31,7 @@ class ConfirmationLabelsTest {
         // That version counted to 6, so the row is still pending at 4 and Home shows it as
         // confirming. History and the details say the same until the poller completes it.
         assertFalse(ConfirmationLabels.isConfirmed("onchain", "pending", 4))
-        assertEquals("3/3 confirmed", ConfirmationLabels.status("onchain", "pending", 4))
+        assertEquals("3 of 3 confirmations", ConfirmationLabels.status("onchain", "pending", 4))
         assertEquals("3/3", ConfirmationLabels.details("onchain", "pending", 4))
     }
 
@@ -44,15 +44,18 @@ class ConfirmationLabelsTest {
 
     @Test
     fun `an onchain payment below its target shows its progress`() {
-        assertEquals("0/3 confirmed", ConfirmationLabels.status("onchain", "pending", 0))
-        assertEquals("1/3 confirmed", ConfirmationLabels.status("onchain", "pending", 1))
+        assertEquals("0 of 3 confirmations", ConfirmationLabels.status("onchain", "pending", 0))
+        assertEquals("1 of 3 confirmations", ConfirmationLabels.status("onchain", "pending", 1))
         assertEquals("1/3", ConfirmationLabels.details("onchain", "pending", 1))
     }
 
     @Test
     fun `a channel close goes by its count, since it is completed before the count is full`() {
         assertFalse(ConfirmationLabels.isConfirmed("channel_close", "completed", 3))
-        assertEquals("3/6 confirmed", ConfirmationLabels.status("channel_close", "completed", 3))
+        assertEquals(
+            "3 of 6 confirmations",
+            ConfirmationLabels.status("channel_close", "completed", 3),
+        )
         assertEquals("3/6", ConfirmationLabels.details("channel_close", "completed", 3))
         assertTrue(ConfirmationLabels.isConfirmed("channel_close", "completed", 6))
         assertTrue(ConfirmationLabels.isConfirmed("channel_close", "pending", 6))

@@ -912,6 +912,8 @@ class AppState(private val context: Context) : ViewModel() {
         get() = _nativeSats
 
     init {
+        // Before any start: the restore guard logs before an intro restore sets up the services.
+        AuditService.setLogPath(File(Constants.userDataDir(context), "audit_log.txt").absolutePath)
         val prefs = context.getSharedPreferences(BalanceCacheKey.PREFS_NAME, Context.MODE_PRIVATE)
         val cachedLightning = prefs.getLong(BalanceCacheKey.LIGHTNING, 0L)
         val cachedOnchain = prefs.getLong(BalanceCacheKey.ONCHAIN, 0L)
@@ -1289,57 +1291,60 @@ class AppState(private val context: Context) : ViewModel() {
             },
         )
 
-    fun start() {
-        nodeService.onchainSpendLocked = _pendingChannelOpen.value?.walletSynced == false
+    private val servicesInitialized = AtomicBoolean(false)
+
+    /** The services every start needs, set up once: by the first start, or an intro restore. */
+    private fun ensureInitialized() {
+        if (!servicesInitialized.compareAndSet(false, true)) return
+        // A setup that throws must run again on the next start, or no one would consume LDK events.
+        try {
+            val db = DatabaseService(context).also { databaseService = it }
+            viewModelScope.launch(Dispatchers.IO) {
+                databaseService?.seedHistoricalPrices()
+                _chartUpdateTrigger.value = System.currentTimeMillis()
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                backfillHourlyPrices()
+                backfillDailyPrices()
+            }
+            tradeService = TradeService(nodeService, db)
+            db.markExpiredTradesUncertain()
+            _pendingTradePayments.value = db.unresolvedTradePayments()
+            refreshAllTradeOutcomes(_tradeOutcomes.value.keys + _pendingTradePayments.value.keys)
+            surfaceUnseenTradeFailure()
+
+            loadChannelFromDB()
+        } catch (t: Throwable) {
+            servicesInitialized.set(false)
+            throw t
+        }
+        priceService.startAutoRefresh()
+        observeConnectivity()
+
+        // Consume LDK events. Each event carries a CompletableDeferred; completing it
+        // unblocks NodeService so it can call n.eventHandled() and fetch the next event.
         viewModelScope.launch(Dispatchers.IO) {
+            for ((event, ack) in nodeService.eventChannel) {
+                var succeeded = false
+                try {
+                    handleEvent(event)
+                    succeeded = true
+                } catch (e: Exception) {
+                    Log.e("AppState", "Event handler threw — not acknowledging", e)
+                } finally {
+                    ack.complete(succeeded)
+                }
+            }
+        }
+    }
+
+    fun start(): Job {
+        isInitialized = true
+        nodeService.onchainSpendLocked = _pendingChannelOpen.value?.walletSynced == false
+        return viewModelScope.launch(Dispatchers.IO) {
             try {
-                val db = DatabaseService(context)
-                databaseService = db
-                launch {
-                    databaseService?.seedHistoricalPrices()
-                    _chartUpdateTrigger.value = System.currentTimeMillis()
-                }
-                launch {
-                    backfillHourlyPrices()
-                    backfillDailyPrices()
-                }
-                tradeService = TradeService(nodeService, db)
-                db.markExpiredTradesUncertain()
-                _pendingTradePayments.value = db.unresolvedTradePayments()
-                refreshAllTradeOutcomes(
-                    _tradeOutcomes.value.keys + _pendingTradePayments.value.keys
-                )
-                surfaceUnseenTradeFailure()
-
-                val auditPath = File(Constants.userDataDir(context), "audit_log.txt").absolutePath
-                AuditService.setLogPath(auditPath)
-
-                // Load cached channel state so UI has correct slider/values immediately
-                loadChannelFromDB()
-                priceService.startAutoRefresh()
-                observeConnectivity()
-
-                // Consume LDK events. Each event carries a CompletableDeferred; completing it
-                // unblocks NodeService so it can call n.eventHandled() and fetch the next event.
-                launch {
-                    for ((event, ack) in nodeService.eventChannel) {
-                        var succeeded = false
-                        try {
-                            handleEvent(event)
-                            succeeded = true
-                        } catch (e: Exception) {
-                            Log.e("AppState", "Event handler threw — not acknowledging", e)
-                        } finally {
-                            ack.complete(succeeded)
-                        }
-                    }
-                }
-
-                val seedFile = File(Constants.userDataDir(context), "keys_seed")
-                val seedPhraseFile = File(Constants.userDataDir(context), "seed_phrase")
-                val hasExistingWallet = seedFile.exists() || seedPhraseFile.exists()
-
-                if (hasExistingWallet) {
+                ensureInitialized()
+                if (WalletFiles.existInAppWallet(context)) {
                     if (!_isOnline.value) {
                         AuditService.log("STARTUP_ALREADY_OFFLINE", emptyMap())
                         deferNodeStartUntilOnline()
@@ -1409,24 +1414,29 @@ class AppState(private val context: Context) : ViewModel() {
                     chainUrl = resolveChainUrl()
                     _phase.value = Phase.SYNCING
                     nodeService.start(Network.BITCOIN, chainUrl, null)
-                    cacheNodeId()
-                    resetNodeStartRetryState()
-                    _phase.value = Phase.WALLET
-                    reconcilePendingLightningPayments()
-                    refreshBalances()
-                    pollPaymentConfirmations(force = true)
-                    connectMempoolWebSocket()
-                    reregisterPushTokenIfNeeded()
-                    startStabilityTimer()
-                    coldStartPending = false
-                    viewModelScope.launch(Dispatchers.IO) {
-                        delay(3000)
-                        ensureLSPConnected()
-                    }
+                    onNewNodeStarted()
                 }
             } catch (e: Exception) {
                 handleNodeStartFailure(e, "Unknown error")
             }
+        }
+    }
+
+    /** After a node with no saved state starts: a new wallet, or one restored from its phrase. */
+    private suspend fun onNewNodeStarted() {
+        cacheNodeId()
+        resetNodeStartRetryState()
+        _phase.value = Phase.WALLET
+        reconcilePendingLightningPayments()
+        refreshBalances()
+        pollPaymentConfirmations(force = true)
+        connectMempoolWebSocket()
+        reregisterPushTokenIfNeeded()
+        startStabilityTimer()
+        coldStartPending = false
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(3000)
+            ensureLSPConnected()
         }
     }
 
@@ -1853,12 +1863,6 @@ class AppState(private val context: Context) : ViewModel() {
 
     private val isRetryingConnection = MutableStateFlow(false)
     val isRetrying: StateFlow<Boolean> = isRetryingConnection.asStateFlow()
-
-    fun hasExistingWallet(): Boolean {
-        val seedFile = File(Constants.userDataDir(context), "keys_seed")
-        val seedPhraseFile = File(Constants.userDataDir(context), "seed_phrase")
-        return seedFile.exists() || seedPhraseFile.exists()
-    }
 
     fun setPhaseWallet() {
         _phase.value = Phase.WALLET
@@ -2403,6 +2407,8 @@ class AppState(private val context: Context) : ViewModel() {
                             if (outcome.sendFailed) _statusMessage.value = outcome.message
                         }
                     recorded?.isStability == true -> {
+                        // A booked debit may have been put back.
+                        synchronized(booksLock) { publishBooksFromDB() }
                         _statusMessage.value =
                             "Stability payment failed. The wallet will retry when ready."
                     }
@@ -4070,6 +4076,7 @@ class AppState(private val context: Context) : ViewModel() {
     private fun startStabilityTimer() {
         LspSpliceHoldBridge.holder = { holdNodeForLspSplice() }
         heartbeatJob?.cancel()
+        stabilityJob?.cancel()
         FCMService.updateHeartbeat(context)
         heartbeatJob =
             viewModelScope.launch(Dispatchers.IO) {
@@ -4618,40 +4625,30 @@ class AppState(private val context: Context) : ViewModel() {
                         val kind = p.kind as? PaymentKind.Onchain ?: return@mapNotNull null
                         val msat = p.amountMsat?.toLong() ?: return@mapNotNull null
                         if (p.direction != PaymentDirection.INBOUND) return@mapNotNull null
-                        Triple(kind.txid, msat, p.latestUpdateTimestamp.toLong())
+                        TxidlessReceiveResolver.InboundTx(
+                            kind.txid,
+                            msat,
+                            p.latestUpdateTimestamp.toLong(),
+                        )
                     }
                 } catch (e: Exception) {
                     Log.w("AppState", "listPayments failed resolving receive txids: ${e.message}")
                     return@launch
                 }
-            val paying = mutableMapOf<Long, MutableList<String>>()
-            inbound.forEach { (txid, msat, seenAtSecs) ->
-                for (candidate in db.findTxidlessReceives(txid, msat, seenAtSecs)) {
-                    val rejection = candidate.id to txid
-                    if (rejection in rejectedTxidAdoptions) continue
-                    // Amount alone is ambiguous (the wallet history can hold old transactions of
-                    // the same size), so only a txid that pays the row's address qualifies.
-                    when (paymentConfirmationPass.paysToAddress(txid, candidate.address.trim())) {
-                        true -> paying.getOrPut(candidate.id) { mutableListOf() }.add(txid)
-                        false -> rejectedTxidAdoptions.add(rejection)
-                        null -> {}
-                    }
-                }
+            val adopted =
+                TxidlessReceiveResolver.resolve(
+                    inbound = inbound,
+                    db = db,
+                    rejected = rejectedTxidAdoptions,
+                    paysToAddress = paymentConfirmationPass::paysToAddress,
+                )
+            adopted.forEach { (rowId, txid) ->
+                AuditService.log(
+                    "ONCHAIN_RECEIVE_TXID_RESOLVED",
+                    mapOf("txid" to txid, "row" to rowId),
+                )
             }
-            var resolved = false
-            paying.forEach { (rowId, txids) ->
-                // A reused address can hold several same-amount payments; without a way to tell
-                // them apart, leave the row unresolved rather than guess.
-                val txid = txids.distinct().singleOrNull() ?: return@forEach
-                if (db.adoptTxidForRow(rowId, txid)) {
-                    resolved = true
-                    AuditService.log(
-                        "ONCHAIN_RECEIVE_TXID_RESOLVED",
-                        mapOf("txid" to txid, "row" to rowId),
-                    )
-                }
-            }
-            if (resolved) notifyPaymentRecorded()
+            if (adopted.isNotEmpty()) notifyPaymentRecorded()
         }
     }
 
@@ -5616,7 +5613,12 @@ class AppState(private val context: Context) : ViewModel() {
      * happened.
      */
     suspend fun startRestoredNode(mnemonic: String, channelMayExist: Boolean) {
+        isInitialized = true
+        ensureInitialized()
         ownForceClose.clear()
+        // No tick may sit in a native call while the old node stops.
+        stabilityJob?.cancelAndJoin()
+        heartbeatJob?.cancelAndJoin()
         nodeService.stop()
         // A restored seed is a different node: the old wallet's open and invoice are not its own.
         synchronized(channelOpenLock) { setPendingChannelOpen(null) }
@@ -5629,6 +5631,7 @@ class AppState(private val context: Context) : ViewModel() {
         toRemoteRecovery.startAfterRestore(fundingTxid, fundingVout, repeat = channelMayExist)
         chainUrl = resolveChainUrl()
         nodeService.start(Network.BITCOIN, chainUrl, mnemonic)
+        onNewNodeStarted()
     }
 
     private fun publishClosedChannelFunds() {

@@ -1,5 +1,6 @@
 package com.stablechannels.app.domain.lnurl
 
+import com.stablechannels.app.util.toHex
 import java.security.MessageDigest
 import java.util.Base64
 import kotlinx.serialization.json.Json
@@ -40,10 +41,7 @@ data class LnurlPayParams(
 
     /** Hex SHA-256 of the metadata; LUD-06 asks the invoice description hash to equal it. */
     val metadataHashHex: String
-        get() =
-            MessageDigest.getInstance("SHA-256").digest(metadata.toByteArray()).joinToString("") {
-                "%02x".format(it)
-            }
+        get() = MessageDigest.getInstance("SHA-256").digest(metadata.toByteArray()).toHex()
 
     /** The `text/plain` entry of the metadata, required by LUD-06. */
     val plainTextDescription: String?

@@ -95,7 +95,7 @@ actor ToRemoteRecovery {
         self.now = now
         self.log = log
         state = defaults.data(forKey: Self.stateKey)
-            .flatMap { try? JSONDecoder().decode(State.self, from: $0) } ?? State()
+            .flatMap { try? JSONCoding.decode(State.self, from: $0) } ?? State()
         state = Self.cleaned(state)
     }
 
@@ -497,7 +497,7 @@ actor ToRemoteRecovery {
 
     private func update(_ change: (inout State) -> Void) {
         change(&state)
-        if let data = try? JSONEncoder().encode(state) {
+        if let data = try? JSONCoding.encode(state) {
             defaults.set(data, forKey: Self.stateKey)
         }
     }

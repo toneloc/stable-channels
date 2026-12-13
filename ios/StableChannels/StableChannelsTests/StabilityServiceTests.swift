@@ -2185,3 +2185,29 @@ final class SharedUnitAndPriceRuleTests: XCTestCase {
         )
     }
 }
+
+final class StableChannelForgetTests: XCTestCase {
+    /// A closed channel leaves no channel and no position behind.
+    func testForgettingTheChannelClearsItsIdsAndPosition() {
+        var sc = StableChannel.default
+        sc.channelId = "c1"
+        sc.userChannelId = "u1"
+        sc.expectedUSD = USD(amount: 10)
+        sc.backingSats = 1_000
+        sc.nativeSats = 2_000
+        sc.nativeChannelBTC = Bitcoin(sats: 2_000)
+        sc.stableReceiverBTC = Bitcoin(sats: 3_000)
+        sc.stableReceiverUSD = USD(amount: 3)
+
+        sc.forgetChannel()
+
+        XCTAssertEqual(sc.channelId, "")
+        XCTAssertEqual(sc.userChannelId, "")
+        XCTAssertEqual(sc.expectedUSD, .zero)
+        XCTAssertEqual(sc.backingSats, 0)
+        XCTAssertEqual(sc.nativeSats, 0)
+        XCTAssertEqual(sc.nativeChannelBTC, .zero)
+        XCTAssertEqual(sc.stableReceiverBTC, .zero)
+        XCTAssertEqual(sc.stableReceiverUSD, .zero)
+    }
+}

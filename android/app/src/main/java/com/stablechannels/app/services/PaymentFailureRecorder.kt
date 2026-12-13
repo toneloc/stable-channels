@@ -16,13 +16,17 @@ object PaymentFailureRecorder {
     ): RecordedPaymentFailure {
         val pendingSend = db.loadPendingSend()
         // The planned id matches too: the sender may have stopped before saving that it sent.
-        if (
-            pendingSend != null &&
-                (pendingSend.paymentId == paymentId || pendingSend.plannedPaymentId == paymentId)
-        ) {
+        val ownMarker = pendingSend?.takeIf {
+            it.paymentId == paymentId || it.plannedPaymentId == paymentId
+        }
+        // A stability payment is booked when its keysend leaves, before it settles, and the
+        // failure can come before or after that booking: either way it debits nothing.
+        val stability = db.failStabilityPayment(paymentId, unbooked = ownMarker)
+        if (ownMarker != null) {
             db.clearPendingSend(paymentId)
             return RecordedPaymentFailure(isStability = true)
         }
+        if (stability != null) return RecordedPaymentFailure(isStability = true)
         if (db.tradePaymentExists(paymentId)) {
             // Signed results and already-paid fees are protected from late failure events.
             db.markTradePaymentFailed(paymentId, reasonCode)

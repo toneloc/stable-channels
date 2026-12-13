@@ -47,9 +47,9 @@ enum ToRemoteSweep {
         let tx = join([le(UInt32(2)), Data([0x00, 0x01]), inputsAndOutputs, witness, le(UInt32(0))])
         let weight = base.count * 3 + tx.count
         return Signed(
-            hex: tx.map { String(format: "%02x", $0) }.joined(),
+            hex: tx.hexString,
             vsize: (weight + 3) / 4,
-            txid: hash256(base).reversed().map { String(format: "%02x", $0) }.joined(),
+            txid: hash256(base).reversed().hexString,
             amountSats: valueSats - feeSats
         )
     }

@@ -51,6 +51,10 @@ object Constants {
 
     const val PRIMARY_CHAIN_URL = "https://blockstream.info/api"
     const val FALLBACK_CHAIN_URL = "https://mempool.space/api"
+    /**
+     * Most explorer lookups one batch keeps in flight: public Esplora endpoints rate-limit bursts.
+     */
+    const val ESPLORA_MAX_CONCURRENT_LOOKUPS = 4
     const val DEFAULT_LSP_PUBKEY =
         "0388948c5c7775a5eda3ee4a96434a270f20f5beeed7e9c99f242f21b87d658850"
     const val DEFAULT_LSP_ADDRESS = "stablechannels.com:9735"

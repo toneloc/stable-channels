@@ -161,7 +161,7 @@ final class CloudBackupService: BackupServiceProtocol {
             throw BackupError.invalidFormat
         }
 
-        let computed = SHA256.hash(data: encryptedData).compactMap { String(format: "%02x", $0) }.joined()
+        let computed = SHA256.hash(data: encryptedData).hexString
         guard computed == checksum else {
             syncStatus = .error("Checksum mismatch")
             throw BackupError.checksumMismatch

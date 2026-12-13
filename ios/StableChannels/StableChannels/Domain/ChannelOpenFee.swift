@@ -5,6 +5,12 @@ enum ChannelOpenFee {
     /// Above this share of the amount the fee is flagged; the user still decides.
     static let highFeePercent: UInt64 = 2
 
+    /// Shown with the fee when it is high; the open is still allowed.
+    static let highFeeWarning = String(
+        localized: "channel_open_fee_high",
+        defaultValue: "Network fees are currently high relative to your balance. You may want to wait for lower fees."
+    )
+
     /// P2WPKH inputs and one channel output; an open with the whole balance has no change.
     static func fundingVbytes(inputs: Int) -> UInt64 {
         54 + 68 * UInt64(max(inputs, 1))

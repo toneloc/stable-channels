@@ -18,10 +18,8 @@ struct RevealQuizSecretPhraseView: View {
         mnemonic.split(separator: " ").map(String.init)
     }
 
-    /// Fewer columns as text grows, so the longest (8-letter) words never truncate.
     private var columns: [GridItem] {
-        let count = dynamicTypeSize.isAccessibilitySize ? 1 : (dynamicTypeSize > .large ? 2 : 3)
-        return Array(repeating: GridItem(.flexible(), spacing: 8), count: count)
+        Array(repeating: GridItem(.flexible(), spacing: 8), count: dynamicTypeSize.seedGridColumnCount)
     }
 
     private func copySeedToClipboard() {
@@ -73,28 +71,13 @@ struct RevealQuizSecretPhraseView: View {
                         // 3 Equal-Sized Boxes Grid Layout
                         LazyVGrid(columns: columns, spacing: 8) {
                             ForEach(Array(wordList.enumerated()), id: \.offset) { index, word in
-                                HStack(spacing: 4) {
-                                    Text("\(index + 1).")
-                                        .font(.system(.caption, design: .monospaced).bold())
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize()
-
+                                SeedWordCell(number: index + 1) {
                                     Text(isRevealed ? word : "•••••")
                                         .font(.system(.footnote, design: .monospaced).weight(.medium))
                                         .foregroundStyle(Color.primary)
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.8)
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .frame(minHeight: 38)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color(uiColor: .systemGroupedBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .stroke(Color.revealHairline, lineWidth: 1)
-                                )
                                 .accessibilityElement(children: .combine)
                             }
                         }
@@ -202,11 +185,7 @@ struct RevealQuizSecretPhraseView: View {
             // Dismiss Done Button pinned to bottom
             Button(action: onDone) {
                 Text(String(localized: "button_done", defaultValue: "Done"))
-                    .font(.headline)
-                    .foregroundStyle(Color.revealButtonLabel)
-                    .frame(maxWidth: .infinity, minHeight: 52)
-                    .background(Color.revealButtonFill)
-                    .clipShape(Capsule())
+                    .revealPrimaryButton()
             }
             .padding(.horizontal, 24)
             .padding(.bottom, 20)
