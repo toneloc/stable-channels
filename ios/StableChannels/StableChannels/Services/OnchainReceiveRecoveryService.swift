@@ -91,11 +91,15 @@ final class OnchainReceiveRecoveryService {
         isResolvingPlaceholderTxids = true
         Task { @MainActor [weak self] in
             defer { self?.isResolvingPlaceholderTxids = false }
-            var paying: [ReceiveTxidAdoption.Candidate] = []
-            for candidate in candidates {
-                guard let row = rows[candidate.rowId] else { continue }
+            // Asked a few at a time; the answers are then applied in candidate order, as before.
+            let answers = await candidates.boundedConcurrentMap { candidate -> Bool? in
+                guard let row = rows[candidate.rowId] else { return nil }
                 // nil when no explorer answered, so the pair is retried rather than rejected.
-                switch try? await checker.receiveCheck(for: candidate.txid, paysTo: row.address).value?.paysToAddress {
+                return try? await checker.receiveCheck(for: candidate.txid, paysTo: row.address).value?.paysToAddress
+            }
+            var paying: [ReceiveTxidAdoption.Candidate] = []
+            for (candidate, answer) in zip(candidates, answers) {
+                switch answer {
                 case true?: paying.append(candidate)
                 case false?: self?.rejectedTxidAdoptions.insert(candidate)
                 case nil: break

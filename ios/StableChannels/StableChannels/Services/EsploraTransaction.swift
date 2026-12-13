@@ -10,12 +10,14 @@ enum EsploraTransaction {
         guard let txs = try? JSONSerialization.jsonObject(with: json) as? [[String: Any]] else {
             return nil
         }
+        // Normalized once for the page, not once per transaction.
+        let target = PaymentDestinationClassifier.normalizeAddress(address)
         return txs.compactMap { tx in
             guard let txid = tx["txid"] as? String else { return nil }
             let status = tx["status"] as? [String: Any]
             return MissedReceiveRecovery.receive(
                 txid: txid,
-                sats: satsPaidTo(tx, address: address),
+                sats: satsPaid(tx, toNormalized: target),
                 blockTime: status?["block_time"] as? Int64 ?? 0,
                 nowSecs: nowSecs
             )
@@ -37,8 +39,21 @@ enum EsploraTransaction {
     /// is missing, not positive, or the total is more than can exist (a hostile server must not
     /// trap the app).
     static func satsPaidTo(_ tx: [String: Any], address: String) -> Int64 {
-        let values = (outputsPaying(tx, address: address) ?? []).map { $0["value"] as? Int64 ?? 0 }
-        guard !values.contains(where: { $0 <= 0 }) else { return 0 }
+        satsPaid(tx, toNormalized: PaymentDestinationClassifier.normalizeAddress(address))
+    }
+
+    /// One pass over the outputs, with no lists built: a missing or non-positive value reads as -1, which
+    /// `OnchainAmount.total` rejects, so the result is zero exactly as when any matching value is bad.
+    private static func satsPaid(_ tx: [String: Any], toNormalized target: String) -> Int64 {
+        guard !target.isEmpty, let outputs = tx["vout"] as? [[String: Any]] else { return 0 }
+        let values = outputs.lazy
+            .filter {
+                ($0["scriptpubkey_address"] as? String).map(PaymentDestinationClassifier.normalizeAddress) == target
+            }
+            .map { output -> Int64 in
+                let value = output["value"] as? Int64 ?? 0
+                return value > 0 ? value : -1
+            }
         return OnchainAmount.total(of: values) ?? 0
     }
 }

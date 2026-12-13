@@ -40,6 +40,16 @@ struct ClosedChannelFunds: Equatable {
         }
     }
 
+    /// What LDK's Lightning balance counts for `channelIds`. A channel that closed with a funding that never
+    /// reached the network holds nothing, yet LDK lists its amount until it sees a close on chain that cannot come.
+    static func neverFundedSats(_ lightningBalances: [LightningBalance], channelIds: Set<String>) -> UInt64 {
+        lightningBalances.reduce(0) { sum, balance in
+            if case let .claimableOnChannelClose(channelId, _, amount, _, _, _, _, _) = balance,
+               channelIds.contains(channelId) { return sum + amount }
+            return sum
+        }
+    }
+
     static func isCooperative(_ reason: ClosureReason?) -> Bool {
         switch reason {
         case .legacyCooperativeClosure, .counterpartyInitiatedCooperativeClosure,

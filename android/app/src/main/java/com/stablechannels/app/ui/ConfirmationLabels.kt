@@ -24,7 +24,8 @@ object ConfirmationLabels {
     /** The status of a payment that shows its confirmations, in History and the details. */
     fun status(paymentType: String, status: String, confirmations: Int): String {
         if (isConfirmed(paymentType, status, confirmations)) return "Confirmed"
-        return "${count(confirmations, AppState.requiredConfirmationsForType(paymentType))} confirmed"
+        val required = AppState.requiredConfirmationsForType(paymentType)
+        return "${minOf(confirmations, required)} of $required confirmations"
     }
 
     /** The Confirmations value of the payment details. */

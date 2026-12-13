@@ -135,3 +135,57 @@ final class StaggeredTaskLauncherTests: XCTestCase {
         await fulfillment(of: [aCancelled], timeout: 4)
     }
 }
+
+@MainActor
+final class BoundedConcurrentMapTests: XCTestCase {
+    /// A limit of zero or less still runs one at a time, and nothing to do returns at once.
+    func testALimitBelowOneRunsOneAtATimeAndEmptyReturnsAtOnce() async {
+        var running = 0
+        var peak = 0
+        let results = await [1, 2, 3].boundedConcurrentMap(maxConcurrent: 0) { value -> Int in
+            running += 1
+            peak = max(peak, running)
+            try? await Task.sleep(nanoseconds: 5_000_000)
+            running -= 1
+            return value
+        }
+        XCTAssertEqual(results, [1, 2, 3])
+        XCTAssertEqual(peak, 1)
+        let none = await [Int]().boundedConcurrentMap { $0 }
+        XCTAssertEqual(none, [])
+    }
+
+    func testResultsKeepInputOrderWhateverFinishesFirst() async {
+        let delays: [UInt64] = [60, 0, 40, 0, 20, 0]
+        let results = await delays.boundedConcurrentMap(maxConcurrent: 4) { delay in
+            try? await Task.sleep(nanoseconds: delay * 1_000_000)
+            return delay
+        }
+        XCTAssertEqual(results, delays)
+    }
+
+    func testNeverRunsMoreThanTheLimitAtOnce() async {
+        var running = 0
+        var peak = 0
+        let results = await Array(0..<20).boundedConcurrentMap(maxConcurrent: 4) { value in
+            running += 1
+            peak = max(peak, running)
+            try? await Task.sleep(nanoseconds: 5_000_000)
+            running -= 1
+            return value * 2
+        }
+        XCTAssertEqual(results, (0..<20).map { $0 * 2 })
+        XCTAssertEqual(peak, 4)
+    }
+
+    func testTwentyLookupsOfFiftyMillisecondsTakeAboutFiveRounds() async {
+        let start = ContinuousClock.now
+        _ = await Array(0..<20).boundedConcurrentMap(maxConcurrent: 4) { value in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            return value
+        }
+        let elapsed = ContinuousClock.now - start
+        print("PERF boundedConcurrentMap 20 x 50ms, limit 4: \(elapsed)")
+        XCTAssertLessThan(elapsed, .milliseconds(600), "one by one takes ~1000 ms")
+    }
+}

@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// One status row in the Home Onchain Account card.
 struct HomeOnchainRow: Equatable {
@@ -83,6 +84,12 @@ struct HomeOnchainCard: Equatable {
     var moveButton: MoveButton?
     var rows: [HomeOnchainRow] = []
     var showsActivationHint = false
+    /// No channel yet: the balance can open an account itself.
+    var offersOpen = false
+    /// Why the balance cannot open an account yet, when the user can wait it out.
+    var openNote: String?
+    /// The open's funding never reached the network, so it can be given up.
+    var showsCancelOpen = false
     /// Always visible, below the expandable section.
     var sendRows: [HomeOnchainRow] = []
 
@@ -104,8 +111,11 @@ enum HomeOnchainRows {
         var spliceRow: PaymentRecord?
         var isChannelClosing = false
         var lastCloseTxid: String?
-        var isOpeningChannel = false
-        var fundingTxid: String?
+        /// The open rule's answer for the on-chain balance.
+        var openDecision: ChannelOpenPolicy.Decision?
+        var invoiceSecsLeft: UInt64 = 0
+        /// The saved open, while there is one.
+        var openProgress: ChannelOpenProgress?
         var lastReceiveTxid: String?
         var pendingReceives: [PaymentRecord] = []
         var pendingSends: [PaymentRecord] = []
@@ -113,7 +123,9 @@ enum HomeOnchainRows {
 
     static func card(_ inputs: Inputs) -> HomeOnchainCard? {
         // A send or splice still confirming keeps the card up after the balance reaches zero.
-        guard inputs.onchainBalanceSats > 0 || !inputs.pendingSends.isEmpty || inputs.isSweeping else { return nil }
+        // So does an open: its funding spends the whole balance.
+        guard inputs.onchainBalanceSats > 0 || !inputs.pendingSends.isEmpty || inputs.isSweeping
+            || inputs.openProgress != nil else { return nil }
 
         let receives = inputs.pendingReceives.map(receiveRow)
         var card = HomeOnchainCard(sendRows: inputs.pendingSends.map(sendRow))
@@ -136,6 +148,10 @@ enum HomeOnchainRows {
                 txid: closeTxid
             )]
                 + receives
+        } else if let progress = inputs.openProgress {
+            // A deposit that arrives meanwhile keeps its own row.
+            card.rows = [openingRow(progress)] + receives
+            card.showsCancelOpen = progress.canCancel
         } else if inputs.canMoveToChannel && inputs.spendableOnchainSats > 0 {
             if receives.isEmpty {
                 card.moveButton = .plain
@@ -148,22 +164,46 @@ enum HomeOnchainRows {
             // Only a pending send keeps the card up; show any deposit still confirming.
             card.rows = receives
         } else if inputs.spendableOnchainSats == 0 {
-            if inputs.isOpeningChannel, let fundingTxid = nonEmpty(inputs.fundingTxid) {
-                card.rows = [HomeOnchainRow(kind: .channelOpening, txid: fundingTxid)]
-            } else if !receives.isEmpty {
+            if !receives.isEmpty {
                 card.rows = receives
             } else if inputs.pendingSends.isEmpty {
                 // Unconfirmed change from our own send is not a deposit.
                 card.rows = [HomeOnchainRow(kind: .depositFallback, txid: nonEmpty(inputs.lastReceiveTxid))]
             }
             card.showsActivationHint = !inputs.hasReadyChannel
+            applyOpenDecision(&card, inputs)
         } else {
             // Confirmed funds and no channel to move them into yet; a newer deposit can still be
             // confirming beside them.
             card.rows = receives
             card.showsActivationHint = !inputs.hasReadyChannel
+            applyOpenDecision(&card, inputs)
         }
         return card
+    }
+
+    /// With no channel the balance can open an account in place of the hint, or a note says why not yet.
+    private static func applyOpenDecision(_ card: inout HomeOnchainCard, _ inputs: Inputs) {
+        guard !inputs.hasReadyChannel else { return }
+        switch inputs.openDecision {
+        case .some(.offerOpen):
+            card.offersOpen = true
+            card.showsActivationHint = false
+        case let .some(.none(reason)):
+            card.openNote = ChannelOpenPolicy.blockedNote(reason, invoiceSecsLeft: inputs.invoiceSecsLeft)
+        case .some(.offerMove), nil:
+            break
+        }
+    }
+
+    private static func openingRow(_ progress: ChannelOpenProgress) -> HomeOnchainRow {
+        HomeOnchainRow(
+            kind: .channelOpening,
+            txid: nonEmpty(progress.fundingTxid),
+            amountSats: progress.amountSats,
+            confirmations: progress.confirmations,
+            requiredConfirmations: progress.requiredConfirmations
+        )
     }
 
     /// Signed amount: USD at `btcPrice`, or spaced BTC when asked for or when the price is unknown.

@@ -164,7 +164,7 @@ enum TradeValidationError: LocalizedError, Equatable {
                 + "Keep the wallet connected and check History. Do not place the order again."
         case .unavailableInThisBuild: return "Not available in this version."
         case .lspSideUnfunded:
-            return "Your Target USD feature will become available once the provider adds funds (approximately 1 hour)."
+            return "Your Target USD feature will become available once the provider adds funds."
         case .exceedsLspBacking(let cents):
             return StabilizationPolicy.maximumMessage(cents) + "\nThat is what Stable Channels can back right now."
         case .lspSideNotLoaded:

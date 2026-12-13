@@ -70,7 +70,7 @@ actor OwnForceClose {
         self.now = now
         self.log = log
         state = defaults.data(forKey: Self.stateKey)
-            .flatMap { try? JSONDecoder().decode(State.self, from: $0) }
+            .flatMap { try? JSONCoding.decode(State.self, from: $0) }
     }
 
     var isDue: Bool { state.map { now() >= $0.nextAt } ?? false }
@@ -277,7 +277,7 @@ actor OwnForceClose {
 
     private func save(_ state: State?) {
         self.state = state
-        if let state, let data = try? JSONEncoder().encode(state) {
+        if let state, let data = try? JSONCoding.encode(state) {
             defaults.set(data, forKey: Self.stateKey)
         } else {
             defaults.removeObject(forKey: Self.stateKey)
