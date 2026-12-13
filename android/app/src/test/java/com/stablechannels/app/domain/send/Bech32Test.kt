@@ -211,6 +211,34 @@ class Bech32Test {
         assertEquals("abc", Bech32.stripLightningScheme("LIGHTNING:abc"))
     }
 
+    @Test
+    fun `uppercase and lowercase decode identically and invalid edge cases fail consistently`() {
+        val lower = "abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw"
+        val upper = lower.uppercase()
+        val decodedLower = Bech32.decode(lower)
+        val decodedUpper = Bech32.decode(upper)
+        assertEquals(decodedLower.hrp, decodedUpper.hrp)
+        assertTrue(decodedLower.data.contentEquals(decodedUpper.data))
+
+        assertTrue(Bech32.isValidSegwitAddress("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", "bc"))
+        assertTrue(Bech32.isValidSegwitAddress("BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4", "bc"))
+
+        val lnurl = "lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxjtmkxyhkcmn4wfkz7urp0yvwqajv"
+        assertEquals(Bech32.decodeLnurl(lnurl), Bech32.decodeLnurl(lnurl.uppercase()))
+
+        assertEquals(Bech32.Failure.INVALID_LENGTH, failureOf { Bech32.decode("a12uel5") })
+        assertEquals(Bech32.Failure.INVALID_LENGTH, failureOf { Bech32.decode("abcdefg1qqqqq") })
+        assertEquals(Bech32.Failure.MISSING_HRP, failureOf { Bech32.decode("1pzry9x0s0muk") })
+        assertEquals(Bech32.Failure.INVALID_CHARACTER, failureOf { Bech32.decode("ABC1BQQQQQQ") })
+        assertEquals(
+            Bech32.Failure.INVALID_CHARACTER,
+            failureOf { Bech32.decode("a1qqqqqq\u00E9") },
+        )
+        assertEquals(Bech32.Failure.MIXED_CASE, failureOf { Bech32.decode("Abc1qqqqqq") })
+        assertEquals(Bech32.Failure.MIXED_CASE, failureOf { Bech32.decode("Ébc1qqqqqq") })
+        assertEquals(Bech32.Failure.INVALID_CHECKSUM, failureOf { Bech32.decode("a12uel5m") })
+    }
+
     /** BIP-173 encoder for building LNURL fixtures; the codec under test only decodes. */
     private fun encodeLnurl(payload: ByteArray): String {
         val charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"

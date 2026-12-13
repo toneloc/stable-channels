@@ -2,6 +2,7 @@ package com.stablechannels.app.services
 
 import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.toHex
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
@@ -118,7 +119,7 @@ object TradeProtocol {
         if (value.isFinite() && value >= 0.0 && value < 0.01) 0.0 else value
 
     fun requestHash(payload: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it) }
+        MessageDigest.getInstance("SHA-256").digest(payload).toHex()
 
     fun expectedTradeFeeMsat(
         oldExpectedUsd: Double,
@@ -602,5 +603,5 @@ object TradeProtocol {
     }
 
     private fun randomIdentifier(): String =
-        ByteArray(32).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+        ByteArray(32).also { SecureRandom().nextBytes(it) }.toHex()
 }
