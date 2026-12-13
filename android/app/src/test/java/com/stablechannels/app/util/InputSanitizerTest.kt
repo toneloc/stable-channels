@@ -1,5 +1,7 @@
 package com.stablechannels.app.util
 
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -28,5 +30,46 @@ class InputSanitizerTest {
         assertEquals("12.345", InputSanitizer.decimal("12.3456", maxDecimals = 3))
         assertEquals("12", InputSanitizer.decimal("12.3456", maxDecimals = 0))
         assertEquals("0.12345678", InputSanitizer.decimal("0.123456789", maxDecimals = 8))
+    }
+
+    /** Types [ch] at the cursor of [field], as the keyboard does. */
+    private fun type(field: TextFieldValue, ch: String): TextFieldValue {
+        val at = field.selection.end
+        val text = field.text.substring(0, at) + ch + field.text.substring(at)
+        return InputSanitizer.decimalEdit(TextFieldValue(text, TextRange(at + ch.length)))
+    }
+
+    @Test
+    fun `typing dot then five gives 0 point 5`() {
+        val afterDot = type(TextFieldValue(""), ".")
+        assertEquals("0.", afterDot.text)
+        assertEquals(TextRange(2), afterDot.selection)
+        assertEquals("0.5", type(afterDot, "5").text)
+    }
+
+    @Test
+    fun `an edit the sanitizer keeps leaves the cursor and selection alone`() {
+        val edit = TextFieldValue("12.5", TextRange(0, 4))
+        assertEquals(edit, InputSanitizer.decimalEdit(edit))
+        val midCursor = TextFieldValue("125", TextRange(1))
+        assertEquals("1.25", type(midCursor, ".").text)
+        assertEquals(TextRange(2), type(midCursor, ".").selection)
+    }
+
+    @Test
+    fun `a shortened edit keeps the cursor inside the text`() {
+        val third = type(TextFieldValue("1.23", TextRange(4)), "4")
+        assertEquals("1.23", third.text)
+        assertEquals(TextRange(4), third.selection)
+        assertEquals("5", type(TextFieldValue("0", TextRange(1)), "5").text)
+    }
+
+    @Test
+    fun `field value keeps the last field while it holds the text`() {
+        val last = TextFieldValue("6.45", TextRange(1))
+        assertEquals(last, InputSanitizer.fieldValue("6.45", last))
+        // Set from outside (Send Max, a clear): cursor at the end.
+        assertEquals(TextRange(4), InputSanitizer.fieldValue("7.00", last).selection)
+        assertEquals(TextFieldValue(""), InputSanitizer.fieldValue("", last))
     }
 }

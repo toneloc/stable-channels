@@ -1,6 +1,29 @@
 package com.stablechannels.app.util
 
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+
 object InputSanitizer {
+    /**
+     * What an amount field shows for [text]: [last] while it still holds that text, so the cursor
+     * and selection stay where the user put them, otherwise [text] with the cursor at the end (the
+     * text was set from outside, such as Send Max or a clear).
+     */
+    fun fieldValue(text: String, last: TextFieldValue): TextFieldValue =
+        if (last.text == text) last else TextFieldValue(text, TextRange(text.length))
+
+    /**
+     * An edit of a decimal amount field, sanitized by [decimal]. When that changes the text, the
+     * cursor moves by the change in length: "." becomes "0.", and a string-valued field would keep
+     * the cursor at its old index, so the next digit would land before the dot.
+     */
+    fun decimalEdit(edit: TextFieldValue, maxDecimals: Int = 2): TextFieldValue {
+        val text = decimal(edit.text, maxDecimals)
+        if (text == edit.text) return edit
+        val end = (edit.selection.end + text.length - edit.text.length).coerceIn(0, text.length)
+        return TextFieldValue(text, TextRange(end))
+    }
+
     /**
      * Keeps digits + at most one dot, trims excess decimals, strips leading zeros, prepends zero to
      * leading dot. "00012.3a." with maxDecimals: 2 -> "12.3", "." -> "0.", ".5" -> "0.5", "" -> "".

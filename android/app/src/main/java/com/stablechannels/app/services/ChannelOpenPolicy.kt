@@ -227,6 +227,10 @@ object ChannelOpenFee {
             ?.value
             ?.coerceAtLeast(Constants.MIN_FEE_RATE_SAT_VB)
 
+    /** A whole sat/vB rate for display, never under the floor the funding fee is estimated at. */
+    fun displayRateSatVb(rateSatVb: Long): Long =
+        rateSatVb.coerceAtLeast(Constants.MIN_FEE_RATE_SAT_VB.toLong())
+
     fun estimateSats(feeRateSatVb: Double, inputs: Int): Long =
         ceil(feeRateSatVb * fundingVbytes(inputs)).toLong()
 
