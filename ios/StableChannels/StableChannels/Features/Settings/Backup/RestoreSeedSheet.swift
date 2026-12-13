@@ -33,9 +33,9 @@ struct RestoreSeedSheet: View {
                             localized: "restore_phrase_instruction",
                             defaultValue: "Enter each word in order, or paste your full recovery phrase into any box."
                         ))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
 
                     if warnsAboutReplacing {
                         replaceNote
@@ -230,7 +230,8 @@ struct RestoreSeedSheet: View {
             restoreError = String(localized: "error_restore_interrupted")
             isRestoring = false
         } catch {
-            restoreError = String(localized: "error_restore_failed", defaultValue: "Couldn’t restore your wallet: ") + error.localizedDescription
+            restoreError = String(localized: "error_restore_failed", defaultValue: "Couldn’t restore your wallet: ") +
+                error.localizedDescription
             isRestoring = false
         }
     }

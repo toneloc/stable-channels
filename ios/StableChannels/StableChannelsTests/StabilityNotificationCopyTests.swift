@@ -6,7 +6,10 @@ final class StabilityNotificationCopyTests: XCTestCase {
         let copy = StabilityNotificationCopy(stabilityEnabled: true)
         XCTAssertEqual(copy.receivedTitle, "Stability Payment Received")
         XCTAssertEqual(copy.sentTitle, "Stability Payment Sent")
-        XCTAssertEqual(copy.sentBody(sats: 1_500, dollars: 1.25), "Sent 1500 sats ($1.25) to help keep your dollar balance steady.")
+        XCTAssertEqual(
+            copy.sentBody(sats: 1_500, dollars: 1.25),
+            "Sent 1500 sats ($1.25) to help keep your dollar balance steady."
+        )
         XCTAssertEqual(copy.checkTitle, "Stability Check")
         XCTAssertEqual(copy.checkBody, "Position is stable")
         XCTAssertEqual(copy.processInApp, "Open app to process stability payment")
