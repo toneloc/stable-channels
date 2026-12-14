@@ -20,10 +20,7 @@ enum IncomingSettlementResult: Equatable {
 /// Point-in-time price read used by a stability check tick.
 struct StabilityPriceSnapshot: Equatable {
     let accountingPrice: Double
-    let displayPrice: Double
-    let isTrustedForAccounting: Bool
     let isQuarantined: Bool
-    let isPriceStale: Bool
 }
 
 /// Lifecycle state of an outbound spontaneous payment during crash-marker recovery.

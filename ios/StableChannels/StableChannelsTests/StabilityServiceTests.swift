@@ -2085,6 +2085,7 @@ final class StabilityServiceTests: XCTestCase {
         )
         appState.concreteNodeService.channelsOverride = [channel]
         appState.concreteNodeService.lightningSyncAgeSecsOverride = 10
+        appState.concreteNodeService.signMessageOverride = { _ in "mock-signature" }
 
         var paymentAttempted = false
         appState.concreteNodeService.sendStabilityPaymentOverride = { _, _, _ in

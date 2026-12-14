@@ -36,7 +36,7 @@ final class StabilityCoordinator {
         let pendingSendCleared = reconcilePendingOutgoingStabilityPayment(repos: repos)
         let priceSnap = priceSnapshot()
         let price = priceSnap.accountingPrice
-        if pendingSendCleared, price > 0 {
+        if pendingSendCleared, price.isFinite, price > 0 {
             bookHost.refreshBalancesAndPosition()
             let current = bookHost.currentStableChannel()
             if current.backingSats > current.stableReceiverBTC.sats {
@@ -45,20 +45,19 @@ final class StabilityCoordinator {
         }
 
         let now = nowSecs
-        let readyToEvaluate = pendingSendCleared && price > 0 && repos != nil
         let sc = bookHost.currentStableChannel()
-        let effectivePrice = price > 0 ? price : priceSnap.displayPrice
-        let preflightOutcome = StabilityEngine.preflight(StabilityPreflightInputs(
-            hasDatabase: repos != nil,
-            hasPendingSendInFlight: !pendingSendCleared,
-            price: effectivePrice,
-            isPriceTrusted: price > 0 ? true : priceSnap.isTrustedForAccounting,
-            isPriceQuarantined: priceSnap.isQuarantined,
-            isPriceStale: price > 0 ? false : priceSnap.isPriceStale,
-            hasAnyChannel: readyToEvaluate ? node.hasChannels : false,
-            stableChannel: sc,
-            nowSecs: now
-        ), readAwaitsLspBooks: { [bookHost] in bookHost.awaitsLspBooks() })
+        let preflightOutcome = StabilityEngine.preflight(
+            StabilityPreflightInputs(
+                hasDatabase: repos != nil,
+                hasPendingSendInFlight: !pendingSendCleared,
+                accountingPrice: price,
+                isPriceQuarantined: priceSnap.isQuarantined,
+                stableChannel: sc,
+                nowSecs: now
+            ),
+            hasAnyChannel: { [node] in node.hasChannels },
+            readAwaitsLspBooks: { [bookHost] in bookHost.awaitsLspBooks() }
+        )
 
         let dollarsFromPar: Double
         let percentFromPar: Double
@@ -78,8 +77,7 @@ final class StabilityCoordinator {
         let intent = StabilityEngine.finalizeDecision(
             dollarsFromPar: dollarsFromPar,
             percentFromPar: percentFromPar,
-            price: effectivePrice,
-            isStableReceiver: sc.isStableReceiver,
+            price: price,
             channels: channels,
             userChannelId: sc.userChannelId,
             readSyncAge: { [node] in node.lightningSyncAgeSecs() }
@@ -107,20 +105,28 @@ final class StabilityCoordinator {
         repos: StabilityRepositories,
         now: Int64
     ) {
-        let amountMsat = decision.amountMsat
+        guard let reloadedChannel = claimAndRecheck(decision, channels: channels, repos: repos) else { return }
+        guard let paymentId = sendSignedSettlement(decision, channel: reloadedChannel, repos: repos) else { return }
+        persistSentSettlement(paymentId, decision: decision, reloadedChannel: reloadedChannel, repos: repos, now: now)
+    }
 
+    private func claimAndRecheck(
+        _ decision: SettlementDecision,
+        channels: [StabilityChannelState],
+        repos: StabilityRepositories
+    ) -> StableChannel? {
+        let amountMsat = decision.amountMsat
         // Claim the durable send slot (cross-process atomic via BEGIN IMMEDIATE).
         // If the NSE — or a previous run — already holds it, abort this run.
         guard repos.stabilityRepo.claimPendingSend(amountMsat: amountMsat, price: decision.price) else {
             auditLog("STABILITY_PAYMENT_SKIPPED", [
                 "reason": "pending_send_already_claimed"
             ])
-            return
+            return nil
         }
 
         // Re-validate books from DB now that the send is claimed.
-        // The decision above was made on the tick-top snapshot; an ordinary-send reconcile or
-        // incoming settlement may have committed since, leaving the books already on par.
+        // An ordinary-send reconcile or incoming settlement may have committed since tick top.
         bookHost.loadChannelFromDB()
         let reloadedChannel = bookHost.currentStableChannel()
         let recheck = StabilityEngine.recheckSettlement(
@@ -131,41 +137,46 @@ final class StabilityCoordinator {
         if recheck.missingReadyChannel {
             logNoMatchingChannel(userChannelId: reloadedChannel.userChannelId, totalChannels: channels.count)
         }
-        let recheckedAmountMsat = recheck.amountMsat
-        if recheckedAmountMsat != amountMsat {
+        guard recheck.amountMsat == amountMsat else {
             repos.stabilityRepo.clearPendingSend()
             auditLog("STABILITY_SKIP", [
                 "reason": "books_changed_after_decision",
                 "claimed_amount_msat": "\(amountMsat)",
-                "rechecked_amount_msat": "\(recheckedAmountMsat)"
+                "rechecked_amount_msat": "\(recheck.amountMsat)"
             ])
-            return
+            return nil
         }
+        return reloadedChannel
+    }
 
-        // Send stability payment
-        let paymentId: String
+    private func sendSignedSettlement(
+        _ decision: SettlementDecision,
+        channel: StableChannel,
+        repos: StabilityRepositories
+    ) -> String? {
+        let amountMsat = decision.amountMsat
         do {
             // Signed-only (issue #270): attach only the signed STABILITY_PAYMENT_V1
             // envelope on 13377333 — the legacy [1] marker is gone. If the envelope
             // cannot be built, skip the payment entirely; the next tick retries.
             guard let envelope = TradeProtocol.buildSignedStabilitySettlement(
-                channelId: reloadedChannel.channelId,
+                channelId: channel.channelId,
                 amountMsat: amountMsat,
                 direction: TradeProtocol.stabilityDirectionUserToLsp,
-                expectedUSD: reloadedChannel.expectedUSD.amount,
+                expectedUSD: channel.expectedUSD.amount,
                 sign: { message in try node.signMessage(message) }
             ) else {
                 repos.stabilityRepo.clearPendingSend()
                 auditLog("STABILITY_PAYMENT_SKIPPED", [
                     "reason": "settlement_envelope_failed",
-                    "channel_id": reloadedChannel.channelId,
+                    "channel_id": channel.channelId,
                     "amount_msat": "\(amountMsat)"
                 ])
-                return
+                return nil
             }
-            paymentId = try node.sendStabilityPayment(
+            return try node.sendStabilityPayment(
                 amountMsat: amountMsat,
-                to: reloadedChannel.counterparty,
+                to: channel.counterparty,
                 tlvs: [StabilityTLVRecord(typeNum: Constants.signedStabilityTLVType, value: envelope)]
             )
         } catch NodeServiceError.staleLightningSync {
@@ -175,15 +186,24 @@ final class StabilityCoordinator {
             auditLog("STABILITY_PAYMENT_SKIPPED", [
                 "reason": "stale_lightning_sync"
             ])
-            return
+            return nil
         } catch {
             repos.stabilityRepo.clearPendingSend()
             auditLog("STABILITY_PAYMENT_FAILED", [
                 "error": error.localizedDescription
             ])
-            return
+            return nil
         }
+    }
 
+    private func persistSentSettlement(
+        _ paymentId: String,
+        decision: SettlementDecision,
+        reloadedChannel: StableChannel,
+        repos: StabilityRepositories,
+        now: Int64
+    ) {
+        let amountMsat = decision.amountMsat
         let guardSaved = repos.stabilityRepo.setPendingSendPaymentId(paymentId)
         sharedMarkers.recordLastStabilitySent(nowTimeInterval())
         guard guardSaved else {

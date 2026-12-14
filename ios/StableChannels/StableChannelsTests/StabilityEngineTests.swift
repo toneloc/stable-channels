@@ -37,133 +37,140 @@ final class StabilityEngineTests: XCTestCase {
         )
     }
 
-    private func makeSnapshot(
+    private func evaluate(
         hasDatabase: Bool = true,
         hasPendingSendInFlight: Bool = false,
-        price: Double = 200_000.0,
-        isPriceTrusted: Bool = true,
+        accountingPrice: Double = 200_000.0,
         isPriceQuarantined: Bool = false,
-        isPriceStale: Bool = false,
         stableChannel: StableChannel? = nil,
         channels: [StabilityChannelState]? = nil,
         lightningSyncAgeSecs: UInt64? = 10,
         nowSecs: Int64? = nil,
         awaitingLspBooks: Bool = false
-    ) -> StabilitySnapshot {
-        StabilitySnapshot(
-            hasDatabase: hasDatabase,
-            hasPendingSendInFlight: hasPendingSendInFlight,
-            price: price,
-            isPriceTrusted: isPriceTrusted,
-            isPriceQuarantined: isPriceQuarantined,
-            isPriceStale: isPriceStale,
-            stableChannel: stableChannel ?? makeStableChannel(),
-            channels: channels ?? [makeChannel()],
-            lightningSyncAgeSecs: lightningSyncAgeSecs,
-            nowSecs: nowSecs ?? baseNow,
-            awaitingLspBooks: awaitingLspBooks
+    ) -> SettlementIntent {
+        let sc = stableChannel ?? makeStableChannel()
+        let channelList = channels ?? [makeChannel()]
+        let preflight = StabilityEngine.preflight(
+            StabilityPreflightInputs(
+                hasDatabase: hasDatabase,
+                hasPendingSendInFlight: hasPendingSendInFlight,
+                accountingPrice: accountingPrice,
+                isPriceQuarantined: isPriceQuarantined,
+                stableChannel: sc,
+                nowSecs: nowSecs ?? baseNow
+            ),
+            hasAnyChannel: { !channelList.isEmpty },
+            readAwaitsLspBooks: { awaitingLspBooks }
         )
+        switch preflight {
+        case .noAction(let reason):
+            return .noAction(reason)
+        case .skip(let reason):
+            return .skip(reason)
+        case let .needsChannelSizing(dollarsFromPar, percentFromPar):
+            return StabilityEngine.finalizeDecision(
+                dollarsFromPar: dollarsFromPar,
+                percentFromPar: percentFromPar,
+                price: accountingPrice,
+                channels: channelList,
+                userChannelId: sc.userChannelId,
+                readSyncAge: { lightningSyncAgeSecs }
+            )
+        }
     }
 
     // MARK: - Preconditions & Price Table
 
     func testPreconditionAndPriceGates() {
-        let cases: [(name: String, snapshot: StabilitySnapshot, expected: SettlementIntent)] = [
+        let cases: [(name: String, actual: SettlementIntent, expected: SettlementIntent)] = [
             (
                 "missing database skips without log",
-                makeSnapshot(hasDatabase: false),
+                evaluate(hasDatabase: false),
                 .skip(.databaseUnavailable)
             ),
             (
                 "pending send in flight skips",
-                makeSnapshot(hasPendingSendInFlight: true),
+                evaluate(hasPendingSendInFlight: true),
                 .skip(.pendingSendInFlight)
             ),
             (
                 "quarantined price skips with quarantined reason",
-                makeSnapshot(price: 200_000.0, isPriceTrusted: true, isPriceQuarantined: true),
+                evaluate(accountingPrice: 0.0, isPriceQuarantined: true),
                 .skip(.quarantinedPrice)
             ),
             (
-                "stale price skips with stale reason",
-                makeSnapshot(price: 200_000.0, isPriceTrusted: true, isPriceStale: true),
-                .skip(.stalePrice)
+                "quarantined zero accounting price prefers quarantined reason over stale",
+                evaluate(accountingPrice: 200_000.0, isPriceQuarantined: true),
+                .skip(.quarantinedPrice)
             ),
             (
-                "untrusted non-quarantined price maps to stale reason today",
-                makeSnapshot(price: 200_000.0, isPriceTrusted: false, isPriceQuarantined: false),
-                .skip(.stalePrice)
-            ),
-            (
-                "zero price skips with stale reason",
-                makeSnapshot(price: 0.0),
+                "zero accounting price without quarantine maps to stale reason",
+                evaluate(accountingPrice: 0.0, isPriceQuarantined: false),
                 .skip(.stalePrice)
             ),
             (
                 "nan price skips with stale reason",
-                makeSnapshot(price: .nan),
+                evaluate(accountingPrice: .nan),
                 .skip(.stalePrice)
             )
         ]
 
         for testCase in cases {
-            XCTAssertEqual(StabilityEngine.decide(testCase.snapshot), testCase.expected, testCase.name)
+            XCTAssertEqual(testCase.actual, testCase.expected, testCase.name)
         }
     }
 
     // MARK: - No-Action Outcomes Table
 
     func testNoActionOutcomes() {
-        let cases: [(name: String, snapshot: StabilitySnapshot, expected: SettlementIntent)] = [
+        let cases: [(name: String, actual: SettlementIntent, expected: SettlementIntent)] = [
             (
                 "no channels returns noAction",
-                makeSnapshot(channels: []),
+                evaluate(channels: []),
                 .noAction(.noChannels)
             ),
             (
                 "zero target and zero backing has no position",
-                makeSnapshot(stableChannel: makeStableChannel(expectedUSD: 0.0, backingSats: 0)),
+                evaluate(stableChannel: makeStableChannel(expectedUSD: 0.0, backingSats: 0)),
                 .noAction(.noPosition)
             ),
             (
                 "positive target with zero backing is stable",
-                makeSnapshot(stableChannel: makeStableChannel(expectedUSD: 100.0, backingSats: 0)),
+                evaluate(stableChannel: makeStableChannel(expectedUSD: 100.0, backingSats: 0)),
                 .noAction(.withinThreshold)
             ),
             (
                 "below threshold is stable",
-                makeSnapshot(
-                    price: 100_000.0,
+                evaluate(
+                    accountingPrice: 100_000.0,
                     stableChannel: makeStableChannel(expectedUSD: 100.0, backingSats: 100_000)
                 ),
                 .noAction(.withinThreshold)
             ),
             (
                 "high risk suppresses stability payment",
-                makeSnapshot(
-                    stableChannel: makeStableChannel(riskLevel: Constants.maxRiskLevel + 1)
-                ),
+                evaluate(stableChannel: makeStableChannel(riskLevel: Constants.maxRiskLevel + 1)),
                 .noAction(.highRisk)
             ),
             (
                 "receiver below par waits for LSP payment",
-                makeSnapshot(
-                    price: 50_000.0,
+                evaluate(
+                    accountingPrice: 50_000.0,
                     stableChannel: makeStableChannel(expectedUSD: 100.0, backingSats: 100_000, isStableReceiver: true)
                 ),
                 .noAction(.counterpartyOwes)
             ),
             (
                 "provider above par waits for counterparty",
-                makeSnapshot(
-                    price: 200_000.0,
+                evaluate(
+                    accountingPrice: 200_000.0,
                     stableChannel: makeStableChannel(expectedUSD: 100.0, backingSats: 100_000, isStableReceiver: false)
                 ),
                 .noAction(.counterpartyOwes)
             ),
             (
                 "cooldown active at 119s blocks payment",
-                makeSnapshot(
+                evaluate(
                     stableChannel: makeStableChannel(
                         lastStabilityPayment: baseNow - Int64(Constants.stabilityPaymentCooldownSecs) + 1
                     )
@@ -173,37 +180,37 @@ final class StabilityEngineTests: XCTestCase {
         ]
 
         for testCase in cases {
-            XCTAssertEqual(StabilityEngine.decide(testCase.snapshot), testCase.expected, testCase.name)
+            XCTAssertEqual(testCase.actual, testCase.expected, testCase.name)
         }
     }
 
     // MARK: - Channel Capacity, Sync Gate & Pay Table
 
     func testSkipAndPayOutcomes() {
-        let cases: [(name: String, snapshot: StabilitySnapshot, expected: SettlementIntent)] = [
+        let cases: [(name: String, actual: SettlementIntent, expected: SettlementIntent)] = [
             (
                 "unready channel logs missing matching channel",
-                makeSnapshot(channels: [makeChannel(isReady: false)]),
+                evaluate(channels: [makeChannel(isReady: false)]),
                 .skip(.zeroSettlementAmount(dollarsFromPar: 100.0, missingReadyChannel: true))
             ),
             (
                 "mismatched userChannelId logs missing matching channel",
-                makeSnapshot(channels: [makeChannel(userChannelId: "other-chan", isReady: true)]),
+                evaluate(channels: [makeChannel(userChannelId: "other-chan", isReady: true)]),
                 .skip(.zeroSettlementAmount(dollarsFromPar: 100.0, missingReadyChannel: true))
             ),
             (
                 "zero outbound capacity skips with zero settlement amount",
-                makeSnapshot(channels: [makeChannel(outboundMsat: 0, htlcLimitMsat: 0)]),
+                evaluate(channels: [makeChannel(outboundMsat: 0, htlcLimitMsat: 0)]),
                 .skip(.zeroSettlementAmount(dollarsFromPar: 100.0, missingReadyChannel: false))
             ),
             (
                 "missing lightning sync skips",
-                makeSnapshot(lightningSyncAgeSecs: nil),
+                evaluate(lightningSyncAgeSecs: nil),
                 .skip(.staleLightningSync(syncAgeSecs: nil, cap: nil))
             ),
             (
                 "stale lightning sync preserves cap info for audit parity",
-                makeSnapshot(
+                evaluate(
                     channels: [makeChannel(outboundMsat: 30_000_000, htlcLimitMsat: 30_000_000)],
                     lightningSyncAgeSecs: Constants.stabilityMaxLightningSyncAgeSecs + 1
                 ),
@@ -213,8 +220,8 @@ final class StabilityEngineTests: XCTestCase {
                 ))
             ),
             (
-                "exact sync and cooldown boundaries pay uncapped userToLsp",
-                makeSnapshot(
+                "exact sync and cooldown boundaries pay uncapped settlement",
+                evaluate(
                     stableChannel: makeStableChannel(
                         lastStabilityPayment: baseNow - Int64(Constants.stabilityPaymentCooldownSecs)
                     ),
@@ -222,7 +229,6 @@ final class StabilityEngineTests: XCTestCase {
                 ),
                 .pay(SettlementDecision(
                     amountMsat: 50_000_000,
-                    direction: .userToLsp,
                     price: 200_000.0,
                     dollarsFromPar: 100.0,
                     percentFromPar: 100.0,
@@ -231,12 +237,9 @@ final class StabilityEngineTests: XCTestCase {
             ),
             (
                 "htlc limit caps settlement below outbound capacity",
-                makeSnapshot(
-                    channels: [makeChannel(outboundMsat: 40_000_000, htlcLimitMsat: 25_000_000)]
-                ),
+                evaluate(channels: [makeChannel(outboundMsat: 40_000_000, htlcLimitMsat: 25_000_000)]),
                 .pay(SettlementDecision(
                     amountMsat: 25_000_000,
-                    direction: .userToLsp,
                     price: 200_000.0,
                     dollarsFromPar: 100.0,
                     percentFromPar: 100.0,
@@ -245,13 +248,12 @@ final class StabilityEngineTests: XCTestCase {
             ),
             (
                 "zero target with residual backing settles surplus",
-                makeSnapshot(
-                    price: 100_000.0,
+                evaluate(
+                    accountingPrice: 100_000.0,
                     stableChannel: makeStableChannel(expectedUSD: 0.0, backingSats: 10_000)
                 ),
                 .pay(SettlementDecision(
                     amountMsat: 10_000_000,
-                    direction: .userToLsp,
                     price: 100_000.0,
                     dollarsFromPar: 10.0,
                     percentFromPar: 100_000.0,
@@ -259,29 +261,13 @@ final class StabilityEngineTests: XCTestCase {
                 ))
             ),
             (
-                "provider below par produces lspToUser pay intent",
-                makeSnapshot(
-                    price: 50_000.0,
-                    stableChannel: makeStableChannel(expectedUSD: 100.0, backingSats: 100_000, isStableReceiver: false)
-                ),
-                .pay(SettlementDecision(
-                    amountMsat: 100_000_000,
-                    direction: .lspToUser,
-                    price: 50_000.0,
-                    dollarsFromPar: -50.0,
-                    percentFromPar: 50.0,
-                    cap: nil
-                ))
-            ),
-            (
                 "ready channel with disconnected LSP still decides pay today",
-                makeSnapshot(
+                evaluate(
                     stableChannel: makeStableChannel(userChannelId: ""),
                     channels: [makeChannel(userChannelId: "", isReady: true, outboundMsat: 80_000_000)]
                 ),
                 .pay(SettlementDecision(
                     amountMsat: 50_000_000,
-                    direction: .userToLsp,
                     price: 200_000.0,
                     dollarsFromPar: 100.0,
                     percentFromPar: 100.0,
@@ -290,13 +276,12 @@ final class StabilityEngineTests: XCTestCase {
             ),
             (
                 "zero target with backing and channels decides pay",
-                makeSnapshot(
-                    price: 100_000.0,
+                evaluate(
+                    accountingPrice: 100_000.0,
                     stableChannel: makeStableChannel(expectedUSD: 0.0, backingSats: 5_000)
                 ),
                 .pay(SettlementDecision(
                     amountMsat: 5_000_000,
-                    direction: .userToLsp,
                     price: 100_000.0,
                     dollarsFromPar: 5.0,
                     percentFromPar: 50_000.0,
@@ -305,16 +290,16 @@ final class StabilityEngineTests: XCTestCase {
             ),
             (
                 "zero target without backing and with channels decides noPosition",
-                makeSnapshot(
-                    price: 100_000.0,
+                evaluate(
+                    accountingPrice: 100_000.0,
                     stableChannel: makeStableChannel(expectedUSD: 0.0, backingSats: 0)
                 ),
                 .noAction(.noPosition)
             ),
             (
                 "zero target with backing and no channels decides noChannels",
-                makeSnapshot(
-                    price: 100_000.0,
+                evaluate(
+                    accountingPrice: 100_000.0,
                     stableChannel: makeStableChannel(expectedUSD: 0.0, backingSats: 5_000),
                     channels: []
                 ),
@@ -323,7 +308,7 @@ final class StabilityEngineTests: XCTestCase {
         ]
 
         for testCase in cases {
-            XCTAssertEqual(StabilityEngine.decide(testCase.snapshot), testCase.expected, testCase.name)
+            XCTAssertEqual(testCase.actual, testCase.expected, testCase.name)
         }
     }
 
@@ -344,14 +329,33 @@ final class StabilityEngineTests: XCTestCase {
         XCTAssertFalse(stableRecheck.missingReadyChannel)
     }
 
-    func testAwaitingLspBooksSkipsOnlyWhenPaying() {
+    func testAwaitingLspBooksSkipsOnlyWhenPayingAndAvoidsEarlyChannelReads() {
+        var channelChecks = 0
+        let staleOutcome = StabilityEngine.preflight(
+            StabilityPreflightInputs(
+                hasDatabase: true,
+                hasPendingSendInFlight: false,
+                accountingPrice: 0.0,
+                isPriceQuarantined: false,
+                stableChannel: makeStableChannel(),
+                nowSecs: baseNow
+            ),
+            hasAnyChannel: {
+                channelChecks += 1
+                return true
+            },
+            readAwaitsLspBooks: { true }
+        )
+        XCTAssertEqual(staleOutcome, .skip(.stalePrice))
+        XCTAssertEqual(channelChecks, 0)
+
         XCTAssertEqual(
-            StabilityEngine.decide(makeSnapshot(awaitingLspBooks: true)),
+            evaluate(awaitingLspBooks: true),
             .skip(.awaitingLspBooks)
         )
         let onPar = makeStableChannel(expectedUSD: 100.0, backingSats: 50_000)
         XCTAssertEqual(
-            StabilityEngine.decide(makeSnapshot(stableChannel: onPar, awaitingLspBooks: true)),
+            evaluate(stableChannel: onPar, awaitingLspBooks: true),
             .noAction(.withinThreshold)
         )
     }

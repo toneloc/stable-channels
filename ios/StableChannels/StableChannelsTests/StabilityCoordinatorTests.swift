@@ -11,10 +11,7 @@ final class StabilityCoordinatorTests: XCTestCase {
     private final class TestEnv {
         var priceSnapshot = StabilityPriceSnapshot(
             accountingPrice: 200_000.0,
-            displayPrice: 200_000.0,
-            isTrustedForAccounting: true,
-            isQuarantined: false,
-            isPriceStale: false
+            isQuarantined: false
         )
         var auditEvents: [(name: String, data: [String: String])] = []
         var now: TimeInterval = 1_700_000_500
@@ -122,10 +119,7 @@ final class StabilityCoordinatorTests: XCTestCase {
         let h = makeHarness(channel: onPar)
         h.env.priceSnapshot = StabilityPriceSnapshot(
             accountingPrice: 200_000.0,
-            displayPrice: 200_000.0,
-            isTrustedForAccounting: true,
-            isQuarantined: false,
-            isPriceStale: false
+            isQuarantined: false
         )
 
         h.coordinator.runStabilityCheck()
@@ -363,10 +357,7 @@ final class StabilityCoordinatorTests: XCTestCase {
         let h = makeHarness(channel: channel)
         h.env.priceSnapshot = StabilityPriceSnapshot(
             accountingPrice: 100_000.0,
-            displayPrice: 100_000.0,
-            isTrustedForAccounting: true,
-            isQuarantined: false,
-            isPriceStale: false
+            isQuarantined: false
         )
         h.env.now = 1_700_000_123
 

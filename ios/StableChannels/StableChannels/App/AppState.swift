@@ -3498,10 +3498,7 @@ class AppState {
             priceSnapshot: {
                 StabilityPriceSnapshot(
                     accountingPrice: priceService.accountingPrice,
-                    displayPrice: priceService.currentPrice,
-                    isTrustedForAccounting: priceService.isTrustedForAccounting,
-                    isQuarantined: priceService.isQuarantined,
-                    isPriceStale: priceService.isPriceStale
+                    isQuarantined: priceService.isQuarantined
                 )
             },
             sharedMarkers: .appGroup()

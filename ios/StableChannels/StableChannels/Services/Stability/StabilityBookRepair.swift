@@ -53,23 +53,8 @@ extension StabilityCoordinator {
         dollarsFromPar: Double,
         price: Double,
         outboundCapacityMsat: UInt64? = nil,
-        nextOutboundHtlcLimitMsat: UInt64? = nil
-    ) -> UInt64 {
-        calculateSettlementAmountMsat(
-            dollarsFromPar: dollarsFromPar,
-            price: price,
-            outboundCapacityMsat: outboundCapacityMsat,
-            nextOutboundHtlcLimitMsat: nextOutboundHtlcLimitMsat,
-            userChannelId: nil
-        )
-    }
-
-    func calculateSettlementAmountMsat(
-        dollarsFromPar: Double,
-        price: Double,
-        outboundCapacityMsat: UInt64? = nil,
         nextOutboundHtlcLimitMsat: UInt64? = nil,
-        userChannelId: String?
+        userChannelId: String? = nil
     ) -> UInt64 {
         let capacity: UInt64?
         let htlcLimit: UInt64?

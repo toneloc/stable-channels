@@ -8,12 +8,6 @@ struct StabilityChannelState: Equatable {
     let nextOutboundHtlcLimitMsat: UInt64?
 }
 
-/// Direction of a stability settlement payment.
-enum SettlementDirection: String, Equatable {
-    case userToLsp = "user_to_lsp"
-    case lspToUser = "lsp_to_user"
-}
-
 /// Uncapped vs. capacity-capped settlement amounts when bounded by channel or HTLC limits.
 struct SettlementCap: Equatable {
     let uncappedMsat: UInt64
@@ -24,10 +18,9 @@ struct SettlementCap: Equatable {
     }
 }
 
-/// Payload for a stability payment that `AppState` should execute.
+/// Payload for a user-to-LSP stability settlement executed by `StabilityCoordinator`.
 struct SettlementDecision: Equatable {
     let amountMsat: UInt64
-    let direction: SettlementDirection
     let price: Double
     let dollarsFromPar: Double
     let percentFromPar: Double
@@ -73,30 +66,12 @@ enum SettlementIntent: Equatable {
     case pay(SettlementDecision)
 }
 
-/// Pure point-in-time inputs read by `StabilityEngine.decide(_:)`.
-struct StabilitySnapshot: Equatable {
-    let hasDatabase: Bool
-    let hasPendingSendInFlight: Bool
-    let price: Double
-    let isPriceTrusted: Bool
-    let isPriceQuarantined: Bool
-    let isPriceStale: Bool
-    let stableChannel: StableChannel
-    let channels: [StabilityChannelState]
-    let lightningSyncAgeSecs: UInt64?
-    let nowSecs: Int64
-    var awaitingLspBooks: Bool = false
-}
-
 /// First-pass inputs that require neither channel capacity mapping nor an FFI sync-age read.
 struct StabilityPreflightInputs: Equatable {
     let hasDatabase: Bool
     let hasPendingSendInFlight: Bool
-    let price: Double
-    let isPriceTrusted: Bool
+    let accountingPrice: Double
     let isPriceQuarantined: Bool
-    let isPriceStale: Bool
-    let hasAnyChannel: Bool
     let stableChannel: StableChannel
     let nowSecs: Int64
 }
@@ -153,6 +128,7 @@ enum StabilityEngine {
 
     static func preflight(
         _ inputs: StabilityPreflightInputs,
+        hasAnyChannel: () -> Bool = { true },
         readAwaitsLspBooks: () -> Bool = { false }
     ) -> StabilityPreflightOutcome {
         guard inputs.hasDatabase else {
@@ -164,13 +140,10 @@ enum StabilityEngine {
         if inputs.isPriceQuarantined {
             return .skip(.quarantinedPrice)
         }
-        guard inputs.isPriceTrusted,
-              !inputs.isPriceStale,
-              inputs.price.isFinite,
-              inputs.price > 0 else {
+        guard inputs.accountingPrice.isFinite, inputs.accountingPrice > 0 else {
             return .skip(.stalePrice)
         }
-        guard inputs.hasAnyChannel else {
+        guard hasAnyChannel() else {
             return .noAction(.noChannels)
         }
         guard inputs.stableChannel.expectedUSD.amount > 0
@@ -180,7 +153,7 @@ enum StabilityEngine {
 
         let checkResult = StabilityService.checkStabilityAction(
             inputs.stableChannel,
-            price: inputs.price
+            price: inputs.accountingPrice
         )
         switch checkResult.action {
         case .stable:
@@ -212,7 +185,6 @@ enum StabilityEngine {
         dollarsFromPar: Double,
         percentFromPar: Double,
         price: Double,
-        isStableReceiver: Bool,
         channels: [StabilityChannelState],
         userChannelId: String,
         readSyncAge: () -> UInt64?
@@ -242,44 +214,12 @@ enum StabilityEngine {
             return .skip(.staleLightningSync(syncAgeSecs: syncAge, cap: cap))
         }
 
-        let direction: SettlementDirection = isStableReceiver ? .userToLsp : .lspToUser
         return .pay(SettlementDecision(
             amountMsat: amountMsat,
-            direction: direction,
             price: price,
             dollarsFromPar: dollarsFromPar,
             percentFromPar: percentFromPar,
             cap: cap
         ))
-    }
-
-    static func decide(_ snapshot: StabilitySnapshot) -> SettlementIntent {
-        let outcome = preflight(StabilityPreflightInputs(
-            hasDatabase: snapshot.hasDatabase,
-            hasPendingSendInFlight: snapshot.hasPendingSendInFlight,
-            price: snapshot.price,
-            isPriceTrusted: snapshot.isPriceTrusted,
-            isPriceQuarantined: snapshot.isPriceQuarantined,
-            isPriceStale: snapshot.isPriceStale,
-            hasAnyChannel: !snapshot.channels.isEmpty,
-            stableChannel: snapshot.stableChannel,
-            nowSecs: snapshot.nowSecs
-        ), readAwaitsLspBooks: { snapshot.awaitingLspBooks })
-        switch outcome {
-        case .noAction(let reason):
-            return .noAction(reason)
-        case .skip(let reason):
-            return .skip(reason)
-        case let .needsChannelSizing(dollarsFromPar, percentFromPar):
-            return finalizeDecision(
-                dollarsFromPar: dollarsFromPar,
-                percentFromPar: percentFromPar,
-                price: snapshot.price,
-                isStableReceiver: snapshot.stableChannel.isStableReceiver,
-                channels: snapshot.channels,
-                userChannelId: snapshot.stableChannel.userChannelId,
-                readSyncAge: { snapshot.lightningSyncAgeSecs }
-            )
-        }
     }
 }
