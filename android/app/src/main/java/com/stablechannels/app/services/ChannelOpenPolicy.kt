@@ -227,6 +227,10 @@ object ChannelOpenFee {
             ?.value
             ?.coerceAtLeast(Constants.MIN_FEE_RATE_SAT_VB)
 
+    /** A whole sat/vB rate for display, never under the floor the funding fee is estimated at. */
+    fun displayRateSatVb(rateSatVb: Long): Long =
+        rateSatVb.coerceAtLeast(Constants.MIN_FEE_RATE_SAT_VB.toLong())
+
     fun estimateSats(feeRateSatVb: Double, inputs: Int): Long =
         ceil(feeRateSatVb * fundingVbytes(inputs)).toLong()
 
@@ -279,29 +283,26 @@ object ChannelOpenMessages {
     const val ROW_LABEL = "No Lightning account yet"
     const val BUTTON = "Open account"
     const val SHEET_TITLE = "Open account"
-    const val OPENING = "Opening account onchain..."
-    const val UNSEEN_ROW_LABEL = "Transaction not on the network"
+    const val OPENING = "Opening your Lightning account…"
+    const val UNSEEN_ROW_LABEL = "Opening transaction not found"
     const val CANCEL_BUTTON = "Cancel"
     const val CANCEL_TITLE = "Cancel opening the account?"
     const val CANCEL_TEXT =
-        "The account's transaction has not been broadcast yet. Your bitcoin is still " +
-            "onchain, and you can open an account again."
+        "The opening transaction hasn’t been found on the Bitcoin network. We’ll check again before cancelling. If cancellation succeeds, your bitcoin stays in your Onchain Account."
     const val CANCEL_CONFIRM = "Cancel opening"
     const val CANCEL_DISMISS = "Not now"
     val SHEET_NOTES =
         listOf(
             "This uses all of your onchain bitcoin. It can't be cancelled or sped up once sent.",
-            "You can close the app. Your account is ready the next time you open the app after the " +
-                "confirmations.",
-            "At first you can send over Lightning but not receive. Receiving and BTC \u2192 USD " +
-                "turn on once Stable Channels adds its side of your account.",
+            "You can close the app while the opening transaction confirms. Check Home for progress when you return.",
+            "Once the account opens, you can send over Lightning. Receiving payments and using BTC → USD may take longer to become available.",
         )
     /**
      * What a wallet without an account is told on Receive and on the Channel screen. It names no
      * way in: a first payment over Lightning opens an account, and so do on-chain funds.
      */
     const val ACTIVATE = "Receive funds to get started."
-    const val READY = "Your account is ready"
+    const val READY = "Your Lightning account is open"
     const val ALREADY_OPENING = "An account is already being opened."
     const val BALANCE_CHANGED = "Your onchain balance changed. Check the amount and try again."
     const val NOT_AVAILABLE = "Opening an account is not available right now."
@@ -314,19 +315,19 @@ object ChannelOpenMessages {
     /** What Home shows after an open that ended with nothing moved. */
     val FAILURES = setOf(REFUSED, UNREACHABLE, NOT_CREATED, CANCELLED)
     const val CANCEL_TOO_LATE =
-        "The transaction has reached the network, so the account is still being opened."
+        "We can’t cancel opening right now. Check Home for the latest status."
     const val CANCEL_FAILED = "Opening could not be cancelled right now. Try again later."
     const val FUNDING_UNSEEN =
-        "The account's transaction has not reached the network. Your bitcoin is still onchain."
-    const val SPEND_LOCKED = "Your account is being opened. Try again in a few minutes."
+        "We haven’t found the opening transaction on the Bitcoin network. Check Home for options."
+    const val SPEND_LOCKED =
+        "Your Lightning account is still opening. Check Home for progress before trying again."
     const val RECEIVE_WHILE_OPENING =
-        "Your account is being opened. Receiving over Lightning turns on once Stable " +
-            "Channels adds its side of your account."
+        "Your Lightning account is still opening. Receiving isn’t available yet."
 
     fun invoiceOpen(secsLeft: Long): String {
         val minutes = ((secsLeft + 59L) / 60L).coerceAtLeast(1L)
-        return "Opening an account from onchain funds is available in about $minutes min, " +
-            "once your open Lightning invoice has expired."
+        return "Wait for your current Lightning invoice to expire (about $minutes min) " +
+            "before opening an account with onchain bitcoin."
     }
 
     /** Shown with the fee when it is high; the open is still allowed. */
@@ -335,12 +336,12 @@ object ChannelOpenMessages {
             "lower fees."
 
     fun depositConfirming(): String =
-        "Opening an account from onchain funds needs " +
-            "${Constants.MIN_CHANNEL_OPEN_DEPOSIT_CONFIRMATIONS} confirmations of your deposit."
+        "Your deposit needs ${Constants.MIN_CHANNEL_OPEN_DEPOSIT_CONFIRMATIONS} Bitcoin " +
+            "confirmations before you can open a Lightning account."
 
     fun belowMinimum(): String =
-        "Opening an account from onchain funds needs at least " +
-            "${sats(Constants.MIN_CHANNEL_OPEN_SATS)} after the network fee."
+        "You need at least ${sats(Constants.MIN_CHANNEL_OPEN_SATS)} after the network fee " +
+            "to open a Lightning account."
 
     private fun sats(amount: Long): String = String.format(Locale.US, "%,d sats", amount)
 }

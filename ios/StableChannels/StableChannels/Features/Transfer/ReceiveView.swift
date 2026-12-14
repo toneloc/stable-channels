@@ -157,8 +157,8 @@ struct ReceiveView: View {
 
             if !hasReadyChannel {
                 Text(String(
-                    localized: "info_first_payment",
-                    defaultValue: "Get your first payment over Lightning to activate your account"
+                    localized: "info_activate_account",
+                    defaultValue: "Receive a payment over Lightning to activate your account. You can also deposit onchain and open it from Home."
                 ))
                 .font(.caption)
                 .foregroundStyle(.orange)

@@ -187,8 +187,8 @@ struct ChannelSettingsView: View {
             } else {
                 Section {
                     Text(String(
-                        localized: "info_no_channel",
-                        defaultValue: "No channel open yet."
+                        localized: "info_no_channel_how_to_open",
+                        defaultValue: "To open your first channel, receive bitcoin over Lightning or use confirmed onchain bitcoin from Home."
                     ))
                     .foregroundStyle(.secondary)
                 }

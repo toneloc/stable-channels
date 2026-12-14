@@ -16,7 +16,7 @@ struct StabilityNotificationCopy: Equatable {
         if stabilityEnabled {
             receivedTitle = "Stability Payment Received"
             sentTitle = "Stability Payment Sent"
-            sentBodySuffix = " to maintain stable position"
+            sentBodySuffix = " to help keep your dollar balance steady."
             checkTitle = "Stability Check"
             checkBody = "Position is stable"
             processInApp = "Open app to process stability payment"

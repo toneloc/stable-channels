@@ -94,55 +94,64 @@ enum Bech32 {
         _ bechString: String,
         limitLength: Bool
     ) throws -> (hrp: String, payload5Bit: [UInt8], checksumType: ChecksumType) {
-        let utf8Count = bechString.utf8.count
-        if limitLength && utf8Count > 90 { throw Error.invalidLength }
-        guard utf8Count >= 8 else { throw Error.invalidLength }
+        var string = bechString
+        return try string.withUTF8 { bytes in
+            if limitLength && bytes.count > 90 { throw Error.invalidLength }
+            guard bytes.count >= 8 else { throw Error.invalidLength }
 
-        var hasLower = false
-        var hasUpper = false
-        for byte in bechString.utf8 {
-            if byte >= 0x61 && byte <= 0x7A { hasLower = true }
-            else if byte >= 0x41 && byte <= 0x5A { hasUpper = true }
-            if hasLower && hasUpper {
-                throw Error.mixedCase
+            var hasLower = false
+            var hasUpper = false
+            for byte in bytes {
+                if byte >= 0x61 && byte <= 0x7A { hasLower = true }
+                else if byte >= 0x41 && byte <= 0x5A { hasUpper = true }
+                if hasLower && hasUpper {
+                    throw Error.mixedCase
+                }
             }
-        }
 
-        let lowercased = bechString.lowercased()
-        guard let pos = lowercased.lastIndex(of: "1") else { throw Error.missingHrp }
-        let hrp = String(lowercased[..<pos])
-        guard !hrp.isEmpty else { throw Error.missingHrp }
-
-        for char in hrp {
-            guard let scalar = char.unicodeScalars.first, char.unicodeScalars.count == 1,
-                  scalar.value >= 33 && scalar.value <= 126 else {
-                throw Error.invalidCharacter(char)
+            // Mixed case is rejected above, so folding A-Z alone equals lowercasing the string.
+            func lowered(_ byte: UInt8) -> UInt8 {
+                byte >= 0x41 && byte <= 0x5A ? byte | 0x20 : byte
             }
-        }
 
-        let dataPart = lowercased[lowercased.index(after: pos)...]
-        guard dataPart.count >= 6 else { throw Error.invalidLength }
+            guard let pos = bytes.lastIndex(of: UInt8(ascii: "1")), pos > 0 else { throw Error.missingHrp }
 
-        var values = [UInt8]()
-        values.reserveCapacity(dataPart.count)
-
-        for char in dataPart {
-            guard let asciiVal = char.asciiValue, asciiVal < 128 else {
-                throw Error.invalidCharacter(char)
+            var hrp = [UInt8]()
+            hrp.reserveCapacity(pos)
+            for offset in 0..<pos {
+                guard bytes[offset] >= 33 && bytes[offset] <= 126 else {
+                    throw invalidCharacter(in: bechString, utf8Offset: offset)
+                }
+                hrp.append(lowered(bytes[offset]))
             }
-            let val = asciiLookupTable[Int(asciiVal)]
-            guard val >= 0 else {
-                throw Error.invalidCharacter(char)
+
+            guard bytes.count - pos - 1 >= 6 else { throw Error.invalidLength }
+
+            var values = [UInt8]()
+            values.reserveCapacity(bytes.count - pos - 1)
+            for offset in (pos + 1)..<bytes.count {
+                let byte = lowered(bytes[offset])
+                guard byte < 128, asciiLookupTable[Int(byte)] >= 0 else {
+                    throw invalidCharacter(in: bechString, utf8Offset: offset)
+                }
+                values.append(UInt8(asciiLookupTable[Int(byte)]))
             }
-            values.append(UInt8(val))
-        }
 
-        guard let checksumType = determineChecksumType(hrp: hrp.utf8, data: values) else {
-            throw Error.invalidChecksum
-        }
+            guard let checksumType = determineChecksumType(hrp: hrp, data: values) else {
+                throw Error.invalidChecksum
+            }
 
-        let payload5Bit = Array(values.dropLast(6))
-        return (hrp, payload5Bit, checksumType)
+            values.removeLast(6)
+            return (String(decoding: hrp, as: UTF8.self), values, checksumType)
+        }
+    }
+
+    /// The character holding the rejected byte, lowercased as the rest of the parse sees it.
+    private static func invalidCharacter(in string: String, utf8Offset: Int) -> Error {
+        let index = string.utf8.index(string.utf8.startIndex, offsetBy: utf8Offset)
+        guard let character = string[index...].first else { return .invalidLength }
+        let lowered = character.lowercased()
+        return .invalidCharacter(lowered.count == 1 ? Character(lowered) : character)
     }
 
     // MARK: - Public Verification and Decoding

@@ -313,7 +313,7 @@ final class OnchainReceiveRepository {
             WHERE \(Self.isReceiveRow()) AND status != 'failed'
               AND created_at >= ? AND txid IN (\(marks))
             """,
-            params: [.integer(since)] + txids.sorted().map { .text($0) }
+            params: [.integer(since)] + txids.map { .text($0) }
         ).reduce(into: [:]) { sats, row in
             if let txid = row.optString(0) { sats[txid] = row.int64(1) / 1000 }
         }
@@ -322,11 +322,14 @@ final class OnchainReceiveRepository {
     /// Records the txids that could be the placeholder deposit [paymentId]: the arrivals of its
     /// balance jump no recorded receive explained. Only these may later take the row over.
     func recordDepositCandidates(paymentId: String, txids: Set<String>) throws {
-        for txid in txids.sorted() {
-            try rawSQL.execute(
-                "INSERT OR IGNORE INTO onchain_deposit_candidates (payment_id, txid) VALUES (?, ?)",
-                params: [.text(paymentId), .text(txid)]
-            )
+        guard !txids.isEmpty else { return }
+        try rawSQL.inTransaction {
+            for txid in txids {
+                try rawSQL.execute(
+                    "INSERT OR IGNORE INTO onchain_deposit_candidates (payment_id, txid) VALUES (?, ?)",
+                    params: [.text(paymentId), .text(txid)]
+                )
+            }
         }
     }
 
@@ -343,7 +346,7 @@ final class OnchainReceiveRepository {
             WHERE \(Self.isStalePlaceholder) AND direction = 'received'
               AND \(Self.listsCandidate(among: marks))
             """,
-            params: [.integer(cutoff)] + walletTxids.sorted().map { .text($0) }
+            params: [.integer(cutoff)] + walletTxids.map { .text($0) }
         )
     }
 

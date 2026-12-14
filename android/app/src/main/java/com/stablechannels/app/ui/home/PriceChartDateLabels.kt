@@ -8,6 +8,10 @@ import java.util.TimeZone
 /** Daily records encode a calendar date as UTC midnight; hourly records are actual instants. */
 internal object PriceChartDateLabels {
     private val utc = TimeZone.getTimeZone("UTC")
+    private val formattersByPattern: ThreadLocal<MutableMap<String, SimpleDateFormat>> =
+        ThreadLocal.withInitial {
+            HashMap()
+        }
 
     private fun PriceRecord.isDailyCandle(): Boolean = source == "daily"
 
@@ -36,8 +40,10 @@ internal object PriceChartDateLabels {
         return format(record, pattern, localZone)
     }
 
-    private fun format(record: PriceRecord, pattern: String, localZone: TimeZone): String =
-        SimpleDateFormat(pattern, Locale.US)
-            .apply { timeZone = if (record.isDailyCandle()) utc else localZone }
-            .format(record.date)
+    private fun format(record: PriceRecord, pattern: String, localZone: TimeZone): String {
+        val map = formattersByPattern.get()!!
+        val formatter = map.getOrPut(pattern) { SimpleDateFormat(pattern, Locale.US) }
+        formatter.timeZone = if (record.isDailyCandle()) utc else localZone
+        return formatter.format(record.date)
+    }
 }

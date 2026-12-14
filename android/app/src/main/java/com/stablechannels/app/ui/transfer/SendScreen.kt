@@ -34,6 +34,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -43,9 +44,13 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import com.stablechannels.app.AppState
+import com.stablechannels.app.domain.send.BitcoinNetwork
+import com.stablechannels.app.domain.send.PaymentDestinationClassifier
 import com.stablechannels.app.services.AppAccessPreferencesManager
 import com.stablechannels.app.services.BiometricService
+import com.stablechannels.app.services.LdkLightningInvoiceDecoder
 import com.stablechannels.app.services.WalletErrorMessages
+import com.stablechannels.app.services.toDomain
 import com.stablechannels.app.ui.components.DoneButton
 import com.stablechannels.app.ui.components.InkButton
 import com.stablechannels.app.ui.components.NeutralTextButton
@@ -138,6 +143,7 @@ private const val UNTRUSTED_PRICE_MESSAGE = "A trusted BTC/USD price is required
 fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
     var input by remember { mutableStateOf("") }
     var amountUSDStr by remember { mutableStateOf("") }
+    var amountField by remember { mutableStateOf(TextFieldValue("")) }
     var isSendMax by remember { mutableStateOf(false) }
     var isSending by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<String?>(null) }
@@ -195,28 +201,29 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
         }
     }
 
-    val inputType =
-        remember(input) {
-            val lower = input.trim().lowercase()
-            when {
-                lower.startsWith("lnbc") || lower.startsWith("lntb") || lower.startsWith("lnts") ->
-                    InputType.BOLT11
-                lower.startsWith("lno") -> InputType.BOLT12
-                lower.startsWith("bc1") ||
-                    lower.startsWith("tb1") ||
-                    lower.startsWith("bcrt1") ||
-                    lower.startsWith("1") ||
-                    lower.startsWith("3") -> InputType.ONCHAIN
-                else -> InputType.UNKNOWN
-            }
+    val classifier = remember { PaymentDestinationClassifier(LdkLightningInvoiceDecoder) }
+    val walletNetwork = appState.nodeService.activeNetwork?.toDomain() ?: BitcoinNetwork.BITCOIN
+    val inputState =
+        remember(input, walletNetwork) { sendInputState(input, walletNetwork, classifier) }
+    val inputType = (inputState as? SendInputState.Recognised)?.type ?: InputType.UNKNOWN
+
+    // The amount belongs to the destination it was typed for.
+    var amountOwnerKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(inputState) {
+        val owner = amountOwnerAfter(amountOwnerKey, inputState)
+        amountOwnerKey = owner.key
+        if (owner.clearAmount) {
+            amountUSDStr = ""
+            isSendMax = false
         }
+    }
 
     val parsedBolt11Msat =
-        remember(input) {
-            if (inputType != InputType.BOLT11) null
+        remember(inputState) {
+            if (inputState !is SendInputState.Recognised || inputType != InputType.BOLT11) null
             else
                 try {
-                    Bolt11Invoice.fromStr(input.trim()).amountMilliSatoshis()?.toLong()
+                    Bolt11Invoice.fromStr(inputState.payload).amountMilliSatoshis()?.toLong()
                 } catch (_: Exception) {
                     null
                 }
@@ -597,6 +604,14 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
             if (inputType != InputType.UNKNOWN) {
                 Spacer(Modifier.height(4.dp))
                 InputTypeIndicator(inputType)
+            } else if (inputState is SendInputState.Rejected) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    inputState.message,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
 
             // Bolt11 with amount — show USD and BTC
@@ -688,10 +703,12 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
                     Text("$", fontSize = 44.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.width(2.dp))
                     BasicTextField(
-                        value = amountUSDStr,
+                        value = InputSanitizer.fieldValue(amountUSDStr, amountField),
                         onValueChange = {
-                            amountUSDStr = InputSanitizer.decimal(it)
-                            isSendMax = false
+                            amountField = InputSanitizer.decimalEdit(it)
+                            // A tap that only moves the cursor keeps Send Max.
+                            if (amountField.text != amountUSDStr) isSendMax = false
+                            amountUSDStr = amountField.text
                         },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         textStyle =
@@ -924,7 +941,8 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
                     }
                 },
                 // Wait for a photo import, so the field can't change right after the tap.
-                enabled = !isSending && !isExtractingQR && input.isNotBlank() && !needsAmount,
+                enabled =
+                    !isSending && !isExtractingQR && inputType != InputType.UNKNOWN && !needsAmount,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 if (isSending) CircularProgressIndicator(Modifier.size(20.dp)) else Text("Send")

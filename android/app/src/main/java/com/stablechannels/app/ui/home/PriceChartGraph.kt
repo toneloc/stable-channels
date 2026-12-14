@@ -1,6 +1,5 @@
 package com.stablechannels.app.ui.home
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -13,9 +12,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -53,121 +55,133 @@ fun PriceChartGraph(
     val lineColor = if (isUp) Color(0xFF10B981) else Color(0xFFEF4444)
 
     val selectedIndex = selectedPoint?.let { sp ->
-        priceHistory.indexOfFirst { it.id == sp.id }.takeIf { it >= 0 }
+        PriceChartAlgorithms.findPlottedIndex(priceHistory, sp)
     }
+    val currentSelectedIndex = rememberUpdatedState(selectedIndex)
+    val currentLineColor = rememberUpdatedState(lineColor)
+    val areaBrush =
+        remember(lineColor) {
+            Brush.verticalGradient(
+                colors = listOf(lineColor.copy(alpha = 0.15f), lineColor.copy(alpha = 0.02f))
+            )
+        }
+    val currentAreaBrush = rememberUpdatedState(areaBrush)
 
     // Chart with Y-axis labels
     Row(modifier = modifier.fillMaxWidth()) {
-        Canvas(
+        Spacer(
             modifier =
-                Modifier.weight(1f).height(160.dp).pointerInput(priceHistory) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val w = size.width.toFloat()
-                        var lastIndex =
-                            ((down.position.x / w) * (priceHistory.size - 1))
-                                .toInt()
-                                .coerceIn(0, priceHistory.size - 1)
-                        onPointSelected(priceHistory[lastIndex])
+                Modifier.weight(1f)
+                    .height(160.dp)
+                    .pointerInput(priceHistory) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val w = size.width.toFloat()
+                            var lastIndex =
+                                ((down.position.x / w) * (priceHistory.size - 1))
+                                    .toInt()
+                                    .coerceIn(0, priceHistory.size - 1)
+                            onPointSelected(priceHistory[lastIndex])
 
-                        val pointerId = down.id
-                        try {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change =
-                                    event.changes.firstOrNull { it.id == pointerId } ?: break
-                                if (change.changedToUpIgnoreConsumed()) break
+                            val pointerId = down.id
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change =
+                                        event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    if (change.changedToUpIgnoreConsumed()) break
 
-                                val x = change.position.x
-                                val index =
-                                    ((x / w) * (priceHistory.size - 1))
-                                        .toInt()
-                                        .coerceIn(0, priceHistory.size - 1)
-                                if (lastIndex != index) {
-                                    lastIndex = index
-                                    onPointSelected(priceHistory[index])
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val x = change.position.x
+                                    val index =
+                                        ((x / w) * (priceHistory.size - 1))
+                                            .toInt()
+                                            .coerceIn(0, priceHistory.size - 1)
+                                    if (lastIndex != index) {
+                                        lastIndex = index
+                                        onPointSelected(priceHistory[index])
+                                        haptic.performHapticFeedback(
+                                            HapticFeedbackType.TextHandleMove
+                                        )
+                                    }
+                                    change.consume()
                                 }
-                                change.consume()
+                            } finally {
+                                onPointSelected(null)
                             }
-                        } finally {
-                            onPointSelected(null)
                         }
                     }
-                }
-        ) {
-            val w = size.width
-            val h = size.height
+                    .drawWithCache {
+                        val w = size.width
+                        val h = size.height
+                        if (priceRange < 0.01) {
+                            onDrawBehind {
+                                drawLine(
+                                    color = currentLineColor.value,
+                                    start = Offset(0f, h / 2),
+                                    end = Offset(w, h / 2),
+                                    strokeWidth = 2f,
+                                )
+                            }
+                        } else {
+                            // Project points and build spline/area paths once per data or size
+                            // change; scrub ticks reuse them.
+                            val points = priceHistory.mapIndexed { i, record ->
+                                val px = (i.toFloat() / (priceHistory.size - 1)) * w
+                                val py = h - ((record.price - minPrice) / priceRange).toFloat() * h
+                                Offset(px, py)
+                            }
+                            val linePath = PriceChartAlgorithms.buildSplinePath(points)
+                            val areaPath = PriceChartAlgorithms.buildAreaPath(linePath, w, h)
+                            val gridDash = PathEffect.dashPathEffect(floatArrayOf(8f, 8f))
+                            val selectionDash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f))
+                            val gridColor = Color.Gray.copy(alpha = 0.15f)
+                            val ruleColor = Color.Gray.copy(alpha = 0.5f)
 
-            if (priceRange < 0.01) {
-                drawLine(
-                    color = lineColor,
-                    start = Offset(0f, h / 2),
-                    end = Offset(w, h / 2),
-                    strokeWidth = 2f,
-                )
-                return@Canvas
-            }
+                            onDrawBehind {
+                                for (i in 1..3) {
+                                    val gy = h * i / 4
+                                    drawLine(
+                                        color = gridColor,
+                                        start = Offset(0f, gy),
+                                        end = Offset(w, gy),
+                                        strokeWidth = 0.5f,
+                                        pathEffect = gridDash,
+                                    )
+                                }
 
-            // Grid lines
-            for (i in 1..3) {
-                val gy = h * i / 4
-                drawLine(
-                    color = Color.Gray.copy(alpha = 0.15f),
-                    start = Offset(0f, gy),
-                    end = Offset(w, gy),
-                    strokeWidth = 0.5f,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f)),
-                )
-            }
+                                drawPath(
+                                    path = areaPath,
+                                    brush = currentAreaBrush.value,
+                                    style = Fill,
+                                )
 
-            // Project points to canvas dimensions
-            val points = priceHistory.mapIndexed { i, record ->
-                val px = (i.toFloat() / (priceHistory.size - 1)) * w
-                val py = h - ((record.price - minPrice) / priceRange).toFloat() * h
-                Offset(px, py)
-            }
+                                val activeColor = currentLineColor.value
+                                val activeIndex = currentSelectedIndex.value
+                                drawPath(
+                                    path = linePath,
+                                    color = activeColor,
+                                    style = Stroke(width = if (activeIndex != null) 1.5f else 2f),
+                                )
 
-            val linePath = PriceChartAlgorithms.buildSplinePath(points)
-            val areaPath = PriceChartAlgorithms.buildAreaPath(linePath, w, h)
-
-            // Area fill
-            drawPath(
-                path = areaPath,
-                brush =
-                    Brush.verticalGradient(
-                        colors =
-                            listOf(
-                                lineColor.copy(alpha = 0.15f),
-                                lineColor.copy(alpha = 0.02f),
-                            )
-                    ),
-                style = Fill,
-            )
-
-            // Line
-            drawPath(
-                path = linePath,
-                color = lineColor,
-                style = Stroke(width = if (selectedIndex != null) 1.5f else 2f),
-            )
-
-            // Selected indicator
-            if (selectedIndex != null) {
-                val sx = (selectedIndex.toFloat() / (priceHistory.size - 1)) * w
-                val record = priceHistory[selectedIndex]
-                val sy = h - ((record.price - minPrice) / priceRange).toFloat() * h
-                drawLine(
-                    color = Color.Gray.copy(alpha = 0.5f),
-                    start = Offset(sx, 0f),
-                    end = Offset(sx, h),
-                    strokeWidth = 1f,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f)),
-                )
-                drawCircle(lineColor, 5f, Offset(sx, sy))
-                drawCircle(Color.White, 3f, Offset(sx, sy))
-            }
-        }
+                                if (activeIndex != null) {
+                                    val sx = (activeIndex.toFloat() / (priceHistory.size - 1)) * w
+                                    val record = priceHistory[activeIndex]
+                                    val sy =
+                                        h - ((record.price - minPrice) / priceRange).toFloat() * h
+                                    drawLine(
+                                        color = ruleColor,
+                                        start = Offset(sx, 0f),
+                                        end = Offset(sx, h),
+                                        strokeWidth = 1f,
+                                        pathEffect = selectionDash,
+                                    )
+                                    drawCircle(activeColor, 5f, Offset(sx, sy))
+                                    drawCircle(Color.White, 3f, Offset(sx, sy))
+                                }
+                            }
+                        }
+                    }
+        )
 
         // Y-axis labels
         Column(

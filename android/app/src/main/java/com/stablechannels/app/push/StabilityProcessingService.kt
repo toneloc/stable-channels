@@ -896,6 +896,7 @@ class StabilityProcessingService : Service() {
         return try {
             val db = SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READWRITE)
             ensureSettlementTable(db)
+            DatabaseService.addPaymentBackingColumns(db)
             // BEGIN IMMEDIATE acquires the write lock before the dedup SELECT.
             db.execSQL("BEGIN IMMEDIATE")
             try {
@@ -946,6 +947,10 @@ class StabilityProcessingService : Service() {
                         btcPrice,
                     ),
                 )
+                val rowId =
+                    db.compileStatement("SELECT last_insert_rowid()").use {
+                        it.simpleQueryForLong()
+                    }
                 if (settlementId != null) {
                     db.execSQL(
                         "INSERT INTO stability_settlements (settlement_id) VALUES (?)",
@@ -1017,6 +1022,15 @@ class StabilityProcessingService : Service() {
                     if (rowsAffected != 1) {
                         throw Exception(
                             "Backing UPDATE affected $rowsAffected rows, expected 1 — rolling back"
+                        )
+                    }
+                    if (paymentType == "stability" && direction == "sent") {
+                        DatabaseService.saveStabilityDebit(
+                            db,
+                            rowId,
+                            userChannelId,
+                            currentBacking,
+                            newBacking,
                         )
                     }
                 }
@@ -1203,6 +1217,29 @@ class StabilityProcessingService : Service() {
             return
         }
 
+        val price = fetchMedianPrice()
+        if (price <= 0) {
+            Log.w(TAG, "Could not fetch BTC price")
+            return
+        }
+        // The LSP's books first: a sync the app kept for a trusted price would otherwise wait for
+        // the app's next stability check. A send whose deduction still waits for those books holds
+        // the payment: the LSP priced it itself, so paying now would pay the gap. Unreadable counts
+        // as waiting.
+        val awaitingLspBooks =
+            try {
+                DatabaseService(this).use { db ->
+                    db.applyKeptSyncs(price)
+                    db.awaitsLspBooks()
+                }
+            } catch (_: Exception) {
+                true
+            }
+        if (awaitingLspBooks) {
+            Log.d(TAG, "A send waits for the LSP's books, not paying")
+            return
+        }
+
         // Price rose — user owes LSP sats. Read channel state and send keysend.
         val channelState =
             loadChannelStateFromDB()
@@ -1210,12 +1247,6 @@ class StabilityProcessingService : Service() {
                     Log.w(TAG, "No channel state in DB")
                     return
                 }
-
-        val price = fetchMedianPrice()
-        if (price <= 0) {
-            Log.w(TAG, "Could not fetch BTC price")
-            return
-        }
 
         val expectedUsd = channelState.expectedUsd
 

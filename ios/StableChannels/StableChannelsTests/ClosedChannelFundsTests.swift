@@ -436,4 +436,16 @@ final class ClosedChannelFundsTests: XCTestCase {
             [150_000, 30000]
         )
     }
+
+    /// What LDK counts for a never-funded channel is found by its id; funds a close put on chain are real.
+    func testTheAmountOfANeverFundedChannelIsFoundByItsId() {
+        let balances = [onClose("dead", 98_929), onClose("live", 50_000)]
+        XCTAssertEqual(ClosedChannelFunds.neverFundedSats(balances, channelIds: ["dead"]), 98_929)
+        XCTAssertEqual(ClosedChannelFunds.neverFundedSats(balances, channelIds: []), 0)
+        XCTAssertEqual(ClosedChannelFunds.neverFundedSats(balances, channelIds: ["gone"]), 0)
+        XCTAssertEqual(
+            ClosedChannelFunds.neverFundedSats([awaiting(98_929, 900_100, .holderForceClosed)], channelIds: ["dead"]),
+            0
+        )
+    }
 }

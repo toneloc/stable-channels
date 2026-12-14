@@ -8,9 +8,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -126,22 +123,6 @@ fun FundWalletScreen(appState: AppState, onBack: () -> Unit) {
                             style = MaterialTheme.typography.bodySmall,
                             textAlign = TextAlign.Start,
                             maxLines = 2,
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    IconButton(
-                        onClick = {
-                            clipboardManager.setText(AnnotatedString(addr))
-                            isCopied = true
-                        }
-                    ) {
-                        Icon(
-                            imageVector =
-                                if (isCopied) Icons.Default.Check else Icons.Default.ContentCopy,
-                            contentDescription = "Copy Address",
-                            tint =
-                                if (isCopied) Color(0xFF10B981)
-                                else MaterialTheme.colorScheme.onSurface,
                         )
                     }
                 }

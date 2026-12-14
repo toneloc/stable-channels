@@ -19,6 +19,19 @@ object PriceChartAlgorithms {
         return records.lowerBound(cutoffSec) { it.timestamp }
     }
 
+    /**
+     * Binary search for [selected] in chronologically sorted [records], checking all adjacent
+     * entries sharing the same timestamp so duplicate timestamps still match by [PriceRecord.id].
+     */
+    fun findPlottedIndex(records: List<PriceRecord>, selected: PriceRecord): Int? {
+        var idx = lowerBound(records, selected.timestamp)
+        while (idx < records.size && records[idx].timestamp == selected.timestamp) {
+            if (records[idx].id == selected.id) return idx
+            idx++
+        }
+        return null
+    }
+
     /** Single-pass calculation of minimum and maximum prices with 2% margin padding. */
     fun minMaxPrices(records: List<PriceRecord>): Pair<Double, Double> {
         if (records.isEmpty()) return 0.0 to 100.0

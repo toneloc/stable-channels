@@ -29,21 +29,25 @@ final class PriceRepository {
     }
 
     func backfillHourlyPrices(_ prices: [(timestamp: Int64, price: Double)]) throws -> Int {
-        guard !prices.isEmpty else { return 0 }
+        let window: Int64 = 1800
+        let stamps = prices.map(\.timestamp)
+        guard let first = stamps.min(), let last = stamps.max() else { return 0 }
         return try rawSQL.inTransaction(mode: "DEFERRED") {
+            // Sorted stored timestamps in the batch's range, plus each candle as it is inserted.
+            var known = try rawSQL.query(
+                "SELECT timestamp FROM price_history WHERE timestamp BETWEEN ? AND ? ORDER BY timestamp",
+                params: [.integer(first - window), .integer(last + window)]
+            ).map { $0.int64(0) }
             var count = 0
             for (ts, price) in prices {
-                let existing = try rawSQL.query(
-                    "SELECT 1 FROM price_history WHERE timestamp BETWEEN ? AND ? LIMIT 1",
-                    params: [.integer(ts - 1800), .integer(ts + 1800)]
+                let nearest = known.lowerBound(for: ts - window)
+                if nearest < known.endIndex, known[nearest] <= ts + window { continue }
+                try rawSQL.execute(
+                    "INSERT INTO price_history (price, source, timestamp) VALUES (?, 'kraken_ohlc', ?)",
+                    params: [.real(price), .integer(ts)]
                 )
-                if existing.isEmpty {
-                    try rawSQL.execute(
-                        "INSERT INTO price_history (price, source, timestamp) VALUES (?, 'kraken_ohlc', ?)",
-                        params: [.real(price), .integer(ts)]
-                    )
-                    count += 1
-                }
+                known.insert(ts, at: known.lowerBound(for: ts))
+                count += 1
             }
             return count
         }
@@ -150,15 +154,16 @@ final class PriceRepository {
         close: Double,
         volume: Double?
     )]) throws -> Int {
-        guard !prices.isEmpty else { return 0 }
+        let dates = prices.map(\.date)
+        guard let first = dates.min(), let last = dates.max() else { return 0 }
         return try rawSQL.inTransaction(mode: "DEFERRED") {
+            var known = Set(try rawSQL.query(
+                "SELECT date FROM daily_prices WHERE date BETWEEN ? AND ?",
+                params: [.text(first), .text(last)]
+            ).compactMap { $0.optString(0) })
             var insertedCount = 0
             for (date, open, high, low, close, volume) in prices {
-                let existing = try rawSQL.query(
-                    "SELECT 1 FROM daily_prices WHERE date = ? LIMIT 1",
-                    params: [.text(date)]
-                )
-                if existing.isEmpty {
+                if known.insert(date).inserted {
                     insertedCount += 1
                 }
                 try rawSQL.execute(

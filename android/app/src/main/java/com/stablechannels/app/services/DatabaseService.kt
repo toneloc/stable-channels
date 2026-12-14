@@ -60,6 +60,19 @@ data class PendingStabilitySend(
     val plannedPaymentId: String? = null,
 )
 
+/** A verified SYNC_V1 the app kept because it arrived without a trusted price. */
+data class DeferredSyncMessage(val paymentHash: String, val sync: TradeControlMessage.Sync)
+
+/** [restored]: the debit was put back; false when a newer change to the backing was kept. */
+data class StabilityPaymentRollback(val restored: Boolean)
+
+private data class BookedStabilityDebit(
+    val id: Long,
+    val userChannelId: String?,
+    val backingBefore: Long?,
+    val backingAfter: Long?,
+)
+
 class DatabaseService(context: Context) :
     SQLiteOpenHelper(
         context,
@@ -68,6 +81,11 @@ class DatabaseService(context: Context) :
         DB_VERSION,
     ) {
     companion object {
+        /** No newer sync or trade result has reached the mark's channel (table alias `a`). */
+        private const val LSP_BOOKS_UNANSWERED =
+            "EXISTS (SELECT 1 FROM channels c WHERE c.user_channel_id = a.user_channel_id " +
+                "AND c.sync_version <= a.sync_version)"
+
         private const val DB_FILENAME = "stablechannels.db"
         internal const val DB_VERSION = 4
         internal const val PENDING_SPLICE_WITHOUT_TXID_TIMEOUT_SECS = 10 * 60L
@@ -132,6 +150,52 @@ class DatabaseService(context: Context) :
             } catch (e: SQLiteException) {
                 // Another open of this database added it first.
                 if (!pendingSendHasPlannedIdColumn(db)) throw e
+            }
+        }
+
+        /** Saves on payment row [rowId] the backing a sent stability payment debited. */
+        internal fun saveStabilityDebit(
+            db: SQLiteDatabase,
+            rowId: Long,
+            userChannelId: String,
+            backingBefore: Long,
+            backingAfter: Long,
+        ) {
+            db.execSQL(
+                "UPDATE payments SET user_channel_id = ?, backing_sats_before = ?, backing_sats_after = ? WHERE id = ?",
+                arrayOf<Any>(userChannelId, backingBefore, backingAfter, rowId),
+            )
+        }
+
+        /**
+         * A sent stability payment's channel and its backing before and after the debit, so a later
+         * failure can put the debit back. Added on open, like the other new columns, so either
+         * process can add them and an older build still opens the database.
+         */
+        internal fun addPaymentBackingColumns(db: SQLiteDatabase) {
+            val have =
+                db.rawQuery("PRAGMA table_info(payments)", null).use { c ->
+                    buildSet { while (c.moveToNext()) add(c.getString(1)) }
+                }
+            // No payments table: nothing can be booked into it either.
+            if (have.isEmpty()) return
+            for (column in
+                listOf(
+                    "user_channel_id TEXT",
+                    "backing_sats_before INTEGER",
+                    "backing_sats_after INTEGER",
+                )) {
+                if (column.substringBefore(' ') in have) continue
+                try {
+                    db.execSQL("ALTER TABLE payments ADD COLUMN $column")
+                } catch (e: SQLiteException) {
+                    // Another open of this database added it first.
+                    val now =
+                        db.rawQuery("PRAGMA table_info(payments)", null).use { c ->
+                            buildSet { while (c.moveToNext()) add(c.getString(1)) }
+                        }
+                    if (column.substringBefore(' ') !in now) throw e
+                }
             }
         }
 
@@ -260,7 +324,9 @@ class DatabaseService(context: Context) :
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_payments_created ON payments(created_at)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_trades_created ON trades(created_at)")
         createTradeIndexes(db)
+        PriceBackfill.ensureIndexes(db)
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_onchain_txs_created ON onchain_txs(created_at)")
+        PriceBackfill.ensureIndexes(db)
         pruneHistoricalData(db)
     }
 
@@ -319,9 +385,252 @@ class DatabaseService(context: Context) :
         // including on databases created before this table existed.
         createPendingStabilitySendTable(db)
         createStabilitySettlementsTable(db)
+        createDeferredSyncTable(db)
+        createAwaitingLspBooksTable(db)
         createTradeIndexes(db)
+        PriceBackfill.ensureIndexes(db)
         addTradeOldBackingColumn(db)
+        addPaymentBackingColumns(db)
         pruneHistoricalData(db)
+    }
+
+    /**
+     * Verified, uncorrelated SYNC_V1 messages waiting for a trusted price, kept here rather than in
+     * LDK's event queue, which a long price outage would hold up and then give up on.
+     */
+    private fun createDeferredSyncTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS deferred_sync_messages (
+                payment_hash TEXT PRIMARY KEY NOT NULL,
+                channel_id TEXT NOT NULL,
+                user_channel_id TEXT NOT NULL,
+                expected_usd REAL NOT NULL,
+                backing_sats INTEGER NOT NULL,
+                sync_version INTEGER NOT NULL,
+                created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            )
+        """
+        )
+    }
+
+    /** Keeps the first copy when LDK delivers the same message again. */
+    fun deferSyncMessage(paymentHash: String, sync: TradeControlMessage.Sync) {
+        require(sync.correlation == null) { "Only an uncorrelated sync waits for a price" }
+        val cv =
+            ContentValues().apply {
+                put("payment_hash", paymentHash)
+                put("channel_id", sync.channelId)
+                put("user_channel_id", sync.userChannelId)
+                put("expected_usd", sync.expectedUsd)
+                put("backing_sats", sync.backingSats)
+                put("sync_version", sync.syncVersion)
+            }
+        val row =
+            writableDatabase.insertWithOnConflict(
+                "deferred_sync_messages",
+                null,
+                cv,
+                SQLiteDatabase.CONFLICT_IGNORE,
+            )
+        if (row == -1L && !hasDeferredSyncMessage(paymentHash)) {
+            throw SQLiteException("Could not keep the sync message $paymentHash")
+        }
+    }
+
+    private fun hasDeferredSyncMessage(paymentHash: String): Boolean =
+        readableDatabase
+            .rawQuery(
+                "SELECT 1 FROM deferred_sync_messages WHERE payment_hash = ?",
+                arrayOf(paymentHash),
+            )
+            .use { it.moveToFirst() }
+
+    /** In arrival order. */
+    fun deferredSyncMessages(): List<DeferredSyncMessage> =
+        readableDatabase
+            .rawQuery(
+                """
+                SELECT payment_hash, channel_id, user_channel_id, expected_usd, backing_sats,
+                       sync_version
+                FROM deferred_sync_messages ORDER BY created_at, rowid
+                """
+                    .trimIndent(),
+                null,
+            )
+            .use { c ->
+                buildList {
+                    while (c.moveToNext()) {
+                        val sync =
+                            TradeControlMessage.Sync(
+                                channelId = c.getString(1),
+                                userChannelId = c.getString(2),
+                                expectedUsd = c.getDouble(3),
+                                backingSats = c.getLong(4),
+                                syncVersion = c.getLong(5),
+                                correlation = null,
+                            )
+                        add(DeferredSyncMessage(c.getString(0), sync))
+                    }
+                }
+            }
+
+    fun removeDeferredSyncMessage(paymentHash: String) {
+        writableDatabase.delete(
+            "deferred_sync_messages",
+            "payment_hash = ?",
+            arrayOf(paymentHash),
+        )
+    }
+
+    /**
+     * Applies the syncs kept for a trusted price at [price], in arrival order. Each carries its
+     * version, so one older than the books is a duplicate and a replay after a crash changes
+     * nothing. One that cannot be applied yet stays. Returns true when one changed the books.
+     */
+    fun applyKeptSyncs(price: Double): Boolean {
+        var changed = false
+        for (entry in deferredSyncMessages()) {
+            try {
+                val result = applyUncorrelatedSyncIfNewer(entry.sync, price)
+                if (result.status == TradeControlApplyStatus.RETRY) continue
+                removeDeferredSyncMessage(entry.paymentHash)
+                changed = changed || result.status == TradeControlApplyStatus.APPLIED
+                AuditService.log(
+                    "SYNC_KEPT_APPLIED",
+                    mapOf(
+                        "payment_hash" to entry.paymentHash,
+                        "status" to result.status.name,
+                        "local_backing_sats" to (result.localBackingSats ?: -1L),
+                        "peer_backing_sats" to (result.peerBackingSats ?: -1L),
+                        "btc_price" to price,
+                    ),
+                )
+            } catch (e: Exception) {
+                AuditService.log(
+                    "SYNC_KEPT_APPLY_FAILED",
+                    mapOf("payment_hash" to entry.paymentHash, "error" to (e.message ?: "")),
+                )
+            }
+        }
+        return changed
+    }
+
+    /**
+     * Sends whose stable deduction waits for a trusted price. The LSP books such a send at its own
+     * price and syncs. Until a newer sync or trade result lands, a payment to the LSP would pay the
+     * gap between the two prices.
+     */
+    private fun createAwaitingLspBooksTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS awaiting_lsp_books (
+                payment_id TEXT PRIMARY KEY NOT NULL,
+                user_channel_id TEXT NOT NULL,
+                sync_version INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+        """
+        )
+    }
+
+    /** Marks [paymentId]'s deduction as waiting for the LSP's books, at the channel's version. */
+    fun markAwaitingLspBooks(
+        paymentId: String,
+        userChannelId: String,
+        nowSecs: Long = System.currentTimeMillis() / 1000,
+    ) {
+        writableDatabase.execSQL(
+            """
+            INSERT OR IGNORE INTO awaiting_lsp_books
+                (payment_id, user_channel_id, sync_version, created_at)
+            SELECT ?, user_channel_id, sync_version, ? FROM channels WHERE user_channel_id = ?
+            """
+                .trimIndent(),
+            arrayOf<Any>(paymentId, nowSecs, userChannelId),
+        )
+    }
+
+    /**
+     * True while a send's deduction still waits for the LSP's books: no newer sync or trade result
+     * has reached its channel, and the wait is younger than [maxAgeSecs]. Answered, expired and
+     * orphaned marks are dropped. An expired one is audited, and payments to the LSP then go ahead
+     * on the repaired books, as before.
+     */
+    fun awaitsLspBooks(
+        nowSecs: Long = System.currentTimeMillis() / 1000,
+        maxAgeSecs: Long = Constants.AWAIT_LSP_BOOKS_MAX_SECS,
+    ): Boolean {
+        val cutoff = (nowSecs - maxAgeSecs).toString()
+        // A mark stamped while the clock ran ahead counts as run out, not as waiting longer.
+        val outOfTime = "(a.created_at < ? OR a.created_at > ?)"
+        val times = arrayOf(cutoff, nowSecs.toString())
+        val unanswered = LSP_BOOKS_UNANSWERED
+        val db = writableDatabase
+        db.execSQL("BEGIN IMMEDIATE")
+        try {
+            val expired =
+                db.rawQuery(
+                        "SELECT payment_id FROM awaiting_lsp_books a " +
+                            "WHERE $outOfTime AND $unanswered",
+                        times,
+                    )
+                    .use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+            db.execSQL(
+                "DELETE FROM awaiting_lsp_books WHERE payment_id IN " +
+                    "(SELECT payment_id FROM awaiting_lsp_books a " +
+                    "WHERE $outOfTime OR NOT $unanswered)",
+                arrayOf<Any>(*times),
+            )
+            val waiting =
+                db.rawQuery("SELECT 1 FROM awaiting_lsp_books LIMIT 1", null).use {
+                    it.moveToFirst()
+                }
+            db.execSQL("COMMIT")
+            for (paymentId in expired) {
+                AuditService.log("LSP_BOOKS_WAIT_EXPIRED", mapOf("payment_id" to paymentId))
+            }
+            return waiting
+        } catch (e: Exception) {
+            try {
+                db.execSQL("ROLLBACK")
+            } catch (_: Exception) {}
+            throw e
+        }
+    }
+
+    /**
+     * Whether a mark still waits on [userChannelId] from before [syncVersion]: unanswered (no sync
+     * or trade result has moved the channel past it) and inside its hour, as [awaitsLspBooks]
+     * counts.
+     */
+    private fun syncAnswersWaitingSend(
+        db: SQLiteDatabase,
+        userChannelId: String,
+        syncVersion: Long,
+        nowSecs: Long = System.currentTimeMillis() / 1000,
+    ): Boolean =
+        db.rawQuery(
+                "SELECT 1 FROM awaiting_lsp_books a WHERE a.user_channel_id = ? " +
+                    "AND a.sync_version < ? AND a.created_at >= ? AND a.created_at <= ? " +
+                    "AND $LSP_BOOKS_UNANSWERED LIMIT 1",
+                arrayOf(
+                    userChannelId,
+                    syncVersion.toString(),
+                    (nowSecs - Constants.AWAIT_LSP_BOOKS_MAX_SECS).toString(),
+                    nowSecs.toString(),
+                ),
+            )
+            .use { it.moveToFirst() }
+
+    /** Refreshes a channel's saved balance without touching its books. */
+    fun updateReceiverSats(channelId: String, receiverSats: Long) {
+        writableDatabase.update(
+            "channels",
+            ContentValues().apply { put("receiver_sats", receiverSats) },
+            "channel_id = ?",
+            arrayOf(channelId),
+        )
     }
 
     /**
@@ -1502,6 +1811,14 @@ class DatabaseService(context: Context) :
             // The LSP serialises its raw target, and its reconcile can leave a sub-cent remainder;
             // that is a zero target, as the desktop's normalize_trade_expected_usd treats it.
             val syncExpected = TradeProtocol.normalizeExpectedUsd(sync.expectedUsd)
+            // A sync that answers a send still waiting for the LSP's books carries the backing the
+            // LSP booked for that send, at its own price. Worked out from the target change at
+            // today's price instead, the backing ends off the LSP's whenever the price moved, and
+            // the next stability payment pays or claims the gap. Other corrections keep the
+            // wallet's own backing, as before.
+            val answersWaitingSend =
+                sync.backingSats > 0L &&
+                    syncAnswersWaitingSend(db, localUserChannelId, sync.syncVersion)
             val localBacking =
                 // A zero-target sync keeps leftover backing only up to what the LSP still
                 // books: its signed residue settles via the stability machinery (#322), while
@@ -1509,6 +1826,11 @@ class DatabaseService(context: Context) :
                 // pre-exit allocation must be released, not paid away as phantom surplus.
                 if (syncExpected == 0.0) {
                     currentBacking.coerceAtMost(sync.backingSats).coerceAtMost(receiverSats)
+                } else if (answersWaitingSend) {
+                    // The LSP's figure may lower the backing to what it booked, never raise it
+                    // past what the wallet held or the channel holds.
+                    minOf(currentBacking, sync.backingSats, receiverSats).takeIf { it > 0L }
+                        ?: return rollbackResult(db, TradeControlApplyStatus.RETRY)
                 } else if (currentBacking > 0L && sync.expectedUsd == currentExpected) {
                     currentBacking.coerceAtMost(receiverSats)
                 } else {
@@ -1762,7 +2084,7 @@ class DatabaseService(context: Context) :
                     put("counterparty", counterparty)
                     put("status", "completed")
                 }
-            db.insertOrThrow("payments", null, cv)
+            val rowId = db.insertOrThrow("payments", null, cv)
             if (settlementId != null) {
                 db.execSQL(
                     "INSERT INTO stability_settlements (settlement_id) VALUES (?)",
@@ -1824,10 +2146,106 @@ class DatabaseService(context: Context) :
                         "backing UPDATE affected $rows rows for user_channel_id=$ucid"
                     )
                 }
+                if (paymentType == "stability" && direction == "sent") {
+                    saveStabilityDebit(db, rowId, ucid, current, newBacking)
+                }
                 resultingBacking = newBacking
             }
             db.execSQL("COMMIT")
             return PaymentPersistenceResult(true, resultingBacking)
+        } catch (e: Exception) {
+            try {
+                db.execSQL("ROLLBACK")
+            } catch (_: Exception) {}
+            throw e
+        }
+    }
+
+    /**
+     * A sent stability payment failed. If it was booked, marks it failed and puts back the backing
+     * it debited, but only while the channel still holds the backing that debit left; a newer
+     * change to the backing is kept. If it was not booked yet and [unbooked] is its send marker,
+     * saves it as failed, so a booking that comes later is a duplicate and debits nothing. Null
+     * when [paymentId] is neither, or was already marked failed.
+     */
+    fun failStabilityPayment(
+        paymentId: String,
+        unbooked: PendingStabilitySend? = null,
+    ): StabilityPaymentRollback? {
+        val db = writableDatabase
+        db.execSQL("BEGIN IMMEDIATE")
+        try {
+            val row =
+                db.rawQuery(
+                        """
+                        SELECT id, user_channel_id, backing_sats_before, backing_sats_after
+                        FROM payments
+                        WHERE payment_id = ? AND payment_type = 'stability' AND direction = 'sent'
+                          AND status != 'failed'
+                        ORDER BY id DESC LIMIT 1
+                        """
+                            .trimIndent(),
+                        arrayOf(paymentId),
+                    )
+                    .use { c ->
+                        if (!c.moveToFirst()) null
+                        else
+                            BookedStabilityDebit(
+                                c.getLong(0),
+                                c.getStringOrNull(1),
+                                c.getLongOrNull(2),
+                                c.getLongOrNull(3),
+                            )
+                    }
+            if (row == null) {
+                val booked =
+                    db.rawQuery(
+                            "SELECT 1 FROM payments WHERE payment_id = ? LIMIT 1",
+                            arrayOf(paymentId),
+                        )
+                        .use { it.moveToFirst() }
+                if (unbooked == null || booked) {
+                    db.execSQL("ROLLBACK")
+                    return null
+                }
+                val cv =
+                    ContentValues().apply {
+                        put("payment_id", paymentId)
+                        put("payment_type", "stability")
+                        put("direction", "sent")
+                        put("amount_msat", unbooked.amountMsat)
+                        put(
+                            "amount_usd",
+                            unbooked.amountMsat.toDouble() / 1000 / Constants.SATS_IN_BTC *
+                                unbooked.price,
+                        )
+                        put("btc_price", unbooked.price)
+                        put("status", "failed")
+                    }
+                db.insertOrThrow("payments", null, cv)
+                db.execSQL("COMMIT")
+                return StabilityPaymentRollback(restored = false)
+            }
+            db.execSQL("UPDATE payments SET status = 'failed' WHERE id = ?", arrayOf(row.id))
+            val ucid = row.userChannelId
+            val before = row.backingBefore
+            val after = row.backingAfter
+            // Saved by an older build without these: only the status changes, as before.
+            val restored =
+                ucid != null &&
+                    before != null &&
+                    after != null &&
+                    db.compileStatement(
+                            "UPDATE channels SET stable_sats = ?, updated_at = strftime('%s','now') WHERE user_channel_id = ? AND stable_sats = ?"
+                        )
+                        .use {
+                            it.bindLong(1, before)
+                            it.bindString(2, ucid)
+                            it.bindLong(3, after)
+                            it.executeUpdateDelete()
+                        } == 1
+            db.execSQL("COMMIT")
+            return StabilityPaymentRollback(restored)
         } catch (e: Exception) {
             try {
                 db.execSQL("ROLLBACK")
@@ -3072,19 +3490,20 @@ class DatabaseService(context: Context) :
 
         db.beginTransaction()
         try {
-            val stmt =
-                db.compileStatement(
+            db.compileStatement(
                     "INSERT OR IGNORE INTO daily_prices (date, open, high, low, close, source) VALUES (?, ?, ?, ?, ?, 'seed')"
                 )
-            for (p in HistoricalPrices.seedPrices) {
-                stmt.clearBindings()
-                stmt.bindString(1, p.date)
-                stmt.bindDouble(2, p.open)
-                stmt.bindDouble(3, p.high)
-                stmt.bindDouble(4, p.low)
-                stmt.bindDouble(5, p.close)
-                stmt.executeInsert()
-            }
+                .use { stmt ->
+                    for (p in HistoricalPrices.seedPrices) {
+                        stmt.clearBindings()
+                        stmt.bindString(1, p.date)
+                        stmt.bindDouble(2, p.open)
+                        stmt.bindDouble(3, p.high)
+                        stmt.bindDouble(4, p.low)
+                        stmt.bindDouble(5, p.close)
+                        stmt.executeInsert()
+                    }
+                }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -3109,41 +3528,8 @@ class DatabaseService(context: Context) :
         return cursor.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null }
     }
 
-    fun backfillHourlyPrices(candles: List<Pair<Long, Double>>): Int {
-        if (candles.isEmpty()) return 0
-        val db = writableDatabase
-        var count = 0
-        db.beginTransaction()
-        try {
-            val checkStmt =
-                db.compileStatement(
-                    "SELECT COUNT(*) FROM price_history WHERE timestamp BETWEEN ? AND ?"
-                )
-            val insertStmt =
-                db.compileStatement(
-                    "INSERT OR IGNORE INTO price_history (price, source, timestamp) VALUES (?, 'kraken_ohlc', ?)"
-                )
-            for ((ts, price) in candles) {
-                checkStmt.clearBindings()
-                checkStmt.bindLong(1, ts - 1800)
-                checkStmt.bindLong(2, ts + 1800)
-                val exists = checkStmt.simpleQueryForLong() > 0
-                if (!exists) {
-                    insertStmt.clearBindings()
-                    insertStmt.bindDouble(1, price)
-                    insertStmt.bindLong(2, ts)
-                    val rowId = insertStmt.executeInsert()
-                    if (rowId != -1L) {
-                        count++
-                    }
-                }
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-        return count
-    }
+    fun backfillHourlyPrices(candles: List<Pair<Long, Double>>): Int =
+        PriceBackfill.backfillHourlyPrices(writableDatabase, candles)
 
     fun recordDailyPrice(
         date: String,
@@ -3181,43 +3567,8 @@ class DatabaseService(context: Context) :
         return cursor.use { if (it.moveToFirst() && !it.isNull(0)) it.getString(0) else null }
     }
 
-    fun backfillDailyPrices(prices: List<DailyPriceRecord>): Int {
-        if (prices.isEmpty()) return 0
-        val db = writableDatabase
-        var count = 0
-        db.beginTransaction()
-        try {
-            val checkStmt = db.compileStatement("SELECT COUNT(*) FROM daily_prices WHERE date = ?")
-            val stmt =
-                db.compileStatement(
-                    "INSERT OR REPLACE INTO daily_prices (date, open, high, low, close, volume, source) VALUES (?, ?, ?, ?, ?, ?, 'kraken_ohlc')"
-                )
-            for (p in prices) {
-                checkStmt.clearBindings()
-                checkStmt.bindString(1, p.date)
-                val exists = checkStmt.simpleQueryForLong() > 0L
-                if (!exists) {
-                    count++
-                }
-                stmt.clearBindings()
-                stmt.bindString(1, p.date)
-                stmt.bindDouble(2, p.open)
-                stmt.bindDouble(3, p.high)
-                stmt.bindDouble(4, p.low)
-                stmt.bindDouble(5, p.close)
-                if (p.volume != null) {
-                    stmt.bindDouble(6, p.volume)
-                } else {
-                    stmt.bindNull(6)
-                }
-                stmt.executeInsert()
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-        return count
-    }
+    fun backfillDailyPrices(prices: List<DailyPriceRecord>): Int =
+        PriceBackfill.backfillDailyPrices(writableDatabase, prices)
 }
 
 // Cursor extension helpers

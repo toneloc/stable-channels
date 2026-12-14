@@ -35,88 +35,150 @@ object Bech32 {
     private const val MAX_ADDRESS_LENGTH = 90
     private const val MAX_LNURL_LENGTH = 4096
     private val GENERATORS = intArrayOf(0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    private val CHARSET_REV =
+        IntArray(128) { -1 }
+            .apply {
+                for (i in CHARSET.indices) this[CHARSET[i].code] = i
+            }
 
     private class Parsed(val hrp: String, val payload5Bit: IntArray, val checksumType: ChecksumType)
 
-    private fun polymod(hrp: String, data: IntArray): Int {
-        var chk = 1
-        fun step(value: Int) {
-            val top = chk ushr 25
-            chk = ((chk and 0x1FFFFFF) shl 5) xor value
-            for (i in 0 until 5) if ((top ushr i) and 1 != 0) chk = chk xor GENERATORS[i]
-        }
-        hrp.forEach { step(it.code ushr 5) }
-        step(0)
-        hrp.forEach { step(it.code and 31) }
-        data.forEach { step(it) }
-        return chk
+    private fun polymodStep(chk: Int, value: Int): Int {
+        val top = chk ushr 25
+        var next = ((chk and 0x1FFFFFF) shl 5) xor value
+        for (i in 0 until 5) if ((top ushr i) and 1 != 0) next = next xor GENERATORS[i]
+        return next
     }
 
     private fun parse(input: String, limitLength: Boolean): Parsed {
-        if (limitLength && input.length > MAX_ADDRESS_LENGTH)
-            throw DecodeException(Failure.INVALID_LENGTH)
-        if (input.length < 8) throw DecodeException(Failure.INVALID_LENGTH)
-        if (input.any { it.isLowerCase() } && input.any { it.isUpperCase() }) {
-            throw DecodeException(Failure.MIXED_CASE)
+        val len = input.length
+        if (limitLength && len > MAX_ADDRESS_LENGTH) throw DecodeException(Failure.INVALID_LENGTH)
+        if (len < 8) throw DecodeException(Failure.INVALID_LENGTH)
+
+        var hasLower = false
+        var hasUpper = false
+        var separator = -1
+        for (i in 0 until len) {
+            val c = input[i]
+            val code = c.code
+            if (code in 0x61..0x7A) {
+                hasLower = true
+            } else if (code in 0x41..0x5A) {
+                hasUpper = true
+            } else if (code == '1'.code) {
+                separator = i
+            } else if (code >= 128) {
+                if (c.isLowerCase()) hasLower = true else if (c.isUpperCase()) hasUpper = true
+            }
+            if (hasLower && hasUpper) throw DecodeException(Failure.MIXED_CASE)
         }
 
-        val lower = input.lowercase()
-        val separator = lower.lastIndexOf('1')
         if (separator < 1) throw DecodeException(Failure.MISSING_HRP)
-        val hrp = lower.substring(0, separator)
-        if (hrp.any { it.code !in 33..126 }) throw DecodeException(Failure.INVALID_CHARACTER)
+        val dataLen = len - separator - 1
+        if (dataLen < 6) throw DecodeException(Failure.INVALID_LENGTH)
 
-        val dataPart = lower.substring(separator + 1)
-        if (dataPart.length < 6) throw DecodeException(Failure.INVALID_LENGTH)
-        val values =
-            IntArray(dataPart.length) { i ->
-                CHARSET.indexOf(dataPart[i]).also {
-                    if (it < 0) throw DecodeException(Failure.INVALID_CHARACTER)
-                }
-            }
+        val hrpChars = CharArray(separator)
+        var chk = 1
+        for (i in 0 until separator) {
+            val code = input[i].code
+            if (code !in 33..126) throw DecodeException(Failure.INVALID_CHARACTER)
+            val lowerCode = if (code in 0x41..0x5A) code or 0x20 else code
+            hrpChars[i] = lowerCode.toChar()
+            chk = polymodStep(chk, lowerCode ushr 5)
+        }
+        chk = polymodStep(chk, 0)
+        for (i in 0 until separator) {
+            chk = polymodStep(chk, hrpChars[i].code and 31)
+        }
+
+        val payloadLen = dataLen - 6
+        val payload = IntArray(payloadLen)
+        for (i in 0 until dataLen) {
+            val code = input[separator + 1 + i].code
+            val lowerCode = if (code in 0x41..0x5A) code or 0x20 else code
+            val value = if (lowerCode < 128) CHARSET_REV[lowerCode] else -1
+            if (value < 0) throw DecodeException(Failure.INVALID_CHARACTER)
+            chk = polymodStep(chk, value)
+            if (i < payloadLen) payload[i] = value
+        }
 
         val checksumType =
-            when (polymod(hrp, values)) {
+            when (chk) {
                 BECH32_CONST -> ChecksumType.BECH32
                 BECH32M_CONST -> ChecksumType.BECH32M
                 else -> throw DecodeException(Failure.INVALID_CHECKSUM)
             }
-        return Parsed(hrp, values.copyOf(values.size - 6), checksumType)
+        return Parsed(String(hrpChars), payload, checksumType)
     }
 
     /**
      * Regroups [data] from [fromBits]-bit to [toBits]-bit values; null when the padding is invalid.
      */
-    fun convertBits(data: IntArray, fromBits: Int, toBits: Int, pad: Boolean): IntArray? {
+    fun convertBits(data: IntArray, fromBits: Int, toBits: Int, pad: Boolean): IntArray? =
+        convertBitsRange(data, startIndex = 0, fromBits, toBits, pad)
+
+    private fun convertBitsRange(
+        data: IntArray,
+        startIndex: Int,
+        fromBits: Int,
+        toBits: Int,
+        pad: Boolean,
+    ): IntArray? {
+        val count = data.size - startIndex
+        if (count <= 0) return IntArray(0)
+        val capacity = (count * fromBits + toBits - 1) / toBits
+        val out = IntArray(capacity)
+        var outIdx = 0
         var acc = 0
         var bits = 0
-        val out = ArrayList<Int>(data.size * fromBits / toBits + 1)
         val maxValue = (1 shl toBits) - 1
         val maxAcc = (1 shl (fromBits + toBits - 1)) - 1
-        for (value in data) {
+        for (i in startIndex until data.size) {
+            val value = data[i]
             if (value ushr fromBits != 0) return null
             acc = ((acc shl fromBits) or value) and maxAcc
             bits += fromBits
             while (bits >= toBits) {
                 bits -= toBits
-                out.add((acc ushr bits) and maxValue)
+                out[outIdx++] = (acc ushr bits) and maxValue
             }
         }
         if (pad) {
-            if (bits > 0) out.add((acc shl (toBits - bits)) and maxValue)
+            if (bits > 0) out[outIdx++] = (acc shl (toBits - bits)) and maxValue
         } else if (bits >= fromBits || ((acc shl (toBits - bits)) and maxValue) != 0) {
             return null
         }
-        return out.toIntArray()
+        return if (outIdx == out.size) out else out.copyOf(outIdx)
+    }
+
+    private fun convert5To8Bytes(data: IntArray, startIndex: Int): ByteArray? {
+        val count = data.size - startIndex
+        if (count <= 0) return ByteArray(0)
+        val out = ByteArray((count * 5) / 8)
+        var outIdx = 0
+        var acc = 0
+        var bits = 0
+        for (i in startIndex until data.size) {
+            val value = data[i]
+            if (value ushr 5 != 0) return null
+            acc = ((acc shl 5) or value) and 0xFFF
+            bits += 5
+            if (bits >= 8) {
+                bits -= 8
+                out[outIdx++] = ((acc ushr bits) and 0xFF).toByte()
+            }
+        }
+        if (bits >= 5 || ((acc shl (8 - bits)) and 0xFF) != 0) return null
+        return if (outIdx == out.size) out else out.copyOf(outIdx)
     }
 
     /** Decodes a Bech32 or Bech32m string into its lowercased HRP and 8-bit payload. */
     fun decode(input: String, limitLength: Boolean = true): Decoded {
         val parsed = parse(input, limitLength)
         val bytes =
-            convertBits(parsed.payload5Bit, 5, 8, pad = false)
+            convert5To8Bytes(parsed.payload5Bit, startIndex = 0)
                 ?: throw DecodeException(Failure.BITS_CONVERSION_FAILED)
-        return Decoded(parsed.hrp, ByteArray(bytes.size) { bytes[it].toByte() })
+        return Decoded(parsed.hrp, bytes)
     }
 
     /**
@@ -126,16 +188,11 @@ object Bech32 {
     fun isValidSegwitAddress(address: String, expectedHrp: String): Boolean {
         val parsed =
             runCatching { parse(address.trim(), limitLength = true) }.getOrNull() ?: return false
-        if (parsed.hrp != expectedHrp.lowercase() || parsed.payload5Bit.isEmpty()) return false
+        if (!parsed.hrp.equals(expectedHrp, ignoreCase = true) || parsed.payload5Bit.isEmpty())
+            return false
         val version = parsed.payload5Bit[0]
         if (version > 16) return false
-        val program =
-            convertBits(
-                parsed.payload5Bit.copyOfRange(1, parsed.payload5Bit.size),
-                5,
-                8,
-                pad = false,
-            ) ?: return false
+        val program = convert5To8Bytes(parsed.payload5Bit, startIndex = 1) ?: return false
         return if (version == 0) {
             parsed.checksumType == ChecksumType.BECH32 && (program.size == 20 || program.size == 32)
         } else {
@@ -156,7 +213,7 @@ object Bech32 {
         if (parsed.checksumType != ChecksumType.BECH32)
             throw DecodeException(Failure.INVALID_CHECKSUM)
         val bytes =
-            convertBits(parsed.payload5Bit, 5, 8, pad = false)
+            convert5To8Bytes(parsed.payload5Bit, startIndex = 0)
                 ?: throw DecodeException(Failure.BITS_CONVERSION_FAILED)
 
         val text =
@@ -164,7 +221,7 @@ object Bech32 {
                 Charsets.UTF_8.newDecoder()
                     .onMalformedInput(CodingErrorAction.REPORT)
                     .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(ByteArray(bytes.size) { bytes[it].toByte() }))
+                    .decode(ByteBuffer.wrap(bytes))
                     .toString()
             } catch (_: CharacterCodingException) {
                 throw DecodeException(Failure.INVALID_UTF8)

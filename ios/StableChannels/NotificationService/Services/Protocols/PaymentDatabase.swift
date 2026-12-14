@@ -31,6 +31,9 @@ protocol PaymentDatabase {
     /// Commits a splice event (and any txid it lets an operation claim) before it is acknowledged.
     /// With `lspSplice` the splice is known to be the LSP's (see `SpliceEventRecorder`).
     func recordSpliceEvent(_ receipt: SpliceEventReceipt, lspSplice: Bool) -> Bool
+    /// Whether a send's stable deduction still waits for the LSP's books (see `SharedPaymentSQL`).
+    /// nil when the database cannot be read.
+    func awaitsLspBooks() -> Bool?
     /// nil when the database cannot be read.
     func hasPendingSplice() -> Bool?
     /// Commit an outbound payment's success; false means do not ack the LDK event.

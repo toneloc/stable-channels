@@ -2,6 +2,7 @@ package com.stablechannels.app.services
 
 import android.content.Context
 import android.util.Log
+import com.stablechannels.app.domain.seed.MnemonicInput
 import com.stablechannels.app.domain.send.OutboundPaymentStatus
 import com.stablechannels.app.domain.send.PaymentFeeEstimator
 import com.stablechannels.app.util.Constants
@@ -96,7 +97,9 @@ class NodeService(private val context: Context) {
             throw AlreadyRunningException()
         }
         // A restore phrase that fails BIP39 is rejected before the wallet is wiped or overwritten.
-        require(mnemonic == null || isValidMnemonic(mnemonic)) { "Invalid seed words" }
+        require(mnemonic == null || isValidMnemonic(mnemonic)) {
+            "This recovery phrase is not valid. Check the words and their order against your backup."
+        }
         if (!LdkNodeOwner.tryAcquire(LdkNodeOwner.MAIN_APP)) {
             throw IllegalStateException(
                 "LDK node data is already owned by ${LdkNodeOwner.currentOwner() ?: "another owner"}"
@@ -223,6 +226,9 @@ class NodeService(private val context: Context) {
         }
     }
 
+    // Synchronized like start(): a start waits for a stop in flight to finish and release the owner
+    // lock, and a stop waits for a start in flight, so the two never overlap.
+    @Synchronized
     fun stop() {
         // A start that has acquired the process-wide owner may still be building the node.
         // Do not release that owner until start() either succeeds or cleans up its own failure.
@@ -502,10 +508,7 @@ class NodeService(private val context: Context) {
 
     companion object {
         /** BIP39 check (words and checksum) that runs before a restore touches any wallet file. */
-        fun isValidMnemonic(phrase: String): Boolean {
-            val words = phrase.trim().split(Regex("\\s+"))
-            return runCatching { MnemonicCode.validate(words) }.isSuccess
-        }
+        fun isValidMnemonic(phrase: String): Boolean = MnemonicInput.isValidBIP39(phrase)
 
         fun wipeWalletData(context: Context) {
             val dir = Constants.userDataDir(context)
