@@ -1689,8 +1689,9 @@ class AppState(private val context: Context) : ViewModel() {
      */
     private suspend fun cancelBackgroundStopAndAwait() {
         val job = backgroundStopJob
-        backgroundStopJob = null
         job?.cancelAndJoin()
+        // Only clear the job that was joined: a stop scheduled while this waited is a newer one.
+        if (backgroundStopJob === job) backgroundStopJob = null
         Log.d("AppState", "Cancelled pending background stop")
         try {
             LdkBackgroundService.stop(context)
@@ -1727,9 +1728,15 @@ class AppState(private val context: Context) : ViewModel() {
         spliceConfirmationJob = null
         monitoredSpliceTxid = null
         mempoolWebSocketService.disconnect()
-        if (!nodeService.isRunning) return
-        Log.d("AppState", "Stopping node for background")
-        nodeService.stop()
+        // Held across the check and the stop: a start that was running meanwhile has finished, and
+        // one that follows sees the stopped node. A return to the foreground after the teardown
+        // above
+        // still stops here: the timers are gone, and the resume's full start puts them back.
+        synchronized(nodeService) {
+            if (!nodeService.isRunning) return
+            Log.d("AppState", "Stopping node for background")
+            nodeService.stop()
+        }
     }
 
     /**
@@ -1751,6 +1758,15 @@ class AppState(private val context: Context) : ViewModel() {
                 return@launch
             }
             cancelBackgroundStopAndAwait()
+            // The wait may have outlasted a new switch to the background (a stop in flight takes
+            // seconds); the next resume restarts the node, and it must not start behind that stop.
+            if (isInBackground) {
+                Log.d(
+                    "AppState",
+                    "Skipping node start; backgrounded again while waiting for a stop",
+                )
+                return@launch
+            }
             // A build of our own close has the node stopped and starts it again (#456).
             ownForceCloseBuild.withLock {}
             if (nodeService.isRunning) {
@@ -5702,8 +5718,11 @@ class AppState(private val context: Context) : ViewModel() {
         return null
     }
 
-    /** Blocking fee-rate lookup for pre-send UI estimates. Call from Dispatchers.IO. */
-    fun currentFeeRateSatVb(): Long? = fetchFeeRate()
+    /**
+     * Blocking fee-rate lookup for pre-send UI estimates, never under 1 sat/vB. Call from
+     * Dispatchers.IO. Display only: the recovery sweep reads [fetchFeeRate] and floors it itself.
+     */
+    fun currentFeeRateSatVb(): Long? = fetchFeeRate()?.let(ChannelOpenFee::displayRateSatVb)
 
     /**
      * Stops the node and restores the wallet from [mnemonic], picking the explorer the way a normal

@@ -226,6 +226,9 @@ class NodeService(private val context: Context) {
         }
     }
 
+    // Synchronized like start(): a start waits for a stop in flight to finish and release the owner
+    // lock, and a stop waits for a start in flight, so the two never overlap.
+    @Synchronized
     fun stop() {
         // A start that has acquired the process-wide owner may still be building the node.
         // Do not release that owner until start() either succeeds or cleans up its own failure.

@@ -20,6 +20,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -107,6 +108,7 @@ internal fun receiveLimitMessage(limitSats: Long, accountingPrice: Double): Stri
 @Composable
 fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
     var amountUSD by remember { mutableStateOf("") }
+    var amountField by remember { mutableStateOf(TextFieldValue("")) }
     var invoice by remember { mutableStateOf<String?>(null) }
     var invoiceAmountSats by remember { mutableStateOf<Long?>(null) }
     var isGenerating by remember { mutableStateOf(false) }
@@ -313,8 +315,11 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                 Text("$", fontSize = 44.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.width(2.dp))
                 BasicTextField(
-                    value = amountUSD,
-                    onValueChange = { amountUSD = InputSanitizer.decimal(it) },
+                    value = InputSanitizer.fieldValue(amountUSD, amountField),
+                    onValueChange = {
+                        amountField = InputSanitizer.decimalEdit(it)
+                        amountUSD = amountField.text
+                    },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     textStyle =
                         TextStyle(

@@ -436,4 +436,11 @@ class ChannelOpenPolicyTest {
         assertTrue(ChannelOpenQuote(amountSats = 50_000, feeSats = 2_000).feeHigh)
         assertFalse(ChannelOpenQuote(amountSats = 100_000, feeSats = 427).feeHigh)
     }
+
+    @Test
+    fun `displayed fee rate is never under 1 sat per vbyte`() {
+        assertEquals(1L, ChannelOpenFee.displayRateSatVb(0))
+        assertEquals(1L, ChannelOpenFee.displayRateSatVb(1))
+        assertEquals(7L, ChannelOpenFee.displayRateSatVb(7))
+    }
 }
