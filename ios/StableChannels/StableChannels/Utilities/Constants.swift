@@ -26,6 +26,8 @@ enum Constants {
     static let fallbackChainURL = "https://mempool.space/api"
     static let esploraChainURLs: [String] = [primaryChainURL, fallbackChainURL]
 
+    /// Most explorer lookups one batch keeps in flight: public Esplora endpoints rate-limit bursts.
+    static let esploraMaxConcurrentLookups = 4
     /// Explorer lookup order: the user's configured chain first, then the defaults, deduplicated.
     static func chainLookupURLs(preferred: String) -> [String] {
         ([preferred] + esploraChainURLs).reduce(into: []) { urls, url in
@@ -60,6 +62,7 @@ enum Constants {
 
     static let lspPushRegisterURL = "https://stablechannels.com/api/register-push"
     static let lspChannelExistsURL = "https://stablechannels.com/api/channel-exists"
+    /// One page, "Privacy Policy & Terms of Service", so the intro's agreement links both here.
     static let privacyPolicyURL = "https://stablechannels.com/privacy.html"
     static let supportEmail = "support@stablechannels.com"
     /// Optional email the user chooses to share; each request is signed with the node key.
@@ -78,7 +81,7 @@ enum Constants {
     static let emailFieldFocusBorderWidth: CGFloat = 1.5
     static let emailBadgeSize: CGFloat = 56
     static let emailBadgeFillOpacity: Double = 0.12
-    static let emailPrimaryButtonMinHeight: CGFloat = 52
+    static let primaryButtonMinHeight: CGFloat = 52
     static let emailSecondaryButtonMinHeight: CGFloat = 44
 
     static func txExplorerLink(for txid: String) -> URL? {
@@ -179,16 +182,33 @@ enum SeedConstants {
 }
 
 extension Constants {
-    /// URLs for the logs the app already writes today (audit log and LDK node log),
-    /// filtered to those that currently exist on disk. Used by the Logs & Diagnostics export UI.
-    static func exportableLogURLs() -> [URL] {
-        let fileManager = FileManager.default
-        let candidates = [
-            URL(fileURLWithPath: AuditService
-                .rotatedPath(for: userDataDir.appendingPathComponent("audit_log.txt").path)),
-            userDataDir.appendingPathComponent("audit_log.txt"),
-            userDataDir.appendingPathComponent("ldk-node.log")
-        ]
-        return candidates.filter { fileManager.fileExists(atPath: $0.path) }
+    /// The app's audit log, beside the wallet; restore's wipe leaves it in place.
+    static var auditLogPath: String {
+        userDataDir.appendingPathComponent("audit_log.txt").path
+    }
+
+    /// Size at which the LDK node log rotates at the next node start.
+    static let ldkLogMaxBytes: UInt64 = 10 * 1024 * 1024
+
+    /// The LDK log path in `dataDir`, moved aside first if it is full. LDK appends with no limit of its own,
+    /// so this runs at each node start; one long session can still grow past the limit until the next start.
+    static func preparedLdkLogPath(in dataDir: URL) -> String {
+        let path = dataDir.appendingPathComponent("ldk-node.log").path
+        LogFile.rotateIfFull(path, maxBytes: ldkLogMaxBytes)
+        return path
+    }
+
+    /// The logs the app and the notification extension write, each with its rotated copy, filtered to
+    /// those on disk. The extension writes to the app group folder, not `userDataDir`.
+    static func exportableLogURLs(
+        userDir: URL = userDataDir,
+        groupDir: URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier)
+    ) -> [URL] {
+        let current = [
+            userDir.appendingPathComponent("audit_log.txt"),
+            userDir.appendingPathComponent("ldk-node.log")
+        ] + (groupDir.map { [$0.appendingPathComponent("nse_debug.log")] } ?? [])
+        let withRotated = current.flatMap { [URL(fileURLWithPath: LogFile.rotatedPath(for: $0.path)), $0] }
+        return withRotated.filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 }

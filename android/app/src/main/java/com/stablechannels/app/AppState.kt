@@ -180,7 +180,8 @@ class AppState(private val context: Context) : ViewModel() {
             return when (paymentType) {
                 "splice_in",
                 "splice_out" -> 1
-                else -> 6
+                "onchain" -> Constants.ONCHAIN_PAYMENT_CONFIRMATIONS
+                else -> Constants.CHANNEL_CLOSE_CONFIRMATIONS
             }
         }
 
@@ -911,6 +912,8 @@ class AppState(private val context: Context) : ViewModel() {
         get() = _nativeSats
 
     init {
+        // Before any start: the restore guard logs before an intro restore sets up the services.
+        AuditService.setLogPath(File(Constants.userDataDir(context), "audit_log.txt").absolutePath)
         val prefs = context.getSharedPreferences(BalanceCacheKey.PREFS_NAME, Context.MODE_PRIVATE)
         val cachedLightning = prefs.getLong(BalanceCacheKey.LIGHTNING, 0L)
         val cachedOnchain = prefs.getLong(BalanceCacheKey.ONCHAIN, 0L)
@@ -1288,57 +1291,60 @@ class AppState(private val context: Context) : ViewModel() {
             },
         )
 
-    fun start() {
-        nodeService.onchainSpendLocked = _pendingChannelOpen.value?.walletSynced == false
+    private val servicesInitialized = AtomicBoolean(false)
+
+    /** The services every start needs, set up once: by the first start, or an intro restore. */
+    private fun ensureInitialized() {
+        if (!servicesInitialized.compareAndSet(false, true)) return
+        // A setup that throws must run again on the next start, or no one would consume LDK events.
+        try {
+            val db = DatabaseService(context).also { databaseService = it }
+            viewModelScope.launch(Dispatchers.IO) {
+                databaseService?.seedHistoricalPrices()
+                _chartUpdateTrigger.value = System.currentTimeMillis()
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                backfillHourlyPrices()
+                backfillDailyPrices()
+            }
+            tradeService = TradeService(nodeService, db)
+            db.markExpiredTradesUncertain()
+            _pendingTradePayments.value = db.unresolvedTradePayments()
+            refreshAllTradeOutcomes(_tradeOutcomes.value.keys + _pendingTradePayments.value.keys)
+            surfaceUnseenTradeFailure()
+
+            loadChannelFromDB()
+        } catch (t: Throwable) {
+            servicesInitialized.set(false)
+            throw t
+        }
+        priceService.startAutoRefresh()
+        observeConnectivity()
+
+        // Consume LDK events. Each event carries a CompletableDeferred; completing it
+        // unblocks NodeService so it can call n.eventHandled() and fetch the next event.
         viewModelScope.launch(Dispatchers.IO) {
+            for ((event, ack) in nodeService.eventChannel) {
+                var succeeded = false
+                try {
+                    handleEvent(event)
+                    succeeded = true
+                } catch (e: Exception) {
+                    Log.e("AppState", "Event handler threw — not acknowledging", e)
+                } finally {
+                    ack.complete(succeeded)
+                }
+            }
+        }
+    }
+
+    fun start(): Job {
+        isInitialized = true
+        nodeService.onchainSpendLocked = _pendingChannelOpen.value?.walletSynced == false
+        return viewModelScope.launch(Dispatchers.IO) {
             try {
-                val db = DatabaseService(context)
-                databaseService = db
-                launch {
-                    databaseService?.seedHistoricalPrices()
-                    _chartUpdateTrigger.value = System.currentTimeMillis()
-                }
-                launch {
-                    backfillHourlyPrices()
-                    backfillDailyPrices()
-                }
-                tradeService = TradeService(nodeService, db)
-                db.markExpiredTradesUncertain()
-                _pendingTradePayments.value = db.unresolvedTradePayments()
-                refreshAllTradeOutcomes(
-                    _tradeOutcomes.value.keys + _pendingTradePayments.value.keys
-                )
-                surfaceUnseenTradeFailure()
-
-                val auditPath = File(Constants.userDataDir(context), "audit_log.txt").absolutePath
-                AuditService.setLogPath(auditPath)
-
-                // Load cached channel state so UI has correct slider/values immediately
-                loadChannelFromDB()
-                priceService.startAutoRefresh()
-                observeConnectivity()
-
-                // Consume LDK events. Each event carries a CompletableDeferred; completing it
-                // unblocks NodeService so it can call n.eventHandled() and fetch the next event.
-                launch {
-                    for ((event, ack) in nodeService.eventChannel) {
-                        var succeeded = false
-                        try {
-                            handleEvent(event)
-                            succeeded = true
-                        } catch (e: Exception) {
-                            Log.e("AppState", "Event handler threw — not acknowledging", e)
-                        } finally {
-                            ack.complete(succeeded)
-                        }
-                    }
-                }
-
-                val seedFile = File(Constants.userDataDir(context), "keys_seed")
-                val seedPhraseFile = File(Constants.userDataDir(context), "seed_phrase")
-                val hasExistingWallet = seedFile.exists() || seedPhraseFile.exists()
-
-                if (hasExistingWallet) {
+                ensureInitialized()
+                if (WalletFiles.existInAppWallet(context)) {
                     if (!_isOnline.value) {
                         AuditService.log("STARTUP_ALREADY_OFFLINE", emptyMap())
                         deferNodeStartUntilOnline()
@@ -1408,24 +1414,29 @@ class AppState(private val context: Context) : ViewModel() {
                     chainUrl = resolveChainUrl()
                     _phase.value = Phase.SYNCING
                     nodeService.start(Network.BITCOIN, chainUrl, null)
-                    cacheNodeId()
-                    resetNodeStartRetryState()
-                    _phase.value = Phase.WALLET
-                    reconcilePendingLightningPayments()
-                    refreshBalances()
-                    pollPaymentConfirmations(force = true)
-                    connectMempoolWebSocket()
-                    reregisterPushTokenIfNeeded()
-                    startStabilityTimer()
-                    coldStartPending = false
-                    viewModelScope.launch(Dispatchers.IO) {
-                        delay(3000)
-                        ensureLSPConnected()
-                    }
+                    onNewNodeStarted()
                 }
             } catch (e: Exception) {
                 handleNodeStartFailure(e, "Unknown error")
             }
+        }
+    }
+
+    /** After a node with no saved state starts: a new wallet, or one restored from its phrase. */
+    private suspend fun onNewNodeStarted() {
+        cacheNodeId()
+        resetNodeStartRetryState()
+        _phase.value = Phase.WALLET
+        reconcilePendingLightningPayments()
+        refreshBalances()
+        pollPaymentConfirmations(force = true)
+        connectMempoolWebSocket()
+        reregisterPushTokenIfNeeded()
+        startStabilityTimer()
+        coldStartPending = false
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(3000)
+            ensureLSPConnected()
         }
     }
 
@@ -1852,12 +1863,6 @@ class AppState(private val context: Context) : ViewModel() {
 
     private val isRetryingConnection = MutableStateFlow(false)
     val isRetrying: StateFlow<Boolean> = isRetryingConnection.asStateFlow()
-
-    fun hasExistingWallet(): Boolean {
-        val seedFile = File(Constants.userDataDir(context), "keys_seed")
-        val seedPhraseFile = File(Constants.userDataDir(context), "seed_phrase")
-        return seedFile.exists() || seedPhraseFile.exists()
-    }
 
     fun setPhaseWallet() {
         _phase.value = Phase.WALLET
@@ -2402,6 +2407,8 @@ class AppState(private val context: Context) : ViewModel() {
                             if (outcome.sendFailed) _statusMessage.value = outcome.message
                         }
                     recorded?.isStability == true -> {
+                        // A booked debit may have been put back.
+                        synchronized(booksLock) { publishBooksFromDB() }
                         _statusMessage.value =
                             "Stability payment failed. The wallet will retry when ready."
                     }
@@ -2778,6 +2785,83 @@ class AppState(private val context: Context) : ViewModel() {
         return deferSyncOrGiveUp(paymentHash, reason)
     }
 
+    /**
+     * A sync without a trusted price waits in the database, not in LDK's event queue: the queue
+     * would hold every later event and give up after 5 minutes, losing the LSP's books for a send
+     * whose own deduction is also waiting for a price. The stability check applies it later.
+     */
+    private fun keepSyncUntilTrustedPrice(
+        db: DatabaseService,
+        paymentHash: String,
+        sync: TradeControlMessage.Sync,
+    ): Boolean {
+        try {
+            db.deferSyncMessage(paymentHash, sync)
+        } catch (e: Exception) {
+            return deferSyncOrGiveUp(
+                paymentHash,
+                "Cannot apply SYNC_V1 without a trusted BTC price",
+            )
+        }
+        syncRetryTracker.clear(paymentHash)
+        AuditService.log(
+            "SYNC_KEPT_FOR_TRUSTED_PRICE",
+            mapOf("payment_hash" to paymentHash),
+        )
+        return true
+    }
+
+    /**
+     * Applies the syncs kept by [keepSyncUntilTrustedPrice] once a trusted price exists: at each
+     * accepted price and at every stability check. The saved balance is refreshed first, as iOS
+     * does, so a sync's backing is measured against what the channel holds now.
+     */
+    private fun applyKeptSyncs() {
+        val db = databaseService ?: return
+        val price = priceService.currentAccountingPrice()
+        if (price <= 0.0) return
+        try {
+            if (db.deferredSyncMessages().isEmpty()) return
+            synchronized(booksLock) {
+                refreshBalances()
+                updateStableBalances()
+                val sc = _stableChannel.value
+                if (
+                    nodeService.channels.any { it.channelId == sc.channelId && it.isChannelReady }
+                ) {
+                    db.updateReceiverSats(sc.channelId, sc.stableReceiverBTC.sats)
+                }
+                if (db.applyKeptSyncs(price)) {
+                    publishBooksFromDB(recomputeNative = true)
+                    // As after a live sync: the screen's BTC balance follows the new target.
+                    refreshBalances()
+                    updateStableBalances()
+                    cacheBalanceForLaunch()
+                }
+            }
+        } catch (e: Exception) {
+            AuditService.log("SYNC_KEPT_APPLY_FAILED", mapOf("error" to (e.message ?: "")))
+        }
+    }
+
+    /**
+     * True while a send's stable deduction waits for the LSP's books (see handlePaymentSuccessful).
+     * The LSP priced that send itself, so paying it before its books land would pay the gap between
+     * the two prices. Unreadable counts as waiting. Only the payment to the LSP waits.
+     */
+    private fun deductionAwaitsLspBooks(): Boolean {
+        val waiting =
+            try {
+                databaseService?.awaitsLspBooks() ?: false
+            } catch (_: Exception) {
+                true
+            }
+        if (waiting) {
+            AuditService.log("STABILITY_SKIP", mapOf("reason" to "awaiting_lsp_books"))
+        }
+        return waiting
+    }
+
     private fun deferSyncOrGiveUp(paymentHash: String, reason: String): Boolean {
         if (syncRetryTracker.recordAttemptAndShouldGiveUp(paymentHash)) {
             AuditService.log(
@@ -2875,10 +2959,7 @@ class AppState(private val context: Context) : ViewModel() {
                     } else {
                         val price = priceService.currentAccountingPrice()
                         if (!price.isFinite() || price <= 0.0) {
-                            return deferSyncOrGiveUp(
-                                paymentHash,
-                                "Cannot apply SYNC_V1 without a trusted BTC price",
-                            )
+                            return keepSyncUntilTrustedPrice(db, paymentHash, message)
                         }
                         db.applyUncorrelatedSyncIfNewer(message, price)
                     }
@@ -3147,6 +3228,10 @@ class AppState(private val context: Context) : ViewModel() {
         refreshBalances()
         updateStableBalances()
         val price = priceService.currentPrice.value
+        // The deduction is priced only at a trusted price. Without one it waits: the books stay
+        // above the live balance until the LSP's sync for this send, or the stability check's
+        // repair at the next trusted price, books it.
+        val accountingPrice = priceService.currentAccountingPrice()
         val channelId = _stableChannel.value.channelId
         val userChannelId = _stableChannel.value.userChannelId
         val note = _stableChannel.value.note
@@ -3154,6 +3239,24 @@ class AppState(private val context: Context) : ViewModel() {
         // stableReceiverBTC is refreshed from live channel state just above, not from the
         // racy in-memory backingSats copy — safe to use directly as the reconcile input.
         val receiverSats = _stableChannel.value.stableReceiverBTC.sats
+        if (accountingPrice <= 0.0 && _stableChannel.value.backingSats > receiverSats) {
+            AuditService.log(
+                "OUTGOING_RECONCILE_DEFERRED",
+                mapOf("payment_id" to (paymentId ?: ""), "reason" to "untrusted_price"),
+            )
+            // The LSP prices this send itself. Until its books land, a payment to it would pay the
+            // gap between its price and the one the deduction gets here.
+            if (userChannelId.isNotEmpty()) {
+                try {
+                    databaseService?.markAwaitingLspBooks(paymentId ?: paymentHash, userChannelId)
+                } catch (e: Exception) {
+                    AuditService.log(
+                        "LSP_BOOKS_WAIT_MARK_FAILED",
+                        mapOf("payment_id" to (paymentId ?: ""), "error" to (e.message ?: "")),
+                    )
+                }
+            }
+        }
         // The transaction that mutates the books and the in-memory publish of its result run
         // under booksLock, and the publish re-reads the row rather than trusting the
         // transaction's return value. Every other path that mutates expected_usd/stable_sats
@@ -3163,7 +3266,7 @@ class AppState(private val context: Context) : ViewModel() {
         val reconcileResult =
             synchronized(booksLock) {
                 val result =
-                    if (userChannelId.isEmpty()) null
+                    if (userChannelId.isEmpty() || accountingPrice <= 0.0) null
                     else
                         try {
                             databaseService?.reconcileOutgoingBacking(
@@ -3172,7 +3275,7 @@ class AppState(private val context: Context) : ViewModel() {
                                 note = note,
                                 receiverSats = receiverSats,
                                 latestPrice = latestPrice,
-                                price = price,
+                                price = accountingPrice,
                             )
                         } catch (e: MissingChannelRowException) {
                             // Structural: there is no row to reconcile against and a retry can't
@@ -3256,7 +3359,7 @@ class AppState(private val context: Context) : ViewModel() {
                     "usd_deducted" to reconcileResult.usdDeducted,
                     "old_expected_usd" to reconcileResult.oldExpectedUSD,
                     "new_expected_usd" to reconcileResult.newExpectedUSD,
-                    "btc_price" to price,
+                    "btc_price" to accountingPrice,
                 ),
             )
         } else {
@@ -3291,15 +3394,17 @@ class AppState(private val context: Context) : ViewModel() {
             // The sender stopped before saving that the keysend left. This event is that keysend:
             // its id is the one saved before sending. Reconcile through the normal replay path.
             try {
-                databaseService?.setPendingSendPaymentId(paymentId)
-                pending = pending.copy(paymentId = paymentId)
-                AuditService.log(
-                    "STABILITY_PAYMENT_MARKER_ADOPTED",
-                    mapOf(
-                        "payment_id" to paymentId,
-                        "amount_msat" to pending.amountMsat,
-                    ),
-                )
+                // Only the marker read above: a newer send may have claimed a new one since.
+                if (databaseService?.setPendingSendPaymentIdIfSame(pending, paymentId) == true) {
+                    pending = pending.copy(paymentId = paymentId)
+                    AuditService.log(
+                        "STABILITY_PAYMENT_MARKER_ADOPTED",
+                        mapOf(
+                            "payment_id" to paymentId,
+                            "amount_msat" to pending.amountMsat,
+                        ),
+                    )
+                }
             } catch (e: Exception) {
                 Log.w(
                     "AppState",
@@ -4067,6 +4172,7 @@ class AppState(private val context: Context) : ViewModel() {
     private fun startStabilityTimer() {
         LspSpliceHoldBridge.holder = { holdNodeForLspSplice() }
         heartbeatJob?.cancel()
+        stabilityJob?.cancel()
         FCMService.updateHeartbeat(context)
         heartbeatJob =
             viewModelScope.launch(Dispatchers.IO) {
@@ -4078,6 +4184,9 @@ class AppState(private val context: Context) : ViewModel() {
 
         stabilityJob =
             viewModelScope.launch(Dispatchers.IO) {
+                // A kept sync applies as soon as a trusted price is accepted, not at the first
+                // tick a minute later.
+                launch { priceService.lastUpdate.collect { applyKeptSyncs() } }
                 while (isActive) {
                     delay(Constants.STABILITY_CHECK_INTERVAL_SECS * 1000)
                     ensureLSPConnected()
@@ -4151,6 +4260,8 @@ class AppState(private val context: Context) : ViewModel() {
 
         refreshBalances()
         updateStableBalances()
+        // The LSP's books first: a kept sync may already cover what the repair below would fix.
+        applyKeptSyncs()
         // Retry a repair that startup deferred (no trusted price yet, or an operation still in
         // flight). The guard is a free in-memory comparison, so this costs nothing on the tick
         // where the books are already consistent — which is every tick but the broken ones.
@@ -4178,6 +4289,7 @@ class AppState(private val context: Context) : ViewModel() {
         val result = StabilityService.checkStabilityAction(sc, price)
 
         if (result.action == StabilityService.StabilityAction.PAY) {
+            if (deductionAwaitsLspBooks()) return
             val now = System.currentTimeMillis() / 1000
             if (now - sc.lastStabilityPayment < Constants.STABILITY_PAYMENT_COOLDOWN_SECS.toLong())
                 return
@@ -4396,6 +4508,8 @@ class AppState(private val context: Context) : ViewModel() {
                 return false
             } ?: return true
         var pendingPaymentId = pending.paymentId
+        // Another sender may claim a new marker while this runs, so only the marker read here is
+        // changed or cleared.
 
         if (pendingPaymentId.isEmpty()) {
             // The previous sender stopped before saving that the keysend left. Resolve the outcome
@@ -4421,27 +4535,29 @@ class AppState(private val context: Context) : ViewModel() {
                 }
             when (outcome) {
                 is UnconfirmedStabilitySend.Sent -> {
-                    db.setPendingSendPaymentId(outcome.paymentId)
+                    if (db.setPendingSendPaymentIdIfSame(pending, outcome.paymentId)) {
+                        AuditService.log(
+                            "STABILITY_PAYMENT_MARKER_ADOPTED",
+                            mapOf(
+                                "payment_id" to outcome.paymentId,
+                                "amount_msat" to pending.amountMsat,
+                            ),
+                        )
+                    }
                     pendingPaymentId = outcome.paymentId
-                    AuditService.log(
-                        "STABILITY_PAYMENT_MARKER_ADOPTED",
-                        mapOf(
-                            "payment_id" to outcome.paymentId,
-                            "amount_msat" to pending.amountMsat,
-                        ),
-                    )
                 }
                 UnconfirmedStabilitySend.Wait -> return false
                 is UnconfirmedStabilitySend.NotSent -> {
-                    db.clearPendingSend()
-                    AuditService.log(
-                        "STABILITY_PAYMENT_RECONCILE_CLEARED",
-                        buildMap {
-                            put("reason", outcome.reason)
-                            put("amount_msat", pending.amountMsat)
-                            outcome.paymentId?.let { put("payment_id", it) }
-                        },
-                    )
+                    if (db.clearPendingSendIfSame(pending)) {
+                        AuditService.log(
+                            "STABILITY_PAYMENT_RECONCILE_CLEARED",
+                            buildMap {
+                                put("reason", outcome.reason)
+                                put("amount_msat", pending.amountMsat)
+                                outcome.paymentId?.let { put("payment_id", it) }
+                            },
+                        )
+                    }
                     return true
                 }
             }
@@ -4478,7 +4594,7 @@ class AppState(private val context: Context) : ViewModel() {
                 // over a concurrent ordinary-send reconcile (#299 review).
                 publishBooksFromDB()
             }
-            db.clearPendingSend()
+            db.clearPendingSendIfSame(pending)
             true
         } catch (e: Exception) {
             FCMService.flagPendingPayment(context)
@@ -4611,40 +4727,30 @@ class AppState(private val context: Context) : ViewModel() {
                         val kind = p.kind as? PaymentKind.Onchain ?: return@mapNotNull null
                         val msat = p.amountMsat?.toLong() ?: return@mapNotNull null
                         if (p.direction != PaymentDirection.INBOUND) return@mapNotNull null
-                        Triple(kind.txid, msat, p.latestUpdateTimestamp.toLong())
+                        TxidlessReceiveResolver.InboundTx(
+                            kind.txid,
+                            msat,
+                            p.latestUpdateTimestamp.toLong(),
+                        )
                     }
                 } catch (e: Exception) {
                     Log.w("AppState", "listPayments failed resolving receive txids: ${e.message}")
                     return@launch
                 }
-            val paying = mutableMapOf<Long, MutableList<String>>()
-            inbound.forEach { (txid, msat, seenAtSecs) ->
-                for (candidate in db.findTxidlessReceives(txid, msat, seenAtSecs)) {
-                    val rejection = candidate.id to txid
-                    if (rejection in rejectedTxidAdoptions) continue
-                    // Amount alone is ambiguous (the wallet history can hold old transactions of
-                    // the same size), so only a txid that pays the row's address qualifies.
-                    when (paymentConfirmationPass.paysToAddress(txid, candidate.address.trim())) {
-                        true -> paying.getOrPut(candidate.id) { mutableListOf() }.add(txid)
-                        false -> rejectedTxidAdoptions.add(rejection)
-                        null -> {}
-                    }
-                }
+            val adopted =
+                TxidlessReceiveResolver.resolve(
+                    inbound = inbound,
+                    db = db,
+                    rejected = rejectedTxidAdoptions,
+                    paysToAddress = paymentConfirmationPass::paysToAddress,
+                )
+            adopted.forEach { (rowId, txid) ->
+                AuditService.log(
+                    "ONCHAIN_RECEIVE_TXID_RESOLVED",
+                    mapOf("txid" to txid, "row" to rowId),
+                )
             }
-            var resolved = false
-            paying.forEach { (rowId, txids) ->
-                // A reused address can hold several same-amount payments; without a way to tell
-                // them apart, leave the row unresolved rather than guess.
-                val txid = txids.distinct().singleOrNull() ?: return@forEach
-                if (db.adoptTxidForRow(rowId, txid)) {
-                    resolved = true
-                    AuditService.log(
-                        "ONCHAIN_RECEIVE_TXID_RESOLVED",
-                        mapOf("txid" to txid, "row" to rowId),
-                    )
-                }
-            }
-            if (resolved) notifyPaymentRecorded()
+            if (adopted.isNotEmpty()) notifyPaymentRecorded()
         }
     }
 
@@ -5609,7 +5715,12 @@ class AppState(private val context: Context) : ViewModel() {
      * happened.
      */
     suspend fun startRestoredNode(mnemonic: String, channelMayExist: Boolean) {
+        isInitialized = true
+        ensureInitialized()
         ownForceClose.clear()
+        // No tick may sit in a native call while the old node stops.
+        stabilityJob?.cancelAndJoin()
+        heartbeatJob?.cancelAndJoin()
         nodeService.stop()
         // A restored seed is a different node: the old wallet's open and invoice are not its own.
         synchronized(channelOpenLock) { setPendingChannelOpen(null) }
@@ -5622,6 +5733,7 @@ class AppState(private val context: Context) : ViewModel() {
         toRemoteRecovery.startAfterRestore(fundingTxid, fundingVout, repeat = channelMayExist)
         chainUrl = resolveChainUrl()
         nodeService.start(Network.BITCOIN, chainUrl, mnemonic)
+        onNewNodeStarted()
     }
 
     private fun publishClosedChannelFunds() {
@@ -6348,8 +6460,9 @@ class AppState(private val context: Context) : ViewModel() {
      * LSP's corrective sync never applies). Deduct the excess once, at the current accounting
      * price, and pin backing to the live balance.
      *
-     * Cold start only, and only with nothing in flight: an in-flight HTLC lowers the receiver
-     * balance for as long as it is pending and would read as an overflow.
+     * Runs at cold start and from the stability check, only with no outgoing payment in flight: an
+     * outgoing HTLC lowers the receiver balance for as long as it is pending and would read as an
+     * overflow.
      */
     private fun repairBooksAboveLiveBalance() {
         val db = databaseService ?: return
@@ -6389,9 +6502,13 @@ class AppState(private val context: Context) : ViewModel() {
             }
         )
             return
+        // Only an outgoing payment in flight lowers the balance for a while. An incoming one,
+        // such as an unpaid invoice, stays pending with nothing taken from the balance.
         val inFlight =
             try {
-                nodeService.node?.listPayments()?.any { it.status == PaymentStatus.PENDING } ?: true
+                nodeService.node?.listPayments()?.any {
+                    it.status == PaymentStatus.PENDING && it.direction == PaymentDirection.OUTBOUND
+                } ?: true
             } catch (e: Exception) {
                 true
             }
@@ -6426,6 +6543,17 @@ class AppState(private val context: Context) : ViewModel() {
                 "btc_price" to price,
             ),
         )
+        // The repair prices what left at today's price; the LSP books it at its own. Payments to
+        // it wait for its books, as after a deferred send (a send whose success a background run
+        // handled has no mark of its own).
+        try {
+            db.markAwaitingLspBooks(
+                "repair:${sc.userChannelId}:${System.currentTimeMillis() / 1000}",
+                sc.userChannelId,
+            )
+        } catch (e: Exception) {
+            AuditService.log("LSP_BOOKS_WAIT_MARK_FAILED", mapOf("error" to (e.message ?: "")))
+        }
     }
 
     /**

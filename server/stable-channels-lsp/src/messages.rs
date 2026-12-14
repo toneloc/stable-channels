@@ -21,7 +21,7 @@ pub struct TradePayload {
     pub channel_id: Option<String>,
     #[serde(default)]
     pub user_channel_id: Option<String>,
-    /// Desktop correlation id. Omitted by legacy Android/iOS clients.
+    /// Correlation id; the LSP refuses a trade without one.
     #[serde(default)]
     pub trade_id: Option<String>,
     pub expected_usd: f64,

@@ -123,18 +123,36 @@ class PaymentConfirmationPassTest {
     }
 
     @Test
-    fun `tip 105 and block 100 gives six confirmations and completes the payment`() = runBlocking {
-        val rowId = recordSent("p1", "tx1")
-        routes["/blocks/tip/height"] = ok("105")
-        routes["/tx/tx1/status"] = ok("""{"confirmed":true,"block_height":100}""")
+    fun `tip 102 and block 100 gives three confirmations and completes the payment`() =
+        runBlocking {
+            val rowId = recordSent("p1", "tx1")
+            routes["/blocks/tip/height"] = ok("102")
+            routes["/tx/tx1/status"] = ok("""{"confirmed":true,"block_height":100}""")
 
-        assertEquals(ConfirmationPollResult.Completed(failedLookups = 0), pass().run())
+            assertEquals(ConfirmationPollResult.Completed(failedLookups = 0), pass().run())
 
-        val row = payment(rowId)
-        assertEquals(6, row.confirmations)
-        assertEquals("completed", row.status)
-        assertEquals(listOf(true), rowsUpdatedCalls)
-    }
+            val row = payment(rowId)
+            assertEquals(3, row.confirmations)
+            assertEquals("completed", row.status)
+            assertEquals(listOf(true), rowsUpdatedCalls)
+        }
+
+    @Test
+    fun `a row an older build left pending at four confirmations is completed at three`() =
+        runBlocking {
+            // That build counted onchain payments to 6, so the row was still pending at 4.
+            val rowId = recordSent("p1", "tx1")
+            db.updatePaymentConfirmationState(rowId, confirmations = 4, status = "pending")
+            routes["/blocks/tip/height"] = ok("110")
+            routes["/tx/tx1/status"] = ok("""{"confirmed":true,"block_height":100}""")
+
+            assertEquals(ConfirmationPollResult.Completed(failedLookups = 0), pass().run())
+
+            val row = payment(rowId)
+            assertEquals(3, row.confirmations)
+            assertEquals("completed", row.status)
+            assertEquals(listOf(true), rowsUpdatedCalls)
+        }
 
     private fun age(rowId: Long, days: Long) =
         db.writableDatabase.execSQL(
@@ -203,7 +221,8 @@ class PaymentConfirmationPassTest {
 
         assertEquals(ConfirmationPollResult.Completed(failedLookups = 0), pass().run())
 
-        assertEquals(6, payment(rowId).confirmations)
+        // Deeper than the target counts as the target.
+        assertEquals(3, payment(rowId).confirmations)
         assertEquals("completed", payment(rowId).status)
         assertEquals(listOf("/blocks/tip/height", "/tx/tx1"), requestedPaths())
     }
@@ -313,7 +332,7 @@ class PaymentConfirmationPassTest {
                 ConfirmationPollResult.Completed(0),
                 coordinator.refresh(deadlineMs = 5_000),
             )
-            assertEquals(6, payment(stalledRow).confirmations)
+            assertEquals(3, payment(stalledRow).confirmations)
         }
 
     @Test

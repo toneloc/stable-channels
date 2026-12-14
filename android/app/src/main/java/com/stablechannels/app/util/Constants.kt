@@ -51,6 +51,10 @@ object Constants {
 
     const val PRIMARY_CHAIN_URL = "https://blockstream.info/api"
     const val FALLBACK_CHAIN_URL = "https://mempool.space/api"
+    /**
+     * Most explorer lookups one batch keeps in flight: public Esplora endpoints rate-limit bursts.
+     */
+    const val ESPLORA_MAX_CONCURRENT_LOOKUPS = 4
     const val DEFAULT_LSP_PUBKEY =
         "0388948c5c7775a5eda3ee4a96434a270f20f5beeed7e9c99f242f21b87d658850"
     const val DEFAULT_LSP_ADDRESS = "stablechannels.com:9735"
@@ -78,6 +82,13 @@ object Constants {
     const val STABILITY_THRESHOLD_USD: Double = 0.25
     const val STABILITY_PAYMENT_COOLDOWN_SECS: Long = 120
 
+    /**
+     * How long a payment to the LSP waits for the LSP's books of a send whose deduction waited for
+     * a trusted price. The LSP syncs a send it forwards within seconds; an hour leaves room for its
+     * retries.
+     */
+    const val AWAIT_LSP_BOOKS_MAX_SECS: Long = 3_600
+
     // A stability payment may only be sent when the Lightning wallet synced to chain within
     // this window (two 60s background sync intervals, so one missed tick is tolerated).
     // Keep in sync with STABILITY_MAX_LIGHTNING_SYNC_AGE_SECS in src/constants.rs.
@@ -86,6 +97,10 @@ object Constants {
     const val MAX_CHANNEL_USD: Double = 100.0
     /** Smallest channel the app opens from on-chain funds: the balance less the network fee. */
     const val MIN_CHANNEL_OPEN_SATS: Long = 10_000L
+    /** Confirmations after which a plain on-chain payment, received or sent, counts as final. */
+    const val ONCHAIN_PAYMENT_CONFIRMATIONS: Int = 3
+    /** A channel close keeps the longer wait. */
+    const val CHANNEL_CLOSE_CONFIRMATIONS: Int = 6
     /** Confirmations the newest on-chain deposit needs before the balance can open a channel. */
     const val MIN_CHANNEL_OPEN_DEPOSIT_CONFIRMATIONS: Int = 3
     /** Above this share of the amount, the estimated network fee of an open counts as high. */

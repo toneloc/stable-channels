@@ -127,6 +127,8 @@ final class MempoolWebSocketService: NSObject, URLSessionWebSocketDelegate, Memp
     private let wsEndpointURL: URL
     private let logger = Logger(subsystem: "com.stablechannels", category: "websocket")
     private let decoder = JSONDecoder()
+    /// A peer sending bad data gets one audit line a minute, with a count, not one per message.
+    private var decodeFailureThrottle = LogThrottle(interval: 60)
 
     private var urlSession: URLSession?
     private var webSocketTask: URLSessionWebSocketTask?
@@ -420,7 +422,12 @@ final class MempoolWebSocketService: NSObject, URLSessionWebSocketDelegate, Memp
 
         guard let msg = try? decoder.decode(MempoolWSMessage.self, from: data) else {
             logger.warning("[WebSocket] Failed to decode WS message: \(String(text.prefix(200)))")
-            AuditService.log("WEBSOCKET_DECODE_FAILED", data: ["raw": String(text.prefix(200))])
+            if let heldBack = decodeFailureThrottle.admit(at: Date()) {
+                AuditService.log(
+                    "WEBSOCKET_DECODE_FAILED",
+                    data: ["raw": String(text.prefix(200)), "held_back": heldBack]
+                )
+            }
             return
         }
 

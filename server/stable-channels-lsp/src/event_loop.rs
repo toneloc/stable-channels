@@ -1254,8 +1254,7 @@ pub(crate) async fn dispatch_event(
         Some(EventVariant::PaymentReceived(e)) => {
             let payment_id = e.payment.as_ref().map(|p| p.payment_id.clone());
             let amount_msat = e.payment.as_ref().and_then(|p| p.amount_msat);
-            let paid_at = e.payment.as_ref().map(|p| p.latest_update_timestamp);
-            let handled = mgr.handle_payment_received_at(e.custom_records, payment_id, amount_msat, paid_at, ldk, btc_price).await;
+            let handled = mgr.handle_payment_received(e.custom_records, payment_id, amount_msat, ldk, btc_price).await;
             if handled == crate::stable_manager::Handled::Retry {
                 return DispatchOutcome::Retry;
             }

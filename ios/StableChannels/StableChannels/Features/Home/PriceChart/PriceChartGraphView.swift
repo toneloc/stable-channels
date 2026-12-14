@@ -37,30 +37,39 @@ struct PriceChartGraphView: View {
         isUp ? .trendPositive : .trendNegative
     }
 
+    /// The history is in date order, so the selection is found by binary search, not a scan on every scrub tick.
+    private func isPlotted(_ selected: PriceRecord) -> Bool {
+        let index = priceHistory.lowerBound(target: selected.date) { $0.date }
+        return priceHistory[index...].prefix { $0.date == selected.date }.contains { $0.id == selected.id }
+    }
+
     private var chartContent: some View {
-        Chart(priceHistory) { record in
-            AreaMark(
-                x: .value("Time", record.date),
-                yStart: .value("Min", chartMin),
-                yEnd: .value("Price", record.price)
-            )
-            .foregroundStyle(
-                LinearGradient(
-                    colors: [trendColor.opacity(0.18), trendColor.opacity(0.02)],
-                    startPoint: .top,
-                    endPoint: .bottom
+        Chart {
+            ForEach(priceHistory) { record in
+                AreaMark(
+                    x: .value("Time", record.date),
+                    yStart: .value("Min", chartMin),
+                    yEnd: .value("Price", record.price)
                 )
-            )
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [trendColor.opacity(0.18), trendColor.opacity(0.02)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
 
-            LineMark(
-                x: .value("Time", record.date),
-                y: .value("Price", record.price)
-            )
-            .foregroundStyle(trendColor)
-            .lineStyle(StrokeStyle(lineWidth: 2))
-            .interpolationMethod(.catmullRom)
+                LineMark(
+                    x: .value("Time", record.date),
+                    y: .value("Price", record.price)
+                )
+                .foregroundStyle(trendColor)
+                .lineStyle(StrokeStyle(lineWidth: 2))
+                .interpolationMethod(.catmullRom)
+            }
 
-            if let selected = selectedPricePoint, selected.id == record.id {
+            // Drawn once, and only while the selection is still one of the plotted records.
+            if let selected = selectedPricePoint, isPlotted(selected) {
                 RuleMark(x: .value("Selected", selected.date))
                     .foregroundStyle(.gray.opacity(0.5))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
@@ -73,6 +82,7 @@ struct PriceChartGraphView: View {
                 .symbolSize(40)
             }
         }
+
         .chartYScale(domain: chartMin ... chartMax)
         .chartXAxis {
             AxisMarks(values: .automatic(desiredCount: 4)) { value in

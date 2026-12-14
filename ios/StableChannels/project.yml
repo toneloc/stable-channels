@@ -36,6 +36,9 @@ targets:
       - path: StableChannels
       - path: NotificationService/Services/TradeProtocol.swift
       - path: NotificationService/Services/StabilityNotificationCopy.swift
+      - path: NotificationService/Services/LogFile.swift
+      - path: NotificationService/Services/LdkDbMaintenance.swift
+      - path: NotificationService/Services/SharedPaymentSQL.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.stablechannels.app

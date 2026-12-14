@@ -19,6 +19,19 @@ object PriceChartAlgorithms {
         return records.lowerBound(cutoffSec) { it.timestamp }
     }
 
+    /**
+     * Binary search for [selected] in chronologically sorted [records], checking all adjacent
+     * entries sharing the same timestamp so duplicate timestamps still match by [PriceRecord.id].
+     */
+    fun findPlottedIndex(records: List<PriceRecord>, selected: PriceRecord): Int? {
+        var idx = lowerBound(records, selected.timestamp)
+        while (idx < records.size && records[idx].timestamp == selected.timestamp) {
+            if (records[idx].id == selected.id) return idx
+            idx++
+        }
+        return null
+    }
+
     /** Single-pass calculation of minimum and maximum prices with 2% margin padding. */
     fun minMaxPrices(records: List<PriceRecord>): Pair<Double, Double> {
         if (records.isEmpty()) return 0.0 to 100.0
@@ -174,5 +187,29 @@ object PriceChartAlgorithms {
                 if (hourlySlice.size >= 2) hourlySlice else dailySlice
             }
         }
+    }
+
+    /**
+     * Percent change from [first] to [current], or null when either price is missing (zero or less)
+     * or not finite, as on iOS. A missing live quote has no return, so it must not show as -100%,
+     * and a NaN or infinite price must not show as "NaN%".
+     */
+    fun percentageChange(first: Double, current: Double): Double? {
+        if (!first.isFinite() || !current.isFinite() || first <= 0 || current <= 0) return null
+        return ((current - first) / first) * 100.0
+    }
+
+    /**
+     * Whether the chart trends up: the selected point, else the live quote, else the last
+     * historical price, compared with the first. Matches iOS when no quote has loaded.
+     */
+    fun isTrendUp(
+        priceHistory: List<PriceRecord>,
+        selectedPrice: Double?,
+        livePrice: Double,
+    ): Boolean {
+        val first = priceHistory.firstOrNull()?.price ?: return true
+        val current = selectedPrice ?: livePrice.takeIf { it > 0 } ?: priceHistory.last().price
+        return current >= first
     }
 }

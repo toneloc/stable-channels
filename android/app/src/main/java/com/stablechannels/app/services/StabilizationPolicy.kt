@@ -32,10 +32,10 @@ object StabilizationPolicy {
             targetUsd * Constants.MIN_LSP_FUNDING_PERCENT * Constants.SATS_IN_BTC
 
     const val RESERVE_NOTE = "Keeps a small BTC reserve in the channel."
-    const val LSP_FUNDING_NOTE = "That is what Stable Channels can back right now."
+    const val LSP_FUNDING_NOTE = "Limited by Stable Channels’ available funding."
     const val WAITING_FOR_LSP_FUNDING =
-        "Your Target USD feature will become available once the provider adds funds " +
-            "(approximately 1 hour)."
+        "BTC → USD is unavailable right now. Stable Channels needs more funds on its side " +
+            "of your Lightning account."
 
     fun limitNote(lspLimited: Boolean) = if (lspLimited) LSP_FUNDING_NOTE else RESERVE_NOTE
 

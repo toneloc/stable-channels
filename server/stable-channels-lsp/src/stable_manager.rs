@@ -34,6 +34,10 @@ pub(crate) const SYNC_RETRY_BACKOFF_MAX_SECS: u64 = 3600;
 pub(crate) const SYNC_RETRY_MAX_ATTEMPTS: u64 = 10;
 /// An accepted SYNC with no terminal outcome after this long is treated as failed.
 pub(crate) const SYNC_PENDING_TIMEOUT_SECS: u64 = 3600;
+/// A trade must move the target by at least this many sats at the LSP's price, so its 1% fee is at least a sat.
+const MIN_TRADE_CHANGE_SATS: f64 = 100.0;
+/// Every trade but a full exit pays at least a whole sat of fee.
+const MIN_TRADE_FEE_MSAT: u64 = 1000;
 
 /// The first retry is immediate; later ones double from the base until the cap.
 fn sync_retry_delay_secs(attempts: u64) -> u64 {
@@ -152,19 +156,8 @@ fn expected_trade_fee_msat(
     Some((fee_sats as u64).saturating_mul(1000).max(1))
 }
 
-fn trade_fee_tolerance_msat(expected_msat: u64, has_signed_quote: bool) -> u64 {
-    if has_signed_quote {
-        // The wallet floors its USD fee to whole sats before sending. Reconstructing a sell's
-        // gross amount from the signed net target can land on the adjacent sat due to that lost
-        // fraction, so admit exactly one sat while still rejecting material underpayment.
-        return 1000;
-    }
-
-    // Transitional legacy wallets did not sign their quote. Admit the same maximum price skew as
-    // signed trades, plus one sat for whole-sat rounding, while still rejecting material underpay.
-    ((expected_msat as f64 * MAX_TRADE_QUOTE_DEVIATION_PERCENT / 100.0).ceil() as u64)
-        .max(1000)
-}
+/// The wallet floors its fee to whole sats, so rebuilding a sell's gross amount can land one sat off.
+const TRADE_FEE_TOLERANCE_MSAT: u64 = 1000;
 
 fn trade_reduction_exhausts_backing(
     current_backing_sats: u64,
@@ -1241,6 +1234,12 @@ impl StableChannelManager {
         ldk_server: &dyn LdkServerCalls,
         btc_price: f64,
     ) -> EditOutcome {
+        if expected_usd_in.is_some_and(|usd| !usd.is_finite() || usd < 0.0) {
+            return EditOutcome {
+                ok: false,
+                status: "The target must be a number of dollars, zero or more".to_owned(),
+            };
+        }
         if !self.hydrated {
             return EditOutcome {
                 ok: false,
@@ -1887,9 +1886,7 @@ impl StableChannelManager {
             .stable_channels
             .iter()
             .filter(|sc| {
-                self.startup_sync_pending.contains(&sc.user_channel_id)
-                    && !self.pending_splices.contains_key(&sc.user_channel_id)
-                    && !self.pending_book_updates.contains_key(&sc.user_channel_id)
+                self.startup_sync_pending.contains(&sc.user_channel_id) && !self.sync_held(sc.user_channel_id)
             })
             .map(|sc| {
                 (
@@ -1913,7 +1910,7 @@ impl StableChannelManager {
         };
         let usable: std::collections::HashSet<u128> = channels
             .iter()
-            .filter(|c| c.is_usable && c.next_outbound_htlc_minimum_msat <= 1 && c.next_outbound_htlc_limit_msat >= 1)
+            .filter(|c| carries_sync(c))
             .filter_map(|c| parse_user_channel_id(&c.user_channel_id))
             .collect();
         // A usable channel that cannot carry the 1 msat keysend silently blocks every SYNC: say so once per reason, not every minute.
@@ -1948,28 +1945,30 @@ impl StableChannelManager {
             if !usable.contains(&uid) {
                 continue;
             }
-            // Rebuild the correction from committed books, never from the failed payload or
-            // an in-memory allocation whose database save may have failed.
-            let record = match self.db.load_channel(&uid.to_string()) {
-                Ok(Some(record))
-                    if record.channel_id == channel_id && live_sats >= record.backing_sats => record,
-                Ok(_) => continue,
-                Err(error) => {
-                    tracing::error!("[stable] failed to load SYNC books for {}: {}", uid, error);
-                    continue;
-                }
-            };
-            // send_sync_message clears the queued retry only after recording its replacement.
-            self.send_sync_message(
-                ldk,
-                uid,
-                &channel_id,
-                record.expected_usd,
-                record.backing_sats,
-                &counterparty,
-            )
-            .await;
+            self.send_saved_sync(ldk, uid, &channel_id, live_sats, &counterparty).await;
         }
+    }
+
+    /// A splice or an unsaved book update holds a channel's SYNC until its books settle.
+    fn sync_held(&self, uid: u128) -> bool {
+        self.pending_splices.contains_key(&uid) || self.pending_book_updates.contains_key(&uid)
+    }
+
+    /// Sends a queued channel's SYNC from its saved books; one whose live balance is under the saved backing keeps waiting.
+    async fn send_saved_sync(&mut self, ldk: &dyn LdkServerCalls, uid: u128, channel_id: &str, live_sats: u64, counterparty: &str) {
+        // Rebuild the correction from committed books, never from the failed payload or
+        // an in-memory allocation whose database save may have failed.
+        let record = match self.db.load_channel(&uid.to_string()) {
+            Ok(Some(record))
+                if record.channel_id == channel_id && live_sats >= record.backing_sats => record,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::error!("[stable] failed to load SYNC books for {}: {}", uid, error);
+                return;
+            }
+        };
+        // send_sync_message clears the queued retry only after recording its replacement.
+        self.send_sync_message(ldk, uid, channel_id, record.expected_usd, record.backing_sats, counterparty).await;
     }
 
     /// Queue a failed channel's retry once its backoff has elapsed. Past the attempt cap the
@@ -2198,19 +2197,6 @@ impl StableChannelManager {
         ldk: &dyn LdkServerCalls,
         btc_price: f64,
     ) -> Handled {
-        self.handle_payment_received_at(custom_records, payment_id, amount_msat, None, ldk, btc_price).await
-    }
-
-    /// As `handle_payment_received`, for a payment LDK recorded at `paid_at` (unix seconds), so a request it carries can be judged by its age.
-    pub async fn handle_payment_received_at(
-        &mut self,
-        custom_records: Vec<CustomTlvRecord>,
-        payment_id: Option<String>,
-        amount_msat: Option<u64>,
-        paid_at: Option<u64>,
-        ldk: &dyn LdkServerCalls,
-        btc_price: f64,
-    ) -> Handled {
         if let Some(record) = custom_records
             .iter()
             .find(|record| record.type_num == SIGNED_STABILITY_TLV_TYPE)
@@ -2258,7 +2244,7 @@ impl StableChannelManager {
                 // after the signature verifies — a forged or unsigned envelope from any peer no
                 // longer writes a settlement row before it is authenticated.
                 return self
-                    .handle_trade_payment_at(&raw, payment_id.as_deref(), amount_msat, paid_at, ldk, btc_price)
+                    .handle_trade_payment(&raw, payment_id.as_deref(), amount_msat, ldk, btc_price)
                     .await;
             } else if rec.value.as_ref() == [1u8] {
                 if let Some(pid) = payment_id.as_deref() {
@@ -3957,32 +3943,17 @@ impl StableChannelManager {
         ldk: &dyn LdkServerCalls,
         btc_price: f64,
     ) -> Handled {
-        self.handle_trade_payment_at(raw, inbound_payment_id, amount_msat, None, ldk, btc_price).await
-    }
-
-    /// As `handle_trade_payment`, for a request whose payment LDK recorded at `paid_at` (unix seconds).
-    pub async fn handle_trade_payment_at(
-        &mut self,
-        raw: &str,
-        inbound_payment_id: Option<&str>,
-        amount_msat: Option<u64>,
-        paid_at: Option<u64>,
-        ldk: &dyn LdkServerCalls,
-        btc_price: f64,
-    ) -> Handled {
         let mut handled = Handled::Done;
-        self.decide_trade(raw, inbound_payment_id, amount_msat, paid_at, ldk, btc_price, &mut handled).await;
+        self.decide_trade(raw, inbound_payment_id, amount_msat, ldk, btc_price, &mut handled).await;
         handled
     }
 
     /// Sets `handled` to Retry, deciding nothing, when LDK Server didn't answer a read the decision needs.
-    #[allow(clippy::too_many_arguments)]
     async fn decide_trade(
         &mut self,
         raw: &str,
         inbound_payment_id: Option<&str>,
         amount_msat: Option<u64>,
-        paid_at: Option<u64>,
         ldk: &dyn LdkServerCalls,
         btc_price: f64,
         handled: &mut Handled,
@@ -4002,15 +3973,6 @@ impl StableChannelManager {
             );
             return;
         }
-        if payload.trade_id.is_none()
-            && (payload.expected_usd < 0.0 || !payload.expected_usd.is_finite())
-        {
-            stable_channels::audit::audit_event(
-                "TRADE_INVALID_AMOUNT",
-                serde_json::json!({ "expected_usd": payload.expected_usd, "user_channel_id": payload.user_channel_id.clone() }),
-            );
-            return;
-        }
         stable_channels::audit::audit_event(
             "TRADE_PARSED_PAYLOAD_OK",
             serde_json::json!({
@@ -4027,7 +3989,7 @@ impl StableChannelManager {
                 error!("[trade] list_channels gRPC failed: {}", e);
                 stable_channels::audit::audit_event(
                     "LDK_CALL_FAILED",
-                    serde_json::json!({ "op": "list_channels", "context": "handle_trade_message", "user_channel_id": payload.user_channel_id.clone(), "channel_id": payload.channel_id.clone(), "error": e.to_string() }),
+                    serde_json::json!({ "op": "list_channels", "context": "decide_trade", "user_channel_id": payload.user_channel_id.clone(), "channel_id": payload.channel_id.clone(), "error": e.to_string() }),
                 );
                 if crate::ldk_client::unanswered(&e) {
                     *handled = Handled::Retry;
@@ -4067,7 +4029,7 @@ impl StableChannelManager {
             Err(e) if crate::ldk_client::unanswered(&e) => {
                 stable_channels::audit::audit_event(
                     "LDK_CALL_FAILED",
-                    serde_json::json!({ "op": "verify_signature", "context": "handle_trade_message", "user_channel_id": chan.user_channel_id.clone(), "channel_id": chan.channel_id.clone(), "error": e.to_string() }),
+                    serde_json::json!({ "op": "verify_signature", "context": "decide_trade", "user_channel_id": chan.user_channel_id.clone(), "channel_id": chan.channel_id.clone(), "error": e.to_string() }),
                 );
                 *handled = Handled::Retry;
                 return;
@@ -4085,14 +4047,6 @@ impl StableChannelManager {
             "TRADE_SIGNATURE_VALID",
             serde_json::json!({ "channel_id": chan.channel_id, "user_channel_id": chan.user_channel_id.clone() }),
         );
-        stable_channels::audit::audit_event(
-            "TRADE_PROTOCOL_PATH",
-            serde_json::json!({
-                "path": if payload.trade_id.is_some() { "hardened" } else { "legacy" },
-                "channel_id": chan.channel_id,
-                "user_channel_id": chan.user_channel_id.clone(),
-            }),
-        );
 
         // Verify-then-write: the settlement row is recorded only now that the envelope's
         // signature is verified against the channel counterparty. An unauthenticated peer's
@@ -4107,587 +4061,380 @@ impl StableChannelManager {
             }
         }
 
-        // A trade id opts into durable correlated results. Legacy mobile-shaped requests continue
-        // through the original silent-rejection / ordinary-SYNC path below.
-        if let Some(trade_id) = payload.trade_id.as_deref() {
-            if !stable_channels::trade::is_trade_id(trade_id)
-                || !payload
-                    .channel_id
-                    .as_deref()
-                    .is_some_and(stable_channels::trade::is_channel_id)
-            {
-                stable_channels::audit::audit_event(
-                    "TRADE_CORRELATION_INVALID",
-                    serde_json::json!({ "channel_id": chan.channel_id }),
-                );
-                return;
-            }
-            let Some(inbound_payment_id) = inbound_payment_id
-                .filter(|payment_id| stable_channels::trade::is_payment_id(payment_id))
-            else {
-                stable_channels::audit::audit_event(
-                    "TRADE_PAYMENT_UNATTRIBUTABLE",
-                    serde_json::json!({ "channel_id": chan.channel_id }),
-                );
-                return;
-            };
-            let Some(received_msat) = amount_msat else {
-                stable_channels::audit::audit_event(
-                    "TRADE_PAYMENT_UNATTRIBUTABLE",
-                    serde_json::json!({ "channel_id": chan.channel_id }),
-                );
-                return;
-            };
+        let Some(trade_id) = payload.trade_id.as_deref() else {
             let request_hash = stable_channels::trade::request_hash(envelope.payload.as_bytes());
-            let now = Self::unix_time_secs();
-            let correlation_payment_id = match Self::correlation_payment_id(ldk, inbound_payment_id).await {
-                Ok(id) => id,
-                Err(e) => {
-                    stable_channels::audit::audit_event(
-                        "LDK_CALL_FAILED",
-                        serde_json::json!({ "op": "get_payment_details", "context": "handle_trade_message", "payment_id": inbound_payment_id, "channel_id": chan.channel_id.clone(), "error": e.to_string() }),
-                    );
-                    *handled = Handled::Retry;
-                    return;
-                }
-            };
-
-            match self.db.trade_decision_by_payment(inbound_payment_id) {
-                Ok(Some(decision)) => {
-                    if decision.trade_id == trade_id && decision.request_hash == request_hash {
-                        let _ = self.db.requeue_exact_trade_response(
-                            inbound_payment_id,
-                            trade_id,
-                            &request_hash,
-                            now,
-                        );
-                    }
-                    return;
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    *handled = self.reject_correlated_trade(
-                        ldk,
-                        inbound_payment_id,
-                        &correlation_payment_id,
-                        trade_id,
-                        &request_hash,
-                        &chan.channel_id,
-                        &chan.user_channel_id,
-                        &chan.counterparty_node_id,
-                        TradeRejectionReason::InternalFailure,
-                    )
-                    .await;
-                    return;
-                }
-            }
-            match self.db.trade_decision_by_trade_id(trade_id) {
-                Ok(Some(_)) => {
-                    stable_channels::audit::audit_event(
-                        "TRADE_ID_REUSED",
-                        serde_json::json!({ "trade_id": trade_id }),
-                    );
-                    return;
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    *handled = self.reject_correlated_trade(
-                        ldk,
-                        inbound_payment_id,
-                        &correlation_payment_id,
-                        trade_id,
-                        &request_hash,
-                        &chan.channel_id,
-                        &chan.user_channel_id,
-                        &chan.counterparty_node_id,
-                        TradeRejectionReason::InternalFailure,
-                    )
-                    .await;
-                    return;
-                }
-            }
-
-            macro_rules! reject_correlated {
-                ($reason:expr) => {{
-                    *handled = self.reject_correlated_trade(
-                        ldk,
-                        inbound_payment_id,
-                        &correlation_payment_id,
-                        trade_id,
-                        &request_hash,
-                        &chan.channel_id,
-                        &chan.user_channel_id,
-                        &chan.counterparty_node_id,
-                        $reason,
-                    )
-                    .await;
-                    return;
-                }};
-            }
-
-            if !payload.expected_usd.is_finite() || payload.expected_usd < 0.0 {
-                reject_correlated!(TradeRejectionReason::InvalidAmount);
-            }
-            let timestamp_valid = payload.ts != 0
-                && now >= 0
-                && (now as u64).abs_diff(payload.ts)
-                    <= stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS;
-            if !timestamp_valid {
-                reject_correlated!(TradeRejectionReason::StaleRequest);
-            }
-            let Some(target_uid) = parse_user_channel_id(&chan.user_channel_id) else {
-                reject_correlated!(TradeRejectionReason::InternalFailure);
-            };
-            let Some(current) = self
-                .stable_channels
-                .iter()
-                .find(|channel| channel.user_channel_id == target_uid)
-                .cloned()
-            else {
-                reject_correlated!(TradeRejectionReason::InternalFailure);
-            };
-            let new_expected =
-                stable_channels::stable::normalize_trade_expected_usd(payload.expected_usd);
-            if stable_channels::trade::target_matches(current.expected_usd.0, new_expected) {
-                reject_correlated!(TradeRejectionReason::InvalidAmount);
-            }
-            let Some(quote_price) = payload.quote_price else {
-                reject_correlated!(TradeRejectionReason::InvalidQuote);
-            };
-            if !quote_price.is_finite()
-                || quote_price <= 0.0
-                || !btc_price.is_finite()
-                || btc_price <= 0.0
-            {
-                reject_correlated!(TradeRejectionReason::InvalidQuote);
-            }
-            let Some(expected_fee_msat) = expected_trade_fee_msat(
-                current.expected_usd.0,
-                new_expected,
-                quote_price,
-            ) else {
-                reject_correlated!(TradeRejectionReason::InvalidFee);
-            };
-            let tolerance_msat = trade_fee_tolerance_msat(expected_fee_msat, true);
-            if received_msat.abs_diff(expected_fee_msat) > tolerance_msat {
-                reject_correlated!(TradeRejectionReason::InvalidFee);
-            }
-            let quote_deviation_percent =
-                ((quote_price - btc_price) / btc_price * 100.0).abs();
-            if quote_deviation_percent > MAX_TRADE_QUOTE_DEVIATION_PERCENT {
-                reject_correlated!(TradeRejectionReason::QuoteDeviation);
-            }
-            let (our_sats, their_sats) = channel_peer_balances(&chan);
-            let receiver_usd = USD::from_bitcoin(Bitcoin::from_sats(their_sats), btc_price).0;
-            if new_expected > receiver_usd {
-                reject_correlated!(TradeRejectionReason::InsufficientCapacity);
-            }
-
-            if new_expected < 0.01 && self.stability_payment_pending(target_uid) {
-                // A full exit would close the books before the top-up on the way reaches them, leaving its sats with no target.
-                reject_correlated!(TradeRejectionReason::SettlementRequired);
-            }
-
-            let mut updated = current.clone();
-            updated.stable_provider_btc = Bitcoin::from_sats(our_sats);
-            updated.stable_receiver_btc = Bitcoin::from_sats(their_sats);
-            updated.stable_provider_usd =
-                USD::from_bitcoin(updated.stable_provider_btc, btc_price);
-            updated.stable_receiver_usd =
-                USD::from_bitcoin(updated.stable_receiver_btc, btc_price);
-            updated.latest_price = btc_price;
-            if !stable_channels::stable::apply_trade(&mut updated, new_expected, btc_price) {
-                let reason = if new_expected < current.expected_usd.0
-                    && (new_expected == 0.0
-                        || trade_reduction_exhausts_backing(
-                            current.backing_sats,
-                            current.expected_usd.0,
-                            new_expected,
-                            btc_price,
-                        ))
-                {
-                    TradeRejectionReason::SettlementRequired
-                } else {
-                    TradeRejectionReason::UnsafeAllocation
-                };
-                reject_correlated!(reason);
-            }
-            // Trade-entry only: never apply the cap in settlement/reconciliation.
-            if max_stabilization_rejected(self.enforce_max_stabilization, &chan,
-                current.expected_usd.0, new_expected, updated.backing_sats, "correlated")
-            {
-                reject_correlated!(TradeRejectionReason::InsufficientCapacity);
-            }
-            let sync_version = match self
-                .db
-                .candidate_sync_version(&format!("{}", target_uid))
-            {
-                Ok(version) => version,
-                Err(_) => reject_correlated!(TradeRejectionReason::InternalFailure),
-            };
-            let response_user_channel_id = payload
-                .user_channel_id
-                .as_deref()
-                .unwrap_or(&chan.user_channel_id);
-            let acceptance_payload = crate::messages::build_trade_sync_payload(
-                &chan.channel_id,
-                response_user_channel_id,
-                updated.expected_usd.0,
-                updated.backing_sats,
-                sync_version,
-                trade_id,
-                &correlation_payment_id,
-                &request_hash,
-            );
-            let signature = match ldk
-                .sign_message(SignMessageRequest {
-                    message: acceptance_payload.as_bytes().to_vec().into(),
-                })
-                .await
-            {
-                Ok(response) => response.signature,
-                Err(e) if crate::ldk_client::unanswered(&e) => {
-                    stable_channels::audit::audit_event(
-                        "LDK_CALL_FAILED",
-                        serde_json::json!({ "op": "sign_message", "context": "handle_trade_message", "payment_id": inbound_payment_id, "channel_id": chan.channel_id.clone(), "error": e.to_string() }),
-                    );
-                    *handled = Handled::Retry;
-                    return;
-                },
-                Err(_) => reject_correlated!(TradeRejectionReason::InternalFailure),
-            };
-            let response_envelope =
-                crate::messages::build_envelope(acceptance_payload, signature);
-            let native_sats = their_sats.saturating_sub(updated.backing_sats);
-            match self.db.persist_trade_acceptance(
-                inbound_payment_id,
-                trade_id,
-                &request_hash,
-                &chan.channel_id,
-                &format!("{}", target_uid),
-                &chan.counterparty_node_id,
-                updated.expected_usd.0,
-                updated.backing_sats,
-                native_sats,
-                sync_version,
-                now,
-                &response_envelope,
-            ) {
-                Ok(true) => {
-                    updated.native_sats = native_sats;
-                    updated.native_channel_btc = Bitcoin::from_sats(native_sats);
-                    if let Some(in_memory) = self
-                        .stable_channels
-                        .iter_mut()
-                        .find(|channel| channel.user_channel_id == target_uid)
-                    {
-                        *in_memory = updated.clone();
-                    }
-                    // A trade can move received sats into backing, so an open spend check starts over.
-                    self.spend_debounce.remove(&target_uid);
-                    stable_channels::audit::audit_event(
-                        "TRADE_ACCEPTED",
-                        serde_json::json!({
-                            "protocol_path": "hardened",
-                            "user_channel_id": chan.user_channel_id,
-                            "channel_id": chan.channel_id,
-                            "trade_id": trade_id,
-                            "trade_payment_id": inbound_payment_id,
-                            "correlation_payment_id": correlation_payment_id,
-                            "request_hash": request_hash,
-                            "expected_usd": updated.expected_usd.0,
-                            "backing_sats": updated.backing_sats,
-                            "sync_version": sync_version,
-                        }),
-                    );
-                }
-                Ok(false) | Err(_) => {
-                    reject_correlated!(TradeRejectionReason::InternalFailure);
-                }
-            }
-            return;
-        }
-
-        // Replay protection: reject a signed trade with a stale `ts`; ts==0 means an un-upgraded wallet (no timestamp yet) — accepted until all wallets sign one.
-        const TRADE_SIG_WINDOW_SECS: u64 = 300;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if payload.ts != 0 {
-            if now.abs_diff(payload.ts) > TRADE_SIG_WINDOW_SECS {
-                stable_channels::audit::audit_event(
-                    "TRADE_STALE",
-                    serde_json::json!({ "ts": payload.ts, "now": now, "channel_id": chan.channel_id, "user_channel_id": chan.user_channel_id.clone() }),
-                );
-                return;
-            }
-        } else if let Some(paid_at) = paid_at.filter(|paid_at| *paid_at > 0) {
-            // Without a timestamp a request is as old as its payment: one held longer than the wallet waits for an answer, as across a long stop, isn't run at today's price.
-            if now.saturating_sub(paid_at) > stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS {
-                stable_channels::audit::audit_event(
-                    "TRADE_STALE",
-                    serde_json::json!({ "paid_at": paid_at, "now": now, "channel_id": chan.channel_id, "user_channel_id": chan.user_channel_id.clone() }),
-                );
-                return;
-            }
-        }
-
-        let Some(target_uid) = parse_user_channel_id(&chan.user_channel_id) else {
-            stable_channels::audit::audit_event("TRADE_CHANNEL_UID_UNPARSEABLE", serde_json::json!({ "channel_id": chan.channel_id.clone(), "user_channel_id": chan.user_channel_id.clone() }));
+            self.refuse_old_format_trade(ldk, &chan, inbound_payment_id, amount_msat, &request_hash).await;
             return;
         };
-        let Some(current_expected_usd) = self
-            .stable_channels
-            .iter()
-            .find(|sc| sc.user_channel_id == target_uid)
-            .map(|sc| sc.expected_usd.0)
-        else {
+        if !stable_channels::trade::is_trade_id(trade_id)
+            || !payload
+                .channel_id
+                .as_deref()
+                .is_some_and(stable_channels::trade::is_channel_id)
+        {
             stable_channels::audit::audit_event(
-                "TRADE_STABLE_ENTRY_NOT_FOUND",
-                serde_json::json!({ "channel_id": chan.channel_id.clone(), "user_channel_id": format!("{}", target_uid) }),
+                "TRADE_CORRELATION_INVALID",
+                serde_json::json!({ "channel_id": chan.channel_id }),
             );
             return;
+        }
+        let Some(inbound_payment_id) = inbound_payment_id
+            .filter(|payment_id| stable_channels::trade::is_payment_id(payment_id))
+        else {
+            stable_channels::audit::audit_event(
+                "TRADE_PAYMENT_UNATTRIBUTABLE",
+                serde_json::json!({ "channel_id": chan.channel_id }),
+            );
+            return;
+        };
+        let Some(received_msat) = amount_msat else {
+            stable_channels::audit::audit_event(
+                "TRADE_PAYMENT_UNATTRIBUTABLE",
+                serde_json::json!({ "channel_id": chan.channel_id }),
+            );
+            return;
+        };
+        let request_hash = stable_channels::trade::request_hash(envelope.payload.as_bytes());
+        let now = Self::unix_time_secs();
+        let correlation_payment_id = match Self::correlation_payment_id(ldk, inbound_payment_id).await {
+            Ok(id) => id,
+            Err(e) => {
+                stable_channels::audit::audit_event(
+                    "LDK_CALL_FAILED",
+                    serde_json::json!({ "op": "get_payment_details", "context": "decide_trade", "payment_id": inbound_payment_id, "channel_id": chan.channel_id.clone(), "error": e.to_string() }),
+                );
+                *handled = Handled::Retry;
+                return;
+            }
+        };
+
+        match self.db.trade_decision_by_payment(inbound_payment_id) {
+            Ok(Some(decision)) => {
+                if decision.trade_id == trade_id && decision.request_hash == request_hash {
+                    let _ = self.db.requeue_exact_trade_response(
+                        inbound_payment_id,
+                        trade_id,
+                        &request_hash,
+                        now,
+                    );
+                }
+                return;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                *handled = self.reject_correlated_trade(
+                    ldk,
+                    inbound_payment_id,
+                    &correlation_payment_id,
+                    trade_id,
+                    &request_hash,
+                    &chan.channel_id,
+                    &chan.user_channel_id,
+                    &chan.counterparty_node_id,
+                    TradeRejectionReason::InternalFailure,
+                )
+                .await;
+                return;
+            }
+        }
+        match self.db.trade_decision_by_trade_id(trade_id) {
+            Ok(Some(_)) => {
+                stable_channels::audit::audit_event(
+                    "TRADE_ID_REUSED",
+                    serde_json::json!({ "trade_id": trade_id }),
+                );
+                return;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                *handled = self.reject_correlated_trade(
+                    ldk,
+                    inbound_payment_id,
+                    &correlation_payment_id,
+                    trade_id,
+                    &request_hash,
+                    &chan.channel_id,
+                    &chan.user_channel_id,
+                    &chan.counterparty_node_id,
+                    TradeRejectionReason::InternalFailure,
+                )
+                .await;
+                return;
+            }
+        }
+
+        macro_rules! reject_correlated {
+            ($reason:expr) => {{
+                *handled = self.reject_correlated_trade(
+                    ldk,
+                    inbound_payment_id,
+                    &correlation_payment_id,
+                    trade_id,
+                    &request_hash,
+                    &chan.channel_id,
+                    &chan.user_channel_id,
+                    &chan.counterparty_node_id,
+                    $reason,
+                )
+                .await;
+                return;
+            }};
+        }
+
+        if !payload.expected_usd.is_finite() || payload.expected_usd < 0.0 {
+            reject_correlated!(TradeRejectionReason::InvalidAmount);
+        }
+        let timestamp_valid = payload.ts != 0
+            && now >= 0
+            && (now as u64).abs_diff(payload.ts)
+                <= stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS;
+        if !timestamp_valid {
+            reject_correlated!(TradeRejectionReason::StaleRequest);
+        }
+        let Some(target_uid) = parse_user_channel_id(&chan.user_channel_id) else {
+            reject_correlated!(TradeRejectionReason::InternalFailure);
+        };
+        let Some(current) = self
+            .stable_channels
+            .iter()
+            .find(|channel| channel.user_channel_id == target_uid)
+            .cloned()
+        else {
+            reject_correlated!(TradeRejectionReason::InternalFailure);
         };
         let new_expected =
             stable_channels::stable::normalize_trade_expected_usd(payload.expected_usd);
-
-        let fee_price = payload.quote_price.unwrap_or(btc_price);
-        let Some(expected_fee_msat) = expected_trade_fee_msat(
-            current_expected_usd,
-            new_expected,
-            fee_price,
-        ) else {
-            stable_channels::audit::audit_event(
-                "TRADE_FEE_INVALID",
-                serde_json::json!({
-                    "reason": "fee inputs are invalid",
-                    "old_expected_usd": current_expected_usd,
-                    "new_expected_usd": new_expected,
-                    "fee_price": fee_price,
-                    "amount_msat": amount_msat,
-                    "channel_id": chan.channel_id.clone(),
-                    "user_channel_id": chan.user_channel_id.clone(),
-                }),
-            );
-            return;
+        if stable_channels::trade::target_matches(current.expected_usd.0, new_expected) {
+            reject_correlated!(TradeRejectionReason::InvalidAmount);
+        }
+        let Some(quote_price) = payload.quote_price else {
+            reject_correlated!(TradeRejectionReason::InvalidQuote);
         };
-        let tolerance_msat =
-            trade_fee_tolerance_msat(expected_fee_msat, payload.quote_price.is_some());
-        let fee_matches = amount_msat
-            .map(|actual| actual.abs_diff(expected_fee_msat) <= tolerance_msat)
-            .unwrap_or(false);
-        if !fee_matches {
-            stable_channels::audit::audit_event(
-                "TRADE_FEE_INVALID",
-                serde_json::json!({
-                    "reason": if amount_msat.is_some() { "incorrect amount" } else { "missing amount" },
-                    "actual_fee_msat": amount_msat,
-                    "expected_fee_msat": expected_fee_msat,
-                    "tolerance_msat": tolerance_msat,
-                    "old_expected_usd": current_expected_usd,
-                    "new_expected_usd": new_expected,
-                    "fee_price": fee_price,
-                    "channel_id": chan.channel_id.clone(),
-                    "user_channel_id": chan.user_channel_id.clone(),
-                }),
-            );
-            return;
+        if !quote_price.is_finite()
+            || quote_price <= 0.0
+            || !btc_price.is_finite()
+            || btc_price <= 0.0
+        {
+            reject_correlated!(TradeRejectionReason::InvalidQuote);
+        }
+        // Measured at the LSP's price, never the quote, less a millisat since f64 puts 100.1 - 100.0 under 0.1; a full exit is always allowed.
+        if new_expected != 0.0
+            && (new_expected - current.expected_usd.0).abs() / btc_price * 100_000_000.0
+                < MIN_TRADE_CHANGE_SATS - 0.001
+        {
+            reject_correlated!(TradeRejectionReason::InvalidAmount);
+        }
+        let Some(expected_fee_msat) = expected_trade_fee_msat(
+            current.expected_usd.0,
+            new_expected,
+            quote_price,
+        ) else {
+            reject_correlated!(TradeRejectionReason::InvalidFee);
+        };
+        if received_msat.abs_diff(expected_fee_msat) > TRADE_FEE_TOLERANCE_MSAT {
+            reject_correlated!(TradeRejectionReason::InvalidFee);
+        }
+        if new_expected != 0.0 && received_msat < MIN_TRADE_FEE_MSAT {
+            // Under a sat of fee at the wallet's own quote, the trade is too small rather than underpaid.
+            reject_correlated!(if expected_fee_msat < MIN_TRADE_FEE_MSAT {
+                TradeRejectionReason::InvalidAmount
+            } else {
+                TradeRejectionReason::InvalidFee
+            });
+        }
+        let quote_deviation_percent =
+            ((quote_price - btc_price) / btc_price * 100.0).abs();
+        if quote_deviation_percent > MAX_TRADE_QUOTE_DEVIATION_PERCENT {
+            reject_correlated!(TradeRejectionReason::QuoteDeviation);
         }
         let (our_sats, their_sats) = channel_peer_balances(&chan);
-        let quoted_trade = match payload.quote_price {
-            Some(quote_price) => {
-                if payload.ts == 0
-                    || !quote_price.is_finite()
-                    || quote_price <= 0.0
-                    || !btc_price.is_finite()
-                    || btc_price <= 0.0
-                {
-                    stable_channels::audit::audit_event(
-                        "TRADE_INVALID_QUOTE",
-                        serde_json::json!({
-                            "quote_price": quote_price,
-                            "lsp_price": btc_price,
-                            "ts": payload.ts,
-                            "channel_id": chan.channel_id.clone(),
-                            "user_channel_id": chan.user_channel_id.clone(),
-                        }),
-                    );
-                    return;
-                }
-
-                // Both peers run their own price feed. Admit small observation-time differences,
-                // but reject a quote far enough away to change the economic trade materially.
-                let quote_deviation_percent =
-                    ((quote_price - btc_price) / btc_price * 100.0).abs();
-                if quote_deviation_percent > MAX_TRADE_QUOTE_DEVIATION_PERCENT {
-                    stable_channels::audit::audit_event(
-                        "TRADE_QUOTE_DEVIATION_EXCEEDED",
-                        serde_json::json!({
-                            "quote_price": quote_price,
-                            "lsp_price": btc_price,
-                            "deviation_percent": quote_deviation_percent,
-                            "maximum_percent": MAX_TRADE_QUOTE_DEVIATION_PERCENT,
-                            "channel_id": chan.channel_id.clone(),
-                            "user_channel_id": chan.user_channel_id.clone(),
-                        }),
-                    );
-                    return;
-                }
-                Some((quote_price, quote_deviation_percent))
-            }
-            None => None,
-        };
-
-        // The quote is a consent bound only. Capacity and allocation always use the LSP's price.
-        // Never admit a target above the locally valued balance: the stability threshold is a
-        // payment deadband, not extra trade capacity.
         let receiver_usd = USD::from_bitcoin(Bitcoin::from_sats(their_sats), btc_price).0;
         if new_expected > receiver_usd {
-            stable_channels::audit::audit_event(
-                "TRADE_EXCEEDS_BALANCE",
-                serde_json::json!({ "requested_usd": new_expected, "receiver_usd": receiver_usd, "user_channel_id": format!("{}", target_uid), "channel_id": chan.channel_id.clone() }),
-            );
-            return;
+            reject_correlated!(TradeRejectionReason::InsufficientCapacity);
         }
-        let channel_id_hex = chan.channel_id.clone();
+
         if new_expected < 0.01 && self.stability_payment_pending(target_uid) {
             // A full exit would close the books before the top-up on the way reaches them, leaving its sats with no target.
-            stable_channels::audit::audit_event(
-                "TRADE_ALLOCATION_REJECTED",
-                serde_json::json!({
-                    "channel_id": channel_id_hex,
-                    "user_channel_id": format!("{}", target_uid),
-                    "new_expected_usd": new_expected,
-                    "lsp_price": btc_price,
-                    "reason": "a stability payment to this channel is still on the way",
-                }),
-            );
-            return;
+            reject_correlated!(TradeRejectionReason::SettlementRequired);
         }
 
-        let persisted = {
-            let Some(sc) = self
-                .stable_channels
-                .iter_mut()
-                .find(|sc| sc.user_channel_id == target_uid)
-            else {
-                stable_channels::audit::audit_event(
-                    "TRADE_STABLE_ENTRY_NOT_FOUND",
-                    serde_json::json!({ "channel_id": channel_id_hex, "user_channel_id": format!("{}", target_uid) }),
-                );
-                return;
+        let mut updated = current.clone();
+        updated.stable_provider_btc = Bitcoin::from_sats(our_sats);
+        updated.stable_receiver_btc = Bitcoin::from_sats(their_sats);
+        updated.stable_provider_usd =
+            USD::from_bitcoin(updated.stable_provider_btc, btc_price);
+        updated.stable_receiver_usd =
+            USD::from_bitcoin(updated.stable_receiver_btc, btc_price);
+        updated.latest_price = btc_price;
+        if !stable_channels::stable::apply_trade(&mut updated, new_expected, btc_price) {
+            let reason = if new_expected < current.expected_usd.0
+                && (new_expected == 0.0
+                    || trade_reduction_exhausts_backing(
+                        current.backing_sats,
+                        current.expected_usd.0,
+                        new_expected,
+                        btc_price,
+                    ))
+            {
+                TradeRejectionReason::SettlementRequired
+            } else {
+                TradeRejectionReason::UnsafeAllocation
             };
-            let mut updated = sc.clone();
-            updated.stable_provider_btc = Bitcoin::from_sats(our_sats);
-            updated.stable_receiver_btc = Bitcoin::from_sats(their_sats);
-            updated.stable_provider_usd = USD::from_bitcoin(updated.stable_provider_btc, btc_price);
-            updated.stable_receiver_usd = USD::from_bitcoin(updated.stable_receiver_btc, btc_price);
-            updated.latest_price = btc_price;
-            if !stable_channels::stable::apply_trade(&mut updated, new_expected, btc_price) {
+            reject_correlated!(reason);
+        }
+        // Trade-entry only: never apply the cap in settlement/reconciliation.
+        if max_stabilization_rejected(self.enforce_max_stabilization, &chan,
+            current.expected_usd.0, new_expected, updated.backing_sats, "correlated")
+        {
+            reject_correlated!(TradeRejectionReason::InsufficientCapacity);
+        }
+        let sync_version = match self
+            .db
+            .candidate_sync_version(&format!("{}", target_uid))
+        {
+            Ok(version) => version,
+            Err(_) => reject_correlated!(TradeRejectionReason::InternalFailure),
+        };
+        let response_user_channel_id = payload
+            .user_channel_id
+            .as_deref()
+            .unwrap_or(&chan.user_channel_id);
+        let acceptance_payload = crate::messages::build_trade_sync_payload(
+            &chan.channel_id,
+            response_user_channel_id,
+            updated.expected_usd.0,
+            updated.backing_sats,
+            sync_version,
+            trade_id,
+            &correlation_payment_id,
+            &request_hash,
+        );
+        let signature = match ldk
+            .sign_message(SignMessageRequest {
+                message: acceptance_payload.as_bytes().to_vec().into(),
+            })
+            .await
+        {
+            Ok(response) => response.signature,
+            Err(e) if crate::ldk_client::unanswered(&e) => {
                 stable_channels::audit::audit_event(
-                    "TRADE_ALLOCATION_REJECTED",
+                    "LDK_CALL_FAILED",
+                    serde_json::json!({ "op": "sign_message", "context": "decide_trade", "payment_id": inbound_payment_id, "channel_id": chan.channel_id.clone(), "error": e.to_string() }),
+                );
+                *handled = Handled::Retry;
+                return;
+            },
+            Err(_) => reject_correlated!(TradeRejectionReason::InternalFailure),
+        };
+        let response_envelope =
+            crate::messages::build_envelope(acceptance_payload, signature);
+        let native_sats = their_sats.saturating_sub(updated.backing_sats);
+        match self.db.persist_trade_acceptance(
+            inbound_payment_id,
+            trade_id,
+            &request_hash,
+            &chan.channel_id,
+            &format!("{}", target_uid),
+            &chan.counterparty_node_id,
+            updated.expected_usd.0,
+            updated.backing_sats,
+            native_sats,
+            sync_version,
+            now,
+            &response_envelope,
+        ) {
+            Ok(true) => {
+                updated.native_sats = native_sats;
+                updated.native_channel_btc = Bitcoin::from_sats(native_sats);
+                if let Some(in_memory) = self
+                    .stable_channels
+                    .iter_mut()
+                    .find(|channel| channel.user_channel_id == target_uid)
+                {
+                    *in_memory = updated.clone();
+                }
+                // A trade can move received sats into backing, so an open spend check starts over.
+                self.spend_debounce.remove(&target_uid);
+                stable_channels::audit::audit_event(
+                    "TRADE_ACCEPTED",
                     serde_json::json!({
-                        "channel_id": channel_id_hex,
-                        "user_channel_id": format!("{}", target_uid),
-                        "current_expected_usd": sc.expected_usd.0,
-                        "new_expected_usd": new_expected,
-                        "current_backing_sats": sc.backing_sats,
-                        "live_receiver_sats": their_sats,
-                        "lsp_price": btc_price,
-                        "reason": "target delta cannot preserve the current stability drift",
+                        "protocol_path": "hardened",
+                        "user_channel_id": chan.user_channel_id,
+                        "channel_id": chan.channel_id,
+                        "trade_id": trade_id,
+                        "trade_payment_id": inbound_payment_id,
+                        "correlation_payment_id": correlation_payment_id,
+                        "request_hash": request_hash,
+                        "expected_usd": updated.expected_usd.0,
+                        "backing_sats": updated.backing_sats,
+                        "sync_version": sync_version,
                     }),
                 );
-                return;
             }
-            // Trade-entry only; reductions may remain above the cap after price drift.
-            if max_stabilization_rejected(
-                self.enforce_max_stabilization,
-                &chan,
-                sc.expected_usd.0,
-                new_expected,
-                updated.backing_sats,
-                "legacy",
-            ) {
-                return;
+            Ok(false) | Err(_) => {
+                reject_correlated!(TradeRejectionReason::InternalFailure);
             }
-            *sc = updated;
-            // A trade can move received sats into backing, so an open spend check starts over.
-            self.spend_debounce.remove(&target_uid);
-            (
-                format!("{}", sc.user_channel_id),
-                sc.expected_usd.0,
-                sc.backing_sats,
-                sc.native_sats,
-                sc.note.clone(),
-                sc.counterparty.to_string(),
-            )
-        };
-
-        let (ucid_str, expected_usd_f, backing, native, note, counterparty) = persisted;
-        if let Err(e) = self.db.save_channel(
-            &channel_id_hex,
-            &ucid_str,
-            expected_usd_f,
-            backing,
-            native,
-            note.as_deref(),
-        ) {
-            error!("[trade] db.save_channel failed: {}", e);
-            stable_channels::audit::audit_event(
-                "DB_WRITE_FAILED",
-                serde_json::json!({ "op": "save_channel", "context": "handle_trade_message", "channel_id": channel_id_hex, "user_channel_id": ucid_str, "error": e.to_string() }),
-            );
-            return;
-        }
-        stable_channels::audit::audit_event(
-            "TRADE_APPLIED",
-            serde_json::json!({
-                "protocol_path": "legacy",
-                "channel_id": channel_id_hex,
-                "user_channel_id": ucid_str,
-                "new_expected_usd": expected_usd_f,
-                "backing_sats": backing,
-                "native_sats": native,
-                "quote_price": quoted_trade.map(|(price, _)| price),
-                "lsp_price": btc_price,
-                "quote_deviation_percent": quoted_trade.map(|(_, deviation)| deviation),
-            }),
-        );
-        let sent = self
-            .send_sync_message(
-                ldk,
-                target_uid,
-                &channel_id_hex,
-                expected_usd_f,
-                backing,
-                &counterparty,
-            )
-            .await;
-        if !sent {
-            self.startup_sync_pending.insert(target_uid);
         }
     }
 
-    /// Compatibility/test entry point. Production passes the actual inbound LDK payment id above.
-    pub async fn handle_trade_message(
+    /// Refuses a signed trade without a trade id, saves it as rejected so its fee can be refunded, and queues a SYNC of the LSP's books, so a wallet that applied it goes back.
+    async fn refuse_old_format_trade(
         &mut self,
-        raw: &str,
+        ldk: &dyn LdkServerCalls,
+        chan: &Channel,
         inbound_payment_id: Option<&str>,
         amount_msat: Option<u64>,
-        ldk: &dyn LdkServerCalls,
-        btc_price: f64,
-    ) -> Handled {
-        let synthetic_payment_id = stable_channels::trade::request_hash(raw.as_bytes());
-        self.handle_trade_payment(
-            raw,
-            inbound_payment_id.or(Some(&synthetic_payment_id)),
-            amount_msat,
-            ldk,
-            btc_price,
-        )
-        .await
+        request_hash: &str,
+    ) {
+        if let Some(payment_id) = inbound_payment_id.filter(|id| stable_channels::trade::is_payment_id(id)) {
+            let saved = self.db.record_old_format_trade_refusal(
+                payment_id,
+                request_hash,
+                &chan.channel_id,
+                &chan.user_channel_id,
+                &chan.counterparty_node_id,
+                Self::unix_time_secs(),
+            );
+            if let Err(e) = saved {
+                stable_channels::audit::audit_event(
+                    "DB_WRITE_FAILED",
+                    serde_json::json!({ "op": "record_old_format_trade_refusal", "payment_id": payment_id, "channel_id": chan.channel_id.clone(), "user_channel_id": chan.user_channel_id.clone(), "error": e.to_string() }),
+                );
+            }
+        }
+        stable_channels::audit::audit_event(
+            "TRADE_LEGACY_REFUSED",
+            serde_json::json!({
+                "channel_id": chan.channel_id,
+                "user_channel_id": chan.user_channel_id.clone(),
+                "counterparty_node_id": chan.counterparty_node_id,
+                "payment_id": inbound_payment_id,
+                "amount_msat": amount_msat,
+                "reason_code": "legacy_format",
+            }),
+        );
+        let Some(uid) = parse_user_channel_id(&chan.user_channel_id) else {
+            return;
+        };
+        let Some(live_sats) = self
+            .stable_channels
+            .iter()
+            .find(|sc| sc.user_channel_id == uid)
+            .map(|sc| sc.stable_receiver_btc.sats)
+        else {
+            return;
+        };
+        // Queued like any SYNC: a held or unusable channel waits for the retry queue, and only saved books are sent.
+        self.startup_sync_pending.insert(uid);
+        if !self.sync_held(uid) && carries_sync(chan) {
+            self.send_saved_sync(ldk, uid, &chan.channel_id, live_sats, &chan.counterparty_node_id).await;
+        }
     }
+}
+
+/// A channel the LSP can send the 1 msat SYNC keysend over.
+fn carries_sync(c: &Channel) -> bool {
+    c.is_usable && c.next_outbound_htlc_minimum_msat <= 1 && c.next_outbound_htlc_limit_msat >= 1
 }
 
 /// A ready channel seen for the first time: a $0 target with all its sats native.
@@ -5930,35 +5677,13 @@ pub(crate) mod tests {
         assert_eq!(mgr.stable_channels.len(), 1);
     }
 
-    /// A ts-less request on a seeded channel, paid `age_secs` ago (0 = time unknown); returns the expected USD after it is handled and whether it was called stale.
-    async fn ts_less_request_paid(age_secs: Option<u64>) -> (f64, bool) {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
-        )]);
-        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 0.0, 0, 50_000, 50_000, 100_000.0);
-        let records = vec![CustomTlvRecord {
-            type_num: stable_channels::constants::STABLE_CHANNEL_TLV_TYPE,
-            value: trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 8.0).into_bytes().into(),
-        }];
-        let fee_msat = expected_trade_fee_msat(0.0, 8.0, 100_000.0).unwrap();
-        let paid_at = age_secs.map(|age| if age == 0 { 0 } else { test_unix_now() - age });
-        stable_channels::audit::enable_test_capture();
-        mgr.handle_payment_received_at(records, Some("pay_test_1".to_string()), Some(fee_msat), paid_at, &fake, 100_000.0).await;
-        let events = stable_channels::audit::drain_test_capture();
-        stable_channels::audit::disable_test_capture();
-        let stale = events.iter().any(|(name, data)| name == "TRADE_STALE" && data.get("paid_at").is_some());
-        (mgr.stable_channels[0].expected_usd.0, stale)
-    }
-
     #[test]
     fn only_a_request_with_a_trade_id_counts_as_correlated() {
         let tlv = |type_num: u64, value: String| CustomTlvRecord { type_num, value: value.into_bytes().into() };
         let stable = stable_channels::constants::STABLE_CHANNEL_TLV_TYPE;
         let correlated = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &"b".repeat(64), 60.0, 100_000.0);
         assert!(carries_correlated_trade_request(&[tlv(stable, correlated.clone())]));
-        assert!(!carries_correlated_trade_request(&[tlv(stable, trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0))]), "a legacy request");
+        assert!(!carries_correlated_trade_request(&[tlv(stable, legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None))]), "a legacy request");
         assert!(!carries_correlated_trade_request(&[tlv(SIGNED_STABILITY_TLV_TYPE, "{}".into()), tlv(stable, correlated.clone())]), "a signed stability record is handled first");
         assert!(!carries_correlated_trade_request(&[]));
         // Still valid JSON, but past the size the handler accepts, so the handler would refuse it.
@@ -5967,60 +5692,18 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_without_a_timestamp_is_not_run_once_its_payment_is_older_than_a_wallet_waits() {
-        let timeout = stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS;
-        assert_eq!(ts_less_request_paid(Some(timeout + 60)).await, (0.0, true), "held past the wallet's wait, as across a long stop");
-        assert_eq!(ts_less_request_paid(Some(60)).await, (8.0, false), "paid a minute ago");
-        assert_eq!(ts_less_request_paid(Some(0)).await, (8.0, false), "an unknown payment time stops nothing");
-        assert_eq!(ts_less_request_paid(None).await, (8.0, false));
-    }
-
-    #[tokio::test]
-    async fn the_event_loop_passes_the_payment_time_to_the_trade_handler() {
-        use ldk_server_client::ldk_server_grpc::events::event_envelope::Event as EventVariant;
-        use ldk_server_client::ldk_server_grpc::events::PaymentReceived;
-        use ldk_server_client::ldk_server_grpc::types::Payment;
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
-        )]);
-        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 0.0, 0, 50_000, 50_000, 100_000.0);
-        let event = EventVariant::PaymentReceived(PaymentReceived {
-            payment: Some(Payment {
-                payment_id: "pay_test_1".to_string(),
-                amount_msat: Some(expected_trade_fee_msat(0.0, 8.0, 100_000.0).unwrap()),
-                latest_update_timestamp: test_unix_now() - stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS - 60,
-                ..Default::default()
-            }),
-            custom_records: vec![CustomTlvRecord {
-                type_num: stable_channels::constants::STABLE_CHANNEL_TLV_TYPE,
-                value: trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 8.0).into_bytes().into(),
-            }],
-            ..Default::default()
-        });
-        let db = mgr.db.clone();
-        crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 100_000.0, None).await;
-        assert_eq!(mgr.stable_channels[0].expected_usd.0, 0.0, "a stale request read from the stream isn't run");
-    }
-
-    #[tokio::test]
     async fn payment_received_trade_tlv_applies() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
-        )]);
-        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 0.0, 0, 50_000, 50_000, 100_000.0);
-
-        let env = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 8.0);
+        let (mut mgr, fake) = correlated_rejection_context(0.0, 0, 50_000);
+        let env = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 8.0, 100_000.0);
         let records = vec![CustomTlvRecord {
             type_num: stable_channels::constants::STABLE_CHANNEL_TLV_TYPE,
             value: env.into_bytes().into(),
         }];
         let fee_msat = expected_trade_fee_msat(0.0, 8.0, 100_000.0).unwrap();
+        let payment_id = fresh_hex_id();
         mgr.handle_payment_received(
             records,
-            Some("pay_test_1".to_string()),
+            Some(payment_id.clone()),
             Some(fee_msat),
             &fake as &dyn LdkServerCalls,
             100_000.0,
@@ -6028,13 +5711,7 @@ pub(crate) mod tests {
         .await;
 
         assert!((mgr.stable_channels[0].expected_usd.0 - 8.0).abs() < 1e-6);
-        assert_eq!(
-            mgr.db.list_settlements().unwrap(),
-            vec![
-                ("pay_test_1".to_string(), "trade".to_string()),
-                ("fake-payment-id".to_string(), "sync".to_string()),
-            ]
-        );
+        assert_eq!(mgr.db.list_settlements().unwrap(), vec![(payment_id, "trade".to_string())]);
     }
 
     #[tokio::test]
@@ -7174,7 +6851,7 @@ pub(crate) mod tests {
         for succeeded in [true, false] {
             let (mut mgr, ldk, push) = top_up_in_flight().await;
             // The user sells $15 of stable: 18,750 sats at $80k leave the stable allocation.
-            let trade = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 35.0);
+            let trade = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 35.0, 80_000.0);
             handle_trade_with_valid_fee(&mut mgr, &trade, &ldk as &dyn LdkServerCalls, 80_000.0).await;
             assert_channel_books(&mgr, 35.0, 31_250);
 
@@ -7486,13 +7163,13 @@ pub(crate) mod tests {
     async fn full_exit_is_refused_while_a_top_up_is_on_the_way() {
         let (mut mgr, ldk, _push) = top_up_in_flight().await;
         // The price is back at $100k, so nothing looks owed; but the top-up is still on its way.
-        let exit = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 0.0);
-        handle_trade_with_valid_fee(&mut mgr, &exit, &ldk as &dyn LdkServerCalls, 100_000.0).await;
+        let exit = || correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 0.0, 100_000.0);
+        handle_trade_with_valid_fee(&mut mgr, &exit(), &ldk as &dyn LdkServerCalls, 100_000.0).await;
         assert_channel_books(&mgr, 50.0, 50_000);
 
         // Once it has an outcome the exit goes through.
         dispatch_sync_outcome(&mut mgr, &ldk, "fake-payment-id", false).await;
-        handle_trade_with_valid_fee(&mut mgr, &exit, &ldk as &dyn LdkServerCalls, 100_000.0).await;
+        handle_trade_with_valid_fee(&mut mgr, &exit(), &ldk as &dyn LdkServerCalls, 100_000.0).await;
         assert_channel_books(&mgr, 0.0, 0);
     }
 
@@ -9968,17 +9645,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_trade_made_during_a_check_is_not_cut_by_it() {
-        let (mut mgr, fake) = check_open_with_a_receive().await;
-        // By its own books the wallet holds $40 and 20,000 native sats, and moves $15 of them into stable.
-        let trade = trade_envelope_with_ts(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 55.0, test_unix_now());
-        handle_trade_with_valid_fee(&mut mgr, &trade, &fake as &dyn LdkServerCalls, 100_000.0).await;
-        assert_eq!(mgr.stable_channels[0].expected_usd.0, 55.0);
-        regular_ticks(&mut mgr, &fake, 3).await;
-        assert_eq!(mgr.stable_channels[0].expected_usd.0, 55.0, "the trade's target stands");
-    }
-
-    #[tokio::test]
     async fn correlated_trade_made_during_a_check_is_not_cut_by_it() {
         let (mut mgr, fake) = check_open_with_a_receive().await;
         let envelope = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &"d".repeat(64), 55.0, 100_000.0);
@@ -10622,17 +10288,6 @@ pub(crate) mod tests {
         });
     }
 
-    fn trade_envelope(channel_id: &str, user_channel_id: &str, expected_usd: f64) -> String {
-        let payload = serde_json::json!({
-            "type": "TRADE_V1",
-            "channel_id": channel_id,
-            "user_channel_id": user_channel_id,
-            "expected_usd": expected_usd,
-        })
-        .to_string();
-        serde_json::json!({ "payload": payload, "signature": "wallet-sig" }).to_string()
-    }
-
     #[tokio::test]
     async fn run_tick_cooldown_emits_audit_with_uid() {
         let _g = AUDIT_TEST_GUARD.lock().unwrap();
@@ -10667,41 +10322,24 @@ pub(crate) mod tests {
         assert!(cd.1.get("channel_id").is_some(), "must carry channel_id");
     }
 
-    fn trade_envelope_with_ts(
-        channel_id: &str,
-        user_channel_id: &str,
-        expected_usd: f64,
-        ts: u64,
-    ) -> String {
-        let payload = serde_json::json!({
-            "type": "TRADE_V1",
-            "channel_id": channel_id,
-            "user_channel_id": user_channel_id,
-            "expected_usd": expected_usd,
-            "ts": ts,
-        })
-        .to_string();
-        serde_json::json!({ "payload": payload, "signature": "wallet-sig" }).to_string()
+    /// A new 64-hex id for each call, so trade and payment ids never repeat across tests.
+    fn fresh_hex_id() -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        format!("{:064x}", 0xfeed_0000_0000u64 + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
-    fn trade_envelope_with_allocation(
-        channel_id: &str,
-        user_channel_id: &str,
-        expected_usd: f64,
-        quote_price: f64,
-        backing_sats: u64,
-    ) -> String {
-        let payload = serde_json::json!({
+    /// A trade request in the old format: no `trade_id`, and `ts` only when given.
+    fn legacy_trade_envelope(channel_id: &str, user_channel_id: &str, expected_usd: f64, ts: Option<u64>) -> String {
+        let mut payload = serde_json::json!({
             "type": "TRADE_V1",
             "channel_id": channel_id,
             "user_channel_id": user_channel_id,
             "expected_usd": expected_usd,
-            "quote_price": quote_price,
-            "backing_sats": backing_sats,
-            "ts": test_unix_now(),
-        })
-        .to_string();
-        serde_json::json!({ "payload": payload, "signature": "wallet-sig" }).to_string()
+        });
+        if let Some(ts) = ts {
+            payload["ts"] = serde_json::json!(ts);
+        }
+        serde_json::json!({ "payload": payload.to_string(), "signature": "wallet-sig" }).to_string()
     }
 
     fn correlated_trade_envelope(
@@ -10821,11 +10459,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn stabilization_cap_legacy_edit_and_reduction_paths() {
+    async fn stabilization_cap_trade_edit_and_reduction_paths() {
         for enforced in [false, true] {
             let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
             manager.enforce_max_stabilization = enforced;
-            let envelope = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 99.5);
+            let envelope = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 99.5, 100_000.0);
             handle_trade_with_valid_fee(&mut manager, &envelope, &fake, 100_000.0).await;
             assert_eq!(
                 manager.stable_channels[0].expected_usd.0,
@@ -10842,9 +10480,22 @@ pub(crate) mod tests {
         let (mut manager, fake) = correlated_rejection_context(100.0, 100_000, 100_000);
         manager.enforce_max_stabilization = true;
         // A reduction can still be above the entry limit and must not be blocked.
-        let envelope = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 99.5);
+        let envelope = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 99.5, 100_000.0);
         handle_trade_with_valid_fee(&mut manager, &envelope, &fake, 100_000.0).await;
         assert_eq!(manager.stable_channels[0].expected_usd.0, 99.5);
+    }
+
+    #[tokio::test]
+    async fn an_edit_to_a_target_that_is_not_a_number_or_is_negative_is_refused() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
+            let outcome = manager.edit_stable_channel(CHANNEL_ID_HEX, Some(bad), None, &fake, 100_000.0).await;
+            assert!(!outcome.ok, "{bad}");
+            assert!(outcome.status.contains("target"), "{}", outcome.status);
+            assert_eq!(manager.stable_channels[0].expected_usd.0, 50.0);
+            let row = manager.db.load_channel_any_notation(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+            assert_eq!(row.expected_usd, 50.0);
+        }
     }
 
     #[test]
@@ -11003,7 +10654,7 @@ pub(crate) mod tests {
             payload.quote_price.unwrap_or(lsp_price),
         )
         .unwrap();
-        mgr.handle_trade_message(envelope, None, Some(fee_msat), ldk, lsp_price)
+        mgr.handle_trade_payment(envelope, Some(&fresh_hex_id()), Some(fee_msat), ldk, lsp_price)
             .await;
     }
 
@@ -11023,7 +10674,6 @@ pub(crate) mod tests {
         );
         assert_eq!(expected_trade_fee_msat(1.0, 0.0, 1_000_000.0), Some(1_000));
         assert_eq!(expected_trade_fee_msat(1.0, 0.1, 1_000_000.0), Some(1));
-        assert_eq!(trade_fee_tolerance_msat(114_000, true), 1_000);
 
         // At this boundary the wallet's original gross fee floors to 113 sats, while recovering
         // the gross sell amount from its signed net target produces 114 sats.
@@ -11034,7 +10684,7 @@ pub(crate) mod tests {
         let reconstructed = expected_trade_fee_msat(0.0, signed_net_target, 65_000.0).unwrap();
         assert_eq!(wallet_fee_msat, 113_000);
         assert_eq!(reconstructed, 114_000);
-        assert!(wallet_fee_msat.abs_diff(reconstructed) <= trade_fee_tolerance_msat(reconstructed, true));
+        assert!(wallet_fee_msat.abs_diff(reconstructed) <= TRADE_FEE_TOLERANCE_MSAT);
     }
 
     #[tokio::test]
@@ -11172,6 +10822,183 @@ pub(crate) mod tests {
         mgr.db.save_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 50.0, 50_000, 50_000, None).unwrap();
         let request = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &"b".repeat(64), 60.0, 100_000.0);
         (fake, request, expected_trade_fee_msat(50.0, 60.0, 100_000.0).unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_old_format_trade_is_refused_and_the_wallet_gets_the_current_books() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let (fake, _, _) = trade_request(&mut mgr);
+        let fee = expected_trade_fee_msat(50.0, 60.0, 100_000.0).unwrap();
+        stable_channels::audit::enable_test_capture();
+        let payment_ids = [fresh_hex_id(), fresh_hex_id()];
+        for (ts, payment_id) in [None, Some(test_unix_now())].into_iter().zip(&payment_ids) {
+            let envelope = legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, ts);
+            let handled = mgr.handle_trade_payment(&envelope, Some(payment_id), Some(fee), &fake, 100_000.0).await;
+            assert_eq!(handled, Handled::Done);
+        }
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert_eq!(mgr.stable_channels[0].expected_usd.0, 50.0);
+        assert_eq!(mgr.stable_channels[0].backing_sats, 50_000);
+        let row = mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+        assert_eq!((row.expected_usd, row.backing_sats), (50.0, 50_000));
+        assert!(!rows.iter().any(|(name, _)| name == "TRADE_APPLIED"));
+        let refused: Vec<_> = rows.iter().filter(|(name, _)| name == "TRADE_LEGACY_REFUSED").collect();
+        assert_eq!(refused.len(), 2);
+        // The record carries what the operator needs to return the fee by hand.
+        assert_eq!(refused[0].1["channel_id"], CHANNEL_ID_HEX);
+        assert_eq!(refused[0].1["user_channel_id"], USER_CHANNEL_ID_DECIMAL);
+        assert!(stable_channels::ledger::records_channel_state("TRADE_LEGACY_REFUSED"), "kept in the channel ledger");
+        assert_eq!(refused[0].1["payment_id"], payment_ids[0].as_str());
+        assert_eq!(refused[0].1["amount_msat"], fee);
+        assert_eq!(refused[0].1["counterparty_node_id"], COUNTERPARTY_HEX);
+        assert_eq!(refused[0].1["reason_code"], "legacy_format");
+        // The fee stays trade revenue.
+        let settlements = mgr.db.list_settlements().unwrap();
+        for payment_id in &payment_ids {
+            assert!(settlements.contains(&(payment_id.clone(), "trade".to_string())));
+        }
+        assert_eq!(fake.sends.lock().unwrap().len(), 2, "one SYNC per refusal");
+        assert_eq!(sent_sync_payload(&fake, 1)["expected_usd"], 50.0);
+        assert_eq!(sent_sync_payload(&fake, 1)["backing_sats"], 50_000);
+        // Each is saved as a rejected trade, so the Refund button takes it, and an old wallet gets no trade response.
+        for payment_id in &payment_ids {
+            let decision = mgr.db.trade_decision_summary(payment_id).unwrap().expect("saved as a rejected trade");
+            assert_eq!(
+                (decision.outcome.as_str(), decision.counterparty.as_str(), decision.user_channel_id.as_str()),
+                ("rejected", COUNTERPARTY_HEX, USER_CHANNEL_ID_DECIMAL)
+            );
+        }
+        StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
+        assert_eq!(fake.sends.lock().unwrap().len(), 2, "no trade response is queued");
+    }
+
+    #[tokio::test]
+    async fn a_refused_old_format_trade_fee_is_refunded_once_from_the_refund_button() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let (fake, _, fee) = trade_request(&mut mgr);
+        let payment_id = fresh_hex_id();
+        let envelope = legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None);
+        mgr.handle_trade_payment(&envelope, Some(&payment_id), Some(fee), &fake, 100_000.0).await;
+        // A redelivery of the same payment is refused again but saved once.
+        mgr.handle_trade_payment(&envelope, Some(&payment_id), Some(fee), &fake, 100_000.0).await;
+        fake.payments.lock().unwrap().push(GrpcPayment {
+            payment_id: payment_id.clone(),
+            direction: ldk_server_client::ldk_server_grpc::types::PaymentDirection::Inbound as i32,
+            status: PaymentStatus::Succeeded as i32,
+            amount_msat: Some(fee),
+            ..Default::default()
+        });
+        let sends_before = fake.sends.lock().unwrap().len();
+        let (_, refunded) = crate::revenue::refund_trade_fee(&mgr.db, &fake, &payment_id, test_unix_now() as i64).await.unwrap();
+        assert_eq!(refunded, fee);
+        let refund = fake.sends.lock().unwrap().last().cloned().unwrap();
+        assert_eq!((refund.amount_msat, refund.node_id.as_str()), (fee, COUNTERPARTY_HEX));
+        assert!(crate::revenue::refund_trade_fee(&mgr.db, &fake, &payment_id, test_unix_now() as i64).await.is_err(), "refunded once");
+        assert_eq!(fake.sends.lock().unwrap().len(), sends_before + 1);
+    }
+
+    #[tokio::test]
+    async fn a_forged_old_format_trade_gets_nothing() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let (fake, _, _) = trade_request(&mut mgr);
+        let fake = fake.with_verify_failure();
+        stable_channels::audit::enable_test_capture();
+        let envelope = legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None);
+        mgr.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(1), &fake, 100_000.0).await;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(!rows.iter().any(|(name, _)| name == "TRADE_LEGACY_REFUSED"));
+        assert!(fake.sends.lock().unwrap().is_empty());
+        assert_eq!(mgr.stable_channels[0].expected_usd.0, 50.0);
+    }
+
+    #[tokio::test]
+    async fn an_old_format_trade_on_an_untracked_channel_is_refused_without_a_sync() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let fake = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 300_000, 100_000, true)]);
+        stable_channels::audit::enable_test_capture();
+        let envelope = legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None);
+        assert_eq!(mgr.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(1), &fake, 100_000.0).await, Handled::Done);
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(rows.iter().any(|(name, _)| name == "TRADE_LEGACY_REFUSED"));
+        assert!(fake.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_old_format_trade_on_a_held_channel_gets_its_sync_once_the_hold_clears() {
+        for hold in ["splice", "book update", "unusable channel"] {
+            let mut mgr = make_manager();
+            let (fake, _, fee) = trade_request(&mut mgr);
+            let uid = mgr.stable_channels[0].user_channel_id;
+            let unusable = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 300_000, 100_000, false)]);
+            match hold {
+                "splice" => {
+                    mgr.pending_splices.insert(uid, None);
+                },
+                "book update" => {
+                    mgr.pending_book_updates.insert(uid, PendingBookUpdate {
+                        channel_id: CHANNEL_ID_HEX.to_owned(),
+                        proposed: mgr.stable_channels[0].clone(),
+                        context: "test",
+                        audits: Vec::new(),
+                        needs_sync: false,
+                    });
+                },
+                _ => {},
+            }
+            let refused_over = if hold == "unusable channel" { &unusable } else { &fake };
+            let envelope = legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None);
+            mgr.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), refused_over, 100_000.0).await;
+            assert!(fake.sends.lock().unwrap().is_empty(), "held by {hold}");
+            assert!(unusable.sends.lock().unwrap().is_empty(), "held by {hold}");
+            mgr.pending_splices.clear();
+            mgr.pending_book_updates.clear();
+            mgr.retry_startup_sync(&fake).await;
+            assert_eq!(fake.sends.lock().unwrap().len(), 1, "sent once the {hold} clears");
+            assert_eq!(sent_sync_payload(&fake, 0)["expected_usd"], 50.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_format_refusal_sends_saved_books_and_retries_a_failed_send() {
+        let envelope = legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None);
+        for send_fails_first in [false, true] {
+            let mut mgr = make_manager();
+            let (fake, _, fee) = trade_request(&mut mgr);
+            let uid = mgr.stable_channels[0].user_channel_id;
+            // A target only in memory, whose save never happened, is not what the wallet is told.
+            mgr.stable_channels[0].expected_usd = USD(70.0);
+            if send_fails_first {
+                let failing = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 300_000, 100_000, true)])
+                    .with_send_failure();
+                mgr.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), &failing, 100_000.0).await;
+                assert!(fake.sends.lock().unwrap().is_empty());
+                // The refused send is kept as a failed attempt, which the SYNC retry queue picks up.
+                mgr.retry_startup_sync(&fake).await;
+            } else {
+                mgr.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), &fake, 100_000.0).await;
+            }
+            assert_eq!(fake.sends.lock().unwrap().len(), 1, "send_fails_first={send_fails_first}");
+            assert_eq!(sent_sync_payload(&fake, 0)["expected_usd"], 50.0, "send_fails_first={send_fails_first}");
+            assert!(!mgr.startup_sync_pending.contains(&uid));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trade_while_the_lsp_has_no_price_is_refused_as_an_invalid_quote() {
+        let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
+        let envelope = correlated_trade_envelope_at(&fresh_hex_id(), 60.0, Some(100_000.0), test_unix_now());
+        let fee = expected_trade_fee_msat(50.0, 60.0, 100_000.0).unwrap();
+        assert_eq!(
+            correlated_rejection_reason(&mut manager, &fake, &envelope, &fresh_hex_id(), fee, 0.0).await,
+            TradeRejectionReason::InvalidQuote
+        );
     }
 
     #[tokio::test]
@@ -11543,274 +11370,203 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn trade_applies_valid_target() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
-        )]);
-        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 0.0, 0, 50_000, 50_000, 100_000.0);
-
-        let env = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 10.0);
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
+        let (mut mgr, fake) = correlated_rejection_context(0.0, 0, 50_000);
+        let env = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 10.0, 100_000.0);
+        handle_trade_with_valid_fee(&mut mgr, &env, &fake as &dyn LdkServerCalls, 100_000.0).await;
 
         assert!((mgr.stable_channels[0].expected_usd.0 - 10.0).abs() < 1e-6);
     }
 
     #[tokio::test]
     async fn tiny_and_noop_trades_preserve_lsp_stability_drift() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX,
-            USER_CHANNEL_ID_DECIMAL,
-            COUNTERPARTY_HEX,
-            300_000,
-            100_000_000,
-            true,
-        )]);
-        seed_channel(
-            &mut mgr,
-            189476124653200987495269098788434301048u128,
-            COUNTERPARTY_HEX,
-            CHANNEL_ID_HEX,
-            100.0,
-            100_000,
-            100_000,
-            200_000,
-            100_000.0,
+        let (mut mgr, fake) = correlated_rejection_context(100.0, 100_000, 200_000);
+
+        // $0.01 at $110k is 9 sats, under the 100-sat minimum.
+        let tiny = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 100.01, 110_000.0);
+        let fee = expected_trade_fee_msat(100.0, 100.01, 110_000.0).unwrap();
+        assert_eq!(
+            correlated_rejection_reason(&mut mgr, &fake, &tiny, &fresh_hex_id(), fee, 110_000.0).await,
+            TradeRejectionReason::InvalidAmount
         );
+        assert_eq!(mgr.stable_channels[0].backing_sats, 100_000);
 
-        let tiny = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 100.01);
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &tiny,
-            &fake as &dyn LdkServerCalls,
-            110_000.0,
-        )
-        .await;
-        assert_eq!(mgr.stable_channels[0].backing_sats, 100_009);
+        let noop = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 100.0, 90_000.0);
+        handle_trade_with_valid_fee(&mut mgr, &noop, &fake as &dyn LdkServerCalls, 90_000.0).await;
+        assert_eq!(mgr.stable_channels[0].backing_sats, 100_000);
+    }
 
-        let noop = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 100.01);
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &noop,
-            &fake as &dyn LdkServerCalls,
-            90_000.0,
-        )
-        .await;
-        assert_eq!(mgr.stable_channels[0].backing_sats, 100_009);
+    #[tokio::test]
+    async fn a_trade_changing_the_target_by_less_than_100_sats_is_refused() {
+        // At the LSP's $100,000: $0.0998 is 99.8 sats (100.2 at the wallet's 0.4%-low quote, which must not count), $0.09999 is 99.99, $0.09 is 90, $0.11 is 110.
+        // $0.10 is exactly 100 sats, though f64 puts both 100.1 - 100.0 and 10.0 - 9.9 just under it.
+        for (start, target) in [(100.0, 100.1), (10.0, 9.9)] {
+            assert!((target - start as f64).abs() / 100_000.0 * 100_000_000.0 < 100.0);
+        }
+        for (start, target, refused) in [
+            (50.0, 50.0998, true),
+            (50.0, 50.09999, true),
+            (50.0, 49.91, true),
+            (50.0, 50.11, false),
+            (50.0, 49.89, false),
+            (100.0, 100.1, false),
+            (10.0, 9.9, false),
+        ] {
+            let backing_sats = (start * 1_000.0) as u64;
+            let (mut manager, fake) = correlated_rejection_context(start, backing_sats, backing_sats + 50_000);
+            let envelope = correlated_trade_envelope_at(&fresh_hex_id(), target, Some(99_600.0), test_unix_now());
+            let fee = expected_trade_fee_msat(start, target, 99_600.0).unwrap();
+            if refused {
+                assert_eq!(
+                    correlated_rejection_reason(&mut manager, &fake, &envelope, &fresh_hex_id(), fee, 100_000.0).await,
+                    TradeRejectionReason::InvalidAmount,
+                    "{target}"
+                );
+                assert_eq!(manager.stable_channels[0].expected_usd.0, start);
+                assert_eq!(manager.stable_channels[0].backing_sats, backing_sats);
+            } else {
+                manager.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), &fake, 100_000.0).await;
+                assert!((manager.stable_channels[0].expected_usd.0 - target).abs() < 1e-9, "{target}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trade_fee_marked_settled_later_does_not_carry_later_books() {
+        let (mut mgr, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
+        let first_fee_payment = fresh_hex_id();
+        for (from, to, payment_id) in [(50.0, 60.0, first_fee_payment.clone()), (60.0, 80.0, fresh_hex_id())] {
+            let envelope = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), to, 100_000.0);
+            let fee = expected_trade_fee_msat(from, to, 100_000.0).unwrap();
+            mgr.handle_trade_payment(&envelope, Some(&payment_id), Some(fee), &fake, 100_000.0).await;
+        }
+        assert_eq!(mgr.stable_channels[0].expected_usd.0, 80.0);
+        // A received fee is marked settled only when the event history is reconciled, which can be hours later.
+        assert!(mgr.db.mark_settlement_succeeded(&first_fee_payment, Some(1), None, Some("inbound")).unwrap());
+        let settled = mgr
+            .db
+            .list_ledger_events(&stable_channels::ledger::LedgerQuery {
+                identifier: Some(first_fee_payment.clone()),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap()
+            .events
+            .into_iter()
+            .find(|event| event.event_type == "PAYMENT_SETTLED")
+            .unwrap();
+        assert_eq!(settled.after.and_then(|books| books.expected_usd), None, "the first trade's history must not show the $80 target");
+    }
+
+    #[tokio::test]
+    async fn a_trade_that_pays_less_than_a_sat_is_refused() {
+        // Each change is at least 100 sats at the LSP's $100,000; the first two pay 1 msat.
+        // At the second's 0.4%-high quote it is 99.6 sats, under a sat of fee there: too small, not underpaid.
+        for (target, quote, paid, refused) in [
+            (50.10099, 100_000.0, 1, Some(TradeRejectionReason::InvalidFee)),
+            (49.9, 100_400.0, 1, Some(TradeRejectionReason::InvalidAmount)),
+            (49.9, 100_400.0, 1_000, None),
+        ] {
+            let (mut manager, fake) = correlated_rejection_context(50.0, 50_000, 100_000);
+            let envelope = correlated_trade_envelope_at(&fresh_hex_id(), target, Some(quote), test_unix_now());
+            if let Some(reason) = refused {
+                assert_eq!(
+                    correlated_rejection_reason(&mut manager, &fake, &envelope, &fresh_hex_id(), paid, 100_000.0).await,
+                    reason,
+                    "{target}"
+                );
+            } else {
+                manager.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(paid), &fake, 100_000.0).await;
+                assert!((manager.stable_channels[0].expected_usd.0 - target).abs() < 1e-9, "{target}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_exit_from_a_tiny_position_is_allowed() {
+        // $0.05 at $100,000 per BTC is 50 sats.
+        let (mut manager, fake) = correlated_rejection_context(0.05, 50, 100_000);
+        let envelope = correlated_trade_envelope_at(&fresh_hex_id(), 0.0, Some(100_000.0), test_unix_now());
+        let fee = expected_trade_fee_msat(0.05, 0.0, 100_000.0).unwrap();
+        manager.handle_trade_payment(&envelope, Some(&fresh_hex_id()), Some(fee), &fake, 100_000.0).await;
+        assert_eq!(manager.stable_channels[0].expected_usd.0, 0.0);
     }
 
     #[tokio::test]
     async fn trade_arithmetic_underflow_leaves_lsp_state_unchanged() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX,
-            USER_CHANNEL_ID_DECIMAL,
-            COUNTERPARTY_HEX,
-            300_000,
-            100_000_000,
-            true,
-        )]);
-        seed_channel(
-            &mut mgr,
-            189476124653200987495269098788434301048u128,
-            COUNTERPARTY_HEX,
-            CHANNEL_ID_HEX,
-            100.0,
-            10,
-            199_990,
-            200_000,
-            100_000.0,
+        let (mut mgr, fake) = correlated_rejection_context(100.0, 10, 200_000);
+        let env = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 99.0, 100_000.0);
+        let fee = expected_trade_fee_msat(100.0, 99.0, 100_000.0).unwrap();
+
+        assert_eq!(
+            correlated_rejection_reason(&mut mgr, &fake, &env, &fresh_hex_id(), fee, 100_000.0).await,
+            TradeRejectionReason::SettlementRequired
         );
-        let env = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 99.0);
-
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
-
         assert_eq!(mgr.stable_channels[0].expected_usd.0, 100.0);
         assert_eq!(mgr.stable_channels[0].backing_sats, 10);
         assert_eq!(mgr.stable_channels[0].native_sats, 199_990);
-        assert!(fake.sends.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn full_exit_is_gated_by_lsp_stability_drift() {
         for (price, should_apply) in [(90_000.0, false), (100_001.0, true)] {
-            let mut mgr = make_manager();
-            let fake = FakeLdkServer::new(vec![make_channel(
-                CHANNEL_ID_HEX,
-                USER_CHANNEL_ID_DECIMAL,
-                COUNTERPARTY_HEX,
-                300_000,
-                100_000_000,
-                true,
-            )]);
-            seed_channel(
-                &mut mgr,
-                189476124653200987495269098788434301048u128,
-                COUNTERPARTY_HEX,
-                CHANNEL_ID_HEX,
-                100.0,
-                100_000,
-                100_000,
-                200_000,
-                100_000.0,
-            );
-            let env = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 0.0);
-
-            handle_trade_with_valid_fee(
-                &mut mgr,
-                &env,
-                &fake as &dyn LdkServerCalls,
-                price,
-            )
-            .await;
+            let (mut mgr, fake) = correlated_rejection_context(100.0, 100_000, 200_000);
+            let env = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 0.0, price);
 
             if should_apply {
+                handle_trade_with_valid_fee(&mut mgr, &env, &fake as &dyn LdkServerCalls, price).await;
                 assert_eq!(mgr.stable_channels[0].expected_usd.0, 0.0);
                 assert_eq!(mgr.stable_channels[0].backing_sats, 0);
+                StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
                 assert_eq!(fake.sends.lock().unwrap().len(), 1);
             } else {
+                let fee = expected_trade_fee_msat(100.0, 0.0, price).unwrap();
+                assert_eq!(
+                    correlated_rejection_reason(&mut mgr, &fake, &env, &fresh_hex_id(), fee, price).await,
+                    TradeRejectionReason::SettlementRequired
+                );
                 assert_eq!(mgr.stable_channels[0].expected_usd.0, 100.0);
                 assert_eq!(mgr.stable_channels[0].backing_sats, 100_000);
-                assert!(fake.sends.lock().unwrap().is_empty());
             }
         }
     }
 
     #[tokio::test]
     async fn sub_cent_trade_target_is_persisted_as_a_full_exit() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX,
-            USER_CHANNEL_ID_DECIMAL,
-            COUNTERPARTY_HEX,
-            300_000,
-            100_000_000,
-            true,
-        )]);
-        seed_channel(
-            &mut mgr,
-            189476124653200987495269098788434301048u128,
-            COUNTERPARTY_HEX,
-            CHANNEL_ID_HEX,
-            100.0,
-            100_000,
-            100_000,
-            200_000,
-            100_000.0,
-        );
-        let env = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 0.009);
+        let (mut mgr, fake) = correlated_rejection_context(100.0, 100_000, 200_000);
+        let env = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 0.009, 100_001.0);
 
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_001.0,
-        )
-        .await;
+        handle_trade_with_valid_fee(&mut mgr, &env, &fake as &dyn LdkServerCalls, 100_001.0).await;
 
         assert_eq!(mgr.stable_channels[0].expected_usd.0, 0.0);
         assert_eq!(mgr.stable_channels[0].backing_sats, 0);
+        StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
         assert_eq!(fake.sends.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn trade_rejects_underpaid_signed_fee() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX,
-            USER_CHANNEL_ID_DECIMAL,
-            COUNTERPARTY_HEX,
-            100_000,
-            50_000_000,
-            true,
-        )]);
-        seed_channel(
-            &mut mgr,
-            189476124653200987495269098788434301048u128,
-            COUNTERPARTY_HEX,
-            CHANNEL_ID_HEX,
-            0.0,
-            0,
-            50_000,
-            50_000,
-            100_000.0,
-        );
-        let env = trade_envelope_with_allocation(
-            CHANNEL_ID_HEX,
-            USER_CHANNEL_ID_DECIMAL,
-            49.95,
-            100_000.0,
-            49_950,
-        );
+        let (mut mgr, fake) = correlated_rejection_context(0.0, 0, 50_000);
+        let env = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 49.95, 100_000.0);
 
-        mgr.handle_trade_message(
-            &env,
-            None,
-            Some(1),
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
-
+        assert_eq!(
+            correlated_rejection_reason(&mut mgr, &fake, &env, &fresh_hex_id(), 1, 100_000.0).await,
+            TradeRejectionReason::InvalidFee
+        );
         assert_eq!(mgr.stable_channels[0].expected_usd.0, 0.0);
         assert_eq!(mgr.stable_channels[0].backing_sats, 0);
-        assert!(fake.sends.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn trade_uses_lsp_price_instead_of_client_allocation() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX,
-            USER_CHANNEL_ID_DECIMAL,
-            COUNTERPARTY_HEX,
-            100_000,
-            50_000_000,
-            true,
-        )]);
-        seed_channel(
-            &mut mgr,
-            189476124653200987495269098788434301048u128,
-            COUNTERPARTY_HEX,
-            CHANNEL_ID_HEX,
-            0.0,
-            0,
-            50_000,
-            50_000,
-            100_000.0,
-        );
+        let (mut mgr, fake) = correlated_rejection_context(0.0, 0, 50_000);
 
-        // The client reports a 0.4% higher price and therefore fewer backing sats. The quote is
-        // inside the slippage bound, but neither it nor the legacy backing field controls the LSP.
-        let env = trade_envelope_with_allocation(
-            CHANNEL_ID_HEX,
-            USER_CHANNEL_ID_DECIMAL,
-            49.75,
-            100_400.0,
-            49_551,
-        );
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
+        // The wallet quotes a 0.4% higher price, inside the slippage bound; the LSP still allocates at its own price.
+        let env = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 49.75, 100_400.0);
+        handle_trade_with_valid_fee(&mut mgr, &env, &fake as &dyn LdkServerCalls, 100_000.0).await;
 
         assert_eq!(mgr.stable_channels[0].backing_sats, 49_750);
         assert_eq!(mgr.stable_channels[0].native_sats, 250);
+        StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
         let sends = fake.sends.lock().unwrap();
         assert_eq!(sends.len(), 1, "the LSP must sync its own allocation");
         let raw = std::str::from_utf8(sends[0].custom_tlvs[0].value.as_ref()).unwrap();
@@ -11820,179 +11576,61 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn trade_accepts_economically_consistent_full_allocation_with_balance_skew() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX,
-            USER_CHANNEL_ID_DECIMAL,
-            COUNTERPARTY_HEX,
-            100_000,
-            50_000_000,
-            true,
-        )]);
-        seed_channel(
-            &mut mgr,
-            189476124653200987495269098788434301048u128,
-            COUNTERPARTY_HEX,
-            CHANNEL_ID_HEX,
-            0.0,
-            0,
-            50_000,
-            50_000,
-            100_000.0,
-        );
+    async fn trade_accepts_a_target_worth_the_whole_receiver_balance() {
+        let (mut mgr, fake) = correlated_rejection_context(0.0, 0, 50_000);
 
-        // The wallet signed against a receiver balance five sats below the LSP's post-settlement
-        // observation. The pair is still fully collateralized and differs by only half a cent.
-        let env = trade_envelope_with_allocation(
-            CHANNEL_ID_HEX,
-            USER_CHANNEL_ID_DECIMAL,
-            50.0,
-            100_000.0,
-            49_995,
-        );
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
+        // 50,000 receiver sats at $100k are exactly $50.
+        let env = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 50.0, 100_000.0);
+        handle_trade_with_valid_fee(&mut mgr, &env, &fake as &dyn LdkServerCalls, 100_000.0).await;
 
         assert_eq!(mgr.stable_channels[0].expected_usd.0, 50.0);
         assert_eq!(mgr.stable_channels[0].backing_sats, 50_000);
+        StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
         assert_eq!(fake.sends.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn trade_ignores_legacy_allocation_not_derived_from_quote() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX,
-            USER_CHANNEL_ID_DECIMAL,
-            COUNTERPARTY_HEX,
-            100_000,
-            50_000_000,
-            true,
-        )]);
-        seed_channel(
-            &mut mgr,
-            189476124653200987495269098788434301048u128,
-            COUNTERPARTY_HEX,
-            CHANNEL_ID_HEX,
-            5.0,
-            5_000,
-            45_000,
-            50_000,
-            100_000.0,
-        );
-
-        let env = trade_envelope_with_allocation(
-            CHANNEL_ID_HEX,
-            USER_CHANNEL_ID_DECIMAL,
-            49.95,
-            100_000.0,
-            49_000,
-        );
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
-
-        assert_eq!(mgr.stable_channels[0].expected_usd.0, 49.95);
-        assert_eq!(mgr.stable_channels[0].backing_sats, 49_950);
-        assert_eq!(fake.sends.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn trade_rejects_invalid_signature() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
-        )]).with_verify_failure();
-        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 3.0, 3_000, 47_000, 50_000, 100_000.0);
-
-        let env = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 10.0);
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
-
-        assert!((mgr.stable_channels[0].expected_usd.0 - 3.0).abs() < 1e-6); // unchanged
     }
 
     #[tokio::test]
     async fn trade_rejects_over_balance() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
-        )]);
-        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 0.0, 0, 50_000, 50_000, 100_000.0);
+        let (mut mgr, fake) = correlated_rejection_context(0.0, 0, 50_000);
+        let env = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 999.0, 100_000.0);
+        let fee = expected_trade_fee_msat(0.0, 999.0, 100_000.0).unwrap();
 
-        let env = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 999.0);
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
-
-        assert!((mgr.stable_channels[0].expected_usd.0 - 0.0).abs() < 1e-6); // unchanged
+        assert_eq!(
+            correlated_rejection_reason(&mut mgr, &fake, &env, &fresh_hex_id(), fee, 100_000.0).await,
+            TradeRejectionReason::InsufficientCapacity
+        );
+        assert_eq!(mgr.stable_channels[0].expected_usd.0, 0.0);
+        assert_eq!(mgr.stable_channels[0].backing_sats, 0);
     }
 
     #[tokio::test]
     async fn trade_rejects_even_one_sat_above_balance_boundary() {
-        let mut mgr = make_manager();
         // Live receiver side = 50_000 sats at $100k -> receiver_usd = $50.00 exactly.
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
-        )]);
-        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 0.0, 0, 50_000, 50_000, 100_000.0);
+        let (mut mgr, fake) = correlated_rejection_context(0.0, 0, 50_000);
+        let env = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 50.001, 100_000.0);
+        let fee = expected_trade_fee_msat(0.0, 50.001, 100_000.0).unwrap();
 
-        let target = 50.001;
-        let env = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, target);
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
-
+        assert_eq!(
+            correlated_rejection_reason(&mut mgr, &fake, &env, &fresh_hex_id(), fee, 100_000.0).await,
+            TradeRejectionReason::InsufficientCapacity
+        );
         assert_eq!(mgr.stable_channels[0].expected_usd.0, 0.0);
         assert_eq!(mgr.stable_channels[0].backing_sats, 0);
-        assert!(fake.sends.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn trade_rejects_dollar_denominated_capacity_epsilon() {
-        let mut mgr = make_manager();
         // Live receiver side = 50_000 sats at $100k -> receiver_usd = $50.00 exactly.
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
-        )]);
-        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 0.0, 0, 50_000, 50_000, 100_000.0);
+        let (mut mgr, fake) = correlated_rejection_context(0.0, 0, 50_000);
+        let env = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 50.01, 100_000.0);
+        let fee = expected_trade_fee_msat(0.0, 50.01, 100_000.0).unwrap();
 
-        let target = 50.01;
-        let env = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, target);
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
-
+        assert_eq!(
+            correlated_rejection_reason(&mut mgr, &fake, &env, &fresh_hex_id(), fee, 100_000.0).await,
+            TradeRejectionReason::InsufficientCapacity
+        );
         assert_eq!(mgr.stable_channels[0].expected_usd.0, 0.0);
         assert_eq!(mgr.stable_channels[0].backing_sats, 0);
-        assert!(fake.sends.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -12001,7 +11639,7 @@ pub(crate) mod tests {
         let fake = FakeLdkServer::new(vec![]);
         seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 5.0, 5_000, 45_000, 50_000, 100_000.0);
 
-        let env = trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 10.0);
+        let env = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 10.0, 100_000.0);
         handle_trade_with_valid_fee(
             &mut mgr,
             &env,
@@ -12015,74 +11653,18 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn trade_rejects_stale_ts() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
-        )]);
-        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 0.0, 0, 50_000, 50_000, 100_000.0);
+        let (mut mgr, fake) = correlated_rejection_context(0.0, 0, 50_000);
 
         // A captured signed trade replayed a day later must be rejected (replay protection).
         let stale = test_unix_now() - 86_400;
-        let env = trade_envelope_with_ts(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 10.0, stale);
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
+        let env = correlated_trade_envelope_at(&fresh_hex_id(), 10.0, Some(100_000.0), stale);
+        let fee = expected_trade_fee_msat(0.0, 10.0, 100_000.0).unwrap();
 
-        assert!(
-            (mgr.stable_channels[0].expected_usd.0 - 0.0).abs() < 1e-6,
-            "a stale signed trade must be rejected, got {}",
-            mgr.stable_channels[0].expected_usd.0
+        assert_eq!(
+            correlated_rejection_reason(&mut mgr, &fake, &env, &fresh_hex_id(), fee, 100_000.0).await,
+            TradeRejectionReason::StaleRequest
         );
-    }
-
-    #[tokio::test]
-    async fn trade_stale_audit_carries_user_channel_id() {
-        let _g = AUDIT_TEST_GUARD.lock().unwrap();
-        stable_channels::audit::enable_test_capture();
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
-        )]);
-        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 0.0, 0, 50_000, 50_000, 100_000.0);
-        let stale = test_unix_now() - 86_400;
-        let env = trade_envelope_with_ts(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 10.0, stale);
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
-        let events = stable_channels::audit::drain_test_capture();
-        stable_channels::audit::disable_test_capture();
-        let stale_ev = events.iter().find(|(e, _)| e == "TRADE_STALE")
-            .expect("TRADE_STALE must be emitted for a stale signed trade");
-        assert!(stale_ev.1.get("user_channel_id").is_some(), "TRADE_STALE must carry user_channel_id");
-    }
-
-    #[tokio::test]
-    async fn trade_accepts_fresh_ts() {
-        let mut mgr = make_manager();
-        let fake = FakeLdkServer::new(vec![make_channel(
-            CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
-        )]);
-        seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 0.0, 0, 50_000, 50_000, 100_000.0);
-
-        // A trade signed just now is within the window and applies normally.
-        let env = trade_envelope_with_ts(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 10.0, test_unix_now());
-        handle_trade_with_valid_fee(
-            &mut mgr,
-            &env,
-            &fake as &dyn LdkServerCalls,
-            100_000.0,
-        )
-        .await;
-
-        assert!((mgr.stable_channels[0].expected_usd.0 - 10.0).abs() < 1e-6, "a fresh signed trade must apply");
+        assert_eq!(mgr.stable_channels[0].expected_usd.0, 0.0);
     }
 
     #[test]

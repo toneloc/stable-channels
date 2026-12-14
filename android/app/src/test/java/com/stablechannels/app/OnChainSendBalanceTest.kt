@@ -145,10 +145,10 @@ class OnChainSendBalanceTest {
     }
 
     @Test
-    fun `required confirmations policy returns 1 for splices and 6 for direct onchain sends`() {
+    fun `required confirmations are 1 for splices, 3 for onchain payments and 6 for a close`() {
         assertEquals(1, AppState.requiredConfirmationsForType("splice_in"))
         assertEquals(1, AppState.requiredConfirmationsForType("splice_out"))
-        assertEquals(6, AppState.requiredConfirmationsForType("onchain"))
+        assertEquals(3, AppState.requiredConfirmationsForType("onchain"))
         assertEquals(6, AppState.requiredConfirmationsForType("channel_close"))
         assertEquals(6, AppState.requiredConfirmationsForType("unknown"))
     }

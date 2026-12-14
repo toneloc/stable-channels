@@ -64,4 +64,22 @@ class MnemonicInputTest {
         assertTrue(MnemonicInput.isComplete(MnemonicInput.toFields(TWENTY_FOUR)))
         assertFalse(MnemonicInput.isComplete(MnemonicInput.toFields(TWELVE.drop(1))))
     }
+
+    @Test
+    fun `bip39 word list is 2048 sorted words and validates phrases`() {
+        assertEquals(2048, MnemonicInput.bip39Words.size)
+        assertEquals(MnemonicInput.bip39Words.sorted(), MnemonicInput.bip39Words)
+        assertTrue(MnemonicInput.isBIP39Word("abandon"))
+        assertTrue(MnemonicInput.isBIP39Word("zoo"))
+        assertFalse(MnemonicInput.isBIP39Word("abandonx"))
+        assertFalse(MnemonicInput.isBIP39Word(""))
+
+        val valid12 = List(11) { "abandon" }.joinToString(" ") + " about"
+        val valid24 = List(23) { "abandon" }.joinToString(" ") + " art"
+        val badChecksum = TWELVE.joinToString(" ")
+        assertTrue(MnemonicInput.isValidBIP39(valid12))
+        assertTrue(MnemonicInput.isValidBIP39(valid24))
+        assertFalse(MnemonicInput.isValidBIP39(badChecksum))
+        assertFalse(MnemonicInput.isValidBIP39(""))
+    }
 }

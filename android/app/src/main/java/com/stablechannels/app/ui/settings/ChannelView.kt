@@ -144,7 +144,7 @@ fun ChannelView(appState: AppState) {
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                text = ChannelOpenMessages.ACTIVATE_IN_SETTINGS,
+                text = ChannelOpenMessages.ACTIVATE,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

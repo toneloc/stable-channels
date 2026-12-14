@@ -143,4 +143,46 @@ class PriceDatabaseServiceTest {
         assertEquals(1, history.size)
         assertEquals(60000.0, history.first().price, 0.001)
     }
+
+    @Test
+    fun testBackfillHourlyPricesKeepsThirtyMinuteDedupAcrossStoredAndBatchRows() {
+        val base = System.currentTimeMillis() / 1000 - 20_000L
+        service.writableDatabase.execSQL(
+            "INSERT INTO price_history (price, source, timestamp) VALUES (1.0, 'live', ?), (1.0, 'live', ?)",
+            arrayOf<Any>(base, base + 7200L),
+        )
+        val candles =
+            listOf(
+                (base + 10800L) to 4.0, // new
+                (base + 1800L) to 2.0, // exactly 30 min from stored row: skipped
+                (base + 3601L) to 3.0, // 1801 s from both stored rows: new
+                (base + 4000L) to 3.0, // within 30 min of candle above: skipped
+                (base - 1801L) to 1.0, // new
+                (base + 10800L) to 4.0, // duplicate of first candle in batch: skipped
+            )
+
+        assertEquals(0, service.backfillHourlyPrices(emptyList()))
+        assertEquals(3, service.backfillHourlyPrices(candles))
+        val stamps = service.getPriceHistory(hours = 24).map { it.timestamp }
+        assertEquals(
+            listOf(base - 1801L, base, base + 3601L, base + 7200L, base + 10800L),
+            stamps,
+        )
+    }
+
+    @Test
+    fun testBackfillDailyPricesCountsRepeatedBatchDateOnce() {
+        val candles =
+            listOf(
+                DailyPriceRecord("2026-01-02", 1.0, 1.0, 1.0, 1.0, null),
+                DailyPriceRecord("2026-01-01", 2.0, 2.0, 2.0, 2.0, null),
+                DailyPriceRecord("2026-01-02", 3.0, 3.0, 3.0, 3.0, 9.0),
+            )
+        assertEquals(0, service.backfillDailyPrices(emptyList()))
+        assertEquals(2, service.backfillDailyPrices(candles))
+        val rows = service.getDailyPrices(10).sortedBy { it.date }
+        assertEquals(listOf("2026-01-01", "2026-01-02"), rows.map { it.date })
+        assertEquals(listOf(2.0, 3.0), rows.map { it.close })
+        assertEquals(9.0, rows.last().volume!!, 0.001)
+    }
 }

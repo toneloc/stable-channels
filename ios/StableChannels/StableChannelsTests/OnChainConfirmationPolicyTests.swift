@@ -197,9 +197,8 @@ final class OnChainConfirmationPolicyTests: XCTestCase {
     // MARK: - Ghost Balance Fix Tests (Issue #260)
 
     func testTotalBalanceWithoutReadyChannelExcludesStaleLightningBalance() {
-        let appState = AppState()
+        let appState = AppState(channelOpenStore: InMemoryChannelOpenStore())
         appState.hasReadyChannel = false
-        appState.isOpeningChannel = false
         appState.isChannelClosing = false
 
         // Stale closing channel lightning balance exists from LDK
@@ -222,9 +221,8 @@ final class OnChainConfirmationPolicyTests: XCTestCase {
     }
 
     func testTotalBalanceWithReadyChannelIncludesBothBalances() {
-        let appState = AppState()
+        let appState = AppState(channelOpenStore: InMemoryChannelOpenStore())
         appState.hasReadyChannel = true
-        appState.isOpeningChannel = false
         appState.isChannelClosing = false
 
         appState.lightningBalanceSats = 80_000
@@ -250,9 +248,12 @@ final class OnChainConfirmationPolicyTests: XCTestCase {
     }
 
     func testTotalBalanceOpeningChannelIncludesLightningOrOnchain() {
-        let appState = AppState()
+        // Funded, so the new channel exists and the wallet may still hold the coins the funding spent.
+        let saved = PendingChannelOpen(
+            startedAt: Date(), amountSats: 60_000, userChannelId: "u1", fundingTxid: "tx1", fundedAt: Date()
+        )
+        let appState = AppState(channelOpenStore: InMemoryChannelOpenStore(pendingOpen: saved))
         appState.hasReadyChannel = false
-        appState.isOpeningChannel = true
         appState.isChannelClosing = false
 
         appState.lightningBalanceSats = 50_000

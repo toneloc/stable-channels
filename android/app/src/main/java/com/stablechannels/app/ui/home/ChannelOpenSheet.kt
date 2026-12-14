@@ -143,7 +143,7 @@ fun ChannelOpenSheet(appState: AppState, btcPrice: Double, onDismiss: () -> Unit
                         color = MaterialTheme.colorScheme.outlineVariant,
                     )
                     ConfirmRow(
-                        "Network fee (estimate)",
+                        "Estimated network fee",
                         quote?.let { PendingAmountFormatter.amountText(it.feeSats, btcPrice) }
                             ?: "—",
                     )
@@ -151,7 +151,7 @@ fun ChannelOpenSheet(appState: AppState, btcPrice: Double, onDismiss: () -> Unit
                         modifier = Modifier.padding(vertical = 8.dp),
                         color = MaterialTheme.colorScheme.outlineVariant,
                     )
-                    ConfirmRow("Ready in", "Usually 1–2 hours")
+                    ConfirmRow("Ready in", "Usually under an hour.")
                 }
             }
 

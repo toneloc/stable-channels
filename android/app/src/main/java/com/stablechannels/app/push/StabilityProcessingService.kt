@@ -1,6 +1,7 @@
 package com.stablechannels.app.push
 
 import android.app.Service
+import android.content.ContentValues
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
 import android.os.IBinder
@@ -108,7 +109,8 @@ class StabilityProcessingService : Service() {
                     event.paymentId != null &&
                     pending.plannedPaymentId == event.paymentId
             ) {
-                db.setPendingSendPaymentId(event.paymentId!!)
+                // Only the marker read above: a newer send may have claimed a new one since.
+                db.setPendingSendPaymentIdIfSame(pending, event.paymentId!!)
             }
             LightningPaymentRecovery.recordSuccess(db, event.paymentId, event.feePaidMsat?.toLong())
             AuditService.log(
@@ -894,6 +896,7 @@ class StabilityProcessingService : Service() {
         return try {
             val db = SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READWRITE)
             ensureSettlementTable(db)
+            DatabaseService.addPaymentBackingColumns(db)
             // BEGIN IMMEDIATE acquires the write lock before the dedup SELECT.
             db.execSQL("BEGIN IMMEDIATE")
             try {
@@ -944,6 +947,10 @@ class StabilityProcessingService : Service() {
                         btcPrice,
                     ),
                 )
+                val rowId =
+                    db.compileStatement("SELECT last_insert_rowid()").use {
+                        it.simpleQueryForLong()
+                    }
                 if (settlementId != null) {
                     db.execSQL(
                         "INSERT INTO stability_settlements (settlement_id) VALUES (?)",
@@ -1015,6 +1022,15 @@ class StabilityProcessingService : Service() {
                     if (rowsAffected != 1) {
                         throw Exception(
                             "Backing UPDATE affected $rowsAffected rows, expected 1 — rolling back"
+                        )
+                    }
+                    if (paymentType == "stability" && direction == "sent") {
+                        DatabaseService.saveStabilityDebit(
+                            db,
+                            rowId,
+                            userChannelId,
+                            currentBacking,
+                            newBacking,
                         )
                     }
                 }
@@ -1201,6 +1217,29 @@ class StabilityProcessingService : Service() {
             return
         }
 
+        val price = fetchMedianPrice()
+        if (price <= 0) {
+            Log.w(TAG, "Could not fetch BTC price")
+            return
+        }
+        // The LSP's books first: a sync the app kept for a trusted price would otherwise wait for
+        // the app's next stability check. A send whose deduction still waits for those books holds
+        // the payment: the LSP priced it itself, so paying now would pay the gap. Unreadable counts
+        // as waiting.
+        val awaitingLspBooks =
+            try {
+                DatabaseService(this).use { db ->
+                    db.applyKeptSyncs(price)
+                    db.awaitsLspBooks()
+                }
+            } catch (_: Exception) {
+                true
+            }
+        if (awaitingLspBooks) {
+            Log.d(TAG, "A send waits for the LSP's books, not paying")
+            return
+        }
+
         // Price rose — user owes LSP sats. Read channel state and send keysend.
         val channelState =
             loadChannelStateFromDB()
@@ -1208,12 +1247,6 @@ class StabilityProcessingService : Service() {
                     Log.w(TAG, "No channel state in DB")
                     return
                 }
-
-        val price = fetchMedianPrice()
-        if (price <= 0) {
-            Log.w(TAG, "Could not fetch BTC price")
-            return
-        }
 
         val expectedUsd = channelState.expectedUsd
 
@@ -1451,6 +1484,8 @@ class StabilityProcessingService : Service() {
     private fun reconcilePendingOutgoingPayment(node: Node, dbPath: String): Boolean {
         val pending = loadPendingSendFromDB(dbPath) ?: return true
         var pendingPaymentId = pending.paymentId
+        // Another sender may claim a new marker while this runs, so only the marker read here is
+        // changed or cleared.
 
         if (pendingPaymentId.isEmpty()) {
             // The previous sender stopped before saving that the keysend left. Resolve the outcome
@@ -1470,22 +1505,31 @@ class StabilityProcessingService : Service() {
                 }
             when (outcome) {
                 is UnconfirmedStabilitySend.Sent -> {
-                    setPendingSendPaymentIdInDB(dbPath, outcome.paymentId)
+                    if (setPendingSendPaymentIdInDBIfSame(dbPath, pending, outcome.paymentId)) {
+                        Log.d(
+                            TAG,
+                            "Reconcile: keysend ${outcome.paymentId} was sent for this marker",
+                        )
+                    }
                     pendingPaymentId = outcome.paymentId
-                    Log.d(TAG, "Reconcile: keysend ${outcome.paymentId} was sent for this marker")
                 }
                 UnconfirmedStabilitySend.Wait -> return false
                 is UnconfirmedStabilitySend.NotSent -> {
-                    clearPendingSendInDB(dbPath)
-                    Log.w(TAG, "Reconcile: ${outcome.reason} — cleared marker, no debit")
+                    if (clearPendingSendInDBIfSame(dbPath, pending)) {
+                        Log.w(TAG, "Reconcile: ${outcome.reason} — cleared marker, no debit")
+                    }
                     return true
                 }
             }
         }
 
         if (pending.amountMsat <= 0) {
-            clearPendingSendInDB(dbPath)
-            Log.w(TAG, "Reconcile: corrupt marker (amount_msat=${pending.amountMsat}) — cleared")
+            if (clearPendingSendInDBIfSame(dbPath, pending)) {
+                Log.w(
+                    TAG,
+                    "Reconcile: corrupt marker (amount_msat=${pending.amountMsat}) — cleared",
+                )
+            }
             return true
         }
 
@@ -1505,7 +1549,7 @@ class StabilityProcessingService : Service() {
             Log.e(TAG, "Could not reconcile previously sent payment — will retry later")
             return false
         }
-        clearPendingSendInDB(dbPath)
+        clearPendingSendInDBIfSame(dbPath, pending)
         Log.d(TAG, "Reconciled previously sent outgoing payment $pendingPaymentId")
         return true
     }
@@ -1623,6 +1667,33 @@ class StabilityProcessingService : Service() {
                     arrayOf(paymentId),
                 )
                 .use { it.moveToFirst() }
+        } finally {
+            db.close()
+        }
+    }
+
+    private fun setPendingSendPaymentIdInDBIfSame(
+        dbPath: String,
+        marker: PendingStabilitySend,
+        paymentId: String,
+    ): Boolean {
+        val db = SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READWRITE)
+        try {
+            ensurePendingSendTable(db)
+            val (where, args) = DatabaseService.samePendingSend(marker)
+            val values = ContentValues().apply { put("payment_id", paymentId) }
+            return db.update("pending_stability_send", values, where, args) > 0
+        } finally {
+            db.close()
+        }
+    }
+
+    private fun clearPendingSendInDBIfSame(dbPath: String, marker: PendingStabilitySend): Boolean {
+        val db = SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READWRITE)
+        try {
+            ensurePendingSendTable(db)
+            val (where, args) = DatabaseService.samePendingSend(marker)
+            return db.delete("pending_stability_send", where, args) > 0
         } finally {
             db.close()
         }
