@@ -2785,6 +2785,83 @@ class AppState(private val context: Context) : ViewModel() {
         return deferSyncOrGiveUp(paymentHash, reason)
     }
 
+    /**
+     * A sync without a trusted price waits in the database, not in LDK's event queue: the queue
+     * would hold every later event and give up after 5 minutes, losing the LSP's books for a send
+     * whose own deduction is also waiting for a price. The stability check applies it later.
+     */
+    private fun keepSyncUntilTrustedPrice(
+        db: DatabaseService,
+        paymentHash: String,
+        sync: TradeControlMessage.Sync,
+    ): Boolean {
+        try {
+            db.deferSyncMessage(paymentHash, sync)
+        } catch (e: Exception) {
+            return deferSyncOrGiveUp(
+                paymentHash,
+                "Cannot apply SYNC_V1 without a trusted BTC price",
+            )
+        }
+        syncRetryTracker.clear(paymentHash)
+        AuditService.log(
+            "SYNC_KEPT_FOR_TRUSTED_PRICE",
+            mapOf("payment_hash" to paymentHash),
+        )
+        return true
+    }
+
+    /**
+     * Applies the syncs kept by [keepSyncUntilTrustedPrice] once a trusted price exists: at each
+     * accepted price and at every stability check. The saved balance is refreshed first, as iOS
+     * does, so a sync's backing is measured against what the channel holds now.
+     */
+    private fun applyKeptSyncs() {
+        val db = databaseService ?: return
+        val price = priceService.currentAccountingPrice()
+        if (price <= 0.0) return
+        try {
+            if (db.deferredSyncMessages().isEmpty()) return
+            synchronized(booksLock) {
+                refreshBalances()
+                updateStableBalances()
+                val sc = _stableChannel.value
+                if (
+                    nodeService.channels.any { it.channelId == sc.channelId && it.isChannelReady }
+                ) {
+                    db.updateReceiverSats(sc.channelId, sc.stableReceiverBTC.sats)
+                }
+                if (db.applyKeptSyncs(price)) {
+                    publishBooksFromDB(recomputeNative = true)
+                    // As after a live sync: the screen's BTC balance follows the new target.
+                    refreshBalances()
+                    updateStableBalances()
+                    cacheBalanceForLaunch()
+                }
+            }
+        } catch (e: Exception) {
+            AuditService.log("SYNC_KEPT_APPLY_FAILED", mapOf("error" to (e.message ?: "")))
+        }
+    }
+
+    /**
+     * True while a send's stable deduction waits for the LSP's books (see handlePaymentSuccessful).
+     * The LSP priced that send itself, so paying it before its books land would pay the gap between
+     * the two prices. Unreadable counts as waiting. Only the payment to the LSP waits.
+     */
+    private fun deductionAwaitsLspBooks(): Boolean {
+        val waiting =
+            try {
+                databaseService?.awaitsLspBooks() ?: false
+            } catch (_: Exception) {
+                true
+            }
+        if (waiting) {
+            AuditService.log("STABILITY_SKIP", mapOf("reason" to "awaiting_lsp_books"))
+        }
+        return waiting
+    }
+
     private fun deferSyncOrGiveUp(paymentHash: String, reason: String): Boolean {
         if (syncRetryTracker.recordAttemptAndShouldGiveUp(paymentHash)) {
             AuditService.log(
@@ -2882,10 +2959,7 @@ class AppState(private val context: Context) : ViewModel() {
                     } else {
                         val price = priceService.currentAccountingPrice()
                         if (!price.isFinite() || price <= 0.0) {
-                            return deferSyncOrGiveUp(
-                                paymentHash,
-                                "Cannot apply SYNC_V1 without a trusted BTC price",
-                            )
+                            return keepSyncUntilTrustedPrice(db, paymentHash, message)
                         }
                         db.applyUncorrelatedSyncIfNewer(message, price)
                     }
@@ -3154,6 +3228,10 @@ class AppState(private val context: Context) : ViewModel() {
         refreshBalances()
         updateStableBalances()
         val price = priceService.currentPrice.value
+        // The deduction is priced only at a trusted price. Without one it waits: the books stay
+        // above the live balance until the LSP's sync for this send, or the stability check's
+        // repair at the next trusted price, books it.
+        val accountingPrice = priceService.currentAccountingPrice()
         val channelId = _stableChannel.value.channelId
         val userChannelId = _stableChannel.value.userChannelId
         val note = _stableChannel.value.note
@@ -3161,6 +3239,24 @@ class AppState(private val context: Context) : ViewModel() {
         // stableReceiverBTC is refreshed from live channel state just above, not from the
         // racy in-memory backingSats copy — safe to use directly as the reconcile input.
         val receiverSats = _stableChannel.value.stableReceiverBTC.sats
+        if (accountingPrice <= 0.0 && _stableChannel.value.backingSats > receiverSats) {
+            AuditService.log(
+                "OUTGOING_RECONCILE_DEFERRED",
+                mapOf("payment_id" to (paymentId ?: ""), "reason" to "untrusted_price"),
+            )
+            // The LSP prices this send itself. Until its books land, a payment to it would pay the
+            // gap between its price and the one the deduction gets here.
+            if (userChannelId.isNotEmpty()) {
+                try {
+                    databaseService?.markAwaitingLspBooks(paymentId ?: paymentHash, userChannelId)
+                } catch (e: Exception) {
+                    AuditService.log(
+                        "LSP_BOOKS_WAIT_MARK_FAILED",
+                        mapOf("payment_id" to (paymentId ?: ""), "error" to (e.message ?: "")),
+                    )
+                }
+            }
+        }
         // The transaction that mutates the books and the in-memory publish of its result run
         // under booksLock, and the publish re-reads the row rather than trusting the
         // transaction's return value. Every other path that mutates expected_usd/stable_sats
@@ -3170,7 +3266,7 @@ class AppState(private val context: Context) : ViewModel() {
         val reconcileResult =
             synchronized(booksLock) {
                 val result =
-                    if (userChannelId.isEmpty()) null
+                    if (userChannelId.isEmpty() || accountingPrice <= 0.0) null
                     else
                         try {
                             databaseService?.reconcileOutgoingBacking(
@@ -3179,7 +3275,7 @@ class AppState(private val context: Context) : ViewModel() {
                                 note = note,
                                 receiverSats = receiverSats,
                                 latestPrice = latestPrice,
-                                price = price,
+                                price = accountingPrice,
                             )
                         } catch (e: MissingChannelRowException) {
                             // Structural: there is no row to reconcile against and a retry can't
@@ -3263,7 +3359,7 @@ class AppState(private val context: Context) : ViewModel() {
                     "usd_deducted" to reconcileResult.usdDeducted,
                     "old_expected_usd" to reconcileResult.oldExpectedUSD,
                     "new_expected_usd" to reconcileResult.newExpectedUSD,
-                    "btc_price" to price,
+                    "btc_price" to accountingPrice,
                 ),
             )
         } else {
@@ -4088,6 +4184,9 @@ class AppState(private val context: Context) : ViewModel() {
 
         stabilityJob =
             viewModelScope.launch(Dispatchers.IO) {
+                // A kept sync applies as soon as a trusted price is accepted, not at the first
+                // tick a minute later.
+                launch { priceService.lastUpdate.collect { applyKeptSyncs() } }
                 while (isActive) {
                     delay(Constants.STABILITY_CHECK_INTERVAL_SECS * 1000)
                     ensureLSPConnected()
@@ -4161,6 +4260,8 @@ class AppState(private val context: Context) : ViewModel() {
 
         refreshBalances()
         updateStableBalances()
+        // The LSP's books first: a kept sync may already cover what the repair below would fix.
+        applyKeptSyncs()
         // Retry a repair that startup deferred (no trusted price yet, or an operation still in
         // flight). The guard is a free in-memory comparison, so this costs nothing on the tick
         // where the books are already consistent — which is every tick but the broken ones.
@@ -4188,6 +4289,7 @@ class AppState(private val context: Context) : ViewModel() {
         val result = StabilityService.checkStabilityAction(sc, price)
 
         if (result.action == StabilityService.StabilityAction.PAY) {
+            if (deductionAwaitsLspBooks()) return
             val now = System.currentTimeMillis() / 1000
             if (now - sc.lastStabilityPayment < Constants.STABILITY_PAYMENT_COOLDOWN_SECS.toLong())
                 return
@@ -6358,8 +6460,9 @@ class AppState(private val context: Context) : ViewModel() {
      * LSP's corrective sync never applies). Deduct the excess once, at the current accounting
      * price, and pin backing to the live balance.
      *
-     * Cold start only, and only with nothing in flight: an in-flight HTLC lowers the receiver
-     * balance for as long as it is pending and would read as an overflow.
+     * Runs at cold start and from the stability check, only with no outgoing payment in flight: an
+     * outgoing HTLC lowers the receiver balance for as long as it is pending and would read as an
+     * overflow.
      */
     private fun repairBooksAboveLiveBalance() {
         val db = databaseService ?: return
@@ -6399,9 +6502,13 @@ class AppState(private val context: Context) : ViewModel() {
             }
         )
             return
+        // Only an outgoing payment in flight lowers the balance for a while. An incoming one,
+        // such as an unpaid invoice, stays pending with nothing taken from the balance.
         val inFlight =
             try {
-                nodeService.node?.listPayments()?.any { it.status == PaymentStatus.PENDING } ?: true
+                nodeService.node?.listPayments()?.any {
+                    it.status == PaymentStatus.PENDING && it.direction == PaymentDirection.OUTBOUND
+                } ?: true
             } catch (e: Exception) {
                 true
             }
@@ -6436,6 +6543,17 @@ class AppState(private val context: Context) : ViewModel() {
                 "btc_price" to price,
             ),
         )
+        // The repair prices what left at today's price; the LSP books it at its own. Payments to
+        // it wait for its books, as after a deferred send (a send whose success a background run
+        // handled has no mark of its own).
+        try {
+            db.markAwaitingLspBooks(
+                "repair:${sc.userChannelId}:${System.currentTimeMillis() / 1000}",
+                sc.userChannelId,
+            )
+        } catch (e: Exception) {
+            AuditService.log("LSP_BOOKS_WAIT_MARK_FAILED", mapOf("error" to (e.message ?: "")))
+        }
     }
 
     /**

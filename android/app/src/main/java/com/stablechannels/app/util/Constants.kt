@@ -82,6 +82,13 @@ object Constants {
     const val STABILITY_THRESHOLD_USD: Double = 0.25
     const val STABILITY_PAYMENT_COOLDOWN_SECS: Long = 120
 
+    /**
+     * How long a payment to the LSP waits for the LSP's books of a send whose deduction waited for
+     * a trusted price. The LSP syncs a send it forwards within seconds; an hour leaves room for its
+     * retries.
+     */
+    const val AWAIT_LSP_BOOKS_MAX_SECS: Long = 3_600
+
     // A stability payment may only be sent when the Lightning wallet synced to chain within
     // this window (two 60s background sync intervals, so one missed tick is tolerated).
     // Keep in sync with STABILITY_MAX_LIGHTNING_SYNC_AGE_SECS in src/constants.rs.

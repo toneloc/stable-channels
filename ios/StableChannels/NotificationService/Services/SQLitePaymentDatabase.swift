@@ -771,6 +771,21 @@ final class SQLitePaymentDatabase: PaymentDatabase {
         return .applied
     }
 
+    /// A database the app has not opened since the table was added has no marks.
+    private func syncAnswersWaitingSend(_ db: OpaquePointer?, _ sync: TradeControlMessage.Sync) -> Bool {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, SharedPaymentSQL.syncAnswersWaitingSend, -1, &stmt, nil) == SQLITE_OK else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        let now = Int64(Date().timeIntervalSince1970)
+        bindText(stmt, 1, sync.userChannelId)
+        sqlite3_bind_int64(stmt, 2, Int64(sync.syncVersion))
+        sqlite3_bind_int64(stmt, 3, now - SharedPaymentSQL.awaitLspBooksMaxSecs)
+        sqlite3_bind_int64(stmt, 4, now)
+        return sqlite3_step(stmt) == SQLITE_ROW
+    }
+
     private func applyUncorrelatedSync(
         _ sync: TradeControlMessage.Sync,
         trustedPrice: Double
@@ -820,7 +835,8 @@ final class SQLitePaymentDatabase: PaymentDatabase {
             currentBackingSats: oldBacking,
             currentExpectedUSD: oldExpected,
             sync: sync,
-            price: trustedPrice
+            price: trustedPrice,
+            answersWaitingSend: syncAnswersWaitingSend(db, sync)
         ) else {
             rollback(db)
             return .retry
@@ -906,6 +922,35 @@ final class SQLitePaymentDatabase: PaymentDatabase {
             rollback(db)
         }
         return committed
+    }
+
+    /// Reads only: the app drops answered and expired marks and audits the expired ones. A database
+    /// the app has not opened since the table was added has no marks.
+    func awaitsLspBooks() -> Bool? {
+        guard let db = openDB(write: false) else { return nil }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        let tableSQL = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'awaiting_lsp_books'"
+        guard sqlite3_prepare_v2(db, tableSQL, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        let step = sqlite3_step(stmt)
+        sqlite3_finalize(stmt)
+        switch step {
+        case SQLITE_DONE: return false
+        case SQLITE_ROW: break
+        default: return nil
+        }
+        guard sqlite3_prepare_v2(db, SharedPaymentSQL.anyAwaitingLspBooks, -1, &stmt, nil) == SQLITE_OK else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        let now = Int64(Date().timeIntervalSince1970)
+        sqlite3_bind_int64(stmt, 1, now - SharedPaymentSQL.awaitLspBooksMaxSecs)
+        sqlite3_bind_int64(stmt, 2, now)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: return nil
+        }
     }
 
     func hasPendingSplice() -> Bool? {

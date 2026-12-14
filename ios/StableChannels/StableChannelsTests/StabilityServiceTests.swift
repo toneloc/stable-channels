@@ -1589,6 +1589,341 @@ final class StabilityServiceTests: XCTestCase {
         XCTAssertEqual(boundaryUSD.toMsats(price: 100_000.0), UInt64.max)
     }
 
+    // MARK: - Ordinary send priced at a trusted price
+
+    /// A real 64-hex channel id: the signed settlement envelope refuses anything else.
+    private static let sendChannelId = String(repeating: "ab", count: 32)
+
+    /// $100 backed by 100,000 sats, after a 50,000-sat send left the channel.
+    @MainActor
+    private func appAfterSend(dataDir: URL) throws -> AppState {
+        let app = AppState()
+        app.databaseService = try DatabaseService(dataDir: dataDir)
+        app.stableChannel.channelId = Self.sendChannelId
+        app.stableChannel.userChannelId = "7"
+        app.stableChannel.isStableReceiver = true
+        app.stableChannel.expectedUSD = USD(amount: 100)
+        app.stableChannel.backingSats = 100_000
+        app.stableChannel.stableReceiverBTC = Bitcoin(sats: 100_000)
+        app.stableChannel.latestPrice = 100_000
+        app.hasReadyChannel = true
+        app.saveChannelToDB()
+        _ = try app.databaseService?.paymentRepo.recordPayment(
+            paymentId: "send-1", paymentType: "lightning", direction: "sent",
+            amountMsat: 50_000_000, amountUSD: nil, btcPrice: nil, counterparty: nil,
+            status: "pending"
+        )
+        app.concreteNodeService.channelsOverride = [makeMockChannel(
+            channelId: Self.sendChannelId, userChannelId: "7",
+            outboundCapacityMsat: 50_000_000, unspendablePunishmentReserve: 0
+        )]
+        return app
+    }
+
+    @MainActor
+    func testOrdinarySendWithoutATrustedPriceWaitsForOne() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        // A price the app shows but has not checked against its feeds.
+        app.priceService.currentPrice = 100_000
+        XCTAssertEqual(app.accountingBTCPrice, 0)
+
+        app.handlePaymentSuccessful(paymentId: "send-1", paymentHash: "hash-1", feePaidMsat: 0)
+
+        XCTAssertEqual(db.paymentRepo.payment(paymentId: "send-1")?.status, "completed")
+        XCTAssertEqual(app.stableChannel.stableReceiverBTC.sats, 50_000)
+        XCTAssertEqual(try db.channelRepo.loadChannel(userChannelId: "7")?.expectedUSD, 100)
+        XCTAssertEqual(try db.channelRepo.loadChannel(userChannelId: "7")?.backingSats, 100_000)
+
+        // The first trusted price, $50,000, prices the 50,000 sats that left at $25.
+        app.priceService.setPriceForTesting(50_000)
+        app.runStabilityCheck()
+        let books = try XCTUnwrap(db.channelRepo.loadChannel(userChannelId: "7"))
+        XCTAssertEqual(books.expectedUSD, 75, accuracy: 1e-9)
+        XCTAssertEqual(books.backingSats, 50_000)
+        XCTAssertEqual(app.stableChannel.expectedUSD.amount, 75, accuracy: 1e-9)
+    }
+
+    @MainActor
+    func testOrdinarySendWithATrustedPriceIsDeductedRightAway() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        app.priceService.setPriceForTesting(80_000)
+
+        app.handlePaymentSuccessful(paymentId: "send-1", paymentHash: "hash-1", feePaidMsat: 0)
+
+        // 50,000 sats at $80,000 is $40.
+        let books = try XCTUnwrap(db.channelRepo.loadChannel(userChannelId: "7"))
+        XCTAssertEqual(books.expectedUSD, 60, accuracy: 1e-9)
+        XCTAssertEqual(books.backingSats, 50_000)
+    }
+
+    @MainActor
+    func testAReceiveHidesTheWaitingDeductionUntilTheLspSync() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        app.priceService.currentPrice = 100_000
+        app.handlePaymentSuccessful(paymentId: "send-1", paymentHash: "hash-1", feePaidMsat: 0)
+
+        // 60,000 sats arrive before a trusted price: the channel holds more than the books.
+        app.concreteNodeService.channelsOverride = [makeMockChannel(
+            channelId: Self.sendChannelId, userChannelId: "7",
+            outboundCapacityMsat: 110_000_000, unspendablePunishmentReserve: 0
+        )]
+        app.priceService.setPriceForTesting(100_000)
+        app.runStabilityCheck()
+        XCTAssertEqual(try db.channelRepo.loadChannel(userChannelId: "7")?.expectedUSD, 100)
+
+        // The LSP booked the forwarded 50,000 sats at $100,000 and syncs the result.
+        let sync = TradeControlMessage.Sync(
+            channelId: Self.sendChannelId, userChannelId: "7", expectedUSD: 50, backingSats: 50_000,
+            syncVersion: 1, correlation: nil
+        )
+        XCTAssertEqual(db.channelRepo.applyUncorrelatedSyncIfNewer(sync, trustedPrice: 100_000).status, .applied)
+
+        let books = try XCTUnwrap(db.channelRepo.loadChannel(userChannelId: "7"))
+        XCTAssertEqual(books.expectedUSD, 50, accuracy: 1e-9)
+        XCTAssertEqual(books.backingSats, 50_000)
+    }
+
+    @MainActor
+    func testAPaymentToTheLspWaitsForTheLspsBooksOfAWaitingSend() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        var sentMsat: [UInt64] = []
+        app.concreteNodeService.lightningSyncAgeSecsOverride = 0
+        app.concreteNodeService.signMessageOverride = { _ in "sig" }
+        app.concreteNodeService.sendStabilityPaymentOverride = { amountMsat, _, _ in
+            sentMsat.append(amountMsat)
+            return String(repeating: "e", count: 64)
+        }
+        app.priceService.currentPrice = 100_000
+        app.handlePaymentSuccessful(paymentId: "send-1", paymentHash: "hash-1", feePaidMsat: 0)
+        // The extension reads the same mark.
+        let extensionDB = SQLitePaymentDatabase(dbPath: dir.appendingPathComponent(DatabaseService.dbFilename).path)
+        XCTAssertEqual(extensionDB.awaitsLspBooks(), true)
+
+        // The price rises 10% before the LSP's books for the send land.
+        app.priceService.setPriceForTesting(110_000)
+        app.runStabilityCheck()
+        XCTAssertEqual(sentMsat, [])
+
+        // The LSP booked the 50,000 sats at $100,000: $50 left, worth $55 now.
+        let sync = TradeControlMessage.Sync(
+            channelId: Self.sendChannelId, userChannelId: "7", expectedUSD: 50, backingSats: 50_000,
+            syncVersion: 1, correlation: nil
+        )
+        XCTAssertEqual(db.channelRepo.applyUncorrelatedSyncIfNewer(sync, trustedPrice: 110_000).status, .applied)
+        let books = try XCTUnwrap(db.channelRepo.loadChannel(userChannelId: "7"))
+        app.stableChannel.expectedUSD = USD(amount: books.expectedUSD)
+        app.stableChannel.backingSats = books.backingSats
+        XCTAssertEqual(extensionDB.awaitsLspBooks(), false)
+        app.runStabilityCheck()
+
+        // The LSP is owed $5 at $110,000.
+        XCTAssertEqual(sentMsat, [4_545_000])
+    }
+
+    @MainActor
+    func testTheWaitForTheLspsBooksEndsAfterAnHour() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        app.priceService.currentPrice = 100_000
+        app.handlePaymentSuccessful(paymentId: "send-1", paymentHash: "hash-1", feePaidMsat: 0)
+
+        XCTAssertTrue(try db.channelRepo.awaitsLspBooks())
+        let later = Date().addingTimeInterval(TimeInterval(SharedPaymentSQL.awaitLspBooksMaxSecs + 1))
+        XCTAssertFalse(try db.channelRepo.awaitsLspBooks(now: later))
+        // Dropped, so the next check does not wait either.
+        XCTAssertFalse(try db.channelRepo.awaitsLspBooks())
+    }
+
+    /// Records the stability payments the app sends.
+    @MainActor
+    private func recordPayments(_ app: AppState) -> () -> [UInt64] {
+        var sentMsat: [UInt64] = []
+        app.concreteNodeService.lightningSyncAgeSecsOverride = 0
+        app.concreteNodeService.signMessageOverride = { _ in "sig" }
+        app.concreteNodeService.sendStabilityPaymentOverride = { amountMsat, _, _ in
+            sentMsat.append(amountMsat)
+            return String(repeating: "e", count: 64)
+        }
+        return { sentMsat }
+    }
+
+    /// The LSP's sync for the send ($50 backed by 50,000 sats) lands at [price].
+    @MainActor
+    private func lspBooksLand(_ app: AppState, _ db: DatabaseService, at price: Double = 110_000) throws {
+        let sync = TradeControlMessage.Sync(
+            channelId: Self.sendChannelId, userChannelId: "7", expectedUSD: 50, backingSats: 50_000,
+            syncVersion: 1, correlation: nil
+        )
+        XCTAssertEqual(db.channelRepo.applyUncorrelatedSyncIfNewer(sync, trustedPrice: price).status, .applied)
+        let books = try XCTUnwrap(db.channelRepo.loadChannel(userChannelId: "7"))
+        app.stableChannel.expectedUSD = USD(amount: books.expectedUSD)
+        app.stableChannel.backingSats = books.backingSats
+    }
+
+    @MainActor
+    func testAPaymentToTheLspAfterAReceivePaysWhatTheLspsBooksOwe() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        let sent = recordPayments(app)
+        app.priceService.currentPrice = 100_000
+        app.handlePaymentSuccessful(paymentId: "send-1", paymentHash: "hash-1", feePaidMsat: 0)
+
+        // 60,000 sats arrive: the books no longer sit above the channel balance.
+        app.concreteNodeService.channelsOverride = [makeMockChannel(
+            channelId: Self.sendChannelId, userChannelId: "7",
+            outboundCapacityMsat: 110_000_000, unspendablePunishmentReserve: 0
+        )]
+        app.handlePaymentReceived(
+            paymentId: "recv-1", amountMsat: 60_000_000, paymentHash: "hash-2", customRecords: []
+        )
+        app.priceService.setPriceForTesting(110_000)
+        app.runStabilityCheck()
+        XCTAssertEqual(sent(), [])
+
+        try lspBooksLand(app, db)
+        XCTAssertEqual(app.stableChannel.backingSats, 50_000)
+        app.runStabilityCheck()
+
+        // $55 of backing against $50: the LSP is owed $5 at $110,000.
+        XCTAssertEqual(sent(), [4_545_000])
+    }
+
+    @MainActor
+    func testAPaymentToTheLspAfterARepairAndAReceivePaysWhatTheLspsBooksOwe() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        let sent = recordPayments(app)
+        app.priceService.currentPrice = 100_000
+        app.handlePaymentSuccessful(paymentId: "send-1", paymentHash: "hash-1", feePaidMsat: 0)
+
+        // The price returns at $110,000: the repair books the send at that price and the payment
+        // waits. Then 60,000 sats arrive.
+        app.priceService.setPriceForTesting(110_000)
+        app.runStabilityCheck()
+        app.concreteNodeService.channelsOverride = [makeMockChannel(
+            channelId: Self.sendChannelId, userChannelId: "7",
+            outboundCapacityMsat: 110_000_000, unspendablePunishmentReserve: 0
+        )]
+        app.handlePaymentReceived(
+            paymentId: "recv-1", amountMsat: 60_000_000, paymentHash: "hash-2", customRecords: []
+        )
+        app.runStabilityCheck()
+        XCTAssertEqual(sent(), [])
+
+        // The LSP's books raise the target back to $50, on its 50,000 sats.
+        try lspBooksLand(app, db)
+        XCTAssertEqual(app.stableChannel.backingSats, 50_000)
+        app.runStabilityCheck()
+
+        XCTAssertEqual(sent(), [4_545_000])
+    }
+
+    @MainActor
+    func testAfterAPriceFallTheLspsBooksSetTheBacking() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        let sent = recordPayments(app)
+        app.priceService.currentPrice = 100_000
+        app.handlePaymentSuccessful(paymentId: "send-1", paymentHash: "hash-1", feePaidMsat: 0)
+
+        // The price returns 10% lower: the repair books the send at $90,000.
+        app.priceService.setPriceForTesting(90_000)
+        app.runStabilityCheck()
+
+        try lspBooksLand(app, db, at: 90_000)
+        XCTAssertEqual(app.stableChannel.backingSats, 50_000)
+
+        // At $110,000 the LSP is owed $5, as its books say.
+        app.priceService.setPriceForTesting(110_000)
+        app.runStabilityCheck()
+        XCTAssertEqual(sent(), [4_545_000])
+    }
+
+    @MainActor
+    func testALaterCorrectionKeepsTheWalletsOwnBacking() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        try db.channelRepo.markAwaitingLspBooks(paymentId: "send", userChannelId: "7")
+        try lspBooksLand(app, db, at: 100_000)
+
+        // The send's mark is answered, though still stored: no payment check has dropped it.
+        let correction = TradeControlMessage.Sync(
+            channelId: Self.sendChannelId, userChannelId: "7", expectedUSD: 60, backingSats: 30_000,
+            syncVersion: 2, correlation: nil
+        )
+        XCTAssertEqual(db.channelRepo.applyUncorrelatedSyncIfNewer(correction, trustedPrice: 100_000).status, .applied)
+
+        // $10 more at $100,000 on the wallet's own 50,000, not the LSP's 30,000.
+        XCTAssertGreaterThan(try XCTUnwrap(db.channelRepo.loadChannel(userChannelId: "7")).backingSats, 59_000)
+    }
+
+    @MainActor
+    func testAPaymentToTheLspWaitsForItsBooksAfterARepair() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // The notification extension handled the send's success, so the send left no mark.
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        try db.paymentRepo.updatePaymentStatus(paymentId: "send-1", status: "completed")
+        let sent = recordPayments(app)
+        app.priceService.setPriceForTesting(110_000)
+        app.runStabilityCheck()
+        XCTAssertEqual(sent(), [])
+
+        try lspBooksLand(app, db)
+        app.runStabilityCheck()
+
+        XCTAssertEqual(sent(), [4_545_000])
+    }
+
+    @MainActor
+    func testAWaitStampedWhileTheClockRanAheadDoesNotOutliveTheHour() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try appAfterSend(dataDir: dir)
+        let db = try XCTUnwrap(app.databaseService)
+        try db.channelRepo.markAwaitingLspBooks(
+            paymentId: "ahead", userChannelId: "7", now: Date().addingTimeInterval(86_400)
+        )
+
+        let extensionDB = SQLitePaymentDatabase(dbPath: dir.appendingPathComponent(DatabaseService.dbFilename).path)
+        XCTAssertEqual(extensionDB.awaitsLspBooks(), false)
+        XCTAssertFalse(try db.channelRepo.awaitsLspBooks())
+    }
+
     // MARK: - Mock ChannelDetails Helper
 
     private func makeMockChannel(

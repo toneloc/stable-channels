@@ -590,6 +590,40 @@ extension TradeSyncParityTests {
         }
     }
 
+    func testASyncForAWaitingSendKeepsNoMoreBackingThanTheLspBooks() {
+        // $100 backed by 100,000 sats. The LSP booked 50,000 sats that left at $100,000, and the
+        // price is now $110,000: today's price alone would keep 54,545.
+        let backing: (Double, Double, UInt64, Bool) -> UInt64? = { current, target, held, answers in
+            TradeProtocol.uncorrelatedSyncBacking(
+                receiverSats: 110_000,
+                currentBackingSats: held,
+                currentExpectedUSD: current,
+                sync: self.correctionSync(target, backing: 50_000),
+                price: 110_000,
+                answersWaitingSend: answers
+            )
+        }
+        XCTAssertEqual(backing(100, 50, 100_000, true), 50_000)
+        // A correction that answers no waiting send keeps the wallet's own backing.
+        XCTAssertEqual(backing(100, 50, 100_000, false), 54_545)
+        // After a repair at $110,000 ($45 / 50,000) the LSP's sync raises the target: still its backing.
+        XCTAssertEqual(backing(45, 50, 50_000, true), 50_000)
+        XCTAssertEqual(backing(45, 50, 50_000, false), 54_545)
+        // The price returned 10% lower instead: today's price alone would keep only 44,444.
+        let afterFall: (Bool) -> UInt64? = { answers in
+            TradeProtocol.uncorrelatedSyncBacking(
+                receiverSats: 50_000,
+                currentBackingSats: 100_000,
+                currentExpectedUSD: 100,
+                sync: self.correctionSync(50, backing: 50_000),
+                price: 90_000,
+                answersWaitingSend: answers
+            )
+        }
+        XCTAssertEqual(afterFall(true), 50_000)
+        XCTAssertEqual(afterFall(false), 44_444)
+    }
+
     func testUncorrelatedSyncBackingAtZeroTargetKeepsOnlyWhatTheLspBooks() {
         let backing: (UInt64, UInt64, UInt64) -> UInt64? = { current, signed, receiver in
             TradeProtocol.uncorrelatedSyncBacking(

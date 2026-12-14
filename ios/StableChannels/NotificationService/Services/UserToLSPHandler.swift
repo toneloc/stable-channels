@@ -112,6 +112,21 @@ final class UserToLSPHandler: PaymentHandler {
             return
         }
 
+        // A send's stable deduction still waits for the LSP's books: the LSP priced that send
+        // itself, so paying now would pay the gap between the two prices. Unreadable counts as
+        // waiting; the app settles once the books land.
+        guard db.awaitsLspBooks() == false else {
+            completion(
+                mutator.buildPending(
+                    base: baseContent,
+                    title: "Payment Pending",
+                    body: StabilityNotificationCopy.current.processInApp
+                ),
+                true
+            )
+            return
+        }
+
         // Calculate amount. The signed settlement requires whole sats: floor to a
         // sat boundary so the signed amount_msat equals the keysend amount exactly.
         let dollarsAbs = abs(dollarsFromPar)

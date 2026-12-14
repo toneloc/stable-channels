@@ -231,10 +231,10 @@ class AppState {
     var btcPrice: Double { priceService.currentPrice }
     var accountingBTCPrice: Double { priceService.accountingPrice }
 
-    /// Single source of truth for trade quote pricing: uses validated accounting consensus when available,
-    /// falling back to the last cached display price when consensus is warming up or during offline inspection.
+    /// Single source of truth for trade quote pricing: the trusted accounting price only, read fresh each
+    /// time. Zero while there is none, so the trade screen waits instead of quoting a cached display price.
     var effectiveTradePrice: Double {
-        StabilityService.firstPositivePrice(accountingBTCPrice, btcPrice)
+        accountingBTCPrice
     }
 
     /// Live spot price, falling back to the channel's last booked price.
@@ -2568,7 +2568,7 @@ class AppState {
 
     // MARK: - Payment Successful
 
-    private func handlePaymentSuccessful(
+    func handlePaymentSuccessful(
         paymentId: PaymentId?,
         paymentHash: PaymentHash,
         feePaidMsat: UInt64?
@@ -2649,7 +2649,31 @@ class AppState {
         refreshBalances()
         updateStableBalances()
 
-        let price = stableChannel.latestPrice
+        // The deduction is priced only at a trusted price. Without one it waits: the books stay
+        // above the live balance until the LSP's sync for this send, or the stability check's
+        // repair at the next trusted price, books it.
+        let price = accountingBTCPrice
+        if price <= 0, stableChannel.backingSats > stableChannel.stableReceiverBTC.sats {
+            AuditService.log("OUTGOING_RECONCILE_DEFERRED", data: [
+                "payment_hash": paymentHashStr,
+                "reason": "untrusted_price"
+            ])
+            // The LSP prices this send itself. Until its books land, a payment to it would pay the
+            // gap between its price and the one the deduction gets here.
+            if !stableChannel.userChannelId.isEmpty {
+                do {
+                    try databaseService?.channelRepo.markAwaitingLspBooks(
+                        paymentId: paymentId.map { "\($0)" } ?? paymentHashStr,
+                        userChannelId: stableChannel.userChannelId
+                    )
+                } catch {
+                    AuditService.log("LSP_BOOKS_WAIT_MARK_FAILED", data: [
+                        "payment_hash": paymentHashStr,
+                        "error": error.localizedDescription
+                    ])
+                }
+            }
+        }
 
         // Reconcile: if outgoing payment exceeded native BTC, deduct from stable
         let oldExpected = stableChannel.expectedUSD.amount
@@ -3668,6 +3692,17 @@ class AppState {
             "backing_sats": "\(stableChannel.backingSats)",
             "btc_price": "\(price)"
         ])
+        // The repair prices what left at today's price; the LSP books it at its own. Payments to it
+        // wait for its books, as after a deferred send (a send whose success the notification
+        // extension handled has no mark of its own).
+        do {
+            try db.channelRepo.markAwaitingLspBooks(
+                paymentId: "repair:\(stableChannel.userChannelId):\(Int64(Date().timeIntervalSince1970))",
+                userChannelId: stableChannel.userChannelId
+            )
+        } catch {
+            AuditService.log("LSP_BOOKS_WAIT_MARK_FAILED", data: ["error": error.localizedDescription])
+        }
     }
 
     /// Evaluates stability action for the current channel state, allowing both positive
@@ -3740,6 +3775,14 @@ class AppState {
         // As price moves, the stability check detects drift and sends payments to rebalance.
 
         guard let result = evaluateStabilityAction(price: price), result.action == .pay else { return }
+
+        // A send's stable deduction still waits for the LSP's books (handlePaymentSuccessful
+        // without a trusted price). The LSP priced that send itself, so paying it now would pay the
+        // gap between the two prices. Unreadable counts as waiting.
+        if (try? databaseService?.channelRepo.awaitsLspBooks()) ?? true {
+            AuditService.log("STABILITY_PAYMENT_SKIPPED", data: ["reason": "awaiting_lsp_books"])
+            return
+        }
 
         // Cooldown check
         let now = Int64(Date().timeIntervalSince1970)

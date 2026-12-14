@@ -101,6 +101,33 @@ final class ChannelRepository {
         try rawSQL.execute("DELETE FROM deferred_trade_responses WHERE payment_hash = ?", params: [.text(paymentHash)])
     }
 
+    /// Marks a send's deduction as waiting for the LSP's books, at the channel's sync version.
+    func markAwaitingLspBooks(paymentId: String, userChannelId: String, now: Date = Date()) throws {
+        try rawSQL.execute(SharedPaymentSQL.markAwaitingLspBooks, params: [
+            .text(paymentId), .integer(Int64(now.timeIntervalSince1970)), .text(userChannelId)
+        ])
+    }
+
+    /// True while a send's deduction still waits for the LSP's books: no newer sync or trade result
+    /// has reached its channel, and the wait has not run out. Answered, expired and orphaned marks
+    /// are dropped. An expired one is audited, and payments to the LSP then go ahead on the
+    /// repaired books, as before.
+    func awaitsLspBooks(now: Date = Date()) throws -> Bool {
+        let nowSecs = Int64(now.timeIntervalSince1970)
+        let times: [SQLValue] = [.integer(nowSecs - SharedPaymentSQL.awaitLspBooksMaxSecs), .integer(nowSecs)]
+        let (expired, waiting) = try rawSQL.inTransaction {
+            let expired = try rawSQL.query(SharedPaymentSQL.expiredAwaitingLspBooks, params: times)
+                .compactMap { $0.first as? String }
+            try rawSQL.execute(SharedPaymentSQL.dropSettledAwaitingLspBooks, params: times)
+            let waiting = try !rawSQL.query(SharedPaymentSQL.anyAwaitingLspBooks, params: times).isEmpty
+            return (expired, waiting)
+        }
+        for paymentId in expired {
+            AuditService.log("LSP_BOOKS_WAIT_EXPIRED", data: ["payment_id": paymentId])
+        }
+        return waiting
+    }
+
     /// Refresh the live capacity constraint without overwriting a concurrently settled allocation.
     func updateReceiverBalance(channelId: String, receiverSats: UInt64) throws {
         guard receiverSats <= UInt64(Int64.max) else {
@@ -779,12 +806,21 @@ final class ChannelRepository {
                 }
                 let currentBacking = UInt64(currentBackingSigned)
                 let receiver = UInt64(receiverSigned)
+                let nowSecs = Int64(Date().timeIntervalSince1970)
+                let answersWaitingSend = try !rawSQL.query(
+                    SharedPaymentSQL.syncAnswersWaitingSend,
+                    params: [
+                        .text(channel.string(5)), .integer(Int64(sync.syncVersion)),
+                        .integer(nowSecs - SharedPaymentSQL.awaitLspBooksMaxSecs), .integer(nowSecs)
+                    ]
+                ).isEmpty
                 guard let localBacking = TradeProtocol.uncorrelatedSyncBacking(
                     receiverSats: receiver,
                     currentBackingSats: currentBacking,
                     currentExpectedUSD: channel.double(1),
                     sync: sync,
-                    price: trustedPrice
+                    price: trustedPrice,
+                    answersWaitingSend: answersWaitingSend
                 ) else { return TradeControlApplyResult(status: .retry) }
                 let native = receiver - localBacking
                 let changes = try rawSQL.executeReturningChanges(
