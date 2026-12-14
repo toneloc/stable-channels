@@ -4,11 +4,17 @@ import XCTest
 private final class SpliceBroadcastMockURLProtocol: URLProtocol {
     typealias Handler = (URLRequest) throws -> (HTTPURLResponse, Data)
     static var requestHandler: Handler?
+    static var asyncHandler: ((URLRequest, URLProtocol) -> DispatchWorkItem?)?
+    private var pendingWorkItem: DispatchWorkItem?
 
     override class func canInit(with _: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        if let asyncHandler = Self.asyncHandler {
+            pendingWorkItem = asyncHandler(request, self)
+            return
+        }
         guard let handler = Self.requestHandler else {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
@@ -23,7 +29,10 @@ private final class SpliceBroadcastMockURLProtocol: URLProtocol {
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+    }
 }
 
 final class SpliceBroadcastCheckerTests: XCTestCase {
@@ -35,10 +44,12 @@ final class SpliceBroadcastCheckerTests: XCTestCase {
         config.protocolClasses = [SpliceBroadcastMockURLProtocol.self]
         session = URLSession(configuration: config)
         SpliceBroadcastMockURLProtocol.requestHandler = nil
+        SpliceBroadcastMockURLProtocol.asyncHandler = nil
     }
 
     override func tearDown() {
         SpliceBroadcastMockURLProtocol.requestHandler = nil
+        SpliceBroadcastMockURLProtocol.asyncHandler = nil
         session = nil
         super.tearDown()
     }
@@ -61,9 +72,10 @@ final class SpliceBroadcastCheckerTests: XCTestCase {
     }
 
     func testReturnsNotFoundWhenAllEndpoints404AcrossRetries() async {
+        let lock = NSLock()
         var callCount = 0
         SpliceBroadcastMockURLProtocol.requestHandler = { request in
-            callCount += 1
+            lock.withLock { callCount += 1 }
             let response = HTTPURLResponse(
                 url: request.url!,
                 statusCode: 404,
@@ -160,5 +172,41 @@ final class SpliceBroadcastCheckerTests: XCTestCase {
             endpointURLs: ["https://mempool.space/api", "https://blockstream.info/api"]
         )
         XCTAssertEqual(status, .exists)
+    }
+
+    func testReturnsExistsWithoutWaitingForSlowSiblingEndpoint() async {
+        let slowStarted = expectation(description: "slow endpoint invoked")
+        SpliceBroadcastMockURLProtocol.asyncHandler = { request, proto in
+            if request.url?.absoluteString.contains("slow.example") == true {
+                slowStarted.fulfill()
+                let item = DispatchWorkItem {
+                    proto.client?.urlProtocol(proto, didFailWithError: URLError(.timedOut))
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1.5, execute: item)
+                return item
+            }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+            proto.client?.urlProtocol(proto, didLoad: Data())
+            proto.client?.urlProtocolDidFinishLoading(proto)
+            return nil
+        }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        let checker = SpliceBroadcastChecker(urlSession: session, retries: 1, retryDelaySeconds: 0)
+        let status = await checker.checkStatus(
+            txid: "deadbeef",
+            endpointURLs: ["https://slow.example/api", "https://fast.example/api"]
+        )
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+
+        await fulfillment(of: [slowStarted], timeout: 1.0)
+        XCTAssertEqual(status, .exists)
+        XCTAssertLessThan(elapsed, 0.75)
     }
 }
