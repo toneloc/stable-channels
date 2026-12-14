@@ -338,7 +338,7 @@ fun HomeScreen(
                     isOpeningChannel
             ) {
                 val onchainHeaderText =
-                    PendingAmountFormatter.onchainHeaderText(onchainSats, btcPrice)
+                    PendingAmountFormatter.onchainHeaderText(onchainSats, btcPrice, showBTC)
                 val pendingSends = pendingOnchainSends
                 val hasPendingOnchainSend = pendingSends.isNotEmpty()
                 val spliceIsOut = appState.pendingSplice?.direction == "out"
@@ -436,6 +436,7 @@ fun HomeScreen(
                                 confirmations = channelOpenProgress?.confirmations,
                                 requiredConfirmations = channelOpenProgress?.requiredConfirmations,
                                 btcPrice = btcPrice,
+                                showBTC = showBTC,
                             )
                             if (channelOpenProgress?.canCancel == true) {
                                 // The funding never reached the network: the open can be given up.
@@ -447,7 +448,7 @@ fun HomeScreen(
                                     onClick = { showChannelOpenCancel = true },
                                 )
                             }
-                            PendingReceiveRows(pendingReceives, context, btcPrice)
+                            PendingReceiveRows(pendingReceives, context, btcPrice, showBTC)
                         } else if (isSweeping && hasPendingOnchainReceive) {
                             // Move (splice-in) and a new deposit both in flight — show both
                             // instead of swallowing the deposit under the "Move pending" row.
@@ -481,6 +482,7 @@ fun HomeScreen(
                                         requiredConfirmations =
                                             AppState.requiredConfirmationsForType("splice_out"),
                                         btcPrice = btcPrice,
+                                        showBTC = showBTC,
                                         sign = spliceSign,
                                     )
                                     pendingReceives.forEach { receive ->
@@ -496,6 +498,7 @@ fun HomeScreen(
                                                     receive.paymentType
                                                 ),
                                             btcPrice = btcPrice,
+                                            showBTC = showBTC,
                                             sign = "+",
                                         )
                                     }
@@ -513,13 +516,14 @@ fun HomeScreen(
                                 requiredConfirmations =
                                     AppState.requiredConfirmationsForType("splice_out"),
                                 btcPrice = btcPrice,
+                                showBTC = showBTC,
                                 sign = spliceSign,
                             )
                         } else if (isChannelClosing) {
                             // 2. Channel closing
                             Spacer(Modifier.height(10.dp))
                             PendingRow("Channel closing\u2026", lastCloseTxid, context)
-                            PendingReceiveRows(pendingReceives, context, btcPrice)
+                            PendingReceiveRows(pendingReceives, context, btcPrice, showBTC)
                         } else if (canMoveToChannel && spendableOnchainSats > 0) {
                             // Has channel + confirmed funds — offer to sweep
                             if (hasPendingOnchainReceive) {
@@ -559,6 +563,7 @@ fun HomeScreen(
                                                 PendingAmountFormatter.moveToLightningLabel(
                                                     spendableOnchainSats,
                                                     btcPrice,
+                                                    showBTC,
                                                 ),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -601,6 +606,7 @@ fun HomeScreen(
                                                         receive.paymentType
                                                     ),
                                                 btcPrice = btcPrice,
+                                                showBTC = showBTC,
                                                 sign = "+",
                                             )
                                         }
@@ -650,7 +656,7 @@ fun HomeScreen(
                             }
                         } else if (onchainSats == 0L) {
                             // A pending send keeps the box up; show any deposit still confirming.
-                            PendingReceiveRows(pendingReceives, context, btcPrice)
+                            PendingReceiveRows(pendingReceives, context, btcPrice, showBTC)
                         } else if (spendableOnchainSats == 0L) {
                             // 3. Unconfirmed deposit (with or without channel)
                             Spacer(Modifier.height(10.dp))
@@ -672,7 +678,7 @@ fun HomeScreen(
                                     if (effectiveTxid != null) "Channel closing\u2026"
                                     else "Channel closed"
                                 PendingRow(text, effectiveTxid, context)
-                                PendingReceiveRows(pendingReceives, context, btcPrice)
+                                PendingReceiveRows(pendingReceives, context, btcPrice, showBTC)
                             } else if (hasPendingOnchainReceive) {
                                 // One row per pending deposit — more than one can be confirming.
                                 pendingReceives.forEachIndexed { index, receive ->
@@ -688,6 +694,7 @@ fun HomeScreen(
                                                 receive.paymentType
                                             ),
                                         btcPrice = btcPrice,
+                                        showBTC = showBTC,
                                         sign = "+",
                                     )
                                 }
@@ -714,7 +721,7 @@ fun HomeScreen(
                             // 4. Confirmed deposit and no channel to move it into yet: none, or
                             // one whose funding is still confirming (#467). A newer deposit can
                             // still be confirming alongside it.
-                            PendingReceiveRows(pendingReceives, context, btcPrice)
+                            PendingReceiveRows(pendingReceives, context, btcPrice, showBTC)
                             if (channelOpenOffer is ChannelOpenOffer.Available) {
                                 // No channel: the balance can open one itself (#283).
                                 Spacer(Modifier.height(10.dp))
@@ -746,6 +753,7 @@ fun HomeScreen(
                                 requiredConfirmations =
                                     AppState.requiredConfirmationsForType(send.paymentType),
                                 btcPrice = btcPrice,
+                                showBTC = showBTC,
                                 sign = "-",
                             )
                         }
@@ -997,6 +1005,7 @@ private fun PendingReceiveRows(
     receives: List<PaymentRecord>,
     context: android.content.Context,
     btcPrice: Double,
+    showBTC: Boolean,
 ) {
     receives.forEach { receive ->
         Spacer(Modifier.height(10.dp))
@@ -1008,6 +1017,7 @@ private fun PendingReceiveRows(
             confirmations = receive.confirmations,
             requiredConfirmations = AppState.requiredConfirmationsForType(receive.paymentType),
             btcPrice = btcPrice,
+            showBTC = showBTC,
             sign = "+",
         )
     }
@@ -1022,6 +1032,7 @@ private fun PendingRow(
     confirmations: Int? = null,
     requiredConfirmations: Int? = null,
     btcPrice: Double = 0.0,
+    showBTC: Boolean = false,
     sign: String = "",
 ) {
     // A real confirmation count gives concrete progress ("2/3 confirmations") instead of
@@ -1061,7 +1072,7 @@ private fun PendingRow(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            val amountText = PendingAmountFormatter.amountText(amountSats, btcPrice, sign)
+            val amountText = PendingAmountFormatter.amountText(amountSats, btcPrice, sign, showBTC)
             val amountPrefix = if (amountText != null) "$amountText \u00b7 " else ""
             val caption =
                 when {

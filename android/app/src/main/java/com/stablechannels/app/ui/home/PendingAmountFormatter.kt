@@ -11,29 +11,32 @@ import com.stablechannels.app.util.usdFormatted
  */
 object PendingAmountFormatter {
     /** [sign] is "+" for incoming and "-" for outgoing amounts; empty for neutral moves. */
-    fun amountText(amountSats: Long?, btcPrice: Double, sign: String = ""): String? {
-        if (amountSats == null) return null
-        val amountUSD =
-            if (btcPrice > 0) (amountSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice else null
-        return sign + (amountUSD?.usdFormatted() ?: "${amountSats.btcSpacedFormatted()} BTC")
-    }
+    fun amountText(
+        amountSats: Long?,
+        btcPrice: Double,
+        sign: String = "",
+        showBTC: Boolean = false,
+    ): String? = amountSats?.let { sign + formatAmount(it, btcPrice, showBTC) }
 
-    /**
-     * The Onchain Account header's USD figure. Returns a dash when the wallet holds onchain sats
-     * and has no BTC/USD quote; the Total Balance shows "Fetching price..." in that state.
-     */
-    fun onchainHeaderText(onchainSats: Long, btcPrice: Double): String {
-        if (onchainSats <= 0) return 0.0.usdFormatted()
-        if (btcPrice <= 0) return "\u2014"
-        return ((onchainSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice).usdFormatted()
-    }
-
-    fun moveToLightningLabel(spendableSats: Long, btcPrice: Double): String {
-        return if (btcPrice > 0) {
-            val spendableUSD = (spendableSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice
-            "Move ${spendableUSD.usdFormatted()} to Lightning"
-        } else {
-            "Move ${spendableSats.btcSpacedFormatted()} BTC to Lightning"
+    /** A funded account without a quote shows a dash in USD mode. */
+    fun onchainHeaderText(onchainSats: Long, btcPrice: Double, showBTC: Boolean = false): String {
+        if (!showBTC) {
+            if (onchainSats <= 0) return 0.0.usdFormatted()
+            if (!(btcPrice > 0)) return "\u2014"
         }
+        return formatAmount(onchainSats, btcPrice, showBTC)
     }
+
+    fun moveToLightningLabel(
+        spendableSats: Long,
+        btcPrice: Double,
+        showBTC: Boolean = false,
+    ): String = "Move ${formatAmount(spendableSats, btcPrice, showBTC)} to Lightning"
+
+    private fun formatAmount(sats: Long, btcPrice: Double, showBTC: Boolean): String =
+        if (!showBTC && btcPrice > 0) {
+            ((sats.toDouble() / Constants.SATS_IN_BTC) * btcPrice).usdFormatted()
+        } else {
+            "${sats.btcSpacedFormatted()} BTC"
+        }
 }

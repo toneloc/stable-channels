@@ -1,5 +1,6 @@
 package com.stablechannels.app.ui.home
 
+import com.stablechannels.app.util.btcSpacedFormatted
 import com.stablechannels.app.util.usdFormatted
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -87,5 +88,38 @@ class PendingAmountFormatterTest {
     @Test
     fun onchainHeaderShowsZeroForEmptyBalanceWithoutQuote() {
         assertEquals(0.0.usdFormatted(), PendingAmountFormatter.onchainHeaderText(0L, 0.0))
+    }
+
+    @Test
+    fun btcModeShowsOnchainBalanceWithOrWithoutQuote() {
+        val sats = 100_000L
+        val expected = "${sats.btcSpacedFormatted()} BTC"
+        for (price in listOf(50_000.0, 0.0)) {
+            assertEquals(
+                expected,
+                PendingAmountFormatter.onchainHeaderText(sats, price, showBTC = true),
+            )
+        }
+        assertEquals(
+            "${0L.btcSpacedFormatted()} BTC",
+            PendingAmountFormatter.onchainHeaderText(0L, 0.0, showBTC = true),
+        )
+    }
+
+    @Test
+    fun btcModeShowsSpendableAmountAndSignedPendingAmountsWithQuote() {
+        val sats = 100_000L
+        val expected = "${sats.btcSpacedFormatted()} BTC"
+        assertEquals(
+            "Move $expected to Lightning",
+            PendingAmountFormatter.moveToLightningLabel(sats, 50_000.0, showBTC = true),
+        )
+        for (sign in listOf("", "+", "-")) {
+            assertEquals(
+                sign + expected,
+                PendingAmountFormatter.amountText(sats, 50_000.0, sign, showBTC = true),
+            )
+        }
+        assertNull(PendingAmountFormatter.amountText(null, 50_000.0, showBTC = true))
     }
 }
