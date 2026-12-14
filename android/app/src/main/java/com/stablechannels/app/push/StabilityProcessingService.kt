@@ -1336,7 +1336,15 @@ class StabilityProcessingService : Service() {
         // check-and-set that prevents a double send. The marker holds the keysend's id before it
         // is sent, so recovery matches it exactly.
         val preimage = KeysendPreimage.random()
-        if (!claimPendingSendInDB(dbPath, amountMsat, price, preimage.paymentId)) {
+        if (
+            !claimPendingSendInDB(
+                dbPath,
+                amountMsat,
+                price,
+                preimage.paymentId,
+                channelState.userChannelId.ifEmpty { null },
+            )
+        ) {
             Log.d(TAG, "Pending send already claimed by another sender — skipping this tick")
             return
         }
@@ -1534,6 +1542,12 @@ class StabilityProcessingService : Service() {
         }
 
         val amountSats = pending.amountMsat / 1000
+        // The debit belongs to the channel that claimed the send; a marker saved by an older build
+        // names none and falls back to the current one. A closed channel's books went with it, so
+        // its payment is recorded without taking it from another channel's backing.
+        val userChannelId = pending.userChannelId ?: activeUserChannelId()
+        val channelGone =
+            pending.userChannelId != null && !channelRowExistsInDB(dbPath, pending.userChannelId)
         val result =
             recordPaymentAtomicInDB(
                 dbPath,
@@ -1542,12 +1556,22 @@ class StabilityProcessingService : Service() {
                 "sent",
                 pending.amountMsat,
                 pending.price,
-                -amountSats,
-                userChannelId = activeUserChannelId(),
+                if (channelGone) null else -amountSats,
+                userChannelId = userChannelId,
             )
         if (result == InsertResult.FAILED || result == InsertResult.MISSING_CHANNEL) {
             Log.e(TAG, "Could not reconcile previously sent payment — will retry later")
             return false
+        }
+        if (channelGone) {
+            AuditService.log(
+                "STABILITY_PAYMENT_CHANNEL_GONE",
+                mapOf(
+                    "payment_id" to pendingPaymentId,
+                    "user_channel_id" to userChannelId,
+                    "amount_msat" to pending.amountMsat,
+                ),
+            )
         }
         clearPendingSendInDBIfSame(dbPath, pending)
         Log.d(TAG, "Reconciled previously sent outgoing payment $pendingPaymentId")
@@ -1584,6 +1608,7 @@ class StabilityProcessingService : Service() {
         amountMsat: Long,
         price: Double,
         plannedPaymentId: String,
+        userChannelId: String?,
     ): Boolean {
         val db = SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READWRITE)
         try {
@@ -1597,12 +1622,13 @@ class StabilityProcessingService : Service() {
                     return false
                 }
                 db.execSQL(
-                    "INSERT INTO pending_stability_send (id, payment_id, amount_msat, price, created_at, planned_payment_id) VALUES (1, '', ?, ?, ?, ?)",
+                    "INSERT INTO pending_stability_send (id, payment_id, amount_msat, price, created_at, planned_payment_id, user_channel_id) VALUES (1, '', ?, ?, ?, ?, ?)",
                     arrayOf<Any?>(
                         amountMsat,
                         price,
                         System.currentTimeMillis() / 1000,
                         plannedPaymentId,
+                        userChannelId,
                     ),
                 )
                 db.execSQL("COMMIT")
@@ -1639,7 +1665,7 @@ class StabilityProcessingService : Service() {
             ensurePendingSendTable(db)
             val cursor =
                 db.rawQuery(
-                    "SELECT payment_id, amount_msat, price, created_at, planned_payment_id FROM pending_stability_send WHERE id = 1",
+                    "SELECT payment_id, amount_msat, price, created_at, planned_payment_id, user_channel_id FROM pending_stability_send WHERE id = 1",
                     null,
                 )
             return cursor.use {
@@ -1650,6 +1676,7 @@ class StabilityProcessingService : Service() {
                         price = it.getDouble(2),
                         createdAt = it.getLong(3),
                         plannedPaymentId = if (it.isNull(4)) null else it.getString(4),
+                        userChannelId = if (it.isNull(5)) null else it.getString(5),
                     )
                 } else null
             }
@@ -1657,6 +1684,23 @@ class StabilityProcessingService : Service() {
             db.close()
         }
     }
+
+    /** Unreadable counts as present: the debit then waits for a readable row, as before. */
+    private fun channelRowExistsInDB(dbPath: String, userChannelId: String): Boolean =
+        try {
+            val db = SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READONLY)
+            try {
+                db.rawQuery(
+                        "SELECT 1 FROM channels WHERE user_channel_id = ?",
+                        arrayOf(userChannelId),
+                    )
+                    .use { it.moveToFirst() }
+            } finally {
+                db.close()
+            }
+        } catch (_: Exception) {
+            true
+        }
 
     /** Whether this payment id is already booked as a payment or as a trade fee. */
     private fun isBookedInDB(dbPath: String, paymentId: String): Boolean {
