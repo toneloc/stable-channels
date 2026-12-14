@@ -85,6 +85,26 @@ struct StabilitySnapshot: Equatable {
     let nowSecs: Int64
 }
 
+/// First-pass inputs that require neither channel capacity mapping nor an FFI sync-age read.
+struct StabilityPreflightInputs: Equatable {
+    let hasDatabase: Bool
+    let hasPendingSendInFlight: Bool
+    let price: Double
+    let isPriceTrusted: Bool
+    let isPriceQuarantined: Bool
+    let isPriceStale: Bool
+    let hasAnyChannel: Bool
+    let stableChannel: StableChannel
+    let nowSecs: Int64
+}
+
+/// Outcome of gate evaluation before channel sizing and sync freshness are read.
+enum StabilityPreflightOutcome: Equatable {
+    case noAction(StabilityNoActionReason)
+    case skip(StabilitySkipReason)
+    case needsChannelSizing(dollarsFromPar: Double, percentFromPar: Double)
+}
+
 /// Pure decision engine for foreground stability checks; delegates math and par rules to `StabilityService`.
 enum StabilityEngine {
     /// Finds the channel that backs `userChannelId` (or any ready channel when `userChannelId` is empty).
@@ -128,33 +148,33 @@ enum StabilityEngine {
         )
     }
 
-    static func decide(_ snapshot: StabilitySnapshot) -> SettlementIntent {
-        guard snapshot.hasDatabase else {
+    static func preflight(_ inputs: StabilityPreflightInputs) -> StabilityPreflightOutcome {
+        guard inputs.hasDatabase else {
             return .skip(.databaseUnavailable)
         }
-        guard !snapshot.hasPendingSendInFlight else {
+        guard !inputs.hasPendingSendInFlight else {
             return .skip(.pendingSendInFlight)
         }
-        if snapshot.isPriceQuarantined {
+        if inputs.isPriceQuarantined {
             return .skip(.quarantinedPrice)
         }
-        guard snapshot.isPriceTrusted,
-              !snapshot.isPriceStale,
-              snapshot.price.isFinite,
-              snapshot.price > 0 else {
+        guard inputs.isPriceTrusted,
+              !inputs.isPriceStale,
+              inputs.price.isFinite,
+              inputs.price > 0 else {
             return .skip(.stalePrice)
         }
-        guard !snapshot.channels.isEmpty else {
+        guard inputs.hasAnyChannel else {
             return .noAction(.noChannels)
         }
-        guard snapshot.stableChannel.expectedUSD.amount > 0
-            || snapshot.stableChannel.backingSats > 0 else {
+        guard inputs.stableChannel.expectedUSD.amount > 0
+            || inputs.stableChannel.backingSats > 0 else {
             return .noAction(.noPosition)
         }
 
         let checkResult = StabilityService.checkStabilityAction(
-            snapshot.stableChannel,
-            price: snapshot.price
+            inputs.stableChannel,
+            price: inputs.price
         )
         switch checkResult.action {
         case .stable:
@@ -167,51 +187,89 @@ enum StabilityEngine {
             break
         }
 
-        guard snapshot.nowSecs - snapshot.stableChannel.lastStabilityPayment
+        guard inputs.nowSecs - inputs.stableChannel.lastStabilityPayment
             >= Int64(Constants.stabilityPaymentCooldownSecs) else {
             return .noAction(.cooldown)
         }
 
-        let readyChannel = matchingReadyChannel(
-            in: snapshot.channels,
-            userChannelId: snapshot.stableChannel.userChannelId
+        return .needsChannelSizing(
+            dollarsFromPar: checkResult.dollarsFromPar,
+            percentFromPar: checkResult.percentFromPar
         )
+    }
+
+    static func finalizeDecision(
+        dollarsFromPar: Double,
+        percentFromPar: Double,
+        price: Double,
+        isStableReceiver: Bool,
+        channels: [StabilityChannelState],
+        userChannelId: String,
+        readSyncAge: () -> UInt64?
+    ) -> SettlementIntent {
+        let readyChannel = matchingReadyChannel(in: channels, userChannelId: userChannelId)
         let amountMsat: UInt64 = readyChannel.map {
-            settlementAmountMsat(
-                dollarsFromPar: checkResult.dollarsFromPar,
-                price: snapshot.price,
-                readyChannel: $0
-            )
+            settlementAmountMsat(dollarsFromPar: dollarsFromPar, price: price, readyChannel: $0)
         } ?? 0
 
         guard amountMsat > 0 else {
             return .skip(.zeroSettlementAmount(
-                dollarsFromPar: checkResult.dollarsFromPar,
+                dollarsFromPar: dollarsFromPar,
                 missingReadyChannel: readyChannel == nil
             ))
         }
 
         let uncappedMsat = StabilityService.calculateSettlementAmountMsat(
-            dollarsFromPar: checkResult.dollarsFromPar,
-            price: snapshot.price
+            dollarsFromPar: dollarsFromPar,
+            price: price
         )
         let cap: SettlementCap? = amountMsat < uncappedMsat
             ? SettlementCap(uncappedMsat: uncappedMsat, cappedMsat: amountMsat)
             : nil
 
-        guard let syncAge = snapshot.lightningSyncAgeSecs,
-              syncAge <= Constants.stabilityMaxLightningSyncAgeSecs else {
-            return .skip(.staleLightningSync(syncAgeSecs: snapshot.lightningSyncAgeSecs, cap: cap))
+        let syncAge = readSyncAge()
+        guard let syncAge, syncAge <= Constants.stabilityMaxLightningSyncAgeSecs else {
+            return .skip(.staleLightningSync(syncAgeSecs: syncAge, cap: cap))
         }
 
-        let direction: SettlementDirection = snapshot.stableChannel.isStableReceiver ? .userToLsp : .lspToUser
+        let direction: SettlementDirection = isStableReceiver ? .userToLsp : .lspToUser
         return .pay(SettlementDecision(
             amountMsat: amountMsat,
             direction: direction,
-            price: snapshot.price,
-            dollarsFromPar: checkResult.dollarsFromPar,
-            percentFromPar: checkResult.percentFromPar,
+            price: price,
+            dollarsFromPar: dollarsFromPar,
+            percentFromPar: percentFromPar,
             cap: cap
         ))
+    }
+
+    static func decide(_ snapshot: StabilitySnapshot) -> SettlementIntent {
+        let outcome = preflight(StabilityPreflightInputs(
+            hasDatabase: snapshot.hasDatabase,
+            hasPendingSendInFlight: snapshot.hasPendingSendInFlight,
+            price: snapshot.price,
+            isPriceTrusted: snapshot.isPriceTrusted,
+            isPriceQuarantined: snapshot.isPriceQuarantined,
+            isPriceStale: snapshot.isPriceStale,
+            hasAnyChannel: !snapshot.channels.isEmpty,
+            stableChannel: snapshot.stableChannel,
+            nowSecs: snapshot.nowSecs
+        ))
+        switch outcome {
+        case .noAction(let reason):
+            return .noAction(reason)
+        case .skip(let reason):
+            return .skip(reason)
+        case let .needsChannelSizing(dollarsFromPar, percentFromPar):
+            return finalizeDecision(
+                dollarsFromPar: dollarsFromPar,
+                percentFromPar: percentFromPar,
+                price: snapshot.price,
+                isStableReceiver: snapshot.stableChannel.isStableReceiver,
+                channels: snapshot.channels,
+                userChannelId: snapshot.stableChannel.userChannelId,
+                readSyncAge: { snapshot.lightningSyncAgeSecs }
+            )
+        }
     }
 }
