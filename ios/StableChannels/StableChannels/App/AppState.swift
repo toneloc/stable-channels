@@ -112,7 +112,9 @@ class AppState {
     let priceService = PriceService()
     let priceChartService: any PriceChartFetching = PriceChartService.shared
     var priceHistoryProvider: any PriceHistoryProviding
-    let feeRateService = FeeRateService()
+    let feeRateService: FeeRateService
+    /// The open of an account from on-chain funds, saved across restarts.
+    let channelOpenService: ChannelOpenService
     var databaseService: DatabaseService?
     var tradeService: TradeService?
     let blockHeightService = BlockHeightService(
@@ -177,10 +179,14 @@ class AppState {
         seedAccessDefaults: UserDefaults = .standard,
         nodeStartup: NodeStartupCoordinator? = nil,
         chainSourceProbe: ChainSourceProbe = .live,
-        makeDatabase: @escaping (URL) throws -> DatabaseService = { try DatabaseService(dataDir: $0) }
+        makeDatabase: @escaping (URL) throws -> DatabaseService = { try DatabaseService(dataDir: $0) },
+        channelOpenStore: any ChannelOpenStore = UserDefaultsChannelOpenStore()
     ) {
         self.seedAccessDefaults = seedAccessDefaults
         self.nodeService = nodeService
+        let feeRateService = FeeRateService()
+        self.feeRateService = feeRateService
+        channelOpenService = ChannelOpenService(opener: nodeService, store: channelOpenStore, feeRates: feeRateService)
         self.spliceBroadcastChecker = spliceBroadcastChecker
         self.verifyTradeSignature = verifyTradeSignature
         self.priceHistoryProvider = PriceHistoryService(databaseService: nil)
@@ -225,10 +231,10 @@ class AppState {
     var btcPrice: Double { priceService.currentPrice }
     var accountingBTCPrice: Double { priceService.accountingPrice }
 
-    /// Single source of truth for trade quote pricing: uses validated accounting consensus when available,
-    /// falling back to the last cached display price when consensus is warming up or during offline inspection.
+    /// Single source of truth for trade quote pricing: the trusted accounting price only, read fresh each
+    /// time. Zero while there is none, so the trade screen waits instead of quoting a cached display price.
     var effectiveTradePrice: Double {
-        StabilityService.firstPositivePrice(accountingBTCPrice, btcPrice)
+        accountingBTCPrice
     }
 
     /// Live spot price, falling back to the channel's last booked price.
@@ -258,7 +264,7 @@ class AppState {
     var paymentFlash: Bool = false
     var lastReceivedPaymentHash: String?
     var isChannelClosing: Bool = false
-    var isOpeningChannel: Bool = false
+    var isOpeningChannel: Bool { channelOpenService.pendingOpen != nil }
     var isSyncing: Bool = false
     var hasCompletedInitialSync: Bool = false
     var isOfflineBlocked: Bool {
@@ -347,7 +353,7 @@ class AppState {
     }
 
     var channelPresence: ChannelPresence {
-        .of(channelSnapshots)
+        ChannelPresence.of(channelSnapshots).withSavedOpen(isOpeningChannel)
     }
 
     var lspLiquidity: LspLiquidity {
@@ -374,7 +380,7 @@ class AppState {
                 || !stableChannel.userChannelId.isEmpty
                 || hasReadyChannel,
             isChannelClosing: isChannelClosing,
-            isOpeningChannel: isOpeningChannel,
+            isOpeningChannel: channelOpenService.onchainHoldsFunding(listedChannels: channelSnapshots),
             isSweeping: isSweeping
         )
     }
@@ -591,6 +597,22 @@ class AppState {
         }
     }
 
+    /// Sets the funding txid and saves its output index with it ("txid:vout"), so a recovery search checks only our
+    /// channel's output (#364).
+    private func saveFunding(_ txo: OutPoint) {
+        fundingTxid = "\(txo.txid)"
+        UserDefaults(suiteName: Constants.appGroupIdentifier)?
+            .set("\(txo.txid):\(txo.vout)", forKey: "funding_outpoint")
+    }
+
+    /// The saved output index of `txid`'s funding output, when it was saved with that txid.
+    private func savedFundingVout(for txid: String) -> UInt32? {
+        ToRemoteRecovery.fundingVout(
+            saved: UserDefaults(suiteName: Constants.appGroupIdentifier)?.string(forKey: "funding_outpoint"),
+            for: txid
+        )
+    }
+
     // MARK: - Transaction Link Service
 
     let transactionLinkService = TransactionLinkService()
@@ -684,7 +706,7 @@ class AppState {
             case .walletBusy:
                 return "Wallet is busy in another process. Please try again."
             case .interrupted:
-                return "Restore was interrupted when the app went to the background. Please try again."
+                return "Restore stopped when you left the app. Try again and keep the app open."
             }
         }
     }
@@ -793,10 +815,6 @@ class AppState {
                 await self?.feeRateService.updateRecommendedFees(rec)
             }
         }
-
-        // Set audit log path
-        let auditPath = Constants.userDataDir.appendingPathComponent("audit_log.txt").path
-        AuditService.setLogPath(auditPath)
     }
 
     /// Replace the active wallet with a restored seed in one app-owned flow.
@@ -811,6 +829,8 @@ class AppState {
         guard MnemonicUtils.isValidBIP39(words) else {
             throw WalletRestoreError.invalidMnemonic
         }
+        // The intro's restore runs before any start(), and its channel check logs.
+        AuditService.setLogPath(Constants.auditLogPath)
 
         let priorPhase = phase
         phase = .syncing
@@ -901,6 +921,8 @@ class AppState {
 
         // Kept for the recovery below: the reset clears it.
         let lostFundingTxid = fundingTxid
+        let lostFundingVout = lostFundingTxid.flatMap(savedFundingVout(for:))
+        let hadWallet = WalletFiles.exist(in: walletDir, orMovedFrom: WalletFiles.legacyDir)
         resetInMemoryWalletState()
         dropDatabaseServices()
         wipeWalletPersistence()
@@ -909,6 +931,9 @@ class AppState {
             // The restored words replace the wiped seed at once, so no later start can create a new wallet.
             try nodeService.saveSeedPhrase(words)
             try initializeDatabaseServices()
+            // The intro's restore runs before any start(), so it sets up what start() would have.
+            networkMonitor.start()
+            startPriceAndListeners()
             seedHistoricalPrices()
             Task {
                 await backfillHourlyPrices()
@@ -918,14 +943,14 @@ class AppState {
             // is looked for on chain instead (#364). Set up before the node starts, so a start that
             // fails still finds it on the next one. When the LSP said there is no channel, one check
             // covers a close that already happened.
-            await toRemoteRecovery.startAfterRestore(fundingTxid: lostFundingTxid, repeats: acknowledgeForceClose)
+            await toRemoteRecovery.startAfterRestore(
+                fundingTxid: lostFundingTxid,
+                fundingVout: lostFundingVout,
+                repeats: acknowledgeForceClose
+            )
             try await startNodeWithFailover(mnemonic: words)
 
-            let nodeId = nodeService.nodeId
-            if !nodeId.isEmpty {
-                UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                    .set(nodeId, forKey: "node_id")
-            }
+            saveNodeIdForExtension()
 
             phase = .wallet
             refreshBalances()
@@ -945,6 +970,10 @@ class AppState {
             endStartPaused("WALLET_RESTORE_PAUSED", data: ["wiped": "true"])
             throw WalletRestoreError.interrupted
         } catch {
+            if WalletRestorePolicy.removesFailedRestore(hadWallet: hadWallet, isNodeRunning: nodeService.isRunning) {
+                dropDatabaseServices()
+                wipeWalletPersistence()
+            }
             // If we failed before the node came up (e.g. DB init threw), no
             // node owns the wallet dir — release so the NSE isn't blocked.
             // (startNodeWithFailover releases on its own failures; a second
@@ -964,7 +993,7 @@ class AppState {
         statusMessage = ""
         paymentFlash = false
         isChannelClosing = false
-        isOpeningChannel = false
+        channelOpenService.reset()
         isSweeping = false
         spliceTxid = nil
         spliceConfirmationTask?.cancel()
@@ -994,6 +1023,7 @@ class AppState {
 
         let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
         shared?.removeObject(forKey: "funding_txid")
+        shared?.removeObject(forKey: "funding_outpoint")
         shared?.removeObject(forKey: "node_id")
         shared?.set(Int64(0), forKey: BalanceCacheKey.lightning)
         shared?.set(Int64(0), forKey: BalanceCacheKey.onchain)
@@ -1085,12 +1115,8 @@ class AppState {
         nodeFlowInProgress = true
         defer { finishNodeFlow() }
 
-        // Logging must be live before the startup prologue: chain resolution and
-        // the wallet-dir lock both emit audit events, and both run before
-        // initializeDatabaseServices() sets the path.
-        AuditService.setLogPath(
-            Constants.userDataDir.appendingPathComponent("audit_log.txt").path
-        )
+        // Logging must be live before the startup prologue: chain resolution and the wallet-dir lock both log.
+        AuditService.setLogPath(Constants.auditLogPath)
 
         // The launch screen (phase == .loading) is shown for this entire prologue,
         // so every step below is measured — several of them previously logged only
@@ -1168,20 +1194,9 @@ class AppState {
             priceService.seedDisplayPrice(stableChannel.latestPrice)
         }
 
-        // Start price fetching
-        priceService.startAutoRefresh()
+        startPriceAndListeners()
 
-        // Subscribe to LDK events
-        subscribeToEvents()
-
-        // Subscribe to push notifications (background wake)
-        subscribeToPushNotifications()
-
-        // Check for existing wallet (keys_seed from default path, OR seed_phrase from mnemonic path)
-        let seedPath = walletDir.appendingPathComponent("keys_seed")
-        let seedPhrasePath = walletDir.appendingPathComponent("seed_phrase")
-        if FileManager.default.fileExists(atPath: seedPath.path)
-            || FileManager.default.fileExists(atPath: seedPhrasePath.path) {
+        if WalletFiles.exist(in: walletDir) {
             if !networkMonitor.isOnline {
                 AuditService.log("STARTUP_ALREADY_OFFLINE", data: [:])
                 await transitionToOfflineAfterSplash(since: prologueStart)
@@ -1199,11 +1214,7 @@ class AppState {
             do {
                 try await startNodeWithFailover(mnemonic: "")
                 // Store node_id in shared UserDefaults for NSE and push registration
-                let nodeId = nodeService.nodeId
-                if !nodeId.isEmpty {
-                    UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                        .set(nodeId, forKey: "node_id")
-                }
+                saveNodeIdForExtension()
 
                 await MainActor.run {
                     isSyncing = false
@@ -1252,11 +1263,7 @@ class AppState {
             }
             do {
                 try await startNodeWithFailover(mnemonic: "")
-                let nodeId = nodeService.nodeId
-                if !nodeId.isEmpty {
-                    UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                        .set(nodeId, forKey: "node_id")
-                }
+                saveNodeIdForExtension()
                 await MainActor.run {
                     isSyncing = false
                     hasCompletedInitialSync = true
@@ -1345,11 +1352,7 @@ class AppState {
             defer { isSyncing = false }
             do {
                 try await startNodeWithFailover(mnemonic: "")
-                let nodeId = nodeService.nodeId
-                if !nodeId.isEmpty {
-                    UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                        .set(nodeId, forKey: "node_id")
-                }
+                saveNodeIdForExtension()
                 // The NSE may have written the wallet DB while this start waited; reload it now
                 // that this process holds the lock, before stability work resumes.
                 reloadStateWrittenWhileSuspended()
@@ -1541,14 +1544,10 @@ class AppState {
     /// Migrate LDK data from old Application Support directory to shared App Group container.
     /// This is needed so the Notification Service Extension can access the node data.
     private func migrateDataDirIfNeeded() {
-        let oldDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("StableChannels").appendingPathComponent("user")
+        let oldDir = WalletFiles.legacyDir
         let newDir = walletDir
         let fm = FileManager.default
-
-        // Only migrate if old seed exists and new seed does not
-        guard fm.fileExists(atPath: oldDir.appendingPathComponent("keys_seed").path),
-              !fm.fileExists(atPath: newDir.appendingPathComponent("keys_seed").path) else { return }
+        guard WalletFiles.awaitMove(from: oldDir, to: newDir, fileManager: fm) else { return }
 
         try? fm.createDirectory(at: newDir, withIntermediateDirectories: true)
         if let contents = try? fm.contentsOfDirectory(atPath: oldDir.path) {
@@ -1922,6 +1921,19 @@ class AppState {
         }
     }
 
+    /// The notification extension and push registration read the node_id from the shared defaults.
+    private func saveNodeIdForExtension() {
+        guard !nodeService.nodeId.isEmpty else { return }
+        UserDefaults(suiteName: Constants.appGroupIdentifier)?.set(nodeService.nodeId, forKey: "node_id")
+    }
+
+    /// Price refresh and the LDK event and push wake listeners; each replaces any it had before.
+    private func startPriceAndListeners() {
+        priceService.startAutoRefresh()
+        subscribeToEvents()
+        subscribeToPushNotifications()
+    }
+
     // MARK: - Push Notification Handling
 
     private var pushObserver: NSObjectProtocol?
@@ -1968,15 +1980,16 @@ class AppState {
         }
     }
 
-    private func handleEvent(_ event: Event, ackToken: EventAckToken? = nil) {
+    func handleEvent(_ event: Event, ackToken: EventAckToken? = nil) {
         switch event {
         case .channelPending(let channelId, let userChannelId, _, let counterpartyNodeId, let fundingTxo):
             if stableChannel.userChannelId.isEmpty {
                 stableChannel.userChannelId = userChannelId
             }
-            fundingTxid = "\(fundingTxo.txid)"
+            saveFunding(fundingTxo)
             refreshBalances()
             updateStableBalances()
+            _ = routeToChannelOpen(.pending(fundingTxid: "\(fundingTxo.txid)"), userChannelId, counterpartyNodeId)
 
             AuditService.log("CHANNEL_PENDING", data: [
                 "channel_id": channelId,
@@ -1993,6 +2006,7 @@ class AppState {
             )
 
             stableChannel.channelId = channelId
+            _ = routeToChannelOpen(.ready, userChannelId, nil)
             refreshBalances()
             updateStableBalances()
             saveChannelToDB()
@@ -2065,11 +2079,22 @@ class AppState {
                 ackToken: ackToken
             )
 
-        case .channelClosed(let channelId, let userChannelId, let counterpartyNodeId, let reason):
+        case .channelClosed(let channelId, let userChannelId, let counterparty, let reason):
+            // An open that ended with nothing moved: no close to record or recover, only its channel to forget.
+            if let message = routeToChannelOpen(.closed, userChannelId, counterparty, reason).endedWithNothingMoved {
+                rememberCooperativeClose(channelId, reason)
+                if stableChannel.userChannelId == userChannelId || nodeService.channels.isEmpty {
+                    stableChannel.forgetChannel()
+                    fundingTxid = nil
+                }
+                refreshBalances()
+                statusMessage = message
+                return
+            }
             handleChannelClosed(
                 channelId: channelId,
                 userChannelId: userChannelId,
-                counterpartyNodeId: counterpartyNodeId,
+                counterpartyNodeId: counterparty,
                 reason: reason
             )
 
@@ -2543,7 +2568,7 @@ class AppState {
 
     // MARK: - Payment Successful
 
-    private func handlePaymentSuccessful(
+    func handlePaymentSuccessful(
         paymentId: PaymentId?,
         paymentHash: PaymentHash,
         feePaidMsat: UInt64?
@@ -2624,7 +2649,31 @@ class AppState {
         refreshBalances()
         updateStableBalances()
 
-        let price = stableChannel.latestPrice
+        // The deduction is priced only at a trusted price. Without one it waits: the books stay
+        // above the live balance until the LSP's sync for this send, or the stability check's
+        // repair at the next trusted price, books it.
+        let price = accountingBTCPrice
+        if price <= 0, stableChannel.backingSats > stableChannel.stableReceiverBTC.sats {
+            AuditService.log("OUTGOING_RECONCILE_DEFERRED", data: [
+                "payment_hash": paymentHashStr,
+                "reason": "untrusted_price"
+            ])
+            // The LSP prices this send itself. Until its books land, a payment to it would pay the
+            // gap between its price and the one the deduction gets here.
+            if !stableChannel.userChannelId.isEmpty {
+                do {
+                    try databaseService?.channelRepo.markAwaitingLspBooks(
+                        paymentId: paymentId.map { "\($0)" } ?? paymentHashStr,
+                        userChannelId: stableChannel.userChannelId
+                    )
+                } catch {
+                    AuditService.log("LSP_BOOKS_WAIT_MARK_FAILED", data: [
+                        "payment_hash": paymentHashStr,
+                        "error": error.localizedDescription
+                    ])
+                }
+            }
+        }
 
         // Reconcile: if outgoing payment exceeded native BTC, deduct from stable
         let oldExpected = stableChannel.expectedUSD.amount
@@ -2822,50 +2871,17 @@ class AppState {
         runOwnForceClose()
     }
 
-    private func closureReasonData(_ reason: ClosureReason?) -> [String: Any] {
-        guard let reason else { return ["kind": "UNKNOWN"] }
-        switch reason {
-        case .counterpartyForceClosed(let peerMsg):
-            return ["kind": "COUNTERPARTY_FORCE_CLOSED", "peer_msg": peerMsg]
-        case .holderForceClosed(let broadcastedLatestTxn, let message):
-            var d: [String: Any] = ["kind": "HOLDER_FORCE_CLOSED", "message": message]
-            if let broadcastedLatestTxn { d["broadcasted_latest_txn"] = broadcastedLatestTxn }
-            return d
-        case .legacyCooperativeClosure:
-            return ["kind": "LEGACY_COOPERATIVE_CLOSURE"]
-        case .counterpartyInitiatedCooperativeClosure:
-            return ["kind": "COUNTERPARTY_INITIATED_COOPERATIVE_CLOSURE"]
-        case .locallyInitiatedCooperativeClosure:
-            return ["kind": "LOCALLY_INITIATED_COOPERATIVE_CLOSURE"]
-        case .commitmentTxConfirmed:
-            return ["kind": "COMMITMENT_TX_CONFIRMED"]
-        case .fundingTimedOut:
-            return ["kind": "FUNDING_TIMED_OUT"]
-        case .processingError(let err):
-            return ["kind": "PROCESSING_ERROR", "err": err]
-        case .disconnectedPeer:
-            return ["kind": "DISCONNECTED_PEER"]
-        case .outdatedChannelManager:
-            return ["kind": "OUTDATED_CHANNEL_MANAGER"]
-        case .counterpartyCoopClosedUnfundedChannel:
-            return ["kind": "COUNTERPARTY_COOP_CLOSED_UNFUNDED_CHANNEL"]
-        case .locallyCoopClosedUnfundedChannel:
-            return ["kind": "LOCALLY_COOP_CLOSED_UNFUNDED_CHANNEL"]
-        case .fundingBatchClosure:
-            return ["kind": "FUNDING_BATCH_CLOSURE"]
-        case .htlCsTimedOut(let paymentHash):
-            var d: [String: Any] = ["kind": "HTLCS_TIMED_OUT"]
-            if let paymentHash { d["payment_hash"] = paymentHash }
-            return d
-        case .peerFeerateTooLow(let peerFeerateSatPerKw, let requiredFeerateSatPerKw):
-            return [
-                "kind": "PEER_FEERATE_TOO_LOW",
-                "peer_feerate_sat_per_kw": Int(peerFeerateSatPerKw),
-                "required_feerate_sat_per_kw": Int(requiredFeerateSatPerKw)
-            ]
-        @unknown default:
-            return ["kind": "OTHER"]
-        }
+    /// What a channel event is to the saved open; a channel the wallet recorded is never its refusal.
+    private func routeToChannelOpen(
+        _ kind: ChannelOpenEvent.Kind, _ userChannelId: UserChannelId,
+        _ counterpartyNodeId: PublicKey?, _ reason: ClosureReason? = nil
+    ) -> ChannelOpenStep {
+        channelOpenService.handle(
+            kind, userChannelId: userChannelId, counterparty: counterpartyNodeId, listedChannels: channelSnapshots,
+            knownChannelIds: Set([stableChannel.userChannelId])
+                .union(databaseService?.channelRepo.recordedIds(userChannelId) ?? []),
+            lspPubkey: activeLSP.pubkey, closeReason: reason
+        )
     }
 
     private func handleChannelClosed(
@@ -2874,17 +2890,13 @@ class AppState {
         counterpartyNodeId: PublicKey?,
         reason: ClosureReason?
     ) {
-        if ClosedChannelFunds.isCooperative(reason) {
-            let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
-            let ids = shared?.stringArray(forKey: Self.coopClosedChannelIdsKey) ?? []
-            shared?.set(ids + ["\(channelId)"], forKey: Self.coopClosedChannelIdsKey)
-        }
+        rememberCooperativeClose(channelId, reason)
         let balanceSats = stableChannel.stableReceiverBTC.sats
 
         var data: [String: Any] = [
             "channel_id": "\(channelId)",
             "user_channel_id": "\(userChannelId)",
-            "reason": closureReasonData(reason),
+            "reason": ClosureReason.auditData(reason),
             "balance_sats": "\(balanceSats)"
         ]
         if let counterpartyNodeId {
@@ -2904,25 +2916,17 @@ class AppState {
         // Clear stable state if this is our channel or no channels remain
         if stableChannel.userChannelId == userChannelId.description || nodeService.channels.isEmpty {
             try? databaseService?.channelRepo.deleteChannel(userChannelId: "\(userChannelId)")
-            stableChannel.expectedUSD = .zero
-            stableChannel.backingSats = 0
-            stableChannel.nativeSats = 0
-            stableChannel.nativeChannelBTC = .zero
-            stableChannel.stableReceiverBTC = .zero
-            stableChannel.stableReceiverUSD = .zero
-            stableChannel.channelId = ""
-            stableChannel.userChannelId = ""
+            stableChannel.forgetChannel()
             // If LDK can't claim this close (lost or stale channel data, #348), the funds are found
-            // by what spent the funding tx (#364). Skipped while LDK handles the close itself.
-            if let closedFunding = fundingTxid {
-                Task {
-                    await toRemoteRecovery.start(fundingTxid: closedFunding, fundingVout: nil)
-                }
+            // by what spent the funding tx (#364), a cancelled open's from its ledger. Skipped while LDK handles it.
+            if let closedFunding = fundingTxid ?? channelOpenService.cancelledOpens.fundingTxid(channelId: channelId) {
+                let closedVout = savedFundingVout(for: closedFunding)
+                Task { await toRemoteRecovery.start(fundingTxid: closedFunding, fundingVout: closedVout) }
             }
-            // Stale after close: would otherwise link to the old channel's funding tx.
+            // Stale after close: would otherwise link to the old channel's funding tx; its didSet clears the key.
             fundingTxid = nil
             UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                .removeObject(forKey: "funding_txid")
+                .removeObject(forKey: "funding_outpoint")
         }
 
         // refreshBalances() self-clears isChannelClosing when lightning balance hits 0
@@ -2932,6 +2936,15 @@ class AppState {
         // Cancel prior; new task only clears state if generation still matches
         let opId = "close-\(userChannelId)"
         txidResolutionService.startCloseTxidResolver(opId: opId)
+    }
+
+    /// The closed channel card leaves cooperative closes out.
+    private func rememberCooperativeClose(_ channelId: ChannelId, _ reason: ClosureReason?) {
+        guard ClosedChannelFunds.isCooperative(reason) else { return }
+        let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
+        let ids = shared?.stringArray(forKey: Self.coopClosedChannelIdsKey) ?? []
+        guard !ids.contains("\(channelId)") else { return }
+        shared?.set(ids + ["\(channelId)"], forKey: Self.coopClosedChannelIdsKey)
     }
 
     private func handleCloseTxidResolved(opId: String, closingTxid: String) {
@@ -3025,7 +3038,7 @@ class AppState {
             if (try? databaseService?.spliceRepo.isLspSplice(txid: txidStr)) == true {
                 // The LSP's own splice: no Move of the user's, so only the funding and the balances
                 // change.
-                fundingTxid = txidStr
+                saveFunding(newFundingTxo)
                 refreshBalances()
                 updateStableBalances()
                 return
@@ -3038,7 +3051,7 @@ class AppState {
             return
         }
 
-        fundingTxid = txidStr
+        saveFunding(newFundingTxo)
         isSweeping = true
         spliceTxid = txidStr
         pendingSplice = nil
@@ -3192,12 +3205,11 @@ class AppState {
         isCheckingSpliceFailures = true
         defer { isCheckingSpliceFailures = false }
         do {
-            for check in try databaseService.spliceRepo.pendingFailureChecks() {
-                let capturedGeneration = spliceGeneration
-                let status = await spliceBroadcastChecker.checkStatus(
-                    txid: check.txid,
-                    endpointURLs: chainLookupURLs
-                )
+            let checks = try databaseService.spliceRepo.pendingFailureChecks()
+            let results = await checks.boundedConcurrentMap { [self, urls = chainLookupURLs] in
+                await (spliceGeneration, spliceBroadcastChecker.checkStatus(txid: $0.txid, endpointURLs: urls))
+            }
+            for (check, (capturedGeneration, status)) in zip(checks, results) {
                 // A reset or a new splice can happen across the await. Leave the obligation
                 // intact for a later pass; this result must not tear down newer state.
                 guard !Task.isCancelled, self.databaseService === databaseService,
@@ -3680,6 +3692,17 @@ class AppState {
             "backing_sats": "\(stableChannel.backingSats)",
             "btc_price": "\(price)"
         ])
+        // The repair prices what left at today's price; the LSP books it at its own. Payments to it
+        // wait for its books, as after a deferred send (a send whose success the notification
+        // extension handled has no mark of its own).
+        do {
+            try db.channelRepo.markAwaitingLspBooks(
+                paymentId: "repair:\(stableChannel.userChannelId):\(Int64(Date().timeIntervalSince1970))",
+                userChannelId: stableChannel.userChannelId
+            )
+        } catch {
+            AuditService.log("LSP_BOOKS_WAIT_MARK_FAILED", data: ["error": error.localizedDescription])
+        }
     }
 
     /// Evaluates stability action for the current channel state, allowing both positive
@@ -3752,6 +3775,14 @@ class AppState {
         // As price moves, the stability check detects drift and sends payments to rebalance.
 
         guard let result = evaluateStabilityAction(price: price), result.action == .pay else { return }
+
+        // A send's stable deduction still waits for the LSP's books (handlePaymentSuccessful
+        // without a trusted price). The LSP priced that send itself, so paying it now would pay the
+        // gap between the two prices. Unreadable counts as waiting.
+        if (try? databaseService?.channelRepo.awaitsLspBooks()) ?? true {
+            AuditService.log("STABILITY_PAYMENT_SKIPPED", data: ["reason": "awaiting_lsp_books"])
+            return
+        }
 
         // Cooldown check
         let now = Int64(Date().timeIntervalSince1970)
@@ -4210,7 +4241,7 @@ class AppState {
         depositBaseline.advance(to: currentOnchain, wallet: walletInbound.txids)
     }
 
-    private var chainLookupURLs: [String] {
+    var chainLookupURLs: [String] {
         Constants.chainLookupURLs(preferred: chainURL)
     }
 
@@ -4278,43 +4309,6 @@ class AppState {
     }
 
     // MARK: - Sweep to Channel
-
-    /// Sweep all on-chain funds into the Lightning channel (user-initiated splice-in).
-    func openChannelWithOnchainFunds() {
-        guard !isOpeningChannel else { return }
-        let spendable = nodeService.spendableOnchainSats()
-        guard spendable > 10_000 else {
-            statusMessage = "Not enough onchain funds"
-            return
-        }
-
-        isOpeningChannel = true
-        statusMessage = "Opening channel..."
-
-        Task {
-            do {
-                ensureLSPConnected()
-                // Reserve some sats for fees
-                let channelSats = spendable - 5_000
-                try await nodeService.connectAndOpenChannel(
-                    pubkey: activeLSP.pubkey,
-                    address: activeLSP.address,
-                    amountSats: channelSats
-                )
-                await MainActor.run {
-                    refreshBalances()
-                    statusMessage = "Channel opening..."
-                }
-            } catch {
-                await MainActor.run {
-                    statusMessage = "Open channel failed: \(error.localizedDescription)"
-                }
-            }
-            await MainActor.run {
-                isOpeningChannel = false
-            }
-        }
-    }
 
     /// The channel Move splices into: ready, with its funding confirmed. A zero-conf channel is ready
     /// before its funding reaches the chain, and a splice of it could then never be broadcast (#467).
@@ -4435,6 +4429,15 @@ class AppState {
             performBackgroundStop()
             throw CancellationError()
         }
+        reconcileChannelOpen()
+    }
+
+    /// Settles the saved open and, since a cancel it ends gets no close event, the wallet's saved funding.
+    private func reconcileChannelOpen() {
+        let step = channelOpenService.reconcile(listedChannels: channelSnapshots, lspPubkey: activeLSP.pubkey)
+        let funding = step.savedFunding(fundingTxid, channelsLeft: !nodeService.channels.isEmpty,
+                                        cancelledFundingSeen: channelOpenService.cancelledFundingSeen)
+        if funding != fundingTxid { fundingTxid = funding }
     }
 
     // MARK: - Balance Refresh
@@ -4449,6 +4452,12 @@ class AppState {
     private func runToRemoteRecovery(ldkHandlesClose: Bool) {
         guard toRemoteRecoveryTask == nil else { return }
         let savedFunding = fundingTxid
+        // A wallet from before the output index was saved: take it from the live channel.
+        if let savedFunding, savedFundingVout(for: savedFunding) == nil,
+           let txo = nodeService.channels.compactMap(\.fundingTxo).first(where: { savedFunding == "\($0.txid)" }) {
+            saveFunding(txo)
+        }
+        let savedVout = savedFunding.flatMap(savedFundingVout(for:))
         let ldkHasChannels = !nodeService.channels.isEmpty
         toRemoteRecoveryTask = Task { [weak self] in
             guard let self else { return }
@@ -4456,6 +4465,7 @@ class AppState {
             let recovery = toRemoteRecovery
             let mayRun = await recovery.onRefresh(
                 savedFundingTxid: savedFunding,
+                savedFundingVout: savedVout,
                 ldkHasChannels: ldkHasChannels,
                 ldkHandlesClose: ldkHandlesClose
             )
@@ -4579,6 +4589,8 @@ class AppState {
 
     func refreshBalances() {
         nodeService.refreshChannels()
+        // Before the balances: a wallet sync landing between the two then shows the opening rule, never a double count.
+        reconcileChannelOpen()
         guard let balances = nodeService.balances() else { return }
         // Read right after the balance so deposit detection compares the two. They are separate
         // reads: a wallet sync landing between them can put a txid in the baseline without its
@@ -4589,7 +4601,7 @@ class AppState {
         }
         let rawOnchain = balances.totalOnchainBalanceSats
         let rawSpendable = balances.spendableOnchainBalanceSats
-        let lightning = balances.totalLightningBalanceSats
+        let lightning = channelOpenService.cancelledOpens.lightningSats(balances)
 
         // Reconcile database channels: LDK is the source of truth for channel existence.
         // Stale database rows from closed channels can cause incorrect aggregate Stable USD balances.
@@ -4672,7 +4684,7 @@ class AppState {
             coopClosedChannelIds: Set(
                 UserDefaults(suiteName: Constants.appGroupIdentifier)?
                     .stringArray(forKey: Self.coopClosedChannelIdsKey) ?? []
-            ),
+            ).union(channelOpenService.cancelledOpens.channelIds),
             currentHeight: nodeService.node?.status().currentBestBlock.height ?? 0
         )
         runToRemoteRecovery(ldkHandlesClose: ClosedChannelFunds.ldkHandlesClose(

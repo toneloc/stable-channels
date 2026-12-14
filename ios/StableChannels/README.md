@@ -95,12 +95,13 @@ Both the main app and NSE access the same data through the App Group container:
 ```
 {AppGroupContainer}/StableChannels/user/
 ├── keys_seed              # LDK node seed (binary)
-├── ldk_node.log           # LDK debug log
-├── audit_log.txt          # App audit events
+├── ldk-node.log           # LDK debug log, rotated at node start once past 10 MB
+├── audit_log.txt          # App audit events, rotated at 5 MB
 ├── stablechannels.db      # SQLite: channels, trades, payments, price history
-├── ldk_node_data.sqlite   # LDK internal data
-└── nse_debug.log          # NSE-specific debug log
+└── ldk_node_data.sqlite   # LDK internal data
 ```
+
+The extension's debug log sits at the app group root, outside that folder: `{AppGroupContainer}/nse_debug.log`, rotated at 1 MB.
 
 **Shared UserDefaults** (`UserDefaults(suiteName: "group.com.stablechannels.app")`):
 

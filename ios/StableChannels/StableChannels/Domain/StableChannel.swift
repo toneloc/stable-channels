@@ -155,6 +155,20 @@ enum SpliceOperationError: LocalizedError, Equatable {
 }
 
 /// The parts of a live channel the stable books read, decoupled from the node SDK.
+extension StableChannel {
+    /// Its channel closed: no channel and no position are left.
+    mutating func forgetChannel() {
+        expectedUSD = .zero
+        backingSats = 0
+        nativeSats = 0
+        nativeChannelBTC = .zero
+        stableReceiverBTC = .zero
+        stableReceiverUSD = .zero
+        channelId = ""
+        userChannelId = ""
+    }
+}
+
 struct ChannelSnapshot: Equatable {
     let userChannelId: String
     let channelId: String
@@ -164,7 +178,13 @@ struct ChannelSnapshot: Equatable {
     let unspendablePunishmentReserve: UInt64?
     let channelValueSats: UInt64
     var confirmations: UInt32?
+    var confirmationsRequired: UInt32?
     var inboundCapacityMsat: UInt64 = 0
+    var isOutbound = false
+    /// Nil until the funding transaction is known.
+    var fundingTxid: String?
+    /// A shutdown was sent or received: the channel is closing.
+    var isClosing = false
 }
 
 extension ChannelSnapshot {

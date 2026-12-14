@@ -12,8 +12,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.stablechannels.app.AppState
 import com.stablechannels.app.models.PaymentRecord
+import com.stablechannels.app.ui.ConfirmationLabels
 import com.stablechannels.app.ui.components.DoneButton
 import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.theme.LocalDarkTheme
@@ -208,14 +208,14 @@ fun PaymentDetailBottomSheet(
                             modifier = Modifier.padding(vertical = 8.dp),
                             color = MaterialTheme.colorScheme.outlineVariant,
                         )
-                        val required = payment.requiredConfirmationsForDisplay()
-                        val confirmationsLabel =
-                            if (payment.confirmations >= required) {
-                                "${payment.confirmations} (confirmed)"
-                            } else {
-                                "${payment.confirmations}/${required}"
-                            }
-                        DetailRow("Confirmations", confirmationsLabel)
+                        DetailRow(
+                            "Confirmations",
+                            ConfirmationLabels.details(
+                                payment.paymentType,
+                                payment.status,
+                                payment.confirmations,
+                            ),
+                        )
                     }
                 }
             }
@@ -238,16 +238,7 @@ private fun PaymentRecord.detailStatusLabel(): String {
     if (!shouldShowConfirmationProgress()) {
         return status.replaceFirstChar { it.uppercase() }
     }
-    val required = requiredConfirmationsForDisplay()
-    return if (confirmations >= required) {
-        "Confirmed"
-    } else {
-        "${confirmations}/${required} confirmed"
-    }
-}
-
-private fun PaymentRecord.requiredConfirmationsForDisplay(): Int {
-    return AppState.requiredConfirmationsForType(paymentType)
+    return ConfirmationLabels.status(paymentType, status, confirmations)
 }
 
 private fun PaymentRecord.explorerTxid(): String? {

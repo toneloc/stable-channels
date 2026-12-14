@@ -355,13 +355,16 @@ final class ConfirmationPollingService {
             let windowStart = currentHeight >= windowDepth ? currentHeight - windowDepth : 0
             let recentConfirmed = try databaseService.paymentRepo
                 .recentConfirmedPayments(confirmedAfterHeight: windowStart)
-            for payment in recentConfirmed {
-                guard !Task.isCancelled else { return }
-                let outcome = await confirmationService.resolve(
+            // Lookups run a few at a time; outcomes are applied one by one in payment order.
+            let outcomes = await recentConfirmed.boundedConcurrentMap { [confirmationService] payment in
+                await confirmationService.resolve(
                     payment: payment,
                     currentBlockHeight: currentHeight,
                     forceRecheck: true
                 )
+            }
+            for (payment, outcome) in zip(recentConfirmed, outcomes) {
+                guard !Task.isCancelled else { return }
                 switch outcome {
                 case .pending, .notFound:
                     // Esplora reports transaction is no longer confirmed — downgrade to pending

@@ -22,11 +22,7 @@ struct RevealQuizIntroView: View {
             VStack(spacing: 16) {
                 Button(action: onGetStarted) {
                     Text(String(localized: "reveal_quiz_get_started", defaultValue: "Get started"))
-                        .font(.headline)
-                        .foregroundStyle(Color.revealButtonLabel)
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                        .background(Color.revealButtonFill)
-                        .clipShape(Capsule())
+                        .revealPrimaryButton()
                 }
 
                 Button(action: onLearnMore) {

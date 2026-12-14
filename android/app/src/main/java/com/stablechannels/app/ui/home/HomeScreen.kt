@@ -41,6 +41,7 @@ import com.stablechannels.app.services.ChannelOpenOffer
 import com.stablechannels.app.services.EmailPromptStore
 import com.stablechannels.app.services.SellLimit
 import com.stablechannels.app.services.StabilizationPolicy
+import com.stablechannels.app.ui.ConfirmationLabels
 import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.components.StatusCapsule
 import com.stablechannels.app.ui.email.rememberEmailSettingsModel
@@ -361,7 +362,12 @@ fun HomeScreen(
                         pendingReceives.size == 1 &&
                             receiveConfirmations != null &&
                             receiveRequiredConfirmations != null ->
-                            " ($receiveConfirmations/$receiveRequiredConfirmations)"
+                            " (" +
+                                ConfirmationLabels.count(
+                                    receiveConfirmations,
+                                    receiveRequiredConfirmations,
+                                ) +
+                                ")"
                         pendingReceives.size > 1 -> " \u00b7 ${pendingReceives.size} deposits"
                         else -> ""
                     }
@@ -690,12 +696,10 @@ fun HomeScreen(
                                 PendingRow("Deposit confirming...", effectiveTxid, context)
                             }
                             if (!hasReadyChannel) {
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    ChannelOpenMessages.ACTIVATE,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                // Why these funds cannot open an account yet, when the user can
+                                // do something about it. The card is up with onchain funds, or
+                                // while a send, a sweep or an open is in flight, so it does not
+                                // ask to receive funds here.
                                 channelOpenBlockedNote(channelOpenOffer, invoiceSecsLeft)?.let {
                                     note ->
                                     Spacer(Modifier.height(4.dp))
@@ -720,15 +724,9 @@ fun HomeScreen(
                                     onClick = { showChannelOpen = true },
                                 )
                             } else if (!hasReadyChannel) {
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    ChannelOpenMessages.ACTIVATE,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
                                 channelOpenBlockedNote(channelOpenOffer, invoiceSecsLeft)?.let {
                                     note ->
-                                    Spacer(Modifier.height(4.dp))
+                                    Spacer(Modifier.height(8.dp))
                                     Text(
                                         note,
                                         style = MaterialTheme.typography.labelSmall,
@@ -769,7 +767,7 @@ fun HomeScreen(
             // Hint text when no channel and no funds
             if (!hasReadyChannel && totalSats == 0L && !isOpeningChannel) {
                 Text(
-                    "Receive BTC to get started",
+                    ChannelOpenMessages.ACTIVATE,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1026,10 +1024,10 @@ private fun PendingRow(
     btcPrice: Double = 0.0,
     sign: String = "",
 ) {
-    // A real confirmation count gives concrete progress ("2/6 confirmations") instead of
+    // A real confirmation count gives concrete progress ("2/3 confirmations") instead of
     // a static hourglass that never changes for up to an hour on a fresh onchain deposit.
     // Only show progress once a txid is known — before that the confirmation tracker has
-    // nothing to count yet, and an empty ring next to "0/6" would read as stalled rather
+    // nothing to count yet, and an empty ring next to "0/3" would read as stalled rather
     // than as not-yet-detected.
     val progress =
         if (
@@ -1067,8 +1065,11 @@ private fun PendingRow(
             val amountPrefix = if (amountText != null) "$amountText \u00b7 " else ""
             val caption =
                 when {
-                    progress != null ->
-                        "$amountPrefix$confirmations/$requiredConfirmations confirmations"
+                    progress != null -> {
+                        val count =
+                            ConfirmationLabels.count(confirmations ?: 0, requiredConfirmations ?: 0)
+                        "$amountPrefix$count confirmations"
+                    }
                     txid == null -> "${amountPrefix}pending confirmation"
                     amountText != null -> amountPrefix.removeSuffix(" \u00b7 ")
                     else -> null

@@ -15,6 +15,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.lightningdevkit.ldknode.Event
 import org.lightningdevkit.ldknode.PaymentFailureReason
+import org.mockito.Mockito
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
@@ -370,6 +371,55 @@ class PaymentFailureRecorderTest {
         )
         assertTrue(recordFailure().tradeOutcome!!.accepted)
         assertEquals(trade.newExpectedUsd, db.loadChannel("7")!!.expectedUSD, 0.0)
+    }
+
+    @Test
+    fun anOldFailureCannotDeleteANewerSendMarker() {
+        val replacementId = "12".repeat(32)
+        assertTrue(db.claimPendingSend(10_000L, 100_000.0, paymentId))
+        db.setPendingSendPaymentId(paymentId)
+
+        // A reconciler and the next sender run between the recorder's read and its delete.
+        val racingDb = Mockito.spy(db)
+        Mockito.doAnswer {
+                val observed = db.loadPendingSend()
+                db.clearPendingSend()
+                assertTrue(db.claimPendingSend(20_000L, 100_000.0, replacementId))
+                db.setPendingSendPaymentId(replacementId)
+                observed
+            }
+            .`when`(racingDb)
+            .loadPendingSend()
+
+        assertTrue(
+            PaymentFailureRecorder.record(racingDb, paymentId, "RETRIES_EXHAUSTED") { null }
+                .isStability
+        )
+
+        // The new send's marker is kept.
+        assertEquals(replacementId, db.loadPendingSend()?.paymentId)
+        assertFalse(db.claimPendingSend(20_000L, 100_000.0, "34".repeat(32)))
+    }
+
+    @Test
+    fun aFeeFailureWhileItsIdIsAttachedStillFailsTheTrade() {
+        val trade = prepare()
+        val row = db.recordPreparedTrade(trade, tradePaymentId = null)
+
+        PaymentFailureRecorder.record(db, paymentId, "RETRIES_EXHAUSTED") {
+            // The recorder already saw an unattached prepared trade; the id is attached now.
+            assertTrue(db.attachTradePaymentId(row, paymentId))
+            trade.feeMsat
+        }
+
+        // After expiry and a restart the trade is failed, so the next one can start.
+        db.markExpiredTradesUncertain(trade.expiresAt + 1)
+        db.close()
+        db = DatabaseService(context)
+        assertFalse(db.tradeIsUnresolved(row))
+        assertTrue(db.terminalTradeOutcome(paymentId)!!.sendFailed)
+        assertEquals("RETRIES_EXHAUSTED", db.getRecentTrades().single().reasonCode)
+        assertTrue(db.recordPreparedTrade(prepare("12".repeat(32)), "34".repeat(32)) > 0L)
     }
 
     @Test

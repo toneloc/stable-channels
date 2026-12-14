@@ -349,7 +349,8 @@ final class OwnForceCloseTests: XCTestCase {
         XCTAssertNil(message)
         XCTAssertEqual(events.builds, 1)
         XCTAssertEqual(Array(posted.dropFirst(4)), ["b1hex", "b1hex"])
-        XCTAssertEqual(Array(postedHosts.dropFirst(4)), ["esplora.test", "other.test"])
+        // Explorers are asked at once, so only the set of hosts is fixed, not their order.
+        XCTAssertEqual(Array(postedHosts.dropFirst(4)).sorted(), ["esplora.test", "other.test"])
     }
 
     func testStopsAfterTheCloseCannotBeBuiltThreeTimes() async {

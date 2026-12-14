@@ -53,6 +53,7 @@ final class DatabaseService {
     }
 
     deinit {
+        rawSQL.finalizeStatements()
         sqlite3_close(db)
     }
 
@@ -262,7 +263,7 @@ final class DatabaseService {
             "CREATE INDEX IF NOT EXISTS idx_payments_confirmation_scan ON payments(txid, payment_type, status, confirmations) WHERE txid IS NOT NULL"
         ]
 
-        for sql in statements + SpliceEventRecorder.createTableStatements {
+        for sql in statements + SpliceEventRecorder.createTableStatements + [SharedPaymentSQL.createAwaitingLspBooks] {
             try rawSQL.execute(sql)
         }
         let lspSpliceColumns = try rawSQL.query(SpliceEventRecorder.lspSpliceColumnsSQL)

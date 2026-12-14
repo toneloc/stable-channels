@@ -70,7 +70,7 @@ actor OwnForceClose {
         self.now = now
         self.log = log
         state = defaults.data(forKey: Self.stateKey)
-            .flatMap { try? JSONDecoder().decode(State.self, from: $0) }
+            .flatMap { try? JSONCoding.decode(State.self, from: $0) }
     }
 
     var isDue: Bool { state.map { now() >= $0.nextAt } ?? false }
@@ -277,7 +277,7 @@ actor OwnForceClose {
 
     private func save(_ state: State?) {
         self.state = state
-        if let state, let data = try? JSONEncoder().encode(state) {
+        if let state, let data = try? JSONCoding.encode(state) {
             defaults.set(data, forKey: Self.stateKey)
         } else {
             defaults.removeObject(forKey: Self.stateKey)
@@ -331,25 +331,21 @@ actor OwnForceClose {
         }
     }
 
-    /// Sends `hex` to every explorer. Returns each explorer's answer: the txid or an error.
+    /// Sends `hex` to every explorer at once. Returns each explorer's answer: the txid or an error.
     static func broadcast(session: URLSession, chainURLs: [String], hex: String) async -> [String: String] {
-        var results: [String: String] = [:]
-        for base in chainURLs {
-            guard let url = URL(string: trimSlash(base) + "/tx") else { continue }
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
-            request.httpBody = Data(hex.utf8)
-            request.timeoutInterval = 10
-            do {
-                let (data, response) = try await session.data(for: request)
-                let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                results[base] = (200 ..< 300).contains(status) ? text : "\(errorPrefix)\(status) \(text.prefix(200))"
-            } catch {
-                results[base] = "\(errorPrefix)\(error.localizedDescription)"
+        await withTaskGroup(of: (String, ExplorerBroadcast.Outcome?).self) { group in
+            for base in chainURLs {
+                group.addTask { await (base, ExplorerBroadcast.post(session: session, base: base, hex: hex)) }
             }
+            var results: [String: String] = [:]
+            for await (base, outcome) in group {
+                switch outcome {
+                case let .accepted(text): results[base] = text
+                case let .rejected(reason): results[base] = "\(errorPrefix)\(reason)"
+                case nil: break
+                }
+            }
+            return results
         }
-        return results
     }
 }

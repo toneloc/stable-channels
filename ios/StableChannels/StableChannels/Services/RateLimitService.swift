@@ -3,7 +3,7 @@ import Foundation
 /// Rate limiting for iCloud backup restore attempts.
 /// - Max 5 attempts before lockout
 /// - 30s lockout after 3 consecutive failures
-/// - Counters reset on successful attempt or app restart
+/// - Counters reset only when a lockout expires; a successful import never clears them
 @MainActor
 final class RateLimitService {
     static let shared = RateLimitService()
@@ -50,12 +50,6 @@ final class RateLimitService {
         if attempts >= lockoutThreshold {
             lockedUntil = Date().addingTimeInterval(lockoutDuration)
         }
-    }
-
-    /// Records a successful restore attempt. Resets all counters.
-    func recordSuccessfulAttempt() {
-        attempts = 0
-        lockedUntil = nil
     }
 
     /// Checks current rate limit status. Throws if locked.

@@ -164,7 +164,7 @@ enum TradeValidationError: LocalizedError, Equatable {
                 + "Keep the wallet connected and check History. Do not place the order again."
         case .unavailableInThisBuild: return "Not available in this version."
         case .lspSideUnfunded:
-            return "Your Target USD feature will become available once the provider adds funds (approximately 1 hour)."
+            return "Your Target USD feature will become available once the provider adds funds."
         case .exceedsLspBacking(let cents):
             return StabilizationPolicy.maximumMessage(cents) + "\nThat is what Stable Channels can back right now."
         case .lspSideNotLoaded:
@@ -562,10 +562,21 @@ enum TradeProtocol {
         currentBackingSats: UInt64,
         currentExpectedUSD: Double,
         sync: TradeControlMessage.Sync,
-        price: Double
+        price: Double,
+        answersWaitingSend: Bool = false
     ) -> UInt64? {
         if normalizeExpectedUSD(sync.expectedUSD) == 0 {
             return min(currentBackingSats, sync.backingSats, receiverSats)
+        }
+        // A sync that answers a send still waiting for the LSP's books carries the backing the LSP
+        // booked for that send, at its own price. Worked out from the target change at today's
+        // price instead, the backing ends off the LSP's whenever the price moved, and the next
+        // stability payment pays or claims the gap. The LSP's figure may lower the backing to what
+        // it booked, never raise it past what the wallet held or the channel holds. Other
+        // corrections keep the wallet's own backing, as before.
+        if answersWaitingSend, sync.backingSats > 0 {
+            let backing = min(currentBackingSats, sync.backingSats, receiverSats)
+            return backing > 0 ? backing : nil
         }
         if currentBackingSats > 0, sync.expectedUSD == currentExpectedUSD {
             return min(currentBackingSats, receiverSats)

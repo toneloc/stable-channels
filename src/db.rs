@@ -2271,6 +2271,28 @@ impl Database {
         Ok(inserted == 1)
     }
 
+    /// Saves a refused old-format trade as rejected, so its fee can be refunded; the wallet is sent no response.
+    pub fn record_old_format_trade_refusal(
+        &self,
+        inbound_payment_id: &str,
+        request_hash: &str,
+        channel_id: &str,
+        user_channel_id: &str,
+        counterparty: &str,
+        decided_at: i64,
+    ) -> SqliteResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO trade_decisions (
+                inbound_payment_id, trade_id, request_hash, channel_id, user_channel_id,
+                counterparty, outcome, reason_code, decided_at, response_status,
+                next_response_attempt_at, delivery_deadline
+             ) VALUES (?1, 'legacy:' || ?1, ?2, ?3, ?4, ?5, 'rejected', 'legacy_format', ?6, 'abandoned', ?6, ?6)",
+            params![inbound_payment_id, request_hash, channel_id, user_channel_id, counterparty, decided_at],
+        )?;
+        Ok(inserted == 1)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn persist_trade_acceptance(
         &self,
@@ -3309,6 +3331,19 @@ impl Database {
         Ok(changed > 0)
     }
 
+    /// Price the history rows recorded without a fresh price since `since_unix`, at the first fresh price after them.
+    pub fn fill_unpriced_payments(&self, price: f64, since_unix: i64) -> SqliteResult<usize> {
+        if !(price > 0.0 && price.is_finite()) {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE payments SET amount_usd = amount_msat / 1000.0 / 100000000.0 * ?1, btc_price = ?1
+             WHERE amount_usd IS NULL AND btc_price IS NULL AND created_at >= ?2",
+            params![price, since_unix],
+        )
+    }
+
     /// Record a websocket-detected receive unless its txid is already tracked. The check and
     /// the insert run in one transaction so a racing balance-delta detection cannot slip a
     /// duplicate in between; the unique payment_id index is the backstop underneath.
@@ -3581,9 +3616,9 @@ impl Database {
         )?;
         if existing_status == "failed" && status != "failed" {
             conn.execute(
-                "UPDATE payments SET status = ?1, amount_msat = ?2,
-                                     amount_usd = COALESCE(?3, amount_usd),
-                                     btc_price = COALESCE(?4, btc_price)
+                // The retry is a new payment: its own amount, price and time, so one with no price is priced at the next.
+                "UPDATE payments SET status = ?1, amount_msat = ?2, amount_usd = ?3, btc_price = ?4,
+                                     created_at = strftime('%s', 'now')
                  WHERE id = ?5",
                 params![status, amount_msat as i64, amount_usd, btc_price, existing_id],
             )?;
@@ -5907,6 +5942,20 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_old_format_trade_is_a_rejected_decision_with_no_response_to_send() {
+        let db = Database::open_in_memory().unwrap();
+        let payment_id = "3c9e1f7a5b2d8064e1a3c5f7092b4d6e8f0a1c3e5b7d9f2a4c6e8b0d1f3a5c7e";
+        assert!(db.record_old_format_trade_refusal(payment_id, "hash", "chan", "7", "02ab", 100).unwrap());
+        assert!(!db.record_old_format_trade_refusal(payment_id, "hash", "chan", "7", "02ab", 200).unwrap(), "saved once");
+        let decision = db.trade_decision_summary(payment_id).unwrap().unwrap();
+        assert_eq!((decision.outcome.as_str(), decision.counterparty.as_str(), decision.user_channel_id.as_str()), ("rejected", "02ab", "7"));
+        assert!(db.due_trade_responses(100, 10).unwrap().is_empty());
+        assert!(db.trade_decision_by_trade_id(payment_id).unwrap().is_none(), "its id can't be taken for a trade id");
+        // A newer-format trade whose id happens to equal the payment id still saves its own decision.
+        assert!(db.persist_trade_rejection(&"d".repeat(64), payment_id, "other", "chan", "7", "02ab", "quote_expired", 100, "{}").unwrap());
+    }
+
+    #[test]
     fn revenue_ledger_rows_read_a_bounded_id_range_and_skip_other_events() {
         use crate::ledger::LedgerEventDraft;
         let db = Database::open_in_memory().unwrap();
@@ -6240,6 +6289,89 @@ mod tests {
                 [],
             )
             .is_err());
+    }
+
+    #[test]
+    fn rows_recorded_without_a_price_take_the_next_fresh_one() {
+        let db = Database::open_in_memory().unwrap();
+        let record = |id: &str, amount_msat: u64, price: Option<f64>| {
+            db.record_payment(
+                Some(id),
+                "onchain",
+                "received",
+                amount_msat,
+                price.map(|p| amount_msat as f64 / 100_000_000_000.0 * p),
+                price,
+                None,
+                "pending",
+                Some(id),
+                None,
+            )
+            .unwrap();
+        };
+        record("before", 50_000_000, None);
+        record("priced", 50_000_000, Some(60_000.0));
+        record("unpriced", 100_000_000, None);
+        record("price_only", 0, None);
+        let conn = db.conn.lock().unwrap();
+        conn.execute("UPDATE payments SET created_at = 100 WHERE payment_id = 'before'", []).unwrap();
+        conn.execute("UPDATE payments SET created_at = 200 WHERE payment_id != 'before'", []).unwrap();
+        // A row with only one of the two figures is not an unpriced row.
+        conn.execute("UPDATE payments SET btc_price = 50000.0 WHERE payment_id = 'price_only'", []).unwrap();
+        drop(conn);
+
+        assert_eq!(db.fill_unpriced_payments(0.0, 150).unwrap(), 0);
+        assert_eq!(db.fill_unpriced_payments(f64::NAN, 150).unwrap(), 0);
+        assert_eq!(db.fill_unpriced_payments(f64::INFINITY, 150).unwrap(), 0);
+        // A row from the very second the gap began counts as in it.
+        assert_eq!(db.fill_unpriced_payments(72_000.0, 200).unwrap(), 1);
+        let by_id: std::collections::HashMap<_, _> = db
+            .get_recent_payments(10)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.payment_id.clone().unwrap(), (p.amount_usd, p.btc_price)))
+            .collect();
+        let usd = |id: &str| by_id[id].0.map(|v| (v * 100.0).round() / 100.0);
+        assert_eq!((usd("unpriced"), by_id["unpriced"].1), (Some(72.0), Some(72_000.0)));
+        assert_eq!((usd("priced"), by_id["priced"].1), (Some(30.0), Some(60_000.0)), "a priced row keeps its price");
+        assert_eq!(by_id["before"], (None, None), "a row from before the gap is not priced at a later price");
+
+        assert_eq!(by_id["price_only"], (None, Some(50_000.0)));
+
+        db.complete_payment_by_txid("unpriced").unwrap();
+        assert_eq!(db.fill_unpriced_payments(90_000.0, 150).unwrap(), 0, "a filled row is not filled again");
+    }
+
+    #[test]
+    fn a_failed_send_retried_without_a_price_takes_the_next_one_for_its_own_amount() {
+        let db = Database::open_in_memory().unwrap();
+        let send = |amount_msat: u64, price: Option<f64>, status: &str| {
+            db.record_payment(
+                Some("hash"),
+                "lightning",
+                "sent",
+                amount_msat,
+                price.map(|p| amount_msat as f64 / 100_000_000_000.0 * p),
+                price,
+                None,
+                status,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let id = send(1_000_000_000, Some(60_000.0), "pending");
+        db.update_payment_status(id, "failed", None).unwrap();
+        db.conn.lock().unwrap().execute("UPDATE payments SET created_at = 100", []).unwrap();
+
+        assert_eq!(send(2_000_000_000, None, "pending"), id);
+        let row = db.get_recent_payments(1).unwrap().remove(0);
+        assert_eq!((row.amount_msat, row.amount_usd, row.btc_price), (2_000_000_000, None, None));
+        assert!(row.created_at > 100, "the retry takes its own time");
+
+        assert_eq!(db.fill_unpriced_payments(72_000.0, row.created_at).unwrap(), 1);
+        let row = db.get_recent_payments(1).unwrap().remove(0);
+        assert_eq!((row.amount_usd.map(|v| v.round()), row.btc_price), (Some(1_440.0), Some(72_000.0)));
     }
 
     #[test]

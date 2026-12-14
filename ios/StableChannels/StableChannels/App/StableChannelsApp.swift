@@ -11,10 +11,6 @@ struct StableChannelsApp: App {
         WindowGroup {
             ContentView()
                 .environment(appState)
-                .task {
-                    guard NSClassFromString("XCTestCase") == nil else { return }
-                    await appState.start()
-                }
                 .onReceive(NotificationCenter.default
                     .publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
                         appState.stopNodeForBackground()
@@ -40,20 +36,15 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         guard NSClassFromString("XCTestCase") == nil else { return true }
         UNUserNotificationCenter.current().delegate = self
 
-        // Request notification permission — required for receiving stability payments while offline
-        UNUserNotificationCenter.current().requestAuthorization(
-            options: [.alert, .sound, .badge]
-        ) { granted, error in
-            if let error {
-                print("[Push] Authorization error: \(error.localizedDescription)")
-            }
-            // Register regardless — silent pushes work even without permission
-            DispatchQueue.main.async {
-                application.registerForRemoteNotifications()
-            }
-            if !granted {
-                print("[Push] Permission denied — stability payments require notifications")
-            }
+        let asksNow = OnboardingIntro.asksNotificationsAtLaunch(
+            store: OnboardingIntroStore(),
+            hasWallet: WalletFiles.existAtLaunch
+        )
+        if asksNow {
+            Task { await PushPermission.request() }
+        } else {
+            // The intro asks on its own page; silent pushes still need the token now.
+            application.registerForRemoteNotifications()
         }
 
         return true
@@ -195,6 +186,33 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         } catch {
             print("[Push] Re-registration failed: \(error.localizedDescription)")
         }
+    }
+}
+
+// MARK: - Push Permission
+
+/// The one notification permission request: at launch, or from the intro's notifications page.
+enum PushPermission {
+    /// Asks for permission (required for receiving stability payments while offline), then registers
+    /// for remote notifications whatever the answer, since silent pushes work even without permission.
+    @MainActor
+    static func request() async {
+        do {
+            let granted = try await UNUserNotificationCenter.current().requestAuthorization(
+                options: [.alert, .sound, .badge]
+            )
+            if !granted {
+                print("[Push] Permission denied: stability payments require notifications")
+            }
+        } catch {
+            print("[Push] Authorization error: \(error.localizedDescription)")
+        }
+        UIApplication.shared.registerForRemoteNotifications()
+    }
+
+    /// True until the user has answered the permission prompt.
+    static func isUndetermined() async -> Bool {
+        await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .notDetermined
     }
 }
 
