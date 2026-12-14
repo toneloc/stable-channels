@@ -335,6 +335,61 @@ final class StabilityCoordinatorTests: XCTestCase {
         XCTAssertEqual(try db.channelRepo.loadChannel(userChannelId: "chan-1")?.backingSats, 50_000)
     }
 
+    func testAwaitingLspBooksSkipsWithoutReadingChannelsOrSyncAge() {
+        let h = makeHarness()
+        h.bookHost.awaitingLspBooks = true
+
+        h.coordinator.runStabilityCheck()
+
+        XCTAssertEqual(h.bookHost.awaitsLspBooksReads, 1)
+        XCTAssertEqual(h.lightning.currentChannelReads, 0)
+        XCTAssertEqual(h.lightning.syncAgeReads, 0)
+        XCTAssertTrue(h.lightning.sentPayments.isEmpty)
+        XCTAssertEqual(h.env.auditEvents.last?.name, "STABILITY_PAYMENT_SKIPPED")
+        XCTAssertEqual(h.env.auditEvents.last?.data["reason"], "awaiting_lsp_books")
+
+        // Non-pay ticks must not touch awaitsLspBooks either.
+        var onParChannel = h.bookHost.channel
+        onParChannel.backingSats = 50_000
+        h.bookHost.applyStableChannel(onParChannel)
+        h.coordinator.runStabilityCheck()
+        XCTAssertEqual(h.bookHost.awaitsLspBooksReads, 1)
+    }
+
+    func testBookRepairMarksAwaitingLspBooksAndLogsOnFailure() {
+        var channel = makeChannel()
+        channel.backingSats = 100_000
+        channel.stableReceiverBTC = Bitcoin(sats: 60_000)
+        let h = makeHarness(channel: channel)
+        h.env.priceSnapshot = StabilityPriceSnapshot(
+            accountingPrice: 100_000.0,
+            displayPrice: 100_000.0,
+            isTrustedForAccounting: true,
+            isQuarantined: false,
+            isPriceStale: false
+        )
+        h.env.now = 1_700_000_123
+
+        h.coordinator.repairBooksAboveLiveBalance()
+
+        XCTAssertEqual(h.bookHost.saveCalls, [false])
+        XCTAssertEqual(h.bookHost.markedAwaitingLspBooks.count, 1)
+        XCTAssertEqual(h.bookHost.markedAwaitingLspBooks.first?.paymentId, "repair:chan-1:1700000123")
+        XCTAssertEqual(h.bookHost.markedAwaitingLspBooks.first?.userChannelId, "chan-1")
+
+        // When marking throws, the failure is audited without blocking the repair save.
+        var secondChannel = makeChannel()
+        secondChannel.backingSats = 100_000
+        secondChannel.stableReceiverBTC = Bitcoin(sats: 60_000)
+        h.bookHost.applyStableChannel(secondChannel)
+        h.bookHost.markAwaitingLspBooksError = FakeRepoError.writeFailed
+
+        h.coordinator.repairBooksAboveLiveBalance()
+
+        XCTAssertEqual(h.bookHost.saveCalls, [false, false])
+        XCTAssertTrue(h.env.auditEvents.contains { $0.name == "LSP_BOOKS_WAIT_MARK_FAILED" })
+    }
+
     private func makeLDKChannel(
         channelId: String,
         userChannelId: String,

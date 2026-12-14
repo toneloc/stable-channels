@@ -179,6 +179,10 @@ final class FakeStabilityBookHost: StabilityBookHost {
     var refreshCount = 0
     var loadCount = 0
     var saveCalls: [Bool] = []
+    var awaitingLspBooks = false
+    var awaitsLspBooksReads = 0
+    var markedAwaitingLspBooks: [(paymentId: String, userChannelId: String)] = []
+    var markAwaitingLspBooksError: Error?
 
     init(channel: StableChannel, repos: StabilityRepositories?) {
         self.channel = channel
@@ -199,6 +203,16 @@ final class FakeStabilityBookHost: StabilityBookHost {
     }
 
     func saveChannelToDB(preserveBacking: Bool) { saveCalls.append(preserveBacking) }
+
+    func awaitsLspBooks() -> Bool {
+        awaitsLspBooksReads += 1
+        return awaitingLspBooks
+    }
+
+    func markAwaitingLspBooks(paymentId: String, userChannelId: String) throws {
+        if let markAwaitingLspBooksError { throw markAwaitingLspBooksError }
+        markedAwaitingLspBooks.append((paymentId, userChannelId))
+    }
 
     func repairContext(price: Double) -> RepairBooksUseCase.Context {
         RepairBooksUseCase.Context(

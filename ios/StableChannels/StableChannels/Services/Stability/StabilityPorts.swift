@@ -127,6 +127,8 @@ protocol StabilityBookHost: AnyObject {
     func refreshBalancesAndPosition()
     func loadChannelFromDB()
     func saveChannelToDB(preserveBacking: Bool)
+    func awaitsLspBooks() -> Bool
+    func markAwaitingLspBooks(paymentId: String, userChannelId: String) throws
     func repairContext(price: Double) -> RepairBooksUseCase.Context
 }
 

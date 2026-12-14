@@ -147,6 +147,17 @@ final class AppStateStabilityHost: StabilityBookHost {
         appState?.saveChannelToDB(preserveBacking: preserveBacking)
     }
 
+    func awaitsLspBooks() -> Bool {
+        (try? appState?.databaseService?.channelRepo.awaitsLspBooks()) ?? true
+    }
+
+    func markAwaitingLspBooks(paymentId: String, userChannelId: String) throws {
+        try appState?.databaseService?.channelRepo.markAwaitingLspBooks(
+            paymentId: paymentId,
+            userChannelId: userChannelId
+        )
+    }
+
     func repairContext(price: Double) -> RepairBooksUseCase.Context {
         guard let appState else {
             return RepairBooksUseCase.Context(

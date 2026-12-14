@@ -33,6 +33,17 @@ extension StabilityCoordinator {
             "backing_sats": "\(channel.backingSats)",
             "btc_price": "\(price)"
         ])
+        // The repair prices what left at today's price; the LSP books it at its own. Payments to it
+        // wait for its books, as after a deferred send (a send whose success the notification
+        // extension handled has no mark of its own).
+        do {
+            try bookHost.markAwaitingLspBooks(
+                paymentId: "repair:\(channel.userChannelId):\(nowSecs)",
+                userChannelId: channel.userChannelId
+            )
+        } catch {
+            auditLog("LSP_BOOKS_WAIT_MARK_FAILED", ["error": error.localizedDescription])
+        }
     }
 
     /// Computes the stability settlement amount in whole sats, capped to spendable channel capacity

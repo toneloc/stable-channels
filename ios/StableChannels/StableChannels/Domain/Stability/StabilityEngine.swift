@@ -50,6 +50,7 @@ enum StabilitySkipReason: Equatable {
     case pendingSendInFlight
     case quarantinedPrice
     case stalePrice
+    case awaitingLspBooks
     case zeroSettlementAmount(dollarsFromPar: Double, missingReadyChannel: Bool)
     case staleLightningSync(syncAgeSecs: UInt64?, cap: SettlementCap?)
 
@@ -58,6 +59,7 @@ enum StabilitySkipReason: Equatable {
         case .databaseUnavailable, .pendingSendInFlight: return nil
         case .quarantinedPrice: return "quarantined_price"
         case .stalePrice: return "stale_price"
+        case .awaitingLspBooks: return "awaiting_lsp_books"
         case .zeroSettlementAmount: return "zero_settlement_amount"
         case .staleLightningSync: return "stale_lightning_sync"
         }
@@ -83,6 +85,7 @@ struct StabilitySnapshot: Equatable {
     let channels: [StabilityChannelState]
     let lightningSyncAgeSecs: UInt64?
     let nowSecs: Int64
+    var awaitingLspBooks: Bool = false
 }
 
 /// First-pass inputs that require neither channel capacity mapping nor an FFI sync-age read.
@@ -148,7 +151,10 @@ enum StabilityEngine {
         )
     }
 
-    static func preflight(_ inputs: StabilityPreflightInputs) -> StabilityPreflightOutcome {
+    static func preflight(
+        _ inputs: StabilityPreflightInputs,
+        readAwaitsLspBooks: () -> Bool = { false }
+    ) -> StabilityPreflightOutcome {
         guard inputs.hasDatabase else {
             return .skip(.databaseUnavailable)
         }
@@ -185,6 +191,10 @@ enum StabilityEngine {
             return .noAction(.counterpartyOwes)
         case .pay:
             break
+        }
+
+        if readAwaitsLspBooks() {
+            return .skip(.awaitingLspBooks)
         }
 
         guard inputs.nowSecs - inputs.stableChannel.lastStabilityPayment
@@ -254,7 +264,7 @@ enum StabilityEngine {
             hasAnyChannel: !snapshot.channels.isEmpty,
             stableChannel: snapshot.stableChannel,
             nowSecs: snapshot.nowSecs
-        ))
+        ), readAwaitsLspBooks: { snapshot.awaitingLspBooks })
         switch outcome {
         case .noAction(let reason):
             return .noAction(reason)

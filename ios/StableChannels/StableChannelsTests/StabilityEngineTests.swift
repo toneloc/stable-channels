@@ -47,7 +47,8 @@ final class StabilityEngineTests: XCTestCase {
         stableChannel: StableChannel? = nil,
         channels: [StabilityChannelState]? = nil,
         lightningSyncAgeSecs: UInt64? = 10,
-        nowSecs: Int64? = nil
+        nowSecs: Int64? = nil,
+        awaitingLspBooks: Bool = false
     ) -> StabilitySnapshot {
         StabilitySnapshot(
             hasDatabase: hasDatabase,
@@ -59,7 +60,8 @@ final class StabilityEngineTests: XCTestCase {
             stableChannel: stableChannel ?? makeStableChannel(),
             channels: channels ?? [makeChannel()],
             lightningSyncAgeSecs: lightningSyncAgeSecs,
-            nowSecs: nowSecs ?? baseNow
+            nowSecs: nowSecs ?? baseNow,
+            awaitingLspBooks: awaitingLspBooks
         )
     }
 
@@ -340,5 +342,17 @@ final class StabilityEngineTests: XCTestCase {
         let stableRecheck = StabilityEngine.recheckSettlement(channel: onPar, price: 200_000.0, in: [])
         XCTAssertEqual(stableRecheck.amountMsat, 0)
         XCTAssertFalse(stableRecheck.missingReadyChannel)
+    }
+
+    func testAwaitingLspBooksSkipsOnlyWhenPaying() {
+        XCTAssertEqual(
+            StabilityEngine.decide(makeSnapshot(awaitingLspBooks: true)),
+            .skip(.awaitingLspBooks)
+        )
+        let onPar = makeStableChannel(expectedUSD: 100.0, backingSats: 50_000)
+        XCTAssertEqual(
+            StabilityEngine.decide(makeSnapshot(stableChannel: onPar, awaitingLspBooks: true)),
+            .noAction(.withinThreshold)
+        )
     }
 }

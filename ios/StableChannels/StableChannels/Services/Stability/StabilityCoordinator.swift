@@ -58,7 +58,7 @@ final class StabilityCoordinator {
             hasAnyChannel: readyToEvaluate ? node.hasChannels : false,
             stableChannel: sc,
             nowSecs: now
-        ))
+        ), readAwaitsLspBooks: { [bookHost] in bookHost.awaitsLspBooks() })
 
         let dollarsFromPar: Double
         let percentFromPar: Double
