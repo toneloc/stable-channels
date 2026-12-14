@@ -65,6 +65,14 @@ class InputSanitizerTest {
     }
 
     @Test
+    fun `a digit typed before the last decimal keeps the cursor after it`() {
+        // "1.2|3" + "9" is "1.293", trimmed to "1.29": the dropped digit was after the cursor.
+        val typed = type(TextFieldValue("1.23", TextRange(3)), "9")
+        assertEquals("1.29", typed.text)
+        assertEquals(TextRange(4), typed.selection)
+    }
+
+    @Test
     fun `field value keeps the last field while it holds the text`() {
         val last = TextFieldValue("6.45", TextRange(1))
         assertEquals(last, InputSanitizer.fieldValue("6.45", last))

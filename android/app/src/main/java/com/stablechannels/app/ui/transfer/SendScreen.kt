@@ -706,8 +706,9 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
                         value = InputSanitizer.fieldValue(amountUSDStr, amountField),
                         onValueChange = {
                             amountField = InputSanitizer.decimalEdit(it)
+                            // A tap that only moves the cursor keeps Send Max.
+                            if (amountField.text != amountUSDStr) isSendMax = false
                             amountUSDStr = amountField.text
-                            isSendMax = false
                         },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         textStyle =

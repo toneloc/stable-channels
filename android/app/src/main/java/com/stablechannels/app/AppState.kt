@@ -1729,9 +1729,11 @@ class AppState(private val context: Context) : ViewModel() {
         monitoredSpliceTxid = null
         mempoolWebSocketService.disconnect()
         // Held across the check and the stop: a start that was running meanwhile has finished, and
-        // one that follows sees the stopped node, so a foreground return is never stopped behind.
+        // one that follows sees the stopped node. A return to the foreground after the teardown
+        // above
+        // still stops here: the timers are gone, and the resume's full start puts them back.
         synchronized(nodeService) {
-            if (!isInBackground || !nodeService.isRunning) return
+            if (!nodeService.isRunning) return
             Log.d("AppState", "Stopping node for background")
             nodeService.stop()
         }

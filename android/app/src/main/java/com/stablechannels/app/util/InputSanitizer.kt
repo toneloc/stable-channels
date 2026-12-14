@@ -14,14 +14,14 @@ object InputSanitizer {
 
     /**
      * An edit of a decimal amount field, sanitized by [decimal]. When that changes the text, the
-     * cursor moves by the change in length: "." becomes "0.", and a string-valued field would keep
-     * the cursor at its old index, so the next digit would land before the dot.
+     * cursor goes after the sanitized text before it: "." becomes "0.", and a string-valued field
+     * would keep the cursor at its old index, so the next digit would land before the dot.
      */
     fun decimalEdit(edit: TextFieldValue, maxDecimals: Int = 2): TextFieldValue {
         val text = decimal(edit.text, maxDecimals)
         if (text == edit.text) return edit
-        val end = (edit.selection.end + text.length - edit.text.length).coerceIn(0, text.length)
-        return TextFieldValue(text, TextRange(end))
+        val end = decimal(edit.text.take(edit.selection.end), maxDecimals).length
+        return TextFieldValue(text, TextRange(end.coerceIn(0, text.length)))
     }
 
     /**
