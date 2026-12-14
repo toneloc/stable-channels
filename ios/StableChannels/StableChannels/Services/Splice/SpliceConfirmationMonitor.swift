@@ -1,0 +1,163 @@
+import Foundation
+
+extension SpliceCoordinator {
+    // MARK: - Confirmation Monitoring & Completion
+
+    func startSpliceConfirmationMonitor(txid: String) {
+        let normalizedTxid = txid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedTxid.isEmpty else { return }
+        if monitoredSpliceTxid == normalizedTxid, spliceConfirmationTask != nil {
+            return
+        }
+
+        spliceConfirmationTask?.cancel()
+        monitoredSpliceTxid = normalizedTxid
+        let monitorGeneration = spliceGeneration
+        spliceConfirmationTask = Task { [weak self] in
+            var walletSyncedForThisTxid = false
+            while !Task.isCancelled {
+                guard let self else { return }
+                if await self.chain.isTxConfirmed(normalizedTxid) {
+                    if !walletSyncedForThisTxid {
+                        let node = self.node
+                        walletSyncedForThisTxid = await Task.detached(priority: .utility) {
+                            (try? node.syncWallets()) != nil
+                        }.value
+                    }
+                    if walletSyncedForThisTxid,
+                       self.completeConfirmedSplice(
+                           txid: normalizedTxid,
+                           expectedGeneration: monitorGeneration
+                       ) {
+                        return
+                    }
+                }
+                try? await Task.sleep(nanoseconds: self.confirmationPollIntervalNs)
+            }
+        }
+    }
+
+    func releaseStaleSpliceLock() {
+        let shouldRelease = SpliceCompletionPolicy.shouldReleaseStaleLock(
+            isSweeping: host.isSweeping,
+            hasSpliceTxid: host.spliceTxid != nil,
+            isMonitoringConfirmation: spliceConfirmationTask != nil,
+            hasPendingSpliceRow: host.isSweeping ? (try? host.currentStore()?.hasPendingSplice()) : nil
+        )
+        guard shouldRelease else { return }
+        host.isSweeping = false
+        host.pendingSplice = nil
+        auditLog("SPLICE_STALE_LOCK_RELEASED", [:])
+    }
+
+    func resumePendingSpliceConfirmation() {
+        Task { [weak self] in await self?.retryPendingSpliceFailureChecks() }
+        guard let store = host.currentStore() else { return }
+        do {
+            // Index live channel fundings once in O(C) rather than rescanning per recovery row.
+            let fundingByKey = SpliceEngine.liveFundingIndex(in: node.channels)
+            let lookup: (String, String) -> SpliceOutpoint? = { userChannelId, channelId in
+                fundingByKey[SpliceChannelLookupKey(userChannelId: userChannelId, channelId: channelId)]
+            }
+            try store.recoverReadyEvents(liveFunding: lookup)
+            try store.recoverUnboundNegotiations(liveFunding: lookup)
+        } catch {
+            auditLog("SPLICE_READY_RECOVERY_FAILED", ["error": error.localizedDescription])
+        }
+        guard let hasSplice = try? store.hasPendingSplice() else { return }
+        guard hasSplice else {
+            releaseStaleSpliceLock()
+            return
+        }
+        host.isSweeping = true
+        guard let txid = (try? store.getPendingSpliceTxid()) ?? nil else { return }
+        if node.isRunning, node.channels.isEmpty {
+            checkSpliceOfClosedChannel(txid: txid, channelId: "", userChannelId: "")
+        }
+        let alreadyMonitoring = SpliceEngine.shouldSkipGenerationBumpOnResume(
+            monitorActive: spliceConfirmationTask != nil,
+            monitoredTxid: monitoredSpliceTxid,
+            resumedTxid: txid
+        )
+        if !alreadyMonitoring {
+            spliceGeneration &+= 1
+        }
+        host.spliceTxid = txid
+        startSpliceConfirmationMonitor(txid: txid)
+    }
+
+    @discardableResult
+    func completeConfirmedSplice(
+        txid: String,
+        expectedGeneration: UInt64
+    ) -> Bool {
+        let store = host.currentStore()
+        store?.recoverCompletionAssignments()
+        let price = host.accountingBTCPrice
+        guard price > 0.0 else {
+            auditLog("SPLICE_RECONCILE_DEFERRED", ["txid": txid, "reason": "no_trusted_price"])
+            return false
+        }
+
+        host.refreshBalancesAndPosition()
+        guard let store else { return false }
+
+        var channel = host.stableChannel
+        let repair: StabilityService.RepairResult?
+        do {
+            repair = try store.reconcileBooks(&channel, price: price)
+        } catch {
+            if case DatabaseError.missingChannelRow = error {
+                host.saveChannelToDB(preserveBacking: true)
+            }
+            auditLog("SPLICE_RECONCILE_DEFERRED", [
+                "txid": txid,
+                "reason": "persistence_failed",
+                "error": error.localizedDescription
+            ])
+            return false
+        }
+        if let repair {
+            channel.lastStabilityPayment = nowSecs()
+            auditLog("SPLICE_OUT_STABLE_DEDUCTED", [
+                "usd_deducted": "\(repair.usdDeducted)",
+                "new_expected_usd": "\(channel.expectedUSD.amount)",
+                "btc_price": "\(price)"
+            ])
+        }
+        host.stableChannel = channel
+        host.saveChannelToDB(preserveBacking: true)
+
+        if spliceGeneration == expectedGeneration, let baseline = store.selfSendBaseline(
+            txid: txid,
+            baseline: host.depositBaseline,
+            onchainSats: host.onchainBalanceSats,
+            currentReceiveAddress: host.onchainReceiveAddress
+        ) {
+            host.absorbSelfSendBaseline(txid: txid, sats: baseline)
+        }
+
+        let completed = store.completeSpliceRow(txid: txid)
+        guard completed else {
+            auditLog("SPLICE_COMPLETE_DEFERRED", ["txid": txid, "reason": "db_not_completed"])
+            return false
+        }
+        host.notifyPaymentsChanged()
+        host.refreshBalancesAndPosition()
+
+        if spliceGeneration == expectedGeneration {
+            host.isSweeping = false
+            host.pendingSplice = nil
+            host.sweepOnchainStart = 0
+            if host.spliceTxid == txid { host.spliceTxid = nil }
+            monitoredSpliceTxid = nil
+            spliceConfirmationTask = nil
+            host.statusMessage = "Move confirmed"
+            host.scheduleClearConfirmedStatus()
+        } else {
+            auditLog("SPLICE_CONFIRM_STALE_GENERATION", ["txid": txid])
+        }
+        auditLog("SPLICE_CONFIRMED", ["txid": txid, "completed_row": "\(completed)"])
+        return true
+    }
+}
