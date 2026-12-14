@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use ldk_server_client::error::{LdkServerError, LdkServerErrorCode};
-use ldk_server_client::ldk_server_grpc::api::ListChannelForwardingStatsRequest;
-use ldk_server_client::ldk_server_grpc::types::ChannelForwardingStats;
+use ldk_server_client::ldk_server_grpc::api::{ListChannelForwardingStatsRequest, ListForwardedPaymentsRequest};
+use ldk_server_client::ldk_server_grpc::types::{ChannelForwardingStats, ForwardedPayment};
 use ldk_server_client::ldk_server_grpc::types::Channel;
 use stable_channels::db::{BooksCheck, CheckState, ForwardCursor, GapDirection, GapKind};
 
@@ -43,6 +43,80 @@ pub async fn forwarding_totals(
         }
     }
     Err(LdkServerError::new(LdkServerErrorCode::InternalError, "forwarding stats listing did not end"))
+}
+
+/// More pages of detailed forward history than this means the listing does not end; LDK Server keeps about two hours of it.
+const MAX_FORWARD_HISTORY_PAGES: usize = 20;
+
+/// LDK Server's detailed forward history, newest recorded first, read page by page; empty when it keeps totals only.
+pub(crate) async fn forward_history(ldk: &dyn LdkServerCalls) -> Result<Vec<ForwardedPayment>, LdkServerError> {
+    let mut history = Vec::new();
+    let mut page_token: Option<String> = None;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..MAX_FORWARD_HISTORY_PAGES {
+        let page = ldk.list_forwarded_payments(ListForwardedPaymentsRequest { page_token: page_token.clone() }).await?;
+        history.extend(page.forwarded_payments);
+        match page.next_page_token {
+            None => return Ok(history),
+            Some(token) if !seen.insert(token.clone()) => {
+                return Err(LdkServerError::new(LdkServerErrorCode::InternalError, "forward history page token repeated"));
+            }
+            Some(token) => page_token = Some(token),
+        }
+    }
+    Err(LdkServerError::new(LdkServerErrorCode::InternalError, "forward history listing did not end"))
+}
+
+/// One forward on a channel as LDK Server's detailed history records it: out of the user or into them, with its amount as LDK's totals count it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedForward {
+    pub out_of_user: bool,
+    pub msat: u64,
+    pub forwarded_at: u64,
+    pub id: String,
+}
+
+/// The `missed` forwards on `channel_id`, oldest first, in the order LDK Server's detailed `history` (newest first) recorded them; None unless the newest records on the channel are exactly the missed ones followed by the `queued` ones, each queued one's side, out of the user or into them, and amount in the inbox's order, every one recorded after `booked_at_secs`, the second the books last booked a forward.
+pub(crate) fn order_from_history(history: &[ForwardedPayment], channel_id: &str, missed: ForwardCursor, queued: &[(bool, u64)], booked_at_secs: u64) -> Option<Vec<RecordedForward>> {
+    let missed_count = usize::try_from(missed.spent_count.checked_add(missed.received_count)?).ok()?;
+    let wanted = missed_count.checked_add(queued.len())?;
+    let mut newest = Vec::with_capacity(wanted);
+    for record in history {
+        if newest.len() == wanted {
+            break;
+        }
+        let (out, into) = (record.prev_channel_id.eq_ignore_ascii_case(channel_id), record.next_channel_id.eq_ignore_ascii_case(channel_id));
+        // LDK's totals count a spend at what reached the LSP, the forward and its fee, and a receipt at what left it.
+        let msat = match (out, into) {
+            (false, false) => continue,
+            (true, false) => record.outbound_amount_forwarded_msat?.checked_add(record.total_fee_earned_msat?)?,
+            (false, true) => record.outbound_amount_forwarded_msat?,
+            (true, true) => return None,
+        };
+        // A record from the second the books last booked a forward, or before, may be one they booked.
+        if record.forwarded_at_timestamp <= booked_at_secs {
+            return None;
+        }
+        newest.push(RecordedForward { out_of_user: out, msat, forwarded_at: record.forwarded_at_timestamp, id: record.id.clone() });
+    }
+    let sums = |forwards: &[RecordedForward]| {
+        forwards.iter().fold(ForwardCursor::default(), |sum, forward| ForwardCursor {
+            spent_msat: sum.spent_msat.saturating_add(if forward.out_of_user { forward.msat } else { 0 }),
+            received_msat: sum.received_msat.saturating_add(if forward.out_of_user { 0 } else { forward.msat }),
+            spent_count: sum.spent_count + u64::from(forward.out_of_user),
+            received_count: sum.received_count + u64::from(!forward.out_of_user),
+        })
+    };
+    if newest.len() != wanted {
+        return None;
+    }
+    newest.reverse();
+    // The missed ones come before every queued one, read against the inbox's own order so a repeated amount cannot pass one off as the other; otherwise their events may still be on the way.
+    let queued_recorded = newest.split_off(missed_count);
+    if !queued_recorded.iter().map(|forward| (forward.out_of_user, forward.msat)).eq(queued.iter().copied()) {
+        return None;
+    }
+    (sums(&newest) == missed).then_some(newest)
 }
 
 pub(crate) const BOOKS_TOLERANCE_MSAT: u64 = 5_000;
@@ -949,5 +1023,60 @@ mod tests {
         assert_eq!(booked_with_queued(50_000_000, cur(2_000_500, 1, 700_000, 1)), 48_699_500);
         assert_eq!(booked_with_queued(1_000, cur(2_000_500, 1, 0, 0)), 0, "never below zero");
         assert_eq!(booked_with_queued(50_000_000, ForwardCursor::default()), 50_000_000);
+    }
+
+    #[tokio::test]
+    async fn the_forward_history_is_read_page_by_page_and_a_listing_that_never_ends_is_an_error() {
+        let fake = FakeLdkServer::new(Vec::new());
+        *fake.forwarded.lock().unwrap() = vec![ForwardedPayment { id: "a".into(), ..Default::default() }];
+        assert_eq!(forward_history(&fake).await.unwrap().len(), 1);
+        // The fake hands back the same token every time.
+        *fake.forward_next_page_token.lock().unwrap() = Some("7".into());
+        assert!(forward_history(&fake).await.is_err());
+    }
+
+    #[test]
+    fn missed_forwards_are_ordered_only_when_the_newest_records_are_exactly_them() {
+        const USER: &str = "2a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40414243444546474849";
+        const ROUTE: &str = "4a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263646566676869";
+        let record = |id: &str, out_of_user: bool, msat: u64, fee: u64, at: u64| {
+            let (prev, next) = if out_of_user { (USER, ROUTE) } else { (ROUTE, USER) };
+            ForwardedPayment {
+                id: id.into(),
+                prev_channel_id: prev.into(),
+                next_channel_id: next.into(),
+                outbound_amount_forwarded_msat: Some(msat),
+                total_fee_earned_msat: Some(fee),
+                forwarded_at_timestamp: at,
+                ..Default::default()
+            }
+        };
+        let other = ForwardedPayment { id: "o".into(), prev_channel_id: ROUTE.into(), next_channel_id: "7a".repeat(32), forwarded_at_timestamp: 1_764_200_300, ..Default::default() };
+        // A spend's fee counts in LDK's totals with it.
+        let missed = cur(10_000_250, 1, 15_000_000, 1);
+        let history = [record("r", false, 15_000_000, 0, 1_764_200_200), other.clone(), record("s", true, 10_000_000, 250, 1_764_200_100), record("old", false, 4_000, 0, 1_764_100_000)];
+        let ordered = order_from_history(&history, USER, missed, &[], 1_764_200_000).unwrap();
+        assert_eq!(ordered.iter().map(|forward| (forward.id.as_str(), forward.out_of_user, forward.msat)).collect::<Vec<_>>(), [("s", true, 10_000_250), ("r", false, 15_000_000)]);
+        // The id is matched in either case.
+        assert!(order_from_history(&history, &USER.to_uppercase(), missed, &[], 1_764_200_000).is_some());
+        // A record the books may already hold, sums that differ, too few records, or a forward on both sides: no order.
+        assert_eq!(order_from_history(&history, USER, missed, &[], 1_764_200_100), None);
+        assert_eq!(order_from_history(&history, USER, cur(10_000_000, 1, 15_000_000, 1), &[], 1_764_200_000), None);
+        assert_eq!(order_from_history(&history[..2], USER, missed, &[], 1_764_200_000), None);
+        let looped = [ForwardedPayment { next_channel_id: USER.into(), ..record("x", true, 1, 0, 1_764_200_400) }];
+        assert_eq!(order_from_history(&looped, USER, cur(1, 1, 0, 0), &[], 1_764_200_000), None);
+        // Queued forwards newer than the missed ones are passed over.
+        let queued = [(false, 5_000)];
+        let with_queued = [record("q", false, 5_000, 0, 1_764_200_250), history[0].clone(), history[2].clone()];
+        assert_eq!(order_from_history(&with_queued, USER, missed, &queued, 1_764_200_000).map(|forwards| forwards.len()), Some(2));
+        // A queued forward between the missed ones leaves their order to the inbox.
+        let between = [history[0].clone(), record("q", false, 5_000, 0, 1_764_200_150), history[2].clone()];
+        assert_eq!(order_from_history(&between, USER, missed, &queued, 1_764_200_000), None);
+        // A missed spend whose amount a queued one repeats is placed by the inbox's order, not by the amounts alone.
+        let spend = cur(10_000_000, 1, 0, 0);
+        let repeated = [record("c", true, 10_000_000, 0, 1_764_200_300), record("b", false, 5_000, 0, 1_764_200_200), record("a", true, 10_000_000, 0, 1_764_200_100)];
+        assert_eq!(order_from_history(&repeated, USER, spend, &[(true, 10_000_000), (false, 5_000)], 1_764_200_000), None, "the spend on the way is the newest");
+        let first = order_from_history(&repeated, USER, spend, &[(false, 5_000), (true, 10_000_000)], 1_764_200_000).unwrap();
+        assert_eq!(first.iter().map(|forward| forward.id.as_str()).collect::<Vec<_>>(), ["a"]);
     }
 }

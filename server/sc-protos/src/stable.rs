@@ -67,7 +67,7 @@ pub struct StableChannelInfo {
 	/// Sats of gap the operator kept, on the books and on the backing together; None until the books start.
 	#[prost(uint64, optional, tag = "15")]
 	pub books_accepted_gap_sats: ::core::option::Option<u64>,
-	/// Which figure the gap is: balance (the user holds less than the books) or backing (the stable part stands above them); None without one, or when the check did not record it.
+	/// Which figure the gap is: balance (the user holds less than the books) or backing (the stable part stands above them), or order when missed spends and receipts were booked without their order and the channel is paused until the operator settles it; None without one, or when the check did not record it.
 	#[prost(string, optional, tag = "16")]
 	pub books_gap_kind: ::core::option::Option<::prost::alloc::string::String>,
 }
@@ -135,7 +135,7 @@ pub struct ReleaseStabilityPaymentResponse {
 pub struct ResolveBooksGapRequest {
 	#[prost(string, tag = "1")]
 	pub channel_id: ::prost::alloc::string::String,
-	/// 1 counts the gap as the user's spend, 2 as a payment to the LSP, 3 keeps the books; anything else is refused.
+	/// 1 counts the gap as the user's spend, 2 as a payment to the LSP, 3 keeps the books; for missed spends and receipts booked without their order, 4 settles them as spends first and 5 as receipts first, the gap being the cut; anything else is refused.
 	#[prost(int32, tag = "2")]
 	pub choice: i32,
 	/// False returns the figures and changes nothing; true applies the choice to the figures the preview showed.

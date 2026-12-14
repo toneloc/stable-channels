@@ -731,6 +731,9 @@ async fn report_interrupted(inbox: &Inbox) {
         record_interrupted(row, again, requeued_before).await;
         if again {
             until_done("requeue_interrupted_event", row.id, || inbox.requeue(row.id)).await;
+        } else if matches!(row.entry, Entry::Event(_)) {
+            // An event that is not handled again is reconciled in its place, as a dropped one is, so what it would have booked comes before the events after it.
+            until_done("drop_interrupted_event", row.id, || inbox.turn_into_gap(row.id)).await;
         } else {
             until_done("drop_interrupted_event", row.id, || inbox.finish(row.id)).await;
         }
@@ -1156,8 +1159,8 @@ async fn reconcile(
     // The books need no price, so the list is reloaded whatever the price cache holds.
     let btc_price = stable_channels::price_feeds::get_fresh_cached_price_no_fetch();
     mgr.reconcile_from_grpc(ldk, btc_price).await;
-    // A forward whose event the gap lost is booked from LDK's totals before the events after it are handled.
-    mgr.catch_up_forwards_after_reconnect(ldk, btc_price).await;
+    // A forward whose event the gap lost is booked from LDK's totals before the events after it are handled; until it is, they wait.
+    let caught_up = mgr.catch_up_forwards_after_reconnect(ldk, btc_price).await;
     drop(mgr);
     let counts = crate::backfill::reconcile_event_history(ldk, db, health.gap.as_ref().map(|gap| gap.0)).await;
     let reconciliation_complete = reconciliation_allows_health(&counts);
@@ -1179,7 +1182,7 @@ async fn reconcile(
         },
     };
     health.reconciliation_finished(&counts, reconciliation, result_recorded);
-    counts.settlement_outcomes_safe
+    counts.settlement_outcomes_safe && caught_up
 }
 
 /// Run one event's handler under the manager lock, recording that it started only once the lock is held; also returns how long that record took.
@@ -1205,6 +1208,8 @@ where
         drop(mgr);
         return (DispatchOutcome::NotMarked, marking);
     }
+    // A lost place's window ends before the first event after the ones waiting then.
+    mgr.close_order_windows();
     let btc_price = stable_channels::price_feeds::get_fresh_cached_price_no_fetch();
     let outcome = dispatch_event(envelope.event, &mut mgr, db, ldk, btc_price, received_ms).await;
     drop(mgr);
@@ -1508,7 +1513,7 @@ pub(crate) async fn dispatch_event(
                 "SPLICE_NEGOTIATION_FAILED",
                 crate::channel_audit::splice_failed_audit_data(&e),
             );
-            crate::queued_splice::on_splice_negotiation_failed(db, &e.user_channel_id, crate::revenue::now_secs());
+            crate::queued_splice::on_splice_negotiation_failed(db, &e.user_channel_id, crate::revenue::now_secs(), received_ms);
         },
         // prost decodes a oneof variant this pin does not know as None.
         None => warn!("[event_loop] unrecognized event variant; LDK Server is likely newer than this daemon's ldk-server-client pin"),
@@ -2837,7 +2842,7 @@ mod tests {
         assert_eq!(interrupted[1]["handled_again"], false);
         assert_eq!(interrupted[1]["requeued_before"], true);
         assert_ne!(interrupted[0]["dedup_key"], interrupted[1]["dedup_key"], "the drop gets its own record");
-        assert_eq!(inbox.oldest().unwrap(), None, "dropped, not handled a third time");
+        assert_eq!(inbox.oldest().unwrap().map(|row| (row.id, row.entry)), Some((id, Entry::Dropped(1))), "not handled a third time; reconciled in its place");
     }
 
     #[tokio::test]
@@ -3059,7 +3064,10 @@ mod tests {
         assert_eq!(interrupted[0].1["received_ms"], 41);
         assert!(interrupted[0].1["payment_id"].is_null());
         assert_eq!(interrupted[0].1["handled_again"], false);
-        assert_eq!(inbox.oldest().unwrap().unwrap().entry, Entry::Event(claimable("pay-0")), "the forward isn't replayed, the next row is");
+        let marker = inbox.oldest().unwrap().unwrap();
+        assert_eq!((marker.id, &marker.entry, marker.started), (forward, &Entry::Dropped(1), false), "the forward isn't replayed; it is reconciled in its place, before the next row");
+        inbox.finish(forward).unwrap();
+        assert_eq!(inbox.oldest().unwrap().unwrap().entry, Entry::Event(claimable("pay-0")));
     }
 
     #[tokio::test(start_paused = true)]
@@ -3086,7 +3094,7 @@ mod tests {
         record_interrupted(&stopped.interrupted().unwrap()[0], false, false).await;
         drop(stopped);
         let inbox = start_inbox(dir.path()).await;
-        assert_eq!(inbox.oldest().unwrap(), None, "dropped once recorded");
+        assert_eq!(inbox.oldest().unwrap().map(|row| row.entry), Some(Entry::Dropped(1)), "reconciled in its place once recorded");
         let recorded: i64 = ledger.query_row("SELECT COUNT(*) FROM ledger_events WHERE event_type = 'EVENT_INTERRUPTED'", [], |row| row.get(0)).unwrap();
         assert_eq!(recorded, 1, "recorded once, though written twice");
     }

@@ -28,6 +28,11 @@ const RESOLVE_CHOICES: [(i32, &str, &str); 3] = [
 	(2, "The user paid the LSP", "Set the books to the balance and lower the stable part; the target is kept."),
 	(3, "Keep the books", "Keep the books and the gap; payments resume, and the alarm returns only if the gap grows."),
 ];
+/// The two ways to settle missed forwards the LSP booked without their order.
+const ORDER_CHOICES: [(i32, &str, &str); 2] = [
+	(4, "The spends came first", "Cut the stable part as if the missed spends came first; the target comes down with it."),
+	(5, "The receipts came first", "Count the missed receipts first, which usually keeps the stable part and the target; payments resume."),
+];
 const PAID_THE_LSP_NEXT: &str = "The next stability check tops the stable part back up to the target at the current price.";
 
 #[derive(Clone, PartialEq)]
@@ -79,6 +84,7 @@ fn paused_line(gap_kind: Option<&str>, since_ms: Option<i64>, gap_sats: u64) -> 
 	let gap = format_sats(gap_sats);
 	match gap_kind {
 		Some("backing") => format!("Paused{since}: the stable part is {gap} sats above the books"),
+		Some("order") => format!("Paused{since}: forwards the LSP missed were booked without their order"),
 		_ => format!("Paused{since}: the user holds {gap} sats less than the books"),
 	}
 }
@@ -379,9 +385,11 @@ pub fn ResolveBooksGapDialog() -> Element {
 	// Only figures for the choice now picked can be confirmed.
 	let preview = form.preview.clone().filter(|preview| form.choice == Some(preview.choice));
 	let line = paused_line(form.gap_kind.as_deref(), form.since_ms, form.gap_sats);
+	let order = form.gap_kind.as_deref() == Some("order");
+	let choices = if order { ORDER_CHOICES.to_vec() } else { RESOLVE_CHOICES.to_vec() };
 	rsx! {
 		Modal {
-			title: "Resolve the gap on this channel",
+			title: if order { "Settle the order of missed payments" } else { "Resolve the gap on this channel" },
 			sub: "Nothing changes until you confirm",
 			icon: rsx! { Bubble { icon: "alert", tone: "orange" } },
 			onclose: move |_| cancel(),
@@ -401,7 +409,7 @@ pub fn ResolveBooksGapDialog() -> Element {
 			}
 			p { class: "small", "{line}" }
 			div { class: "stack tight",
-				for (choice, title, effect) in RESOLVE_CHOICES {
+				for (choice, title, effect) in choices {
 					label { key: "{choice}", class: "toggle-row", style: "justify-content: flex-start; cursor: pointer;",
 						input {
 							r#type: "radio",
@@ -423,8 +431,10 @@ pub fn ResolveBooksGapDialog() -> Element {
 			if let Some(preview) = preview {
 				div { class: "kv",
 					Kv { label: "Books now", "{format_sats(preview.figures.booked_sats)} sats" }
-					Kv { label: "Balance now", "{format_sats(preview.figures.actual_sats)} sats" }
-					Kv { label: "Gap now", "{format_sats(preview.figures.gap_sats)} sats" }
+					if !order {
+						Kv { label: "Balance now", "{format_sats(preview.figures.actual_sats)} sats" }
+					}
+					Kv { label: if order { "Cut" } else { "Gap now" }, "{format_sats(preview.figures.gap_sats)} sats" }
 					if let Some(usd) = preview.figures.new_expected_usd {
 						Kv { label: "Target after", "{format_usd(usd)}" }
 					}

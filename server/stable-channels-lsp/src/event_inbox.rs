@@ -198,6 +198,25 @@ impl Inbox {
         tx.commit()
     }
 
+    /// Turns an interrupted event that is not handled again into a marker for one dropped event, in its place: the reconciliation at it books what the event would have, before the events after it.
+    pub(crate) fn turn_into_gap(&self, id: i64) -> rusqlite::Result<()> {
+        self.lock().execute("UPDATE events SET kind = 'dropped', payload = NULL, dropped = 1, started = 0 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Whether a marker for a gap in the stream, a reconnect or dropped events, or a row that cannot be read and is handled as one, is still to be handled: the reconciliation at it books what the gap lost, before the events after it.
+    pub(crate) fn gap_waiting(&self) -> rusqlite::Result<bool> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT id, kind, payload, dropped, received_ms, started FROM events ORDER BY id")?;
+        let mut rows = stmt.query_map([], read_row)?;
+        rows.try_fold(false, |found, row| Ok(found || !matches!(row?.entry, Entry::Event(_))))
+    }
+
+    /// The newest row saved, or None when the inbox is empty.
+    pub(crate) fn newest_id(&self) -> rusqlite::Result<Option<i64>> {
+        self.lock().query_row("SELECT MAX(id) FROM events", [], |row| row.get(0))
+    }
+
     /// Whether this row was already queued again after an interruption.
     pub(crate) fn requeued_before(&self, id: i64) -> rusqlite::Result<bool> {
         self.lock().query_row("SELECT EXISTS (SELECT 1 FROM reruns WHERE id = ?1)", [id], |row| row.get(0))
@@ -244,27 +263,44 @@ impl Inbox {
 
     /// Forwards in events not yet started, per channel, in one read: those LDK counts in its totals, then those it leaves out, each summed as the forward handler books them: out of the first incoming channel with any fee, into the first outgoing one only with a known fee.
     pub(crate) fn waiting_forwards(&self) -> rusqlite::Result<(HashMap<String, ForwardCursor>, HashMap<String, ForwardCursor>)> {
+        self.waiting_forwards_in_order().map(|(counted, uncounted, _)| (counted, uncounted))
+    }
+
+    /// The waiting forwards as `waiting_forwards` reads them, with each channel's counted ones in the inbox's order: out of the user or into them, and the amount.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn waiting_forwards_in_order(
+        &self,
+    ) -> rusqlite::Result<(HashMap<String, ForwardCursor>, HashMap<String, ForwardCursor>, HashMap<String, Vec<(bool, u64)>>)> {
         use ldk_server_client::ldk_server_grpc::events::event_envelope::Event as EventVariant;
         let conn = self.lock();
         let mut stmt = conn.prepare("SELECT id, kind, payload, dropped, received_ms, started FROM events WHERE kind = 'event' AND started = 0 ORDER BY id")?;
         let rows = stmt.query_map([], read_row)?;
         let (mut counted, mut uncounted): (HashMap<String, ForwardCursor>, HashMap<String, ForwardCursor>) = (HashMap::new(), HashMap::new());
+        let mut order: HashMap<String, Vec<(bool, u64)>> = HashMap::new();
         for row in rows {
             let Entry::Event(EventEnvelope { event: Some(EventVariant::PaymentForwarded(e)) }) = row?.entry else { continue };
-            let totals = if crate::books::counted_by_ldk(e.prev_htlcs.len(), e.next_htlcs.len(), e.total_fee_earned_msat) { &mut counted } else { &mut uncounted };
+            let is_counted = crate::books::counted_by_ldk(e.prev_htlcs.len(), e.next_htlcs.len(), e.total_fee_earned_msat);
+            let totals = if is_counted { &mut counted } else { &mut uncounted };
             let fee = e.total_fee_earned_msat;
             if let Some(prev) = e.prev_htlcs.first() {
+                let msat = e.outbound_amount_forwarded_msat.saturating_add(fee.unwrap_or(0));
                 let spent = totals.entry(prev.channel_id.clone()).or_default();
-                spent.spent_msat = spent.spent_msat.saturating_add(e.outbound_amount_forwarded_msat.saturating_add(fee.unwrap_or(0)));
+                spent.spent_msat = spent.spent_msat.saturating_add(msat);
                 spent.spent_count += 1;
+                if is_counted {
+                    order.entry(prev.channel_id.clone()).or_default().push((true, msat));
+                }
             }
             if let (Some(next), Some(_)) = (e.next_htlcs.first(), fee) {
                 let received = totals.entry(next.channel_id.clone()).or_default();
                 received.received_msat = received.received_msat.saturating_add(e.outbound_amount_forwarded_msat);
                 received.received_count += 1;
+                if is_counted {
+                    order.entry(next.channel_id.clone()).or_default().push((false, e.outbound_amount_forwarded_msat));
+                }
             }
         }
-        Ok((counted, uncounted))
+        Ok((counted, uncounted, order))
     }
 
     /// Saved events and their payload bytes, markers excluded.
@@ -484,6 +520,34 @@ mod tests {
                 ..Default::default()
             })),
         })
+    }
+
+    #[test]
+    fn the_newest_row_is_the_last_saved() {
+        let inbox = Inbox::in_memory();
+        assert_eq!(inbox.newest_id().unwrap(), None);
+        inbox.save(&[(Entry::Connected, 0), (forwarded(&["aa"], &["cc"], 10_000, Some(0)), 0)]).unwrap();
+        let first = inbox.oldest().unwrap().unwrap().id;
+        assert_eq!(inbox.newest_id().unwrap(), Some(first + 1));
+    }
+
+    #[test]
+    fn waiting_forwards_keep_each_channels_counted_ones_in_order() {
+        let inbox = Inbox::in_memory();
+        inbox.save(&[(forwarded(&["aa"], &["cc"], 10_000, Some(5)), 0), (forwarded(&["cc"], &["aa"], 4_000, Some(1)), 0), (forwarded(&["aa"], &["cc"], 7_000, None), 0)]).unwrap();
+        let (_, _, order) = inbox.waiting_forwards_in_order().unwrap();
+        assert_eq!(order["aa"], [(true, 10_005), (false, 4_000)]);
+        assert_eq!(order["cc"], [(false, 10_000), (true, 4_001)]);
+    }
+
+    #[test]
+    fn a_row_that_cannot_be_read_waits_as_a_gap() {
+        let inbox = Inbox::in_memory();
+        inbox.save(&[(forwarded(&["aa"], &["cc"], 10_000, Some(0)), 0)]).unwrap();
+        let id = inbox.oldest().unwrap().unwrap().id;
+        assert!(!inbox.gap_waiting().unwrap());
+        inbox.lock_for_test().execute("UPDATE events SET payload = x'ff' WHERE id = ?1", [id]).unwrap();
+        assert!(inbox.gap_waiting().unwrap());
     }
 
     #[test]

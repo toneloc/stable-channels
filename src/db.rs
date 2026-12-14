@@ -470,6 +470,51 @@ pub struct ManualSplice {
     pub made_at: i64,
     /// Which way the splice moves the channel's value; None on a note saved before notes kept it.
     pub direction: Option<SpliceDirection>,
+    /// Each press on this funding the node may still hold, oldest first; a note saved before presses were kept has one.
+    pub presses: Vec<ManualPress>,
+}
+
+/// Least a hand-made splice's value change may differ from its amount by: a splice-out's fee, or a splice-in's change and fee.
+const MANUAL_SPLICE_SLACK_SATS: u64 = 10_000;
+
+/// One press of the operator's splice button: when, which way, and for how much; no amount for a splice-in of all the wallet's funds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManualPress {
+    pub made_at: i64,
+    pub direction: SpliceDirection,
+    pub amount_sats: Option<u64>,
+}
+
+impl ManualPress {
+    /// Whether the channel's value moving from `before_sats` to `after_sats` could be this press's splice: its way, by its amount within a tenth or the slack; a press without an amount fits any change its way.
+    pub fn fits(&self, before_sats: u64, after_sats: u64) -> bool {
+        if SpliceDirection::of_change(before_sats, after_sats) != Some(self.direction) {
+            return false;
+        }
+        let Some(amount) = self.amount_sats else { return true };
+        let slack = (amount / 10).max(MANUAL_SPLICE_SLACK_SATS);
+        match self.direction {
+            // A splice-out pays its fee from the channel on top of the amount.
+            SpliceDirection::Out => (amount..=amount.saturating_add(slack)).contains(&(before_sats - after_sats)),
+            SpliceDirection::In => (after_sats - before_sats).abs_diff(amount) <= slack,
+        }
+    }
+}
+
+/// A press as the note's `presses` column keeps it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedPress {
+    at: i64,
+    way: String,
+    sats: Option<u64>,
+}
+
+fn presses_to_json(presses: &[ManualPress]) -> String {
+    let saved: Vec<SavedPress> = presses
+        .iter()
+        .map(|press| SavedPress { at: press.made_at, way: press.direction.as_str().to_owned(), sats: press.amount_sats })
+        .collect();
+    serde_json::to_string(&saved).unwrap_or_else(|_| "[]".to_owned())
 }
 
 /// Which way a splice moves a channel's value.
@@ -1132,6 +1177,8 @@ impl Database {
         )?;
         // The way the noted splice moves the value; a note saved before this column has none.
         let _ = conn.execute("ALTER TABLE manual_splices ADD COLUMN direction TEXT", []);
+        // Each press on the noted funding as JSON, so a lock is matched to a press by its way and amount; a note saved before this column has none.
+        let _ = conn.execute("ALTER TABLE manual_splices ADD COLUMN presses TEXT", []);
 
         // When the LSP's wallet last funded a splice-in. Its wallet takes a while to see the funds that splice
         // spent, so the next splice-in waits until the wallet has synced since. One row.
@@ -1489,15 +1536,14 @@ impl Database {
         rows.collect()
     }
 
-    /// Notes a splice the operator made by hand on the channel, with the funding it was on, unless the channel's
+    /// Notes a press of the operator's splice button on the channel, with the funding it was on, unless the channel's
     /// queued row `holds_channel`; the check and the note are one transaction, so a request saved meanwhile is seen.
-    /// A later note replaces an earlier one, and says so. A splice-in's note also marks the LSP's wallet as funding a splice-in now.
+    /// A press on the funding of an earlier note joins its presses, since the node may hold either; one on another funding replaces it. Says whether a note existed. A splice-in's note also marks the LSP's wallet as funding a splice-in now.
     pub fn note_manual_splice_unless(
         &self,
         user_channel_id: &str,
         channel_funding_txo: &str,
-        direction: SpliceDirection,
-        now: i64,
+        press: ManualPress,
         holds_channel: impl Fn(&QueuedSplice) -> bool,
     ) -> SqliteResult<ManualNoteOutcome> {
         let mut conn = self.conn.lock().unwrap();
@@ -1506,10 +1552,14 @@ impl Database {
             tx.commit()?;
             return Ok(ManualNoteOutcome::Blocked(row));
         }
-        let existed = Self::manual_splice_on(&tx, user_channel_id)?.is_some();
+        let earlier = Self::manual_splice_on(&tx, user_channel_id)?;
+        let existed = earlier.is_some();
+        let mut presses = earlier.filter(|note| note.channel_funding_txo == channel_funding_txo).map(|note| note.presses).unwrap_or_default();
+        presses.push(press);
+        let (now, direction) = (press.made_at, press.direction);
         tx.execute(
-            "INSERT OR REPLACE INTO manual_splices (user_channel_id, channel_funding_txo, made_at, direction) VALUES (?1, ?2, ?3, ?4)",
-            params![user_channel_id, channel_funding_txo, now, direction.as_str()],
+            "INSERT OR REPLACE INTO manual_splices (user_channel_id, channel_funding_txo, made_at, direction, presses) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![user_channel_id, channel_funding_txo, now, direction.as_str(), presses_to_json(&presses)],
         )?;
         // A splice-out takes its funds from the channel, not the LSP's wallet.
         if direction == SpliceDirection::In {
@@ -1521,19 +1571,72 @@ impl Database {
 
     fn manual_splice_on(conn: &Connection, user_channel_id: &str) -> SqliteResult<Option<ManualSplice>> {
         conn.query_row(
-            "SELECT user_channel_id, channel_funding_txo, made_at, direction FROM manual_splices WHERE user_channel_id = ?1",
+            "SELECT user_channel_id, channel_funding_txo, made_at, direction, presses FROM manual_splices WHERE user_channel_id = ?1",
             params![user_channel_id],
             |row| {
                 let direction: Option<String> = row.get(3)?;
-                Ok(ManualSplice {
-                    user_channel_id: row.get(0)?,
-                    channel_funding_txo: row.get(1)?,
-                    made_at: row.get(2)?,
-                    direction: direction.as_deref().and_then(SpliceDirection::parse),
-                })
+                let direction = direction.as_deref().and_then(SpliceDirection::parse);
+                let made_at: i64 = row.get(2)?;
+                let saved: Option<String> = row.get(4)?;
+                // A note saved before presses were kept is its one press, and one saved before the way was kept was a splice-in; an unreadable list is that press too.
+                let presses = saved
+                    .and_then(|json| serde_json::from_str::<Vec<SavedPress>>(&json).ok())
+                    .map(|saved| {
+                        saved
+                            .into_iter()
+                            .filter_map(|press| SpliceDirection::parse(&press.way).map(|direction| ManualPress { made_at: press.at, direction, amount_sats: press.sats }))
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|presses| !presses.is_empty())
+                    .unwrap_or_else(|| vec![ManualPress { made_at, direction: direction.unwrap_or(SpliceDirection::In), amount_sats: None }]);
+                Ok(ManualSplice { user_channel_id: row.get(0)?, channel_funding_txo: row.get(1)?, made_at, direction, presses })
             },
         )
         .optional()
+    }
+
+    /// Takes the presses `drop` names off the channel's note, and the note once none is left; how many it took.
+    fn drop_manual_presses(&self, user_channel_id: &str, mut drop: impl FnMut(&ManualPress) -> bool) -> SqliteResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(note) = Self::manual_splice_on(&tx, user_channel_id)? else {
+            tx.commit()?;
+            return Ok(0);
+        };
+        let (dropped, kept): (Vec<ManualPress>, Vec<ManualPress>) = note.presses.into_iter().partition(|press| drop(press));
+        if dropped.is_empty() {
+            tx.commit()?;
+            return Ok(0);
+        }
+        match kept.iter().max_by_key(|press| press.made_at) {
+            None => {
+                tx.execute("DELETE FROM manual_splices WHERE user_channel_id = ?1", params![user_channel_id])?;
+            }
+            Some(last) => {
+                tx.execute(
+                    "UPDATE manual_splices SET made_at = ?2, direction = ?3, presses = ?4 WHERE user_channel_id = ?1",
+                    params![user_channel_id, last.made_at, last.direction.as_str(), presses_to_json(&kept)],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(dropped.len())
+    }
+
+    /// The node refused `press`, so its splice will never lock: takes it off the channel's note, and the note once none is left. Whether it was there.
+    pub fn drop_manual_press(&self, user_channel_id: &str, press: &ManualPress) -> SqliteResult<bool> {
+        let mut taken = false;
+        let dropped = self.drop_manual_presses(user_channel_id, |noted| {
+            let first = !taken && noted == press;
+            taken |= first;
+            first
+        });
+        dropped.map(|count| count > 0)
+    }
+
+    /// The node reported a failed splice negotiation at `received_ms`: every press made before it is over, since the node holds one splice of its own at a time. How many it took off.
+    pub fn drop_manual_presses_before(&self, user_channel_id: &str, received_ms: i64) -> SqliteResult<usize> {
+        self.drop_manual_presses(user_channel_id, |press| press.made_at.saturating_mul(1000) < received_ms)
     }
 
     /// The splice made by hand on the channel that the queue has not yet seen through, if any.
@@ -1548,7 +1651,7 @@ impl Database {
         Ok(conn.execute("DELETE FROM manual_splices WHERE user_channel_id = ?1", params![user_channel_id])? > 0)
     }
 
-    /// Whether the LSP made the splice that moved the channel from `value_before_sats` onto `funding_txo`: the node reported negotiating it, the channel's queued splice-in names that funding, or a splice made by hand the same way is newer than the channel's books and their last splice.
+    /// Whether the LSP made the splice that moved the channel from `value_before_sats` onto `funding_txo`: the node reported negotiating it, the channel's queued splice-in names that funding, or a press of the splice button that fits the change is newer than the channel's books and their last splice.
     pub fn lsp_made_splice(&self, uid: u128, funding_txo: &str, value_before_sats: u64, value_after_sats: u64) -> SqliteResult<bool> {
         let conn = self.conn.lock().unwrap();
         let key = uid.to_string();
@@ -1569,15 +1672,17 @@ impl Database {
                 return Ok(true);
             }
         }
-        // A note outlives its lock until a later request, a close or a cancel clears it, so one the books have moved past is spent.
-        let change = SpliceDirection::of_change(value_before_sats, value_after_sats);
-        match Self::manual_splice_on(&conn, &key)? {
-            // A note names the way its splice moves the value, so a change the other way is not it; one saved before notes kept the way was a splice-in.
-            Some(manual) if manual.channel_funding_txo != funding_txo && Some(manual.direction.unwrap_or(SpliceDirection::In)) == change => {
-                booked_balance::noted_since_books(&conn, &key, manual.made_at)
+        // A note outlives its lock until a later request, a close or a cancel clears it, so a press the books have moved past is spent.
+        let Some(manual) = Self::manual_splice_on(&conn, &key)?.filter(|manual| manual.channel_funding_txo != funding_txo) else {
+            return Ok(false);
+        };
+        // A press names the way and amount of its splice, so a change the other way or of another size is not it.
+        for press in manual.presses.iter().filter(|press| press.fits(value_before_sats, value_after_sats)) {
+            if booked_balance::noted_since_books(&conn, &key, press.made_at)? {
+                return Ok(true);
             }
-            _ => Ok(false),
         }
+        Ok(false)
     }
 
     /// Notes that the LSP's wallet is funding a splice-in made at `at`, on any channel, inside the write that lets the call go out. A later time never goes back, and a call the node then refuses keeps it: moving it back could hide a splice made meanwhile.
@@ -9772,27 +9877,38 @@ mod tests {
         assert!(matches!(db.queue_splice_in("7", "peer", 20_000, 202 + 120, 120, "failed event", None).unwrap(), QueueSpliceOutcome::Queued(_)));
     }
 
+    /// A press of the splice button with no amount, as for all the wallet's funds.
+    fn hand_press(made_at: i64, direction: SpliceDirection) -> ManualPress {
+        ManualPress { made_at, direction, amount_sats: None }
+    }
+
     #[test]
     fn manual_splice_note_is_one_per_channel_until_it_is_cleared_and_keeps_a_request_off_its_funding() {
         let db = Database::open_in_memory().unwrap();
         assert!(db.load_manual_splice("7").unwrap().is_none());
         assert!(!db.clear_manual_splice("7").unwrap(), "nothing to clear");
-        assert_eq!(db.note_manual_splice_unless("7", "aa:0", SpliceDirection::In, 100, |_| true).unwrap(), ManualNoteOutcome::Noted { existed: false }, "no row, so nothing holds the channel");
+        assert_eq!(db.note_manual_splice_unless("7", "aa:0", hand_press(100, SpliceDirection::In), |_| true).unwrap(), ManualNoteOutcome::Noted { existed: false }, "no row, so nothing holds the channel");
         assert_eq!(
             db.load_manual_splice("7").unwrap(),
-            Some(ManualSplice { user_channel_id: "7".into(), channel_funding_txo: "aa:0".into(), made_at: 100, direction: Some(SpliceDirection::In) })
+            Some(ManualSplice {
+                user_channel_id: "7".into(),
+                channel_funding_txo: "aa:0".into(),
+                made_at: 100,
+                direction: Some(SpliceDirection::In),
+                presses: vec![hand_press(100, SpliceDirection::In)],
+            })
         );
         // A request on the funding the note was made on is refused inside the save; one on another funding, or with none seen, goes through.
         assert!(matches!(db.queue_splice_in("7", "peer", 10_000, 101, 0, "", Some("aa:0")).unwrap(), QueueSpliceOutcome::ManualPending(ref note) if note.made_at == 100));
         assert!(db.load_queued_splice("7").unwrap().is_none());
         let QueueSpliceOutcome::Queued(row) = db.queue_splice_in("7", "peer", 10_000, 102, 0, "", Some("bb:0")).unwrap() else { panic!("not queued") };
         // A later splice by hand replaces the note and says so, unless the channel's row holds the channel.
-        assert_eq!(db.note_manual_splice_unless("7", "bb:1", SpliceDirection::Out, 103, |held| held.request_id == row.request_id).unwrap(), ManualNoteOutcome::Blocked(row.clone()));
+        assert_eq!(db.note_manual_splice_unless("7", "bb:1", hand_press(103, SpliceDirection::Out), |held| held.request_id == row.request_id).unwrap(), ManualNoteOutcome::Blocked(row.clone()));
         assert_eq!(db.load_manual_splice("7").unwrap().map(|note| note.made_at), Some(100), "unchanged");
         assert_eq!(db.last_lsp_wallet_splice_at().unwrap(), Some(100), "a held press makes no splice-in, so the wallet is not marked");
-        assert_eq!(db.note_manual_splice_unless("7", "bb:1", SpliceDirection::Out, 104, |_| false).unwrap(), ManualNoteOutcome::Noted { existed: true });
+        assert_eq!(db.note_manual_splice_unless("7", "bb:1", hand_press(104, SpliceDirection::Out), |_| false).unwrap(), ManualNoteOutcome::Noted { existed: true });
         assert_eq!(db.last_lsp_wallet_splice_at().unwrap(), Some(100), "a splice-out spends nothing from the wallet");
-        assert_eq!(db.note_manual_splice_unless("8", "cc:0", SpliceDirection::In, 105, |_| false).unwrap(), ManualNoteOutcome::Noted { existed: false });
+        assert_eq!(db.note_manual_splice_unless("8", "cc:0", hand_press(105, SpliceDirection::In), |_| false).unwrap(), ManualNoteOutcome::Noted { existed: false });
         assert_eq!(db.last_lsp_wallet_splice_at().unwrap(), Some(105));
         assert_eq!(db.load_manual_splice("7").unwrap().map(|note| (note.channel_funding_txo, note.made_at)), Some(("bb:1".into(), 104)));
         assert!(db.clear_manual_splice("7").unwrap());
@@ -10155,13 +10271,13 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         db.anchor_booked_balance(uid, channel_id, 50_000_000, 150_000, ForwardCursor::default(), serde_json::json!({})).unwrap();
         db.conn.lock().unwrap().execute("UPDATE booked_balances SET anchored_at_ms = ?1", params![(now - 7_200) * 1000]).unwrap();
-        db.note_manual_splice_unless(&key, before, SpliceDirection::In, now - 10_800, |_| false).unwrap();
+        db.note_manual_splice_unless(&key, before, hand_press(now - 10_800, SpliceDirection::In), |_| false).unwrap();
         assert!(!db.lsp_made_splice(uid, users, 150_000, 200_000).unwrap(), "a note older than the books is spent");
-        db.note_manual_splice_unless(&key, before, SpliceDirection::Out, now - 10_800, |_| false).unwrap();
+        db.note_manual_splice_unless(&key, before, hand_press(now - 10_800, SpliceDirection::Out), |_| false).unwrap();
         assert!(!db.lsp_made_splice(uid, users, 150_000, 130_000).unwrap(), "for a splice-out too");
-        db.note_manual_splice_unless(&key, before, SpliceDirection::Out, now - 3_600, |_| false).unwrap();
+        db.note_manual_splice_unless(&key, before, hand_press(now - 3_600, SpliceDirection::Out), |_| false).unwrap();
         assert!(db.lsp_made_splice(uid, users, 150_000, 130_000).unwrap(), "a splice-out inside the note's window is the LSP's");
-        db.note_manual_splice_unless(&key, before, SpliceDirection::In, now - 3_600, |_| false).unwrap();
+        db.note_manual_splice_unless(&key, before, hand_press(now - 3_600, SpliceDirection::In), |_| false).unwrap();
         assert!(db.lsp_made_splice(uid, users, 150_000, 200_000).unwrap(), "and so is a splice-in");
         assert!(!db.lsp_made_splice(uid, before, 150_000, 200_000).unwrap(), "the note's own funding is no new funding");
         let splice = BookChange {
@@ -10191,17 +10307,60 @@ mod tests {
         db.anchor_booked_balance(uid, "e7b0d3a6c9f2e5b8d1a4c7f0e3b6d9a2c5f8e1b4d7a0c3f6e9b2d5a8c1f4e7b0", 50_000_000, 150_000, ForwardCursor::default(), serde_json::json!({})).unwrap();
         db.conn.lock().unwrap().execute("UPDATE booked_balances SET anchored_at_ms = ?1", params![(now - 7_200) * 1000]).unwrap();
         // A splice-in the operator made by hand is still pending: only a rise in value is it.
-        db.note_manual_splice_unless(&key, before, SpliceDirection::In, now - 60, |_| false).unwrap();
+        db.note_manual_splice_unless(&key, before, hand_press(now - 60, SpliceDirection::In), |_| false).unwrap();
         assert!(db.lsp_made_splice(uid, next, 150_000, 200_000).unwrap());
         assert!(!db.lsp_made_splice(uid, next, 150_000, 130_000).unwrap(), "a user's splice-out is not the LSP's splice-in");
         // And a splice-out by hand only a fall.
-        db.note_manual_splice_unless(&key, before, SpliceDirection::Out, now - 60, |_| false).unwrap();
+        db.clear_manual_splice(&key).unwrap();
+        db.note_manual_splice_unless(&key, before, hand_press(now - 60, SpliceDirection::Out), |_| false).unwrap();
         assert!(db.lsp_made_splice(uid, next, 150_000, 130_000).unwrap());
         assert!(!db.lsp_made_splice(uid, next, 150_000, 200_000).unwrap(), "a user's splice-in is not the LSP's splice-out");
         // A note saved before notes kept the way was a splice-in by hand, so it stands only for a rise, as it did.
-        db.conn.lock().unwrap().execute("UPDATE manual_splices SET direction = NULL", []).unwrap();
+        db.conn.lock().unwrap().execute("UPDATE manual_splices SET direction = NULL, presses = NULL", []).unwrap();
         assert_eq!(db.load_manual_splice(&key).unwrap().map(|note| note.direction), Some(None));
+        assert_eq!(db.load_manual_splice(&key).unwrap().map(|note| note.presses), Some(vec![hand_press(now - 60, SpliceDirection::In)]));
         assert!(!db.lsp_made_splice(uid, next, 150_000, 130_000).unwrap(), "a user's splice-out is not the LSP's");
         assert!(db.lsp_made_splice(uid, next, 150_000, 200_000).unwrap());
+    }
+
+    #[test]
+    fn a_press_by_hand_counts_only_for_a_splice_of_its_size_and_only_until_the_node_ends_it() {
+        let db = Database::open_in_memory().unwrap();
+        let uid: u128 = 61_830_274_119_506_382_740_915_263_408_177_520_396;
+        let key = uid.to_string();
+        let before = "3f9a6c1e8b4d7f2a5c0e9b3d6f1a4c8e2b5d0f7a3c6e9b1d4f8a2c5e0b7d3f6a:0";
+        let next = "a8d2f5b0e3c7a1d4f9b6e2c5a0d8f3b7e1c4a9d6f2b5e0c8a3d7f1b4e9c2a6d0:1";
+        let now = chrono::Utc::now().timestamp();
+        db.anchor_booked_balance(uid, "5e1b8d4a0f7c3e9b2d6a1f5c8e4b0d7a3f9c2e6b1d5a8f4c0e7b3d9a2f6c1e5b", 50_000_000, 150_000, ForwardCursor::default(), serde_json::json!({})).unwrap();
+        db.conn.lock().unwrap().execute("UPDATE booked_balances SET anchored_at_ms = ?1", params![(now - 7_200) * 1000]).unwrap();
+        let out = |made_at: i64, sats: u64| ManualPress { made_at, direction: SpliceDirection::Out, amount_sats: Some(sats) };
+        // The operator's splice-out of 100,000 sats lost its answer: a user's splice-out of 50,000 is not it.
+        db.note_manual_splice_unless(&key, before, out(now - 120, 100_000), |_| false).unwrap();
+        assert!(!db.lsp_made_splice(uid, next, 150_000, 99_500).unwrap(), "a user's splice-out of another size is the user's");
+        assert!(db.lsp_made_splice(uid, next, 250_000, 148_000).unwrap(), "the press's own, with its fee taken from the channel");
+        assert!(!db.lsp_made_splice(uid, next, 250_000, 150_500).unwrap(), "a splice-out smaller than the amount is not it");
+        assert!(!db.lsp_made_splice(uid, next, 250_000, 139_000).unwrap(), "nor one past the amount and its fee");
+        // A second press on the same funding may be the one the node holds, so either size is the LSP's.
+        db.note_manual_splice_unless(&key, before, out(now - 60, 30_000), |_| false).unwrap();
+        assert!(db.lsp_made_splice(uid, next, 150_000, 119_500).unwrap());
+        assert!(db.lsp_made_splice(uid, next, 250_000, 149_500).unwrap());
+        assert!(!db.lsp_made_splice(uid, next, 150_000, 90_000).unwrap());
+        // The node refused the first: only the second is left.
+        assert!(db.drop_manual_press(&key, &out(now - 120, 100_000)).unwrap());
+        assert!(!db.drop_manual_press(&key, &out(now - 120, 100_000)).unwrap(), "already gone");
+        assert!(!db.lsp_made_splice(uid, next, 250_000, 149_500).unwrap());
+        assert!(db.lsp_made_splice(uid, next, 150_000, 119_500).unwrap());
+        // A splice-in by hand is its amount give or take a tenth, or the slack for a small one.
+        db.clear_manual_splice(&key).unwrap();
+        db.note_manual_splice_unless(&key, before, ManualPress { made_at: now - 60, direction: SpliceDirection::In, amount_sats: Some(50_000) }, |_| false).unwrap();
+        assert!(db.lsp_made_splice(uid, next, 150_000, 209_000).unwrap());
+        assert!(db.lsp_made_splice(uid, next, 150_000, 191_000).unwrap());
+        assert!(!db.lsp_made_splice(uid, next, 150_000, 211_000).unwrap());
+        assert!(!db.lsp_made_splice(uid, next, 150_000, 189_000).unwrap());
+        // The node's failed negotiation ends every press made before it arrived.
+        assert_eq!(db.drop_manual_presses_before(&key, (now - 60) * 1000).unwrap(), 0, "one made as it arrived stays");
+        assert_eq!(db.drop_manual_presses_before(&key, (now - 59) * 1000).unwrap(), 1);
+        assert!(db.load_manual_splice(&key).unwrap().is_none());
+        assert!(!db.lsp_made_splice(uid, next, 150_000, 200_000).unwrap());
     }
 }

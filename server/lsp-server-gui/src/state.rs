@@ -479,9 +479,9 @@ pub struct ResolveBooksGapForm {
 	pub booked_sats: u64,
 	pub gap_sats: u64,
 	pub since_ms: Option<i64>,
-	/// "backing" when the stable part stands above the books; anything else reads as the balance below them.
+	/// "backing" when the stable part stands above the books, "order" when missed spends and receipts wait for their order; anything else reads as the balance below them.
 	pub gap_kind: Option<String>,
-	/// 1 the user spent it, 2 the user paid the LSP, 3 keep the books; None until one is picked.
+	/// 1 the user spent it, 2 the user paid the LSP, 3 keep the books, 4 the spends came first, 5 the receipts came first; None until one is picked.
 	pub choice: Option<i32>,
 	pub reason: String,
 	/// The figures the daemon returned for a choice, which a confirm echoes.

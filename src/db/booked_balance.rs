@@ -121,6 +121,27 @@ pub struct BookedBalance {
     pub uncut: Option<UncutSpends>,
     /// Backing above the live balance when the operator kept the books, which only a resolution writes; 0 without one.
     pub accepted_shortfall_msat: u64,
+    /// While missed forwards whose order is unknown wait for the operator: the backing their spends would have cut had they come first, less what cuts since took off.
+    pub order_cut_msat: Option<u64>,
+    /// When the books first booked missed forwards without their order, while the operator has not settled it.
+    pub order_since_ms: Option<i64>,
+    /// When missed forwards were booked without their place among the payments still waiting; from then until the operator settles their order no spend on the channel is marked to cut.
+    pub order_lost_ms: Option<i64>,
+    /// While the events waiting in the inbox when the place was lost are still to be handled, the last of their rows; None once they all are.
+    pub order_window_until_id: Option<i64>,
+    /// The missed spends and receipts whose place among those events is lost.
+    pub order_window_spent_msat: u64,
+    pub order_window_received_msat: u64,
+    /// The lowest headroom, in msat, the books would have shown since the place was lost had the missed spends come before those events and the receipts after them; then the other way round.
+    pub order_spends_first_low_msat: Option<i64>,
+    pub order_receipts_first_low_msat: Option<i64>,
+}
+
+impl BookedBalance {
+    /// Whether missed forwards wait for the operator to settle their order.
+    pub fn order_held(&self) -> bool {
+        self.order_cut_msat.is_some() || self.order_lost_ms.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,7 +239,9 @@ type Committed = Option<(LedgerEventDraft, i64)>;
 const COLUMNS: &str = "user_channel_id, channel_id, booked_user_msat, channel_value_sats,
     fwd_spent_msat, fwd_received_msat, fwd_spent_count, fwd_received_count,
     check_state, gap_direction, gap_msat, gap_first_seen_ms, gap_sightings, accepted_gap_msat,
-    checked_at_ms, closed_at, uncut_spend_msat, uncut_overflow_msat, accepted_backing_gap_msat, gap_kind, accepted_shortfall_msat";
+    checked_at_ms, closed_at, uncut_spend_msat, uncut_overflow_msat, accepted_backing_gap_msat, gap_kind, accepted_shortfall_msat,
+    order_cut_msat, order_since_ms, order_lost_ms, order_window_until_id, order_window_spent_msat, order_window_received_msat,
+    order_spends_first_low_msat, order_receipts_first_low_msat";
 
 /// Adds the columns later releases added to books made before them; a column already there is not an error, and a database without books gets no table.
 pub(super) fn add_later_columns(conn: &Connection) -> SqliteResult<()> {
@@ -231,6 +254,14 @@ pub(super) fn add_later_columns(conn: &Connection) -> SqliteResult<()> {
         "gap_kind TEXT",
         "accepted_shortfall_msat INTEGER NOT NULL DEFAULT 0",
         "uncut_overflow_msat INTEGER NOT NULL DEFAULT 0",
+        "order_cut_msat INTEGER",
+        "order_since_ms INTEGER",
+        "order_lost_ms INTEGER",
+        "order_window_until_id INTEGER",
+        "order_window_spent_msat INTEGER NOT NULL DEFAULT 0",
+        "order_window_received_msat INTEGER NOT NULL DEFAULT 0",
+        "order_spends_first_low_msat INTEGER",
+        "order_receipts_first_low_msat INTEGER",
     ] {
         match conn.execute(&format!("ALTER TABLE booked_balances ADD COLUMN {column}"), []) {
             Ok(_) => {}
@@ -360,6 +391,14 @@ fn read_row(row: &Row) -> SqliteResult<BookedBalance> {
         closed_at: row.get(15)?,
         uncut: uncut_spends(to_u64(row.get(16)?), to_u64(row.get(17)?)),
         accepted_shortfall_msat: to_u64(row.get(20)?),
+        order_cut_msat: row.get::<_, Option<i64>>(21)?.map(to_u64),
+        order_since_ms: row.get(22)?,
+        order_lost_ms: row.get(23)?,
+        order_window_until_id: row.get(24)?,
+        order_window_spent_msat: to_u64(row.get(25)?),
+        order_window_received_msat: to_u64(row.get(26)?),
+        order_spends_first_low_msat: row.get(27)?,
+        order_receipts_first_low_msat: row.get(28)?,
     })
 }
 
@@ -487,8 +526,9 @@ pub(crate) fn book_and_capture(
         "channel_value_sats": change.channel_value_sats,
     });
     merge_detail(&mut detail, &change.detail);
-    // A spend the LSP may need to cut stays marked until the save that cuts it, so a crash or a missing price cannot lose it.
-    let marked_msat = if change.marks_uncut { before.saturating_sub(after) } else { 0 };
+    let lost = order_lost(conn, &uid)?;
+    // A spend the LSP may need to cut stays marked until the save that cuts it, so a crash or a missing price cannot lose it; while the place of missed forwards is lost, the operator's settlement cuts instead.
+    let marked_msat = if change.marks_uncut && !lost { before.saturating_sub(after) } else { 0 };
     let mark = if marked_msat > 0 { Some(weigh_mark(conn, &uid, before, marked_msat, change.listed_after_msat)?) } else { None };
     if let (Some(mark), Some(detail)) = (&mark, detail.as_object_mut()) {
         detail.insert("uncut_spend_msat".to_owned(), serde_json::json!(mark.uncut.spent_msat));
@@ -529,13 +569,17 @@ pub(crate) fn book_and_capture(
             params![uid, to_i64(value)],
         )?;
     }
+    // A payment that moves backing with the books leaves the headroom where it was, and its backing may be saved after this.
+    if lost && !matches!(change.reason, BookReason::TopUpClaimed | BookReason::SignedPayBack | BookReason::InferredPayBack) {
+        note_headroom(conn, &uid, after)?;
+    }
     Ok((BookOutcome::Applied { before_msat: before, after_msat: after }, Some((row, appended.event_id))))
 }
 
 /// Books a rejected or refused trade's fee, marked as `change` says; a booking of it that carries no mark, as the release before wrote them on arrival, is marked now, as spent now.
 pub(crate) fn book_refused_fee_and_capture(conn: &Connection, change: &BookChange, now_ms: i64) -> SqliteResult<(BookOutcome, Committed)> {
     let (outcome, committed) = book_and_capture(conn, change, now_ms)?;
-    if outcome == BookOutcome::AlreadyBooked && change.marks_uncut {
+    if outcome == BookOutcome::AlreadyBooked && change.marks_uncut && !order_lost(conn, &change.user_channel_id.to_string())? {
         mark_unmarked_booking(conn, change)?;
     }
     Ok((outcome, committed))
@@ -648,6 +692,12 @@ fn resolve_and_capture(conn: &Connection, uid: &str, resolution: &GapResolution,
     let Some(books) = books.filter(|books| books.check.state == CheckState::Paused) else {
         return Ok(None);
     };
+    // Backing cut to the balance as a spend is a cut an order hold's spends would have shared; the channel row is written after this.
+    if let (GapChoice::Spend, Some((_, backing_after, _))) = (resolution.choice, resolution.channel) {
+        let backing_before = super::channel_books(conn, uid)?.map_or(0, |row| to_u64(row.3));
+        let drop_msat = backing_before.saturating_sub(backing_after).saturating_mul(1000);
+        conn.execute("UPDATE booked_balances SET order_cut_msat = MAX(order_cut_msat - ?2, 0) WHERE user_channel_id = ?1", params![uid, to_i64(drop_msat)])?;
+    }
     conn.execute(
         "UPDATE booked_balances SET booked_user_msat = ?2, check_state = 'ok', gap_direction = NULL, gap_msat = 0,
              gap_first_seen_ms = NULL, gap_sightings = 0, accepted_gap_msat = ?3, accepted_backing_gap_msat = ?4,
@@ -693,11 +743,64 @@ fn resolve_and_capture(conn: &Connection, uid: &str, resolution: &GapResolution,
     Ok(Some(appended.inserted.then_some((row, appended.event_id))))
 }
 
-/// Takes a cut of `cut` off a channel's uncut spends; spends marked after it keep their own overflow.
+/// Whether the place of missed forwards on the channel's open books is lost.
+fn order_lost(conn: &Connection, uid: &str) -> SqliteResult<bool> {
+    Ok(conn
+        .query_row("SELECT order_lost_ms IS NOT NULL FROM booked_balances WHERE user_channel_id = ?1 AND closed_at IS NULL", params![uid], |row| row.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// The books of `booked_msat`, less the gap kept, above the backing less what the spends still marked will take, in msat; below zero, a cut is due.
+fn headroom_msat(conn: &Connection, uid: &str, booked_msat: u64) -> SqliteResult<i64> {
+    let (accepted_gap, uncut_overflow): (i64, i64) =
+        conn.query_row("SELECT accepted_gap_msat, uncut_overflow_msat FROM booked_balances WHERE user_channel_id = ?1", params![uid], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let backing_sats = super::channel_books(conn, uid)?.map_or(0, |row| to_u64(row.3)).saturating_sub(to_u64(uncut_overflow).div_ceil(1000));
+    let headroom = i128::from(booked_msat) - i128::from(accepted_gap) - i128::from(backing_sats) * 1000;
+    Ok(headroom.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+}
+
+/// Keeps the lowest headroom each order of missed forwards whose place is lost would have shown with the books at `booked_msat`: while the events that were waiting then are still to be handled, spends first weighs it without the missed receipts, and receipts first without the missed spends.
+fn note_headroom(conn: &Connection, uid: &str, booked_msat: u64) -> SqliteResult<()> {
+    let headroom = i128::from(headroom_msat(conn, uid, booked_msat)?);
+    let (window_open, spent, received): (bool, i64, i64) = conn.query_row(
+        "SELECT order_window_until_id IS NOT NULL, order_window_spent_msat, order_window_received_msat FROM booked_balances WHERE user_channel_id = ?1",
+        params![uid],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let (spent, received) = if window_open { (i128::from(spent), i128::from(received)) } else { (0, 0) };
+    let clamp = |msat: i128| msat.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    conn.execute(
+        "UPDATE booked_balances SET order_spends_first_low_msat = MIN(COALESCE(order_spends_first_low_msat, ?2), ?2),
+             order_receipts_first_low_msat = MIN(COALESCE(order_receipts_first_low_msat, ?3), ?3)
+         WHERE user_channel_id = ?1",
+        params![uid, clamp(headroom - received), clamp(headroom + spent)],
+    )?;
+    Ok(())
+}
+
+/// Ends the windows of open books whose last waiting row is before `next_row_id`: with every missed forward in, the headroom now is one both orders reach, and the books after it are weighed as they are.
+fn close_windows_before(conn: &Connection, next_row_id: i64) -> SqliteResult<()> {
+    let open: Vec<(String, i64)> = conn
+        .prepare("SELECT user_channel_id, booked_user_msat FROM booked_balances WHERE order_window_until_id < ?1 AND closed_at IS NULL")?
+        .query_map(params![next_row_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<SqliteResult<_>>()?;
+    for (uid, booked_msat) in open {
+        conn.execute(
+            "UPDATE booked_balances SET order_window_until_id = NULL, order_window_spent_msat = 0, order_window_received_msat = 0 WHERE user_channel_id = ?1",
+            params![uid],
+        )?;
+        note_headroom(conn, &uid, to_u64(booked_msat))?;
+    }
+    Ok(())
+}
+
+/// Takes a cut of `cut` off a channel's uncut spends, and off what an order hold owes; spends marked after it keep their own overflow.
 pub(super) fn clear_uncut(conn: &Connection, user_channel_id: &str, cut: UncutSpends) -> SqliteResult<()> {
     conn.execute(
         "UPDATE booked_balances
-         SET uncut_spend_msat = MAX(uncut_spend_msat - ?2, 0), uncut_overflow_msat = MAX(uncut_overflow_msat - ?3, 0)
+         SET uncut_spend_msat = MAX(uncut_spend_msat - ?2, 0), uncut_overflow_msat = MAX(uncut_overflow_msat - ?3, 0),
+             order_cut_msat = MAX(order_cut_msat - ?3, 0)
          WHERE user_channel_id = ?1",
         params![user_channel_id, to_i64(cut.spent_msat), to_i64(cut.overflow_msat)],
     )?;
@@ -932,6 +1035,193 @@ impl Database {
         tx.commit()?;
         mirror(entry);
         Ok(())
+    }
+
+    /// Whether missed forwards of `spent_msat` out of the user and `received_msat` into them, booked as one sum, could take less from the stable part than their real order did: some of each, and the spends alone would take the books, less the gap kept, below the backing less what the spends still marked will take.
+    pub fn forward_order_matters(&self, uid: u128, spent_msat: u64, received_msat: u64) -> SqliteResult<bool> {
+        if spent_msat == 0 || received_msat == 0 {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let uid = uid.to_string();
+        let Some((_, booked_msat)) = open_row(&conn, &uid)? else {
+            return Ok(false);
+        };
+        let (accepted_gap, uncut_overflow): (i64, i64) = conn.query_row(
+            "SELECT accepted_gap_msat, uncut_overflow_msat FROM booked_balances WHERE user_channel_id = ?1",
+            params![uid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let backing_sats = super::channel_books(&conn, &uid)?.map_or(0, |row| to_u64(row.3)).saturating_sub(to_u64(uncut_overflow).div_ceil(1000));
+        Ok(booked_msat.saturating_sub(to_u64(accepted_gap)).saturating_sub(spent_msat) < backing_sats.saturating_mul(1000))
+    }
+
+    /// When the channel's open books last booked a forward, or started if they never have, in unix milliseconds; None without open books.
+    pub fn last_forward_booked_ms(&self, uid: u128) -> SqliteResult<Option<i64>> {
+        let conn = self.conn.lock().unwrap();
+        if !table_exists(&conn)? {
+            return Ok(None);
+        }
+        let uid = uid.to_string();
+        let anchored_at_ms: Option<i64> = conn
+            .query_row("SELECT anchored_at_ms FROM booked_balances WHERE user_channel_id = ?1 AND closed_at IS NULL", params![uid], |row| row.get(0))
+            .optional()?;
+        let Some(mut last_ms) = anchored_at_ms else {
+            return Ok(None);
+        };
+        for reason in [BookReason::ForwardOut, BookReason::ForwardIn, BookReason::ForwardCatchUp] {
+            // ';' sorts right after ':', so the range holds exactly the reason's keys and is read off the key's index.
+            let from = key_prefix(&uid, reason);
+            let to = format!("{};", from.trim_end_matches(':'));
+            let booked_ms: Option<i64> =
+                conn.query_row("SELECT MAX(occurred_at_ms) FROM ledger_events WHERE dedup_key >= ?1 AND dedup_key < ?2", params![from, to], |row| row.get(0))?;
+            last_ms = last_ms.max(booked_ms.unwrap_or(last_ms));
+        }
+        Ok(Some(last_ms))
+    }
+
+    /// Books a catch-up of missed forwards whose order is unknown as their sum, and holds the channel for the operator in the same transaction: the hold keeps the backing the `spent_msat` of spends would have cut had they come before any receipt, from the books less the gap kept, and a hold already there keeps the larger figure. Forwards whose place among the events still waiting is lost too, up to the row `lost_until`, or booked while such a place is lost, are booked unmarked instead, and no spend on the channel is marked to cut until it is settled; their spends and receipts join the window of those events, or one that ends with this booking when none wait. A catch-up booked before holds nothing new.
+    pub fn book_with_order_unknown(&self, change: &BookChange, spent_msat: u64, received_msat: u64, lost_until: Option<i64>) -> SqliteResult<BookOutcome> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let uid = change.user_channel_id.to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let Some((channel_id, before)) = open_row(&tx, &uid)? else {
+            return Ok(BookOutcome::NotAnchored);
+        };
+        if lost_until.is_some() || order_lost(&tx, &uid)? {
+            // Row ids start at 1, so a window of no row ends with this booking.
+            tx.execute(
+                "UPDATE booked_balances SET order_lost_ms = COALESCE(order_lost_ms, ?2), order_since_ms = COALESCE(order_since_ms, ?2),
+                     order_window_until_id = MAX(COALESCE(order_window_until_id, ?3), ?3),
+                     order_window_spent_msat = order_window_spent_msat + ?4, order_window_received_msat = order_window_received_msat + ?5
+                 WHERE user_channel_id = ?1",
+                params![uid, now_ms, lost_until.unwrap_or(0), to_i64(spent_msat), to_i64(received_msat)],
+            )?;
+            let unmarked = BookChange { marks_uncut: false, ..change.clone() };
+            let (outcome, booked) = book_and_capture(&tx, &unmarked, now_ms)?;
+            // Nothing booked leaves the hold as it was.
+            let BookOutcome::Applied { after_msat, .. } = outcome else { return Ok(outcome) };
+            close_windows_before(&tx, 1)?;
+            let detail = serde_json::json!({
+                "evidence": change.evidence, "spent_msat": spent_msat, "received_msat": received_msat, "booked_before_msat": before,
+                "place": "lost", "waiting_until_row": lost_until, "headroom_msat": headroom_msat(&tx, &uid, after_msat)?,
+            });
+            let key = format!("booked:{uid}:order_unknown:{}", change.evidence);
+            let row = draft("BOOKED_BALANCE_ORDER_UNKNOWN", "warning", now_ms, Some(key), &uid, &channel_id, detail);
+            let appended = ledger::append_on_connection(&tx, &row)?;
+            let held = appended.inserted.then_some((row, appended.event_id));
+            tx.commit()?;
+            mirror(booked);
+            mirror(held);
+            return Ok(outcome);
+        }
+        let accepted_gap: i64 = tx.query_row("SELECT accepted_gap_msat FROM booked_balances WHERE user_channel_id = ?1", params![uid], |row| row.get(0))?;
+        let low_msat = before.saturating_sub(to_u64(accepted_gap)).saturating_sub(spent_msat);
+        // Against the backing before any marked spend is cut, as that cut takes its own size off this one.
+        let backing_msat = super::channel_books(&tx, &uid)?.map_or(0, |row| to_u64(row.3)).saturating_mul(1000);
+        let cut_msat = backing_msat.saturating_sub(low_msat);
+        let (outcome, booked) = book_and_capture(&tx, change, now_ms)?;
+        let mut held = None;
+        if matches!(outcome, BookOutcome::Applied { .. }) {
+            tx.execute(
+                "UPDATE booked_balances SET order_cut_msat = MAX(COALESCE(order_cut_msat, ?2), ?2), order_since_ms = COALESCE(order_since_ms, ?3)
+                 WHERE user_channel_id = ?1",
+                params![uid, to_i64(cut_msat), now_ms],
+            )?;
+            let detail = serde_json::json!({
+                "evidence": change.evidence, "spent_msat": spent_msat, "received_msat": received_msat,
+                "booked_before_msat": before, "low_msat": low_msat, "backing_msat": backing_msat, "cut_msat": cut_msat,
+            });
+            let key = format!("booked:{uid}:order_unknown:{}", change.evidence);
+            let row = draft("BOOKED_BALANCE_ORDER_UNKNOWN", "warning", now_ms, Some(key), &uid, &channel_id, detail);
+            let appended = ledger::append_on_connection(&tx, &row)?;
+            held = appended.inserted.then_some((row, appended.event_id));
+        }
+        tx.commit()?;
+        mirror(booked);
+        mirror(held);
+        Ok(outcome)
+    }
+
+    /// Ends the window of each lost place whose waiting events are all handled, `next_row_id` being the inbox's oldest row, or None when it is empty.
+    pub fn close_order_windows(&self, next_row_id: Option<i64>) -> SqliteResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        close_windows_before(&tx, next_row_id.unwrap_or(i64::MAX))?;
+        tx.commit()
+    }
+
+    /// Settles the order of missed forwards the books hold the channel for, in one transaction with the channel row when given: the hold goes and a ledger row says which order the operator chose. False when the books hold no order to settle, so nothing is written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_forward_order(
+        &self,
+        uid: u128,
+        channel_id: &str,
+        spends_first: bool,
+        channel: Option<(f64, u64, u64)>,
+        note: Option<&str>,
+        operator: &str,
+        reason: Option<&str>,
+        detail: &serde_json::Value,
+    ) -> SqliteResult<bool> {
+        let key = uid.to_string();
+        let committed: std::cell::RefCell<Committed> = std::cell::RefCell::new(None);
+        let not_held = std::cell::Cell::new(false);
+        let resolve = |conn: &Connection| {
+            let books = conn
+                .query_row(&format!("SELECT {COLUMNS} FROM booked_balances WHERE user_channel_id = ?1 AND closed_at IS NULL"), params![key], read_row)
+                .optional()?;
+            let Some(books) = books.filter(BookedBalance::order_held) else {
+                not_held.set(true);
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            };
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            conn.execute(
+                "UPDATE booked_balances SET order_cut_msat = NULL, order_since_ms = NULL, order_lost_ms = NULL, order_window_until_id = NULL,
+                     order_window_spent_msat = 0, order_window_received_msat = 0, order_spends_first_low_msat = NULL,
+                     order_receipts_first_low_msat = NULL, updated_at_ms = ?2 WHERE user_channel_id = ?1",
+                params![key, now_ms],
+            )?;
+            let mut row_detail = serde_json::json!({
+                "choice": if spends_first { "spends_first" } else { "receipts_first" },
+                "operator": operator,
+                "reason": reason,
+                "before": {
+                    "order_cut_msat": books.order_cut_msat, "order_since_ms": books.order_since_ms, "order_lost_ms": books.order_lost_ms,
+                    "order_spends_first_low_msat": books.order_spends_first_low_msat,
+                    "order_receipts_first_low_msat": books.order_receipts_first_low_msat, "booked_user_msat": books.booked_user_msat },
+                "after": {
+                    "expected_usd": channel.map(|(expected_usd, _, _)| expected_usd),
+                    "backing_sats": channel.map(|(_, backing_sats, _)| backing_sats),
+                    "native_sats": channel.map(|(_, _, native_sats)| native_sats),
+                },
+            });
+            merge_detail(&mut row_detail, detail);
+            let row = draft("BOOKED_BALANCE_RESOLVED", "info", now_ms, None, &key, &books.channel_id, row_detail);
+            let appended = ledger::append_on_connection(conn, &row)?;
+            *committed.borrow_mut() = appended.inserted.then_some((row, appended.event_id));
+            Ok(())
+        };
+        let saved = match channel {
+            // Saved as a spend is, so the undo record of a top-up still on the way moves with the channel.
+            Some((expected_usd, backing_sats, native_sats)) => {
+                self.save_channel_inner(channel_id, &key, expected_usd, backing_sats, native_sats, note, true, false, Some(&resolve)).map(|_| ())
+            }
+            None => {
+                let mut conn = self.conn.lock().unwrap();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                resolve(&tx).and_then(|()| tx.commit())
+            }
+        };
+        match saved {
+            Ok(()) => {
+                mirror(committed.into_inner());
+                Ok(true)
+            }
+            Err(_) if not_held.get() => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Resolves a paused check in one transaction: the books, the check reset to ok with the gaps the resolution accepts, the channel row when given, and the ledger row; false when the books are not paused, so nothing is written.
@@ -1398,6 +1688,84 @@ mod tests {
         assert_eq!(db.booked_balance(UID).unwrap().unwrap().uncut, Some(UncutSpends { spent_msat: 5_000_000, overflow_msat: 2_000_000 }));
         db.save_channel_after_booked_spend("abcd", &UID.to_string(), 43.0, 43_000, 0, None, UncutSpends { spent_msat: 5_000_000, overflow_msat: 2_000_000 }).unwrap();
         assert_eq!(db.booked_balance(UID).unwrap().unwrap().uncut, None);
+    }
+
+    #[test]
+    fn an_order_hold_owes_the_cut_its_spends_would_have_made_and_only_cuts_since_take_from_it() {
+        let (_dir, db) = open();
+        // $50 on all of the user's 50,000 sats, then a 10,000-sat spend and a 15,000-sat receipt booked as their sum.
+        db.save_channel("abcd", &UID.to_string(), 50.0, 50_000, 0, None).unwrap();
+        anchor(&db, 50_000_000);
+        let owed = |db: &Database| db.booked_balance(UID).unwrap().unwrap().order_cut_msat;
+        db.book_with_order_unknown(&change(5_000_000, "first"), 10_000_000, 15_000_000, None).unwrap();
+        assert_eq!(owed(&db), Some(10_000_000));
+        // A pay-back lowers backing whichever came first, so what is owed stays.
+        db.book(&change(-8_000_000, "pay-back")).unwrap();
+        db.save_channel("abcd", &UID.to_string(), 50.0, 42_000, 5_000, None).unwrap();
+        assert_eq!(owed(&db), Some(10_000_000));
+        // A later catch-up whose spends would have taken the books from 47,000 to 27,000 sats, under the 42,000 of backing, owes the larger cut.
+        db.book_with_order_unknown(&change(1_000_000, "second"), 20_000_000, 21_000_000, None).unwrap();
+        assert_eq!(owed(&db), Some(15_000_000));
+        // A cut since takes its own size off.
+        db.save_channel_after_booked_spend("abcd", &UID.to_string(), 46.0, 38_000, 0, None, UncutSpends { spent_msat: 4_000_000, overflow_msat: 4_000_000 }).unwrap();
+        assert_eq!(owed(&db), Some(11_000_000));
+        // So does a gap resolved as a spend; one resolved as a payment to the LSP takes nothing off.
+        pause(&db, 8_000_000);
+        assert!(db.resolve_booked_gap(UID, "abcd", &resolution(GapChoice::Spend, 40_000_000, Some((38.0, 30_000, 10_000)))).unwrap());
+        assert_eq!(owed(&db), Some(3_000_000));
+        pause(&db, 5_000_000);
+        assert!(db.resolve_booked_gap(UID, "abcd", &resolution(GapChoice::PaymentToLsp, 35_000_000, Some((38.0, 25_000, 10_000)))).unwrap());
+        assert_eq!(owed(&db), Some(3_000_000));
+        // A cut past what is left owes nothing, and the hold stays for the operator.
+        db.save_channel_after_booked_spend("abcd", &UID.to_string(), 30.0, 20_000, 0, None, UncutSpends { spent_msat: 5_000_000, overflow_msat: 5_000_000 }).unwrap();
+        assert_eq!(owed(&db), Some(0));
+        assert!(db.resolve_forward_order(UID, "abcd", true, None, None, "operator", None, &serde_json::json!({})).unwrap());
+        assert_eq!(owed(&db), None);
+        // Without a hold a cut leaves nothing owed.
+        db.save_channel_after_booked_spend("abcd", &UID.to_string(), 29.0, 19_000, 0, None, UncutSpends { spent_msat: 1_000_000, overflow_msat: 1_000_000 }).unwrap();
+        assert_eq!(owed(&db), None);
+    }
+
+    #[test]
+    fn forwards_booked_without_their_place_mark_no_spend_and_weigh_the_waiting_events_both_ways() {
+        let (_dir, db) = open();
+        db.save_channel("abcd", &UID.to_string(), 50.0, 50_000, 0, None).unwrap();
+        anchor(&db, 50_000_000);
+        let lows = |db: &Database| {
+            let books = db.booked_balance(UID).unwrap().unwrap();
+            (books.order_spends_first_low_msat, books.order_receipts_first_low_msat)
+        };
+        // A missed 10,000-sat spend and 4,000-sat receipt lose their place among events waiting up to row 7, and are booked unmarked as their sum.
+        db.book_with_order_unknown(&spend(-6_000_000, "lost"), 10_000_000, 4_000_000, Some(7)).unwrap();
+        let books = db.booked_balance(UID).unwrap().unwrap();
+        assert_eq!((books.uncut, books.order_cut_msat, books.order_window_until_id), (None, None, Some(7)));
+        assert!(books.order_held() && books.order_lost_ms.is_some() && books.order_since_ms.is_some());
+        assert_eq!(lows(&db), (Some(-10_000_000), Some(4_000_000)));
+        // A waiting spend is booked unmarked and weighed both ways; a pay-back, which moves backing with the books, is not weighed.
+        db.book(&spend(-2_000_000, "waiting")).unwrap();
+        db.book(&BookChange { reason: BookReason::SignedPayBack, ..change(-30_000_000, "pay-back") }).unwrap();
+        db.save_channel("abcd", &UID.to_string(), 20.0, 20_000, 0, None).unwrap();
+        assert_eq!((db.booked_balance(UID).unwrap().unwrap().uncut, lows(&db)), (None, (Some(-12_000_000), Some(2_000_000))));
+        // A window whose rows are still waiting stays open; once they are handled the books are weighed as they are.
+        db.close_order_windows(Some(7)).unwrap();
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().order_window_until_id, Some(7));
+        db.close_order_windows(Some(8)).unwrap();
+        let books = db.booked_balance(UID).unwrap().unwrap();
+        assert_eq!((books.order_window_until_id, books.order_window_spent_msat, books.order_window_received_msat), (None, 0, 0));
+        assert_eq!(lows(&db), (Some(-12_000_000), Some(-8_000_000)));
+        db.book(&spend(-1_000_000, "after")).unwrap();
+        assert_eq!(lows(&db), (Some(-12_000_000), Some(-9_000_000)));
+        // A catch-up with nothing waiting joins the hold in a window that ends with it.
+        db.book_with_order_unknown(&change(5_000_000, "joins"), 0, 5_000_000, None).unwrap();
+        let books = db.booked_balance(UID).unwrap().unwrap();
+        assert_eq!((books.order_cut_msat, books.order_window_until_id, books.uncut), (None, None, None));
+        assert_eq!(lows(&db), (Some(-12_000_000), Some(-9_000_000)), "spends first weighed it before the receipt, at the headroom before it");
+        // Settling clears it all, and spends are marked again.
+        assert!(db.resolve_forward_order(UID, "abcd", false, None, None, "operator", None, &serde_json::json!({})).unwrap());
+        let books = db.booked_balance(UID).unwrap().unwrap();
+        assert_eq!((books.order_lost_ms, books.order_window_until_id, books.order_since_ms, lows(&db)), (None, None, None, (None, None)));
+        db.book(&spend(-1_000_000, "settled")).unwrap();
+        assert!(db.booked_balance(UID).unwrap().unwrap().uncut.is_some());
     }
 
     #[test]

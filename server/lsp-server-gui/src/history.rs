@@ -414,6 +414,8 @@ fn describe(events: &[ChannelLedgerEvent], channel: &str, amount: Option<u64>, t
 		"SYNC_RETRY_BLOCKED" => (EntryKind::Sync, "Balance sync blocked: the channel cannot carry it".to_owned()),
 		"BOOKED_BALANCE_PAUSED" => (EntryKind::Other, "Books paused".to_owned()),
 		"BOOKED_BALANCE_RESOLVED" => (EntryKind::Other, "Books gap resolved".to_owned()),
+		"BOOKED_BALANCE_ORDER_UNKNOWN" => (EntryKind::Other, "Missed spends and receipts booked without their order".to_owned()),
+		"BOOKED_BALANCE_ORDER_HELD" => (EntryKind::Other, "Paused until the order of missed payments is settled".to_owned()),
 		"BOOKED_BALANCE_CUT_DEFERRED" => (EntryKind::Other, "Spend cut deferred".to_owned()),
 		"BOOKED_BALANCE_NOT_STARTED" => (EntryKind::Other, "Books not started".to_owned()),
 		"BOOKED_BALANCE_CHECK_RESET" => (EntryKind::Other, "Books check reset".to_owned()),
@@ -533,6 +535,8 @@ mod tests {
 		assert_eq!(summary("BOOKED_BALANCE_CUT_DEFERRED"), "Spend cut deferred");
 		assert_eq!(summary("BOOKED_BALANCE_NOT_STARTED"), "Books not started");
 		assert_eq!(summary("BOOKED_BALANCE_CHECK_RESET"), "Books check reset");
+		assert_eq!(summary("BOOKED_BALANCE_ORDER_UNKNOWN"), "Missed spends and receipts booked without their order");
+		assert_eq!(summary("BOOKED_BALANCE_ORDER_HELD"), "Paused until the order of missed payments is settled");
 		assert_eq!(summary("STABILITY_TOP_UP_HELD_BELOW_BACKING"), "Top-up held: balance below the stable part");
 	}
 

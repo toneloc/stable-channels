@@ -66,14 +66,19 @@ pub(crate) async fn splice_in_noted(
 ) -> Response {
     // A queued splice-in the job is working on, or whose last call may still be pending on the node, owns the channel: a manual one now would splice twice, or be taken for the queued one's lock. Otherwise the call is noted before it is made, in the same transaction as that check, so a queued request waits until the channel shows this splice through, locked or gone.
     let user_channel_id = req.user_channel_id.clone();
-    let replaced_a_note = match crate::queued_splice::before_manual_splice(db, ldk, &user_channel_id, stable_channels::db::SpliceDirection::In, now).await {
-        Ok(replaced_a_note) => replaced_a_note,
+    // All the wallet's funds names no amount, so its press fits a splice-in of any size.
+    let amount_sats = match req.amount {
+        Some(ldk_server_client::ldk_server_grpc::api::splice_in_request::Amount::SpliceAmountSats(sats)) => Some(sats),
+        _ => None,
+    };
+    let press = match crate::queued_splice::before_manual_splice(db, ldk, &user_channel_id, stable_channels::db::SpliceDirection::In, amount_sats, now).await {
+        Ok(press) => press,
         Err(message) => return error_response(ErrorCode::InvalidRequestError, format!("the splice-in was not made: {message}")),
     };
     match ldk.splice_in(req).await {
         Ok(resp) => ok_response(resp),
         Err(e) => {
-            crate::queued_splice::after_manual_splice_failed(db, &user_channel_id, replaced_a_note, &e);
+            crate::queued_splice::after_manual_splice_failed(db, &user_channel_id, &press, &e);
             map_grpc_error(e)
         }
     }
@@ -96,14 +101,14 @@ pub(crate) async fn splice_out_noted(
     now: i64,
 ) -> Response {
     let user_channel_id = req.user_channel_id.clone();
-    let replaced_a_note = match crate::queued_splice::before_manual_splice(db, ldk, &user_channel_id, stable_channels::db::SpliceDirection::Out, now).await {
-        Ok(replaced_a_note) => replaced_a_note,
+    let press = match crate::queued_splice::before_manual_splice(db, ldk, &user_channel_id, stable_channels::db::SpliceDirection::Out, Some(req.splice_amount_sats), now).await {
+        Ok(press) => press,
         Err(message) => return error_response(ErrorCode::InvalidRequestError, format!("the splice-out was not made: {message}")),
     };
     match caller.splice_out(req).await {
         Ok(resp) => ok_response(resp),
         Err(e) => {
-            crate::queued_splice::after_manual_splice_failed(db, &user_channel_id, replaced_a_note, &e);
+            crate::queued_splice::after_manual_splice_failed(db, &user_channel_id, &press, &e);
             map_grpc_error(e)
         }
     }

@@ -49,6 +49,13 @@ fn add_books(info: &mut StableChannelInfo, books: Option<&BookedBalance>) {
     info.books_gap_since_ms = check.first_seen_ms;
     info.books_accepted_gap_sats = Some(check.accepted_gap_msat.saturating_add(check.accepted_backing_gap_msat) / 1000);
     info.books_gap_kind = check.gap_kind.map(|kind| kind.as_str().to_owned());
+    // Missed forwards whose order the operator is still to settle hold the channel as a pause does; a pause for a gap is resolved first, unless their place was lost, which no gap's resolution can weigh.
+    if books.order_lost_ms.is_some() || (books.order_cut_msat.is_some() && check.state != stable_channels::db::CheckState::Paused) {
+        info.books_state = Some("paused".to_owned());
+        info.books_gap_kind = Some("order".to_owned());
+        info.books_gap_since_ms = books.order_since_ms;
+        info.books_gap_sats = Some(0);
+    }
 }
 
 pub async fn list_stable_channels(
@@ -162,7 +169,7 @@ pub async fn release_stability_payment(
     ok_response(ReleaseStabilityPaymentResponse { ok, status, needs_acknowledgement })
 }
 
-/// The resolution a request names; None for anything but the three numbered choices, so an empty request can never change the books.
+/// The resolution of a gap a request names; None for anything but its three numbered choices, so an empty request can never change the books.
 fn gap_choice(choice: i32) -> Option<GapChoice> {
     match choice {
         1 => Some(GapChoice::Spend),
@@ -182,11 +189,33 @@ pub async fn resolve_books_gap(
         Err(resp) => return resp,
     };
 
+    let btc_price = get_fresh_cached_price_no_fetch();
+    // 4 and 5 settle the order of missed forwards: spends first, or receipts first.
+    if matches!(req.choice, 4 | 5) {
+        let ResolveOutcome { ok, status, needs_acknowledgement, booked_sats, actual_sats, gap_sats, new_expected_usd, new_backing_sats } = {
+            let mut mgr = state.stable_manager.lock().await;
+            mgr.resolve_forward_order(
+                &req.channel_id,
+                req.choice == 4,
+                req.acknowledged,
+                req.expected_gap_sats,
+                req.expected_new_expected_usd,
+                req.expected_new_backing_sats,
+                req.reason,
+                state.ldk_server.as_ref() as &dyn crate::stable_manager::LdkServerCalls,
+                btc_price,
+            )
+            .await
+        };
+        return ok_response(ResolveBooksGapResponse { ok, status, needs_acknowledgement, booked_sats, actual_sats, gap_sats, new_expected_usd, new_backing_sats });
+    }
     let Some(choice) = gap_choice(req.choice) else {
-        let status = format!("Unknown choice {}; send 1 (spend), 2 (payment to the LSP) or 3 (keep the books)", req.choice);
+        let status = format!(
+            "Unknown choice {}; send 1 (spend), 2 (payment to the LSP) or 3 (keep the books) for a gap, or 4 (spends first) or 5 (receipts first) for missed forwards",
+            req.choice
+        );
         return ok_response(ResolveBooksGapResponse { ok: false, status, ..Default::default() });
     };
-    let btc_price = get_fresh_cached_price_no_fetch();
 
     let ResolveOutcome { ok, status, needs_acknowledgement, booked_sats, actual_sats, gap_sats, new_expected_usd, new_backing_sats } = {
         let mut mgr = state.stable_manager.lock().await;
@@ -286,6 +315,14 @@ mod tests {
             closed_at: None,
             uncut: None,
             accepted_shortfall_msat: 0,
+            order_cut_msat: None,
+            order_since_ms: None,
+            order_lost_ms: None,
+            order_window_until_id: None,
+            order_window_spent_msat: 0,
+            order_window_received_msat: 0,
+            order_spends_first_low_msat: None,
+            order_receipts_first_low_msat: None,
         };
         add_books(&mut info, Some(&books));
         assert_eq!((info.booked_sats, info.books_state.as_deref(), info.books_gap_sats), (Some(50_000), Some("paused"), Some(20_000)));
@@ -299,6 +336,19 @@ mod tests {
         balance.check.gap_kind = None;
         add_books(&mut info, Some(&balance));
         assert_eq!(info.books_gap_kind, None);
+        // Missed forwards whose order is unsettled pause the channel too, unless a gap's pause comes first.
+        let mut order = books.clone();
+        (order.order_cut_msat, order.order_since_ms) = (Some(10_000_000), Some(1_764_300_000_000));
+        add_books(&mut info, Some(&order));
+        assert_eq!(info.books_gap_kind.as_deref(), Some("backing"), "the gap's pause is resolved first");
+        order.check.state = CheckState::Ok;
+        add_books(&mut info, Some(&order));
+        assert_eq!((info.books_state.as_deref(), info.books_gap_kind.as_deref(), info.books_gap_since_ms), (Some("paused"), Some("order"), Some(1_764_300_000_000)));
+        // Forwards whose place was lost are settled before a gap, which no gap's resolution can weigh.
+        order.check.state = CheckState::Paused;
+        order.order_lost_ms = Some(1_764_300_000_000);
+        add_books(&mut info, Some(&order));
+        assert_eq!(info.books_gap_kind.as_deref(), Some("order"));
     }
 
     #[test]

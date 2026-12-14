@@ -984,6 +984,8 @@ pub const CHANNEL_STATE_EVENTS: &[&str] = &[
     "BOOKED_BALANCE_PAUSED",
     // A channel whose books have not started after an hour of ticks, once a day, with what keeps them from starting.
     "BOOKED_BALANCE_NOT_STARTED",
+    // A channel whose missed spends and receipts were booked without their order, once a day while it lasts; payments to its user wait for the operator.
+    "BOOKED_BALANCE_ORDER_HELD",
     "OVERBACKED_ALLOCATION_REPAIRED",
     "MAX_STABILIZATION_REJECTED",
     "STABLE_EDITED",
@@ -1130,6 +1132,8 @@ const DIRECT_STATE_EVENTS: &[&str] = &[
     "BOOKED_BALANCE_MISMATCH",
     "BOOKED_BALANCE_MISMATCH_CLEARED",
     "BOOKED_BALANCE_RESOLVED",
+    // Missed spends and receipts booked as their sum because their order was unknown, with the lowest balance spends first would have left.
+    "BOOKED_BALANCE_ORDER_UNKNOWN",
     // A paused check of the first books release turned back into a gap being watched, once per channel.
     "BOOKED_BALANCE_CHECK_RESET",
 ];

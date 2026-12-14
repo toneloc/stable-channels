@@ -222,10 +222,39 @@ fn booked_user_msat(db: &Database, uid: u128) -> Option<u64> {
     }
 }
 
+/// Where a forward catch-up runs: at a tick, with the forwards LDK leaves out of its totals still waiting in the inbox and whether a marker for a gap in the event stream is still to be handled there; after a reconnect with no forward of the channel waiting, before every one after it; or after a reconnect beside forwards of the channel still waiting, where what it books may have come before or after any event waiting up to the row `until`, since LDK counts a forward before its event reaches the inbox, with the forwards LDK leaves out of its totals.
+#[derive(Debug, Clone, Copy)]
+enum CatchUpAt {
+    Tick { uncounted: ForwardCursor, gap_waiting: bool },
+    Gap,
+    Lost { uncounted: ForwardCursor, until: i64 },
+}
+
+/// LDK Server's detailed forward history, read once a pass, and only when a catch-up needs the order of what it books.
+#[derive(Default)]
+struct ForwardHistoryRead(Option<Option<Vec<ldk_server_client::ldk_server_grpc::types::ForwardedPayment>>>);
+
+impl ForwardHistoryRead {
+    /// The history, newest recorded first; None when it cannot be read.
+    async fn get(&mut self, ldk: &dyn LdkServerCalls) -> Option<&[ldk_server_client::ldk_server_grpc::types::ForwardedPayment]> {
+        if self.0.is_none() {
+            self.0 = Some(match crate::books::forward_history(ldk).await {
+                Ok(history) => Some(history),
+                Err(e) => {
+                    tracing::warn!("[books] forward history unreadable: {}", e);
+                    None
+                }
+            });
+        }
+        self.0.as_ref().and_then(Option::as_deref)
+    }
+}
+
 /// What holds money going to a channel: its books, or a balance that with its held payments returned is below the backing; `books_hold` never returns the last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BooksHold {
     Paused,
+    OrderUnknown,
     GapBelow,
     SpendToCut,
     Unreadable,
@@ -237,6 +266,7 @@ impl BooksHold {
     fn as_str(self) -> &'static str {
         match self {
             Self::Paused => "paused",
+            Self::OrderUnknown => "order_unknown",
             Self::GapBelow => "gap_below",
             Self::SpendToCut => "spend_to_cut",
             Self::Unreadable => "books_unreadable",
@@ -246,11 +276,13 @@ impl BooksHold {
     }
 }
 
-/// What holds money going to a channel on its books: a pause, a gap below being watched, a booked spend still to be cut, books that cannot be read, or no books yet; None when nothing does.
+/// What holds money going to a channel on its books: a pause, missed forwards whose order the operator is still to settle, a gap below being watched, a booked spend still to be cut, books that cannot be read, or no books yet; None when nothing does.
 fn books_hold(db: &Database, uid: u128) -> Option<BooksHold> {
     match db.booked_balance(uid) {
         Ok(Some(books)) if books.closed_at.is_none() => match (books.check.state, books.check.direction) {
             (CheckState::Paused, _) => Some(BooksHold::Paused),
+            // The stable part may be more than the spends left of it.
+            _ if books.order_held() => Some(BooksHold::OrderUnknown),
             (CheckState::Watching, Some(GapDirection::Below)) => Some(BooksHold::GapBelow),
             // A top-up worked out before the cut would pay on backing the user already spent.
             _ if books.uncut.is_some() => Some(BooksHold::SpendToCut),
@@ -593,6 +625,8 @@ const TOP_UP_MAX_IN_FLIGHT_SECS: i64 = 14 * 86_400;
 const STABILITY_TOP_UP_ALARM_REPEAT_SECS: i64 = 86_400;
 /// Regular ticks a tracked channel may go without books before its daily alarm.
 const BOOKS_NOT_STARTED_TICKS: u32 = 60;
+/// Regular ticks a catch-up of missed spends and receipts waits for their order, from the history or their events, before it books their sum and holds the channel for the operator.
+const ORDER_WAIT_TICKS: u32 = 3;
 /// How many times an event waits a second for the node to answer about a top-up before it is handled anyway.
 const TOP_UP_LOOKUP_ATTEMPTS: u32 = 3;
 
@@ -688,6 +722,8 @@ pub struct StableChannelManager {
     books_anchor_candidates: std::collections::HashMap<u128, (u64, ForwardCursor)>,
     /// Regular ticks each tracked channel has gone without books, for the alarm when they never start.
     books_waiting_ticks: std::collections::HashMap<u128, u32>,
+    /// Channels whose catch-up waits for the order of missed spends and receipts, with the ticks it has waited; their top-ups wait with it.
+    order_waiting_ticks: std::collections::HashMap<u128, u32>,
     /// Fees of trade requests waiting to be handled again, by payment id, refused should the event loop give a request up.
     undecided_trade_fees: std::collections::HashMap<String, UndecidedTradeFee>,
     /// When each alarm for a top-up that keeps waiting was last raised, by (payment id, alarm), so it repeats daily and not every tick.
@@ -1529,6 +1565,7 @@ impl StableChannelManager {
             books_native_throttle: std::collections::HashMap::new(),
             books_anchor_candidates: std::collections::HashMap::new(),
             books_waiting_ticks: std::collections::HashMap::new(),
+            order_waiting_ticks: std::collections::HashMap::new(),
             undecided_trade_fees: std::collections::HashMap::new(),
             top_up_alarms: std::collections::HashMap::new(),
             top_up_lookup_failed: false,
@@ -1614,6 +1651,13 @@ impl StableChannelManager {
                 return EditOutcome {
                     ok: false,
                     status: "A spend on this channel is still to be cut. Try again shortly.".to_owned(),
+                };
+            }
+            // A cut still to be decided by the order of missed forwards would take back part of the new target.
+            if self.db.booked_balance(uid).map_or(true, |books| books.is_some_and(|books| books.closed_at.is_none() && books.order_held())) {
+                return EditOutcome {
+                    ok: false,
+                    status: "Settle the order of missed payments on this channel (Resolve) before changing its target.".to_owned(),
                 };
             }
         }
@@ -1973,6 +2017,10 @@ impl StableChannelManager {
             Ok(_) => return ResolveOutcome::refused(NOTHING_TO_RESOLVE),
             Err(e) => return ResolveOutcome::refused(format!("DB read failed: {}", e)),
         };
+        // No spend has been cut since the place was lost, so the order's settlement, which cuts them, comes first.
+        if books.order_lost_ms.is_some() {
+            return ResolveOutcome::refused("Settle the order of missed payments on this channel first; no spend on it is cut until then");
+        }
         // Read after the balances, so a forward that reached them is in LDK's totals too; a channel without a record counts as the books' cursor.
         let totals = match ldk.get_channel_forwarding_stats(GetChannelForwardingStatsRequest { channel_id: c.channel_id.clone() }).await {
             Ok(response) => response.stats.as_ref().map_or(books.cursor, crate::books::cursor_from_stats),
@@ -2135,6 +2183,152 @@ impl StableChannelManager {
         info!("[books] channel user_id={} resolved {} by {}", uid, effect, RESOLVED_BY);
         // The wallet learns a new target or backing from a SYNC, sent once its balance without its payments in flight holds the backing.
         if expected_after != expected_before || backing_after != backing_before {
+            let held = backing_after <= channel_peer_balances(&c).1;
+            if !(held && self.send_sync_message(ldk, uid, &c.channel_id, expected_after, backing_after, &counterparty).await) {
+                self.startup_sync_pending.insert(uid);
+            }
+        }
+        outcome(true, format!("Resolved {effect}"), false)
+    }
+
+    /// Operator settlement of missed forwards the books booked without their order: as spends first, backing is cut by what the spends would have cut had they come first, less what cuts since took off, and the target with it at `btc_price`; as receipts first, nothing changes. Where their place among the events waiting then was lost too, no spend was cut since, and each order cuts backing to the lowest the books would have reached with it: the missed receipts after those events, or the missed spends after them; refused until those events are all booked. Either way the hold on the channel's top-ups goes. Refused while a spend on the channel is still to be cut, and, for an order that cuts, while a top-up to the user is on its way or the price is unavailable; a call without `acknowledged`, or whose expected cut, target and backing are not the figures now, only returns the figures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_forward_order(
+        &mut self,
+        channel_id: &str,
+        spends_first: bool,
+        acknowledged: bool,
+        expected_gap_sats: Option<u64>,
+        expected_new_expected_usd: Option<f64>,
+        expected_new_backing_sats: Option<u64>,
+        reason: Option<String>,
+        ldk: &dyn LdkServerCalls,
+        btc_price: f64,
+    ) -> ResolveOutcome {
+        if !self.hydrated {
+            return ResolveOutcome::refused("Channels are still loading; retry the resolution shortly");
+        }
+        if !self.retry_pending_reconciliations(ldk, btc_price).await {
+            return ResolveOutcome::refused("Balance correction is pending; retry the resolution after it is saved");
+        }
+        let c = match Self::channel_to_resolve(ldk, channel_id).await {
+            Ok(c) => c,
+            Err(refused) => return refused,
+        };
+        let tracked = parse_user_channel_id(&c.user_channel_id)
+            .and_then(|uid| self.stable_channels.iter().position(|sc| sc.user_channel_id == uid).map(|idx| (uid, idx)));
+        let Some((uid, idx)) = tracked else {
+            return ResolveOutcome::refused(NOTHING_TO_RESOLVE);
+        };
+        self.close_order_windows();
+        let books = match self.db.booked_balance(uid) {
+            Ok(Some(books)) if books.closed_at.is_none() && books.order_held() => books,
+            Ok(_) => return ResolveOutcome::refused(NOTHING_TO_RESOLVE),
+            Err(e) => return ResolveOutcome::refused(format!("DB read failed: {}", e)),
+        };
+        // A spend still to be cut moves the backing this weighs against.
+        if books.uncut.is_some() {
+            return ResolveOutcome::refused("Nothing is resolved while a spend on it is still to be cut; retry shortly");
+        }
+        // Each order's figures need every event that was waiting when the place was lost.
+        if books.order_window_until_id.is_some() {
+            return ResolveOutcome::refused("Payments that were waiting when the order was lost are still being booked; retry shortly");
+        }
+        let booked_sats = books.booked_user_msat / 1000;
+        let mut proposed = self.stable_channels[idx].clone();
+        let (expected_before, backing_before) = (proposed.expected_usd.0, proposed.backing_sats);
+        let owed_msat = books.order_cut_msat.unwrap_or(0);
+        let (spends_first_msat, receipts_first_msat) = match books.order_lost_ms {
+            // Each order's lowest headroom since the place was lost, and today's, which both reach, is the cut it would have made.
+            Some(_) => {
+                let headroom = i128::from(books.booked_user_msat) - i128::from(books.check.accepted_gap_msat) - i128::from(backing_before) * 1000;
+                let cut = |low: Option<i64>| u64::try_from((-low.map_or(headroom, |low| i128::from(low).min(headroom))).max(0)).unwrap_or(u64::MAX);
+                (cut(books.order_spends_first_low_msat).max(owed_msat), cut(books.order_receipts_first_low_msat))
+            }
+            None => (owed_msat, 0),
+        };
+        let cut_sats = if spends_first { spends_first_msat } else { receipts_first_msat }.div_ceil(1000).min(backing_before);
+        if cut_sats > 0 && self.stability_payment_pending(uid) {
+            return ResolveOutcome::refused(TOP_UP_ON_ITS_WAY);
+        }
+        if cut_sats > 0 && btc_price <= 0.0 {
+            return ResolveOutcome::refused("BTC price is unavailable; retry the resolution shortly");
+        }
+        // The order chosen takes its cut off the stable part; native follows the books, as with any cut.
+        let cut = stable_channels::stable::cut_overflow(&mut proposed, cut_sats, btc_price).is_some();
+        if cut {
+            proposed.stable_receiver_btc = Bitcoin::from_sats(booked_sats);
+            proposed.stable_receiver_usd = USD::from_bitcoin(proposed.stable_receiver_btc, btc_price);
+            proposed.native_sats = booked_sats.saturating_sub(proposed.backing_sats);
+            stable_channels::stable::recompute_native(&mut proposed);
+        }
+        let (expected_after, backing_after) = (proposed.expected_usd.0, proposed.backing_sats);
+        let [spends_first_text, receipts_first_text, backing_before_text, backing_after_text] =
+            [spends_first_msat.div_ceil(1000), receipts_first_msat.div_ceil(1000), backing_before, backing_after].map(grouped_sats);
+        let order = if spends_first { "as spends first" } else { "as receipts first" };
+        let effect = if cut {
+            format!("{order}: backing is cut from {backing_before_text} to {backing_after_text} sats and the target from ${expected_before:.2} to ${expected_after:.2}")
+        } else {
+            format!("{order}: the {backing_before_text} sats of backing and the target stay")
+        };
+        let figures = match books.order_lost_ms {
+            Some(_) => format!(
+                "The LSP booked spends and receipts it missed on this channel without their place among the payments waiting then, and has cut no spend on it since. Spends first would cut {spends_first_text} sats from the backing, now {backing_before_text} sats; receipts first, {receipts_first_text} sats"
+            ),
+            None => format!(
+                "The LSP booked spends and receipts it missed on this channel without their order. Had the spends come first, they would have cut {spends_first_text} sats more from the backing, now {backing_before_text} sats"
+            ),
+        };
+        let outcome = |ok: bool, status: String, needs_acknowledgement: bool| ResolveOutcome {
+            ok,
+            status,
+            needs_acknowledgement,
+            booked_sats,
+            actual_sats: booked_sats,
+            gap_sats: cut_sats,
+            new_expected_usd: cut.then_some(expected_after),
+            new_backing_sats: cut.then_some(backing_after),
+        };
+        let preview = |lead: &str| {
+            outcome(
+                false,
+                format!(
+                    "{lead}{figures}. Resolving it {effect}, and top-ups resume. Confirm to apply"
+                ),
+                true,
+            )
+        };
+        if !acknowledged {
+            return preview("");
+        }
+        // A confirm applies only to the figures its preview showed.
+        match expected_gap_sats {
+            Some(gap) if gap == cut_sats => {}
+            Some(_) => return preview("The figures changed since the preview. "),
+            None => return preview("Preview first. "),
+        }
+        if cut {
+            match (expected_new_expected_usd, expected_new_backing_sats) {
+                (Some(usd), Some(sats)) if (usd - expected_after).abs() <= 0.01 && sats.abs_diff(backing_after) <= 5 => {}
+                (Some(_), Some(_)) => return preview("The figures changed since the preview. "),
+                _ => return preview("Preview first. "),
+            }
+        }
+        let detail = serde_json::json!({ "cut_sats": cut_sats, "expected_usd_before": expected_before, "backing_sats_before": backing_before, "btc_price": btc_price });
+        let channel = cut.then_some((expected_after, backing_after, proposed.native_sats));
+        match self.db.resolve_forward_order(uid, &c.channel_id, spends_first, channel, proposed.note.as_deref(), RESOLVED_BY, reason.as_deref(), &detail) {
+            Ok(true) => {}
+            Ok(false) => return ResolveOutcome::refused(NOTHING_TO_RESOLVE),
+            Err(e) => return ResolveOutcome::refused(format!("DB write failed: {}", e)),
+        }
+        let counterparty = proposed.counterparty.to_string();
+        if cut {
+            stable_channels::stable::set_forwarded_cooldown(&mut proposed);
+            self.stable_channels[idx] = proposed;
+        }
+        info!("[books] channel user_id={} settled missed forwards {} by {}", uid, effect, RESOLVED_BY);
+        // The wallet learns the cut from a SYNC, sent once its balance without its payments in flight holds the backing.
+        if cut {
             let held = backing_after <= channel_peer_balances(&c).1;
             if !(held && self.send_sync_message(ldk, uid, &c.channel_id, expected_after, backing_after, &counterparty).await) {
                 self.startup_sync_pending.insert(uid);
@@ -3661,7 +3855,11 @@ impl StableChannelManager {
         let holds: std::collections::HashMap<u128, BooksHold> = self
             .stable_channels
             .iter()
-            .filter_map(|sc| books_hold(&self.db, sc.user_channel_id).map(|reason| (sc.user_channel_id, reason)))
+            .filter_map(|sc| {
+                let uid = sc.user_channel_id;
+                // A catch-up waiting for the order of missed forwards has not booked them yet.
+                books_hold(&self.db, uid).or_else(|| self.order_waiting_ticks.contains_key(&uid).then_some(BooksHold::OrderUnknown)).map(|reason| (uid, reason))
+            })
             .collect();
         for sc in self.stable_channels.iter_mut() {
             if let TickScope::WokenPeer(peer) = scope {
@@ -4143,13 +4341,14 @@ impl StableChannelManager {
         let Some(inbox) = self.event_inbox.as_ref() else {
             return self.note_books_blocked(channels, "inbox_unavailable");
         };
-        let ((queued_forwards, uncounted_forwards), inbox_empty) = match (inbox.waiting_forwards(), inbox.is_empty()) {
+        let ((queued_forwards, uncounted_forwards, queued_order), inbox_empty) = match (inbox.waiting_forwards_in_order(), inbox.is_empty()) {
             (Ok(waiting), Ok(empty)) => (waiting, empty),
             (Err(e), _) | (_, Err(e)) => {
                 tracing::warn!("[stable] books: event inbox unreadable: {}", e);
                 return self.note_books_blocked(channels, "inbox_unreadable");
             }
         };
+        self.close_order_windows();
         let totals_after = match crate::books::forwarding_totals(ldk).await {
             Ok(totals) => totals,
             Err(e) => {
@@ -4168,6 +4367,9 @@ impl StableChannelManager {
             }
         };
         let events_waiting = !inbox_empty;
+        // A marker that cannot be read may be waiting.
+        let gap_waiting = inbox.gap_waiting().unwrap_or(true);
+        let mut history = ForwardHistoryRead::default();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -4249,8 +4451,10 @@ impl StableChannelManager {
             let uncounted = uncounted_forwards.get(&c.channel_id).copied().unwrap_or_default();
             // Every waiting forward has already left or reached the live balance; only those LDK counts are in its totals for the catch-up.
             let waiting = crate::books::all_waiting(queued, uncounted);
-            // Books behind the live balance by a write that failed are no evidence of a gap.
-            let Some((mut booked_msat, caught_cut)) = self.catch_up_forwards(ldk, uid, &books, totals.unwrap_or(books.cursor), queued, btc_price).await else {
+            // Books behind the live balance by a write that failed, or by a catch-up waiting for the order of what it books, are no evidence of a gap.
+            let at = CatchUpAt::Tick { uncounted, gap_waiting };
+            let order = queued_order.get(&c.channel_id).map_or(&[][..], Vec::as_slice);
+            let Some((mut booked_msat, caught_cut)) = self.catch_up_forwards(ldk, uid, &books, totals.unwrap_or(books.cursor), queued, order, at, &mut history, btc_price).await else {
                 continue;
             };
             let mut cut_tried = books.uncut.is_some() || caught_cut;
@@ -4297,7 +4501,7 @@ impl StableChannelManager {
             else {
                 continue;
             };
-            // A spend still marked uncut, or a cut still to be saved, is the cut's to settle, so only backing with nothing left to cut is held to the books.
+            // A spend still marked uncut, a cut still to be saved, or spends left for the settlement of missed forwards whose place was lost, are the cut's to settle, so only backing with nothing left to cut is held to the books.
             let uncut_left = cut_tried
                 && match self.db.booked_balance(uid) {
                     Ok(books) => books.is_some_and(|books| books.uncut.is_some()),
@@ -4306,7 +4510,7 @@ impl StableChannelManager {
                         continue;
                     }
                 };
-            let backing_checked_msat = (!uncut_left && !self.pending_book_updates.contains_key(&uid)).then(|| backing_sats.saturating_mul(1000));
+            let backing_checked_msat = (!uncut_left && !self.pending_book_updates.contains_key(&uid) && books.order_lost_ms.is_none()).then(|| backing_sats.saturating_mul(1000));
             let backing_msat = backing_checked_msat.unwrap_or(0);
             let live = crate::books::live_user_balance(c, held);
             let channel_key = c.channel_id.to_ascii_lowercase();
@@ -4398,6 +4602,17 @@ impl StableChannelManager {
                     ),
                 );
             }
+            // A channel whose missed forwards wait for the operator to settle their order is raised once a day, as a pause is.
+            if let Some(since_ms) = books.order_since_ms.filter(|_| books.order_held()) {
+                let day = Self::unix_time_secs() / STABILITY_TOP_UP_ALARM_REPEAT_SECS;
+                stable_channels::audit::audit_event(
+                    "BOOKED_BALANCE_ORDER_HELD",
+                    serde_json::json!({
+                        "channel_id": c.channel_id, "user_channel_id": uid.to_string(), "cut_msat": books.order_cut_msat, "lost_ms": books.order_lost_ms,
+                        "since_ms": since_ms, "dedup_key": format!("lsp:books-order-held:{uid}:{since_ms}:{day}"),
+                    }),
+                );
+            }
             // Today's stored native lags receipts and the splices it covers, so it has its own line, logged when the difference changes.
             match crate::books::native_difference(booked_msat, backing_sats, native_sats) {
                 Some((booked_native_sats, difference_sats)) => {
@@ -4441,7 +4656,8 @@ impl StableChannelManager {
         }
     }
 
-    /// Books what LDK's `totals` for a channel show beyond its books' cursor, less the forwards still `queued` in the inbox, and cuts a spend it books as its own event would have; the books after it and whether it tried a cut, or None when the write failed.
+    /// Books what LDK's `totals` for a channel show beyond its books' cursor, less the forwards still `queued` in the inbox, and cuts a spend it books as its own event would have. Spends and receipts whose order could change the cut, against each other and the forwards still `queued_order` in the inbox, are booked in the order LDK Server's detailed `history` recorded them. Failing that, a tick waits for a gap's marker in the inbox, whose catch-up weighs them first, and for the events still waiting, which may be their own on the way, and then a few ticks more; once it stops waiting, or at a gap's marker, it books their sum and holds the channel until the operator says which came first. The books after it and whether it tried a cut; None when the write failed or the catch-up waits, which leaves the channel unchecked.
+    #[allow(clippy::too_many_arguments)]
     async fn catch_up_forwards(
         &mut self,
         ldk: &dyn LdkServerCalls,
@@ -4449,11 +4665,67 @@ impl StableChannelManager {
         books: &BookedBalance,
         totals: ForwardCursor,
         queued: ForwardCursor,
+        queued_order: &[(bool, u64)],
+        at: CatchUpAt,
+        history: &mut ForwardHistoryRead,
         btc_price: f64,
     ) -> Option<(u64, bool)> {
         let Some(caught) = crate::books::catch_up(books.cursor, totals, queued) else {
+            self.order_waiting_ticks.remove(&uid);
             return Some((books.booked_user_msat, false));
         };
+        let missed = ForwardCursor {
+            spent_msat: caught.spent_msat,
+            received_msat: caught.received_msat,
+            spent_count: caught.cursor.spent_count.saturating_sub(books.cursor.spent_count),
+            received_count: caught.cursor.received_count.saturating_sub(books.cursor.received_count),
+        };
+        // Forwards still waiting in the inbox may have come before the missed ones or after them; with none of the channel's waiting, every later one came after.
+        let others = match at {
+            CatchUpAt::Tick { uncounted, .. } | CatchUpAt::Lost { uncounted, .. } => crate::books::all_waiting(queued, uncounted),
+            CatchUpAt::Gap => ForwardCursor::default(),
+        };
+        let (spent_msat, received_msat) = (caught.spent_msat.saturating_add(others.spent_msat), caught.received_msat.saturating_add(others.received_msat));
+        let order_matters = match self.db.forward_order_matters(uid, spent_msat, received_msat) {
+            Ok(matters) => matters,
+            Err(e) => {
+                books_db_failed(true, "forward_order_matters", uid, &books.channel_id, &e);
+                return None;
+            }
+        };
+        if order_matters && matches!(at, CatchUpAt::Tick { gap_waiting: true, .. }) {
+            // The catch-up at the gap's marker weighs what the gap lost first; until then the channel's top-ups wait too.
+            self.order_waiting_ticks.entry(uid).or_insert(0);
+            return None;
+        }
+        if order_matters {
+            // A gap below weighs a spend against the listing, which only the sum's booking reads.
+            let gap_below = matches!((books.check.state, books.check.direction), (CheckState::Paused, _) | (CheckState::Watching, Some(GapDirection::Below)));
+            let booked_at_secs = match self.db.last_forward_booked_ms(uid) {
+                Ok(booked_ms) => booked_ms.and_then(|ms| u64::try_from(ms / 1000).ok()),
+                Err(e) => {
+                    books_db_failed(true, "last_forward_booked_ms", uid, &books.channel_id, &e);
+                    return None;
+                }
+            };
+            // The history leaves out the forwards LDK's totals leave out, so it cannot place the missed ones among such forwards still waiting.
+            let uncounted_waiting = matches!(at, CatchUpAt::Tick { uncounted, .. } | CatchUpAt::Lost { uncounted, .. } if uncounted != ForwardCursor::default());
+            let ordered = match booked_at_secs.filter(|_| !gap_below && !uncounted_waiting) {
+                Some(booked_at_secs) => history.get(ldk).await.and_then(|records| crate::books::order_from_history(records, &books.channel_id, missed, queued_order, booked_at_secs)),
+                None => None,
+            };
+            if let Some(forwards) = ordered {
+                return self.book_forwards_in_order(ldk, uid, books, &forwards, btc_price).await;
+            }
+            if matches!(at, CatchUpAt::Tick { .. }) {
+                // With no gap in the stream, missed forwards are ones whose events are still on the way, booked first by the events waiting before them.
+                let ticks = self.order_waiting_ticks.entry(uid).or_insert(0);
+                *ticks += 1;
+                if *ticks < ORDER_WAIT_TICKS || others != ForwardCursor::default() {
+                    return None;
+                }
+            }
+        }
         let next = caught.cursor;
         let listed_after_msat = if caught.net_msat < 0 { self.listed_for_cut(ldk, uid).await } else { None };
         let change = BookChange {
@@ -4467,9 +4739,22 @@ impl StableChannelManager {
             marks_uncut: self.may_cut(uid),
             listed_after_msat,
         };
-        match self.db.book(&change) {
+        // Booked as their sum, which leaves the stable part as receipts first would; the hold keeps the cut spends first would make for the operator. Without their place among the forwards waiting, no spend is cut until the operator settles it.
+        let lost_until = match at {
+            CatchUpAt::Lost { until, .. } => Some(until),
+            _ => None,
+        };
+        let booked = if order_matters { self.db.book_with_order_unknown(&change, caught.spent_msat, caught.received_msat, lost_until) } else { self.db.book(&change) };
+        match booked {
             Ok(BookOutcome::Applied { before_msat, after_msat }) => {
+                self.order_waiting_ticks.remove(&uid);
                 self.listed_user_sats.remove(&uid);
+                if order_matters {
+                    tracing::warn!(
+                        "[books] channel user_id={} booked {} msat spent and {} msat received it missed without their order; top-ups wait for the operator to settle it",
+                        uid, caught.spent_msat, caught.received_msat
+                    );
+                }
                 // A spend booked from LDK's totals is cut as its own event would have cut it; netted receipts cut nothing.
                 let spent = after_msat < before_msat;
                 if spent {
@@ -4477,7 +4762,10 @@ impl StableChannelManager {
                 }
                 Some((after_msat, spent))
             }
-            Ok(_) => Some((books.booked_user_msat, false)),
+            Ok(_) => {
+                self.order_waiting_ticks.remove(&uid);
+                Some((books.booked_user_msat, false))
+            }
             Err(e) => {
                 books_db_failed(false, "book", uid, &books.channel_id, &e);
                 None
@@ -4485,27 +4773,100 @@ impl StableChannelManager {
         }
     }
 
-    /// After a reconnect, books the forwards LDK counted beyond each open books' cursor, as the books pass does, before the events after it are handled; it anchors and checks nothing, and a correction still to be saved, or an inbox or totals it cannot read, leave the catch-up to the next tick.
-    pub(crate) async fn catch_up_forwards_after_reconnect(&mut self, ldk: &dyn LdkServerCalls, btc_price: f64) {
-        if !self.hydrated || !self.pending_book_updates.is_empty() || !self.pending_splices.is_empty() {
-            return;
-        }
-        // A forward still waiting in the inbox is its event's to book.
-        let Some(inbox) = self.event_inbox.as_ref() else { return };
-        let queued_forwards = match inbox.queued_forwards() {
-            Ok(queued) => queued,
+    /// Books missed forwards one at a time in the order LDK Server recorded them, in one write, each weighed against the books the ones before it left, and cuts a spend among them as its own event would have; the books after them and whether it tried a cut, or None when the write failed.
+    async fn book_forwards_in_order(&mut self, ldk: &dyn LdkServerCalls, uid: u128, books: &BookedBalance, forwards: &[crate::books::RecordedForward], btc_price: f64) -> Option<(u64, bool)> {
+        let may_cut = self.may_cut(uid);
+        let mut cursor = books.cursor;
+        let changes: Vec<BookChange> = forwards
+            .iter()
+            .map(|forward| {
+                let delta_msat = i64::try_from(forward.msat).unwrap_or(i64::MAX);
+                if forward.out_of_user {
+                    cursor.spent_msat += forward.msat;
+                    cursor.spent_count += 1;
+                } else {
+                    cursor.received_msat += forward.msat;
+                    cursor.received_count += 1;
+                }
+                BookChange {
+                    user_channel_id: uid,
+                    delta_msat: if forward.out_of_user { -delta_msat } else { delta_msat },
+                    reason: BookReason::ForwardCatchUp,
+                    evidence: format!("{}:{}:{}:{}", cursor.spent_count, cursor.received_count, cursor.spent_msat, cursor.received_msat),
+                    cursor: Some(cursor),
+                    channel_value_sats: None,
+                    detail: serde_json::json!({ "order": "history", "record_id": forward.id, "forwarded_at": forward.forwarded_at }),
+                    marks_uncut: forward.out_of_user && may_cut,
+                    listed_after_msat: None,
+                }
+            })
+            .collect();
+        let refs: Vec<&BookChange> = changes.iter().collect();
+        match self.db.book_all(&refs) {
+            Ok(outcomes) => {
+                self.order_waiting_ticks.remove(&uid);
+                self.listed_user_sats.remove(&uid);
+                let spent = outcomes.iter().any(|outcome| matches!(outcome, BookOutcome::Applied { before_msat, after_msat } if after_msat < before_msat));
+                let after_msat = outcomes
+                    .iter()
+                    .rev()
+                    .find_map(|outcome| match outcome {
+                        BookOutcome::Applied { after_msat, .. } => Some(*after_msat),
+                        _ => None,
+                    })
+                    .unwrap_or(books.booked_user_msat);
+                if spent {
+                    self.apply_booked_spend(ldk, uid, btc_price, "forward_catch_up").await;
+                }
+                Some((after_msat, spent))
+            }
             Err(e) => {
-                tracing::warn!("[stable] reconnect catch-up: event inbox unreadable: {}", e);
+                books_db_failed(false, "book_all", uid, &books.channel_id, &e);
+                None
+            }
+        }
+    }
+
+    /// Ends the window of each lost place once every event that was waiting when it was lost is handled, so the books after them are weighed as they are; an inbox that cannot be read leaves them open.
+    pub(crate) fn close_order_windows(&self) {
+        let Some(inbox) = self.event_inbox.as_ref() else { return };
+        let next = match inbox.oldest() {
+            Ok(row) => row.map(|row| row.id),
+            Err(e) => {
+                tracing::warn!("[books] order windows: event inbox unreadable: {}", e);
                 return;
+            }
+        };
+        if let Err(e) = self.db.close_order_windows(next) {
+            tracing::warn!("[books] order windows could not be closed: {}", e);
+        }
+    }
+
+    /// After a reconnect, books the forwards LDK counted beyond each open books' cursor, as the books pass does, before the events after it are handled; it anchors and checks nothing. What it books came before every later forward only when none of the channel's is waiting; beside one, a forward LDK counted may still be on its way to the inbox, so their order goes to the history or the operator. True once every channel is caught up; false while a correction is still to be saved or the manager is still loading, or the inbox, totals or books cannot be read or written, so the events after it wait. A splice waiting only for a price is already booked, so it holds nothing here.
+    pub(crate) async fn catch_up_forwards_after_reconnect(&mut self, ldk: &dyn LdkServerCalls, btc_price: f64) -> bool {
+        if !self.hydrated || !self.pending_book_updates.is_empty() {
+            return false;
+        }
+        // A forward still waiting in the inbox is its event's to book; without an inbox the books pass catches up instead.
+        let Some(inbox) = self.event_inbox.clone() else { return true };
+        self.close_order_windows();
+        // The last row read with the waiting forwards; a row saved after it and before the totals is an event the totals count, which books nothing.
+        let (queued_forwards, uncounted_forwards, queued_order, last_waiting) = match (inbox.waiting_forwards_in_order(), inbox.newest_id()) {
+            (Ok((queued, uncounted, order)), Ok(newest)) => (queued, uncounted, order, newest.unwrap_or(0)),
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!("[stable] reconnect catch-up: event inbox unreadable: {}", e);
+                return false;
             }
         };
         let totals = match crate::books::forwarding_totals(ldk).await {
             Ok(totals) => totals,
             Err(e) => {
                 tracing::warn!("[stable] reconnect catch-up: forwarding totals failed: {}", e);
-                return;
+                return false;
             }
         };
+        let mut history = ForwardHistoryRead::default();
+        let mut caught_up = true;
         let tracked: Vec<(u128, String)> = self.stable_channels.iter().map(|sc| (sc.user_channel_id, sc.channel_id.to_string())).collect();
         for (uid, channel_id) in tracked {
             let books = match self.db.booked_balance(uid) {
@@ -4513,13 +4874,18 @@ impl StableChannelManager {
                 Ok(_) => continue,
                 Err(e) => {
                     books_db_failed(true, "booked_balance", uid, &channel_id, &e);
+                    caught_up = false;
                     continue;
                 }
             };
             let Some(totals) = totals.get(&books.channel_id).copied() else { continue };
             let queued = queued_forwards.get(&books.channel_id).copied().unwrap_or_default();
-            self.catch_up_forwards(ldk, uid, &books, totals, queued, btc_price).await;
+            let uncounted = uncounted_forwards.get(&books.channel_id).copied().unwrap_or_default();
+            let at = if crate::books::all_waiting(queued, uncounted) == ForwardCursor::default() { CatchUpAt::Gap } else { CatchUpAt::Lost { uncounted, until: last_waiting } };
+            let order = queued_order.get(&books.channel_id).map_or(&[][..], Vec::as_slice);
+            caught_up &= self.catch_up_forwards(ldk, uid, &books, totals, queued, order, at, &mut history, btc_price).await.is_some();
         }
+        caught_up
     }
 
     /// Counts a waiting tick for each tracked channel still without books when the books pass cannot run for `blocking`, as the pass itself does, since their top-ups wait for the books all the same.
@@ -6053,6 +6419,14 @@ impl StableChannelManager {
         } else {
             current
         };
+        // A cut the operator may still make once the order of missed forwards is settled would take back part of the trade.
+        match self.db.booked_balance(target_uid) {
+            Ok(books) if books.as_ref().is_some_and(|books| books.closed_at.is_none() && books.order_held()) => {
+                reject_correlated!(TradeRejectionReason::SettlementRequired)
+            }
+            Ok(_) => {}
+            Err(_) => reject_correlated!(TradeRejectionReason::InternalFailure),
+        }
         let new_expected =
             stable_channels::stable::normalize_trade_expected_usd(payload.expected_usd);
         if stable_channels::trade::target_matches(current.expected_usd.0, new_expected) {
@@ -16739,12 +17113,30 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        async fn a_splice_out_inside_a_hand_made_notes_window_is_left_to_the_operator() {
+        async fn a_user_splice_out_after_a_hand_made_press_of_another_size_is_the_users() {
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             anchor(&mut mgr, &fake).await;
-            // The operator noted a splice by hand on the current funding, and a splice-out that moved the user's side locks first.
+            // The operator's splice-out of 50,000 sats lost its answer and never went out; the user then takes 20,000 of their own out.
             let now = StableChannelManager::unix_time_secs();
-            mgr.db.note_manual_splice_unless(USER_CHANNEL_ID_DECIMAL, &format!("{FUNDING_TXID}:0"), stable_channels::db::SpliceDirection::Out, now, |_| false).unwrap();
+            let press = stable_channels::db::ManualPress { made_at: now, direction: stable_channels::db::SpliceDirection::Out, amount_sats: Some(50_000) };
+            mgr.db.note_manual_splice_unless(USER_CHANNEL_ID_DECIMAL, &format!("{FUNDING_TXID}:0"), press, |_| false).unwrap();
+            spliced(&fake, 80_000, 30_000_000, SPLICE_OUT_TXID);
+            splice_locked(&mut mgr, &fake, &format!("{SPLICE_OUT_TXID}:1")).await;
+            let changes = ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED");
+            assert_eq!((&changes[0]["delta_msat"], &changes[0]["made_by"]), (&serde_json::json!(-20_000_000), &serde_json::json!("user")));
+            assert_eq!(booked(&mgr).unwrap().booked_user_msat, 30_000_000);
+            // The books follow the user's side, so nothing pauses.
+            ticks(&mut mgr, &fake, 2).await;
+            assert_eq!(booked(&mgr).unwrap().check.state, CheckState::Ok);
+        }
+
+        #[tokio::test]
+        async fn a_splice_out_the_size_of_a_hand_made_press_inside_its_window_is_left_to_the_operator() {
+            let (mut mgr, fake, _inbox) = fixture(10.0).await;
+            anchor(&mut mgr, &fake).await;
+            // The operator pressed for a splice-out of 20,000 sats on the current funding, and a splice-out of that size that moved the user's side locks first.
+            let now = StableChannelManager::unix_time_secs();
+            mgr.db.note_manual_splice_unless(USER_CHANNEL_ID_DECIMAL, &format!("{FUNDING_TXID}:0"), stable_channels::db::ManualPress { made_at: now, direction: stable_channels::db::SpliceDirection::Out, amount_sats: Some(20_000) }, |_| false).unwrap();
             spliced(&fake, 80_000, 30_000_000, SPLICE_OUT_TXID);
             splice_locked(&mut mgr, &fake, &format!("{SPLICE_OUT_TXID}:1")).await;
             let changes = ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED");
@@ -19797,17 +20189,30 @@ pub(crate) mod tests {
             }
 
             #[tokio::test]
-            async fn a_spend_and_a_receive_before_any_tick_are_each_booked() {
+            async fn a_spend_lost_at_a_reconnect_the_history_puts_before_a_waiting_receive_is_cut_first() {
                 let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 // $50 at $100k backed by all of the user's 50,000 sats, which the books hold.
                 let (mut mgr, fake, inbox) = fixture(50.0).await;
                 anchor(&mut mgr, &fake).await;
-                // The user spends 10,000 sats and its event never arrives, and a 15,000-sat receive follows before the next tick.
+                // The user spends 10,000 sats while the stream is down, so its event is lost, and a 15,000-sat receive follows the reconnect, as LDK Server's history records them.
                 *fake.forwarding_stats.lock().unwrap() = totals_after(&[10_000_000], &[15_000_000]);
-                inbox.save(&[(forward_into_the_user(15_000_000), 0)]).unwrap();
+                let now = StableChannelManager::unix_time_secs() as u64;
+                *fake.forwarded.lock().unwrap() = vec![recorded("r", false, 15_000_000, now + 6), recorded("s", true, 10_000_000, now + 5)];
+                inbox.save(&[(Entry::Connected, 0), (forward_into_the_user(15_000_000), 0)]).unwrap();
                 user_holds(&fake, 55_000_000);
+                // A tick before the marker is handled leaves the spend to the catch-up there.
+                assert!(tick_cuts(&mut mgr, &fake).await.is_empty());
+                assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000);
+                assert_eq!(target_and_backing(&mgr), ((50.0, 50_000), (50.0, 50_000)));
+                finish_oldest(&inbox);
+                let mut mgr = reconnect(mgr, &fake).await;
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.uncut.map(|uncut| uncut.spent_msat)), (40_000_000, Some(10_000_000)), "the catch-up books the spend alone");
+                let changes = ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED");
+                assert_eq!((changes.len(), &changes[0]["reason"], &changes[0]["delta_msat"]), (1, &serde_json::json!("forward_catch_up"), &serde_json::json!(-10_000_000)));
+                // A reconcile without a price leaves the cut to the next tick.
                 let cuts = tick_cuts(&mut mgr, &fake).await;
-                assert_eq!((cuts.len(), &cuts[0]["source"], &cuts[0]["stable_sats_spent"]), (1, &serde_json::json!("forward_catch_up"), &serde_json::json!(10_000)));
+                assert_eq!((cuts.len(), &cuts[0]["stable_sats_spent"]), (1, &serde_json::json!(10_000)));
                 assert_eq!(target_and_backing(&mgr), ((40.0, 40_000), (40.0, 40_000)), "the spend comes off the target");
                 assert_eq!(booked(&mgr).unwrap().booked_user_msat, 40_000_000, "the receive is left to its own event");
                 // The receive's event books its sats as spare BTC.
@@ -19817,7 +20222,7 @@ pub(crate) mod tests {
                 let books = booked(&mgr).unwrap();
                 assert_eq!((books.booked_user_msat, books.check.state), (55_000_000, CheckState::Ok));
                 assert_eq!(target_and_backing(&mgr), ((40.0, 40_000), (40.0, 40_000)));
-                assert_eq!(syncs_sent(&fake), [(40.0, 40_000)]);
+                assert_eq!(syncs_sent(&fake), [(50.0, 50_000), (40.0, 40_000)], "the reconnect republishes the SYNC, then the cut sends its own");
                 assert!(ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH").is_empty());
             }
 
@@ -19827,6 +20232,363 @@ pub(crate) mod tests {
                 let shared = tokio::sync::Mutex::new(mgr);
                 crate::event_loop::reconcile_after_reconnect(&shared, &db, fake).await;
                 shared.into_inner()
+            }
+
+            /// A forward of `msat` with no fee as LDK Server's detailed history records it at `at`: out of the user, or into them.
+            fn recorded(id: &str, out_of_user: bool, msat: u64, at: u64) -> ldk_server_client::ldk_server_grpc::types::ForwardedPayment {
+                let (prev, next) = if out_of_user { (CHANNEL_ID_HEX, ROUTING_CHANNEL_HEX) } else { (ROUTING_CHANNEL_HEX, CHANNEL_ID_HEX) };
+                ldk_server_client::ldk_server_grpc::types::ForwardedPayment {
+                    id: id.to_owned(),
+                    prev_channel_id: prev.to_owned(),
+                    next_channel_id: next.to_owned(),
+                    outbound_amount_forwarded_msat: Some(msat),
+                    total_fee_earned_msat: Some(0),
+                    forwarded_at_timestamp: at,
+                    ..Default::default()
+                }
+            }
+
+            /// $50 at $100k on the user's 50,000 sats, anchored, then a 10,000-sat spend and a 15,000-sat receive whose events a gap in the stream lost, with `history` as LDK Server's detailed records, and the reconnect after it.
+            async fn spend_and_receive_lost(history: Vec<ldk_server_client::ldk_server_grpc::types::ForwardedPayment>) -> (StableChannelManager, FakeLdkServer) {
+                let (mut mgr, fake, _inbox) = fixture(50.0).await;
+                anchor(&mut mgr, &fake).await;
+                *fake.forwarding_stats.lock().unwrap() = totals_after(&[10_000_000], &[15_000_000]);
+                *fake.forwarded.lock().unwrap() = history;
+                user_holds(&fake, 55_000_000);
+                let mgr = reconnect(mgr, &fake).await;
+                (mgr, fake)
+            }
+
+            async fn settle_order(mgr: &mut StableChannelManager, fake: &FakeLdkServer, spends_first: bool, confirm: Option<(u64, Option<f64>, Option<u64>)>) -> ResolveOutcome {
+                let (gap, usd, backing) = confirm.unwrap_or_default();
+                mgr.resolve_forward_order(CHANNEL_ID_HEX, spends_first, confirm.is_some(), confirm.map(|_| gap), usd, backing, None, fake as &dyn LdkServerCalls, 100_000.0).await
+            }
+
+            #[tokio::test]
+            async fn a_spend_and_a_receive_lost_together_hold_the_channel_until_the_operator_orders_them() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                // Without the history, the order is unknown, and it decides whether 10,000 sats come off the stable part.
+                let (mut mgr, fake) = spend_and_receive_lost(Vec::new()).await;
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.order_cut_msat), (55_000_000, Some(10_000_000)), "booked as their sum, with the cut the spend may have owed");
+                assert_eq!(target_and_backing(&mgr), ((50.0, 50_000), (50.0, 50_000)));
+                assert_eq!(books_hold(&mgr.db, UID), Some(BooksHold::OrderUnknown));
+                assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_UNKNOWN").len(), 1);
+                // Ticks find the books right and keep the hold for the operator.
+                ticks(&mut mgr, &fake, 2).await;
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.check.state, books.order_cut_msat), (CheckState::Ok, Some(10_000_000)));
+                // A trade or a new target waits for the order: a cut spends first would take part of it back.
+                let trade = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &fresh_hex_id(), 45.0, 100_000.0);
+                let fee = expected_trade_fee_msat(50.0, 45.0, 100_000.0).unwrap();
+                fake.sends.lock().unwrap().clear();
+                assert_eq!(correlated_rejection_reason(&mut mgr, &fake, &trade, &fresh_hex_id(), fee, 100_000.0).await, TradeRejectionReason::SettlementRequired);
+                assert!(!mgr.edit_stable_channel(CHANNEL_ID_HEX, Some(45.0), None, &fake as &dyn LdkServerCalls, 100_000.0).await.ok);
+                assert_eq!(target_and_backing(&mgr), ((50.0, 50_000), (50.0, 50_000)));
+                let preview = settle_order(&mut mgr, &fake, true, None).await;
+                assert!(!preview.ok && preview.needs_acknowledgement, "{}", preview.status);
+                assert_eq!((preview.gap_sats, preview.new_expected_usd, preview.new_backing_sats), (10_000, Some(40.0), Some(40_000)));
+                assert_eq!(booked(&mgr).unwrap().order_cut_msat, Some(10_000_000), "a preview changes nothing");
+                let stale = settle_order(&mut mgr, &fake, true, Some((9_000, Some(41.0), Some(41_000)))).await;
+                assert!(!stale.ok && stale.needs_acknowledgement, "{}", stale.status);
+                // Spends first: $40 on 40,000 sats, and the receive's 15,000 sats spare, less the refused trade's 50-sat fee.
+                let done = settle_order(&mut mgr, &fake, true, Some((10_000, Some(40.0), Some(40_000)))).await;
+                assert!(done.ok, "{}", done.status);
+                assert_eq!(money(&mgr), ((40.0, 40_000, 14_950), (40.0, 40_000, 14_950)));
+                assert_eq!((booked(&mgr).unwrap().order_cut_msat, books_hold(&mgr.db, UID)), (None, None));
+                assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_RESOLVED").last().unwrap()["choice"], "spends_first");
+                assert_eq!(syncs_sent(&fake).last(), Some(&(40.0, 40_000)));
+                assert_eq!(settle_order(&mut mgr, &fake, true, Some((0, None, None))).await.status, NOTHING_TO_RESOLVE);
+            }
+
+            #[tokio::test]
+            async fn lost_forwards_settled_as_receipts_first_keep_the_stable_part() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake) = spend_and_receive_lost(Vec::new()).await;
+                let sent = syncs_sent(&fake).len();
+                let preview = settle_order(&mut mgr, &fake, false, None).await;
+                assert_eq!((preview.needs_acknowledgement, preview.gap_sats, preview.new_expected_usd), (true, 0, None), "{}", preview.status);
+                let done = settle_order(&mut mgr, &fake, false, Some((0, None, None))).await;
+                assert!(done.ok, "{}", done.status);
+                assert_eq!(target_and_backing(&mgr), ((50.0, 50_000), (50.0, 50_000)));
+                assert_eq!((booked(&mgr).unwrap().order_cut_msat, books_hold(&mgr.db, UID)), (None, None));
+                assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_RESOLVED").last().unwrap()["choice"], "receipts_first");
+                assert_eq!(syncs_sent(&fake).len(), sent, "nothing changed to send");
+            }
+
+            #[tokio::test]
+            async fn a_pay_back_while_the_order_is_held_leaves_the_cut_spends_first_owe() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake) = spend_and_receive_lost(Vec::new()).await;
+                // At $125k the $50 target needs 40,000 sats, so the user pays 10,000 back.
+                user_holds(&fake, 45_000_000);
+                let record = signed_stability_record(
+                    "8c1f5b2d9e7a4c3b6d0e2f1a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c",
+                    CHANNEL_ID_HEX,
+                    10_000_000,
+                    stable_channels::stable::StabilityPaymentDirection::UserToLsp,
+                    50.0,
+                );
+                let payment_id = "5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d";
+                mgr.handle_payment_received(vec![record], Some(payment_id.to_owned()), Some(10_000_000), &fake, 125_000.0).await;
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.order_cut_msat), (45_000_000, Some(10_000_000)));
+                assert_eq!(target_and_backing(&mgr), ((50.0, 40_000), (50.0, 40_000)));
+                // Spends first still take their 10,000 sats off the backing, and the target by their value now.
+                let preview = settle_order(&mut mgr, &fake, true, None).await;
+                assert_eq!((preview.gap_sats, preview.new_expected_usd, preview.new_backing_sats), (10_000, Some(40.0), Some(30_000)), "{}", preview.status);
+            }
+
+            #[tokio::test]
+            async fn a_spend_cut_while_the_order_is_held_takes_its_cut_off_what_spends_first_owe() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake) = spend_and_receive_lost(Vec::new()).await;
+                // An 8,000-sat spend takes the books to 47,000 sats, 3,000 under the backing, and the tick cuts those.
+                *fake.forwarding_stats.lock().unwrap() = totals_after(&[10_000_000, 8_000_000], &[15_000_000]);
+                assert!(!matches!(spend_held(&mut mgr, &fake, 8_000_000).await, Booking::Hold));
+                user_holds(&fake, 47_000_000);
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(target_and_backing(&mgr), ((47.0, 47_000), (47.0, 47_000)));
+                assert_eq!(booked(&mgr).unwrap().order_cut_msat, Some(7_000_000));
+                // Spends first would have left 40,000 sats, which the 8,000-sat spend did not go under.
+                let preview = settle_order(&mut mgr, &fake, true, None).await;
+                assert_eq!((preview.gap_sats, preview.new_expected_usd, preview.new_backing_sats), (7_000, Some(40.0), Some(40_000)), "{}", preview.status);
+            }
+
+            /// $50 at $100k on the user's 50,000 sats, anchored, then a 10,000-sat spend and a 15,000-sat receive LDK counted: the event of `waiting` waits in the inbox, and the other's was lost.
+            async fn lost_beside_a_waiting(waiting: Entry) -> (StableChannelManager, FakeLdkServer, std::sync::Arc<Inbox>) {
+                let (mut mgr, fake, inbox) = fixture(50.0).await;
+                anchor(&mut mgr, &fake).await;
+                *fake.forwarding_stats.lock().unwrap() = totals_after(&[10_000_000], &[15_000_000]);
+                user_holds(&fake, 55_000_000);
+                inbox.save(&[(waiting, 0)]).unwrap();
+                (mgr, fake, inbox)
+            }
+
+            #[tokio::test]
+            async fn a_spend_lost_beside_a_waiting_receive_is_left_to_the_operator() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                // The receive's event waits, and the spend LDK counted may have come before it or after it, still on its way.
+                let (mut mgr, fake, inbox) = lost_beside_a_waiting(forward_into_the_user(15_000_000)).await;
+                assert!(mgr.catch_up_forwards_after_reconnect(&fake, 0.0).await);
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.uncut, books.order_window_spent_msat, books.order_window_received_msat), (40_000_000, None, 10_000_000, 0), "booked unmarked");
+                assert!(books.order_window_until_id.is_some(), "the receive's event is still to be handled");
+                assert_eq!((books.order_cut_msat, books.order_spends_first_low_msat, books.order_receipts_first_low_msat), (None, Some(-10_000_000), Some(0)));
+                assert_eq!(books_hold(&mgr.db, UID), Some(BooksHold::OrderUnknown));
+                assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_UNKNOWN")[0]["place"], "lost");
+                // The receive's event books its sats, and ticks cut nothing while the order waits.
+                receive(&mut mgr, &fake, 15_000_000).await;
+                finish_oldest(&inbox);
+                ticks(&mut mgr, &fake, 2).await;
+                assert_eq!(booked(&mgr).unwrap().booked_user_msat, 55_000_000);
+                // A live 10,000-sat spend leaves the backing above the balance, which the check leaves to the settlement.
+                *fake.forwarding_stats.lock().unwrap() = totals_after(&[10_000_000, 10_000_000], &[15_000_000]);
+                assert!(!matches!(spend_held(&mut mgr, &fake, 10_000_000).await, Booking::Hold));
+                user_holds(&fake, 45_000_000);
+                ticks(&mut mgr, &fake, 2).await;
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.uncut, books.check.state, books.order_window_until_id), (45_000_000, None, CheckState::Ok, None));
+                assert_eq!((books.order_spends_first_low_msat, books.order_receipts_first_low_msat), (Some(-10_000_000), Some(-5_000_000)));
+                assert_eq!(target_and_backing(&mgr), ((50.0, 50_000), (50.0, 50_000)));
+                // A gap's resolution waits for the order, which cuts the spends since.
+                let paused = BooksCheck { state: CheckState::Paused, direction: Some(GapDirection::Below), gap_msat: 1_000_000, sightings: 2, ..Default::default() };
+                mgr.db.save_books_check(UID, &paused, None).unwrap();
+                let refused = mgr.resolve_books_gap(CHANNEL_ID_HEX, GapChoice::Spend, false, None, None, None, None, None, &fake, 100_000.0).await;
+                assert!(!refused.ok && refused.status.starts_with("Settle the order"), "{}", refused.status);
+                mgr.db.save_books_check(UID, &BooksCheck::default(), None).unwrap();
+                // Spends first would have the balance fall to 40,000 sats; receipts first, as here, to the 45,000 the live spend left.
+                let spends = settle_order(&mut mgr, &fake, true, None).await;
+                assert_eq!((spends.gap_sats, spends.new_expected_usd, spends.new_backing_sats), (10_000, Some(40.0), Some(40_000)), "{}", spends.status);
+                let receipts = settle_order(&mut mgr, &fake, false, None).await;
+                assert_eq!((receipts.gap_sats, receipts.new_expected_usd, receipts.new_backing_sats), (5_000, Some(45.0), Some(45_000)), "{}", receipts.status);
+                let done = settle_order(&mut mgr, &fake, false, Some((5_000, Some(45.0), Some(45_000)))).await;
+                assert!(done.ok, "{}", done.status);
+                assert_eq!(money(&mgr), ((45.0, 45_000, 0), (45.0, 45_000, 0)));
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.order_lost_ms, books.order_spends_first_low_msat, books_hold(&mgr.db, UID)), (None, None, None));
+            }
+
+            #[tokio::test]
+            async fn a_spend_still_on_its_way_at_a_reconnect_is_not_cut_ahead_of_a_waiting_receive() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                // The 15,000-sat receive waits, and LDK has counted and recorded the 10,000-sat spend after it before its event reaches the inbox.
+                let (mgr, fake, inbox) = lost_beside_a_waiting(forward_into_the_user(15_000_000)).await;
+                let now = StableChannelManager::unix_time_secs() as u64;
+                *fake.forwarded.lock().unwrap() = vec![recorded("s", true, 10_000_000, now + 6), recorded("r", false, 15_000_000, now + 5)];
+                let mut mgr = reconnect(mgr, &fake).await;
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.uncut, books.order_lost_ms.is_some()), (40_000_000, None, true), "no spend is cut ahead of the receive");
+                receive(&mut mgr, &fake, 15_000_000).await;
+                finish_oldest(&inbox);
+                // The spend's own event finds it booked.
+                inbox.save(&[(forward_out_of_the_user(10_000_000, 0), 0)]).unwrap();
+                assert!(!matches!(spend_held(&mut mgr, &fake, 10_000_000).await, Booking::Hold));
+                finish_oldest(&inbox);
+                ticks(&mut mgr, &fake, 2).await;
+                assert_eq!((booked(&mgr).unwrap().booked_user_msat, target_and_backing(&mgr)), (55_000_000, ((50.0, 50_000), (50.0, 50_000))));
+                // Receipts first, as here, keeps the stable part.
+                let done = settle_order(&mut mgr, &fake, false, Some((0, None, None))).await;
+                assert!(done.ok, "{}", done.status);
+                assert_eq!((target_and_backing(&mgr), booked(&mgr).unwrap().booked_user_msat), (((50.0, 50_000), (50.0, 50_000)), 55_000_000));
+            }
+
+            #[tokio::test]
+            async fn a_receive_lost_beside_a_waiting_spend_leaves_its_cut_to_the_operator() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                // The spend's event waits, and the receive LDK counted may have come before it or after it, still on its way.
+                let (mut mgr, fake, inbox) = lost_beside_a_waiting(forward_out_of_the_user(10_000_000, 0)).await;
+                assert!(mgr.catch_up_forwards_after_reconnect(&fake, 0.0).await);
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.order_window_received_msat, books.order_spends_first_low_msat, books.order_receipts_first_low_msat), (65_000_000, 15_000_000, Some(0), Some(15_000_000)));
+                // The spend's event books unmarked, so no tick cuts it.
+                assert!(!matches!(spend_held(&mut mgr, &fake, 10_000_000).await, Booking::Hold));
+                finish_oldest(&inbox);
+                ticks(&mut mgr, &fake, 2).await;
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.uncut, books.order_window_until_id), (55_000_000, None, None));
+                assert_eq!((books.order_spends_first_low_msat, books.order_receipts_first_low_msat), (Some(-10_000_000), Some(5_000_000)));
+                assert_eq!(target_and_backing(&mgr), ((50.0, 50_000), (50.0, 50_000)));
+                // Receipts first would cut nothing; spends first, as here, take the 10,000 sats the spend owed.
+                let receipts = settle_order(&mut mgr, &fake, false, None).await;
+                assert_eq!(receipts.gap_sats, 0, "{}", receipts.status);
+                let done = settle_order(&mut mgr, &fake, true, Some((10_000, Some(40.0), Some(40_000)))).await;
+                assert!(done.ok, "{}", done.status);
+                assert_eq!(money(&mgr), ((40.0, 40_000, 15_000), (40.0, 40_000, 15_000)));
+            }
+
+            #[tokio::test]
+            async fn a_spend_after_the_events_waiting_when_the_place_was_lost_is_weighed_as_it_is() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                // A receive is lost beside a waiting spend, and a live 20,000-sat spend follows them both.
+                let (mut mgr, fake, inbox) = lost_beside_a_waiting(forward_out_of_the_user(10_000_000, 0)).await;
+                assert!(mgr.catch_up_forwards_after_reconnect(&fake, 0.0).await);
+                assert!(!matches!(spend_held(&mut mgr, &fake, 10_000_000).await, Booking::Hold));
+                finish_oldest(&inbox);
+                inbox.save(&[(forward_out_of_the_user(20_000_000, 0), 0)]).unwrap();
+                // The live spend's event is the first after the ones waiting then, so the window ends before it.
+                mgr.close_order_windows();
+                assert_eq!(booked(&mgr).unwrap().order_window_until_id, None);
+                *fake.forwarding_stats.lock().unwrap() = totals_after(&[10_000_000, 20_000_000], &[15_000_000]);
+                assert!(!matches!(spend_held(&mut mgr, &fake, 20_000_000).await, Booking::Hold));
+                finish_oldest(&inbox);
+                user_holds(&fake, 35_000_000);
+                ticks(&mut mgr, &fake, 2).await;
+                assert_eq!(target_and_backing(&mgr), ((50.0, 50_000), (50.0, 50_000)), "nothing is cut while the order waits");
+                // Either order leaves the books 15,000 sats under the backing after the live spend.
+                let receipts = settle_order(&mut mgr, &fake, false, None).await;
+                assert_eq!((receipts.gap_sats, receipts.new_backing_sats), (15_000, Some(35_000)), "{}", receipts.status);
+                let spends = settle_order(&mut mgr, &fake, true, None).await;
+                assert_eq!((spends.gap_sats, spends.new_expected_usd, spends.new_backing_sats), (15_000, Some(35.0), Some(35_000)), "{}", spends.status);
+                assert!(settle_order(&mut mgr, &fake, true, Some((15_000, Some(35.0), Some(35_000)))).await.ok);
+                assert_eq!(money(&mgr), ((35.0, 35_000, 0), (35.0, 35_000, 0)));
+            }
+
+            #[tokio::test]
+            async fn a_place_lost_with_nothing_of_the_channel_waiting_keeps_cutting_live_spends() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(50.0).await;
+                anchor(&mut mgr, &fake).await;
+                // A 10,000-sat spend and receive are lost with nothing waiting: they came before every later payment, so the hold is the ordinary one.
+                *fake.forwarding_stats.lock().unwrap() = totals_after(&[10_000_000], &[10_000_000]);
+                assert!(mgr.catch_up_forwards_after_reconnect(&fake, 0.0).await);
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.order_lost_ms, books.order_cut_msat), (None, Some(10_000_000)));
+                // A live 30,000-sat spend is cut as it lands, which covers what spends first owed; a live receive after it changes nothing.
+                *fake.forwarding_stats.lock().unwrap() = totals_after(&[10_000_000, 30_000_000], &[10_000_000]);
+                assert!(!matches!(spend_held(&mut mgr, &fake, 30_000_000).await, Booking::Hold));
+                user_holds(&fake, 20_000_000);
+                ticks(&mut mgr, &fake, 1).await;
+                let ((usd, backing), (saved_usd, saved_backing)) = target_and_backing(&mgr);
+                assert!((usd - 20.0).abs() < 1e-6 && (saved_usd - 20.0).abs() < 1e-6 && (backing, saved_backing) == (20_000, 20_000), "{usd} {backing}");
+                *fake.forwarding_stats.lock().unwrap() = totals_after(&[10_000_000, 30_000_000], &[10_000_000, 30_000_000]);
+                receive(&mut mgr, &fake, 30_000_000).await;
+                user_holds(&fake, 50_000_000);
+                for spends_first in [true, false] {
+                    let preview = settle_order(&mut mgr, &fake, spends_first, None).await;
+                    assert_eq!((preview.gap_sats, preview.new_backing_sats), (0, None), "{}", preview.status);
+                }
+            }
+
+            #[tokio::test]
+            async fn the_order_waits_to_be_settled_until_the_events_waiting_then_are_booked() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, inbox) = lost_beside_a_waiting(forward_into_the_user(15_000_000)).await;
+                assert!(mgr.catch_up_forwards_after_reconnect(&fake, 0.0).await);
+                let refused = settle_order(&mut mgr, &fake, false, None).await;
+                assert!(!refused.ok && refused.status.contains("still being booked"), "{}", refused.status);
+                receive(&mut mgr, &fake, 15_000_000).await;
+                finish_oldest(&inbox);
+                let preview = settle_order(&mut mgr, &fake, false, None).await;
+                assert_eq!(preview.gap_sats, 0, "{}", preview.status);
+            }
+
+            #[tokio::test]
+            async fn lost_forwards_the_history_has_spend_first_are_cut_in_that_order() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now = StableChannelManager::unix_time_secs() as u64;
+                let (mut mgr, fake) = spend_and_receive_lost(vec![recorded("r", false, 15_000_000, now + 6), recorded("s", true, 10_000_000, now + 5)]).await;
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.order_cut_msat, books.uncut.map(|uncut| uncut.overflow_msat)), (55_000_000, None, Some(10_000_000)));
+                let changes: Vec<_> = ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").iter().map(|row| (row["reason"].clone(), row["delta_msat"].clone())).collect();
+                assert_eq!(changes, [(serde_json::json!("forward_catch_up"), serde_json::json!(-10_000_000)), (serde_json::json!("forward_catch_up"), serde_json::json!(15_000_000))]);
+                // A reconcile without a price leaves the cut to the next tick.
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(money(&mgr), ((40.0, 40_000, 15_000), (40.0, 40_000, 15_000)));
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_UNKNOWN").is_empty());
+            }
+
+            #[tokio::test]
+            async fn lost_forwards_the_history_has_receive_first_cut_nothing() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now = StableChannelManager::unix_time_secs() as u64;
+                let (mut mgr, fake) = spend_and_receive_lost(vec![recorded("s", true, 10_000_000, now + 6), recorded("r", false, 15_000_000, now + 5)]).await;
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.order_cut_msat, books.uncut.map(|uncut| uncut.overflow_msat).unwrap_or(0)), (55_000_000, None, 0));
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(money(&mgr), ((50.0, 50_000, 5_000), (50.0, 50_000, 5_000)), "the spend came out of the receive");
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_UNKNOWN").is_empty());
+                // A history that also holds a forward the books booked before can't order them, and the order is held.
+                let (mgr, _fake) = spend_and_receive_lost(vec![recorded("s", true, 10_000_000, now + 6), recorded("r", false, 15_000_000, now - 60)]).await;
+                assert_eq!(booked(&mgr).unwrap().order_cut_msat, Some(10_000_000));
+            }
+
+            #[tokio::test]
+            async fn missed_forwards_with_no_gap_wait_for_their_events_then_hold() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(50.0).await;
+                anchor(&mut mgr, &fake).await;
+                // LDK counts a spend and a receive whose events have not come, and no gap was seen.
+                *fake.forwarding_stats.lock().unwrap() = totals_after(&[10_000_000], &[15_000_000]);
+                user_holds(&fake, 55_000_000);
+                ticks(&mut mgr, &fake, ORDER_WAIT_TICKS as usize - 1).await;
+                assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000, "the catch-up waits");
+                assert!(mgr.order_waiting_ticks.contains_key(&UID));
+                ticks(&mut mgr, &fake, 1).await;
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.order_cut_msat), (55_000_000, Some(10_000_000)));
+                assert!(!mgr.order_waiting_ticks.contains_key(&UID));
+                assert_eq!(target_and_backing(&mgr), ((50.0, 50_000), (50.0, 50_000)));
+            }
+
+            #[tokio::test]
+            async fn the_catch_up_at_a_reconnect_is_incomplete_while_a_correction_waits() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(50.0).await;
+                anchor(&mut mgr, &fake).await;
+                mgr.pending_book_updates.insert(UID, PendingBookUpdate {
+                    channel_id: CHANNEL_ID_HEX.to_owned(),
+                    proposed: mgr.stable_channels[0].clone(),
+                    context: "test",
+                    audits: Vec::new(),
+                    needs_sync: false,
+                    clears_uncut: None,
+                });
+                assert!(!mgr.catch_up_forwards_after_reconnect(&fake, 0.0).await, "the events after it wait");
+                mgr.pending_book_updates.clear();
+                // A splice booked at its lock and waiting only for a price holds nothing, however long the price is gone.
+                mgr.pending_splices.insert(UID, None);
+                assert!(mgr.catch_up_forwards_after_reconnect(&fake, 0.0).await);
             }
 
             #[tokio::test]

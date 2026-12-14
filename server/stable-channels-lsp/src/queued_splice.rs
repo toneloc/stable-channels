@@ -55,7 +55,7 @@ use ldk_server_client::ldk_server_grpc::api::{
 use ldk_server_client::ldk_server_grpc::types::{Channel, PaymentDirection};
 use serde_json::{json, Value};
 use stable_channels::audit::audit_event;
-use stable_channels::db::{Database, ManualNoteOutcome, ManualSplice, QueueSpliceOutcome, QueuedSplice, SpliceDirection};
+use stable_channels::db::{Database, ManualNoteOutcome, ManualPress, ManualSplice, QueueSpliceOutcome, QueuedSplice, SpliceDirection};
 use tokio::sync::Mutex;
 use tokio::time::{timeout, MissedTickBehavior};
 use tracing::{info, warn};
@@ -1190,8 +1190,16 @@ pub(crate) fn on_splice_negotiated(db: &Database, user_channel_id: &str, funding
 }
 
 /// The node dropped the splice it was negotiating on the channel. A row whose call is out and whose splice was never signed goes back for a retry, and nothing of it is pending any more. A row that already holds a signed splice keeps it and its pending call: the dropped splice may be someone else's, and once a later splice has replaced the signed one on the channel, a check against the channel's current funding could not tell that a second call would fund it twice. Such a row locks when the channel shows its splice; until then its phone is pushed for on the retry schedule, and only the operator can release it.
-pub(crate) fn on_splice_negotiation_failed(db: &Database, user_channel_id: &str, now: i64) {
+pub(crate) fn on_splice_negotiation_failed(db: &Database, user_channel_id: &str, now: i64, received_ms: Option<i64>) {
     let Some(key) = row_key(user_channel_id) else { return };
+    // A press made before the failure arrived is over: the node holds one splice of its own at a time, and the event names none. One without a receipt time drops nothing.
+    if let Some(received_ms) = received_ms {
+        match db.drop_manual_presses_before(&key, received_ms) {
+            Ok(0) => {}
+            Ok(dropped) => info!("[queued_splice] the node's failed negotiation on {key} ended {dropped} splice press(es) by hand"),
+            Err(error) => db_failed("drop_manual_presses_before", &key, error),
+        }
+    }
     let Some(row) = row_for_event(db, &key) else { return };
     if !row.pending_on_node || row.funding_txo.is_some() {
         return;
@@ -1239,8 +1247,8 @@ fn held_refusal(open: &QueuedSplice) -> String {
     )
 }
 
-/// Before the operator's splice in or out by hand: note the channel's funding, so a queued request waits until the channel has moved past it. The check for a queued row that holds the channel and the note are one transaction, so a request saved while the channels were being listed is seen. Ok says whether an earlier note was replaced; an error is the reason the call must not go out.
-pub(crate) async fn before_manual_splice(db: &Database, ldk: &dyn LdkServerCalls, user_channel_id: &str, direction: SpliceDirection, now: i64) -> Result<bool, String> {
+/// Before the operator's splice in or out by hand of `amount_sats` (None for all the wallet's funds): note the press on the channel's funding, so a queued request waits until the channel has moved past it and a lock is matched to the press. The check for a queued row that holds the channel and the note are one transaction, so a request saved while the channels were being listed is seen. Ok is the press noted; an error is the reason the call must not go out.
+pub(crate) async fn before_manual_splice(db: &Database, ldk: &dyn LdkServerCalls, user_channel_id: &str, direction: SpliceDirection, amount_sats: Option<u64>, now: i64) -> Result<ManualPress, String> {
     let Some(key) = row_key(user_channel_id) else {
         return Err(format!("{user_channel_id:?} is not a channel id"));
     };
@@ -1261,25 +1269,26 @@ pub(crate) async fn before_manual_splice(db: &Database, ldk: &dyn LdkServerCalls
         }
     }
     let funding = channel_funding_txo(channel).unwrap_or_default();
-    match db.note_manual_splice_unless(&key, &funding, direction, now, holds_channel) {
+    let press = ManualPress { made_at: now, direction, amount_sats };
+    match db.note_manual_splice_unless(&key, &funding, press, holds_channel) {
         Ok(ManualNoteOutcome::Noted { existed }) => {
-            info!("[queued_splice] a splice by hand on {key} noted on funding {funding} (replacing an earlier note: {existed})");
-            Ok(existed)
+            info!("[queued_splice] a splice by hand on {key} noted on funding {funding} (a note existed: {existed})");
+            Ok(press)
         }
         Ok(ManualNoteOutcome::Blocked(open)) => Err(held_refusal(&open)),
         Err(error) => Err(format!("could not note the splice made by hand: {error}")),
     }
 }
 
-/// The operator's splice by hand failed. The note is cleared only when the node's answer is its own and this press made the note: an answer lost in transport may leave the call on the node, and a refused second press says nothing about the earlier splice the note is for. Otherwise the note stays until the channel moves past it or the operator cancels with force.
-pub(crate) fn after_manual_splice_failed(db: &Database, user_channel_id: &str, replaced_a_note: bool, error: &LdkServerError) {
+/// The operator's splice by hand failed. Only `press` comes off the note, and only when the node's answer is its own: an answer lost in transport may leave the call on the node, and a refused second press says nothing about an earlier press the node may hold. A press that stays is matched to a lock by its way and amount, and goes when the node reports a failed negotiation, the channel moves past its funding, or the operator cancels with force.
+pub(crate) fn after_manual_splice_failed(db: &Database, user_channel_id: &str, press: &ManualPress, error: &LdkServerError) {
     let Some(key) = row_key(user_channel_id) else { return };
-    if replaced_a_note || !node_answered(error) {
-        info!("[queued_splice] the splice by hand on {key} failed ({error}); its note stays until the channel moves past it");
+    if !node_answered(error) {
+        info!("[queued_splice] the splice by hand on {key} failed ({error}); its press stays until the node reports on it or the channel moves past it");
         return;
     }
-    if let Err(error) = db.clear_manual_splice(&key) {
-        db_failed("clear_manual_splice", &key, error);
+    if let Err(error) = db.drop_manual_press(&key, press) {
+        db_failed("drop_manual_press", &key, error);
     }
 }
 
@@ -1570,7 +1579,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let push = service(FakeSender::new(true), dir.path(), &[]);
         called(&db, &ldk, &push, 100).await;
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101, None);
         let failed = row(&db);
         assert!(!phone_was_away(&failed));
         pass(&db, &ldk, &push, next_try_at(&failed) - 1).await;
@@ -1663,7 +1672,7 @@ mod tests {
         let push = service(FakeSender::new(true), dir.path(), &[]);
         called(&db, &ldk, &push, 100).await;
         // The node reports a failure, so the call is no longer pending, but the channel then shows a splice that may be ours.
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101, None);
         *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
         ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
         stable_channels::audit::enable_test_capture();
@@ -1732,7 +1741,7 @@ mod tests {
         pass(&db, &ldk, &push, 100).await;
         pass(&db, &ldk, &push, 100 + WAKE_GRACE_SECS).await;
         assert_eq!(row(&db).status, "splicing");
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 104);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 104, None);
         // The phone has gone by the retry, so it is pushed again.
         *ldk.channels.lock().unwrap() = vec![channel(false, TX_A, 0)];
         push.lock().await.forget_cooldowns();
@@ -1776,7 +1785,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let push = service(FakeSender::new(true), dir.path(), &[]);
         called(&db, &ldk, &push, 100).await;
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101, None);
         let stale = row(&db);
         assert_eq!(stale.status, "failed");
         // The channel then shows the call's splice after all. While a pass holds the failed row for its wallet lookup, the operator's new request locks the row itself and replaces it.
@@ -2195,7 +2204,7 @@ mod tests {
         let push = service(FakeSender::new(true), dir.path(), &[]);
         called(&db, &ldk, &push, 100).await;
         // A negotiation failure on the channel is taken as this row's: the call is no longer pending.
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101, None);
         let failed = row(&db);
         assert_eq!((failed.status.as_str(), failed.attempts, failed.pending_on_node), ("failed", 1, false));
         assert!(failed.channel_funding_txo.is_some(), "the baseline of the call is kept");
@@ -2442,14 +2451,14 @@ mod tests {
         let push = service(FakeSender::new(true), dir.path(), &[]);
         locked_once(&db, &ldk, &push).await;
 
-        let refused = before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 102).await.unwrap_err();
+        let refused = before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, Some(AMOUNT_SATS), 102).await.unwrap_err();
         assert!(refused.starts_with(WALLET_NOT_SYNCED), "{refused}");
         assert!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().is_none(), "nothing noted for a call that is not made");
         assert_eq!(db.last_lsp_wallet_splice_at().unwrap(), Some(100), "and the wallet's last splice-in is still the first");
 
         *ldk.onchain_synced_at.lock().unwrap() = Some((100 + WALLET_SYNC_MARGIN_SECS) as u64);
         let at = 100 + WALLET_SYNC_MARGIN_SECS + 1;
-        assert!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, at).await.is_ok());
+        assert!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, Some(AMOUNT_SATS), at).await.is_ok());
         assert_eq!(db.last_lsp_wallet_splice_at().unwrap(), Some(at), "the splice by hand holds back the next one");
     }
 
@@ -2551,7 +2560,7 @@ mod tests {
         assert_eq!(events[0].1["pushed"], false);
 
         // The negotiation then fails, which is not the node refusing, so the next try is pushed for again.
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, now + 86_406);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, now + 86_406, None);
         let failed = row(&db);
         assert_eq!(failed.last_error.as_deref(), Some(NEGOTIATION_FAILED_ERROR));
         push.lock().await.forget_cooldowns();
@@ -2619,15 +2628,15 @@ mod tests {
 
         // Another splice on the channel, before this row's call is out, is not this row's.
         on_splice_negotiated(&db, USER_CHANNEL_ID_DECIMAL, &txo(TX_C, 0), 101);
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 102);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 102, None);
         assert_eq!((row(&db).status.as_str(), row(&db).attempts), ("queued", 0));
 
         db.mark_queued_splice_splicing(USER_CHANNEL_ID_DECIMAL, request_id, Some(&txo(TX_A, 0)), LSP_SATS + USER_SATS, LSP_SATS, 103).unwrap();
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 104);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 104, None);
         assert_eq!((row(&db).status.as_str(), row(&db).attempts, row(&db).pending_on_node), ("failed", 1, false));
 
         db.mark_queued_splice_splicing(USER_CHANNEL_ID_DECIMAL, request_id, Some(&txo(TX_A, 0)), LSP_SATS + USER_SATS, LSP_SATS, 105).unwrap();
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 106);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 106, None);
         assert_eq!((row(&db).status.as_str(), row(&db).attempts, row(&db).pending_on_node), ("failed", 2, false));
 
         db.mark_queued_splice_splicing(USER_CHANNEL_ID_DECIMAL, request_id, Some(&txo(TX_A, 0)), LSP_SATS + USER_SATS, LSP_SATS, 107).unwrap();
@@ -2636,7 +2645,7 @@ mod tests {
         on_splice_negotiated(&db, &hex_id, &txo(TX_B, 1), 108);
         assert_eq!((row(&db).status.as_str(), row(&db).funding_txo, row(&db).negotiated_at), ("negotiated", Some(txo(TX_B, 1)), Some(108)));
         // A negotiation failing after the row's splice was signed is not taken as the row's: the signed splice may land, so the call stays pending.
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 109);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 109, None);
         assert_eq!((row(&db).status.as_str(), row(&db).attempts, row(&db).pending_on_node), ("negotiated", 2, true));
 
         on_channel_closed(&db, USER_CHANNEL_ID_DECIMAL, 110);
@@ -2774,7 +2783,7 @@ mod tests {
         // The row's splice confirms, and a splice of the user's own replaces it on the channel before any pass sees it; then a negotiation on the channel fails.
         *ldk.channels.lock().unwrap() = vec![channel_sides(true, TX_C, 0, LSP_SATS + AMOUNT_SATS, USER_SATS + 80_000)];
         wallet_funded_tx(&ldk, TX_B);
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 102);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 102, None);
         let kept = row(&db);
         assert_eq!((kept.status.as_str(), kept.attempts, kept.pending_on_node, kept.funding_txo), ("negotiated", 0, true, Some(txo(TX_B, 1))));
         stable_channels::audit::enable_test_capture();
@@ -2869,7 +2878,7 @@ mod tests {
         assert_eq!(signed.last_error, None);
         *ldk.channels.lock().unwrap() = vec![channel_sides(true, TX_C, 0, LSP_SATS + AMOUNT_SATS, USER_SATS + 80_000)];
         wallet_funded_tx(&ldk, TX_B);
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, signed_at + 1);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, signed_at + 1, None);
         assert_eq!((row(&db).status.as_str(), row(&db).pending_on_node), ("negotiated", true));
         stable_channels::audit::enable_test_capture();
         pass(&db, &ldk, &push, signed_at + 1 + REVIVE_WINDOW_SECS).await;
@@ -2881,7 +2890,7 @@ mod tests {
         db.cancel_queued_splice(USER_CHANNEL_ID_DECIMAL, Some("by the operator"), false, NEGOTIATION_FAILED_ERROR, cancelled_at).unwrap();
         on_splice_negotiated(&db, USER_CHANNEL_ID_DECIMAL, &txo(TX_C, 0), cancelled_at + 1);
         assert_eq!((row(&db).status.as_str(), row(&db).funding_txo), ("cancelled", Some(txo(TX_C, 0))));
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, cancelled_at + 2);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, cancelled_at + 2, None);
         assert!(row(&db).pending_on_node);
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, cancelled_at + 3).await;
         assert!(!ok, "{status}");
@@ -2899,7 +2908,7 @@ mod tests {
         let push = service(FakeSender::new(true), dir.path(), &[]);
         called(&db, &ldk, &push, 100).await;
         // A stale failure event fails the call while its splice is still being signed.
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101, None);
         assert_eq!((row(&db).status.as_str(), row(&db).pending_on_node), ("failed", false));
         stable_channels::audit::enable_test_capture();
         let signed_at = 101 + REVIVE_WINDOW_SECS - 1;
@@ -2929,7 +2938,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let push = service(FakeSender::new(true), dir.path(), &[]);
         called(&db, &ldk, &push, 100).await;
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101, None);
         // By the backoff a retry may have gone out, so a negotiation then is left to the pass.
         on_splice_negotiated(&db, USER_CHANNEL_ID_DECIMAL, &txo(TX_B, 1), 101 + REVIVE_WINDOW_SECS);
         assert_eq!((row(&db).status.as_str(), row(&db).pending_on_node, row(&db).funding_txo), ("failed", false, None));
@@ -2986,7 +2995,7 @@ mod tests {
         assert!(open_row(&db, &hex_id, 100).unwrap().is_some(), "the hex form finds it too");
         pass(&db, &ldk, &push, 100).await;
         // A failed or stalled row is still retried by the job, so it holds the channel whether or not a signing could revive it.
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101, None);
         assert_eq!(open_row(&db, USER_CHANNEL_ID_DECIMAL, 101 + 2 * REVIVE_WINDOW_SECS).unwrap().map(|row| row.status), Some("failed".into()));
         db.stall_queued_splice(USER_CHANNEL_ID_DECIMAL, request_id, "no phone", 102).unwrap();
         assert_eq!(open_row(&db, USER_CHANNEL_ID_DECIMAL, 102 + 2 * REVIVE_WINDOW_SECS).unwrap().map(|row| row.status), Some("stalled".into()));
@@ -2998,7 +3007,7 @@ mod tests {
             Some(("cancelled".into(), true)),
             "a cancelled row with its call pending still holds the channel"
         );
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 105);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 105, None);
         assert!(open_row(&db, USER_CHANNEL_ID_DECIMAL, 105 + REVIVE_WINDOW_SECS - 1).unwrap().is_some(), "a signing could still revive the call");
         // Past the backoff its splice is still looked for at the next request, so the channel stays held until the operator releases it with force.
         assert!(open_row(&db, USER_CHANNEL_ID_DECIMAL, 105 + 10 * REVIVE_WINDOW_SECS).unwrap().is_some(), "released by the node's event only");
@@ -3022,7 +3031,7 @@ mod tests {
         assert_eq!((row(&db).status.as_str(), row(&db).pending_on_node, row(&db).funding_txo), ("stalled", true, None));
         stable_channels::audit::enable_test_capture();
         // The phone reconnects and the node resumes the splice; a stale failure event lands while it is being signed.
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, stalled_at + 1);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, stalled_at + 1, None);
         let failed = row(&db);
         assert_eq!(
             (failed.status.as_str(), failed.attempts, failed.pending_on_node, failed.last_error.as_deref(), failed.last_attempt_at),
@@ -3051,7 +3060,7 @@ mod tests {
         let push = service(FakeSender::new(true), dir.path(), &[]);
         called(&db, &ldk, &push, 100).await;
         let first = row(&db);
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101, None);
         assert_eq!(row(&db).status, "failed");
         // The operator reads "failed" and queues again at once: refused, since the call's signing could still arrive.
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, 130).await;
@@ -3062,7 +3071,7 @@ mod tests {
         // After the backoff, a row the event released for good is replaced as before.
         let (ok, _) = release_shown(&db, &ldk, 132).await;
         assert!(ok);
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 133);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 133, None);
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, 134).await;
         assert!(ok, "{status}");
         assert_ne!(row(&db).request_id, first.request_id);
@@ -3078,7 +3087,7 @@ mod tests {
         called(&db, &ldk, &push, 100).await;
         let (ok, _) = cancel(&db, USER_CHANNEL_ID_DECIMAL, 101);
         assert!(ok);
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 102);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 102, None);
         let released = row(&db);
         assert_eq!(
             (released.status.as_str(), released.pending_on_node, released.last_error.as_deref(), released.last_attempt_at),
@@ -3090,7 +3099,7 @@ mod tests {
         on_splice_negotiated(&db, USER_CHANNEL_ID_DECIMAL, &txo(TX_B, 1), 104);
         let held = row(&db);
         assert_eq!((held.status.as_str(), held.pending_on_node, held.funding_txo), ("cancelled", true, Some(txo(TX_B, 1))));
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 105);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 105, None);
         assert!(row(&db).pending_on_node, "a signed splice keeps its call");
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 102 + REVIVE_WINDOW_SECS).await;
         assert!(!ok && status.contains("pending"), "{status}");
@@ -3116,10 +3125,10 @@ mod tests {
         // Call, the node's failure event, the retry's call, another failure event, and a third call.
         queued(&db, 100);
         pass(&db, &ldk, &push, 100).await;
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101, None);
         let second_call_at = next_try_at(&row(&db));
         pass(&db, &ldk, &push, second_call_at).await;
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, second_call_at + 1);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, second_call_at + 1, None);
         pass(&db, &ldk, &push, next_try_at(&row(&db))).await;
         assert_eq!(ldk.splice_ins.lock().unwrap().len(), 3);
         let events = capture();
@@ -3142,7 +3151,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let push = service(FakeSender::new(true), dir.path(), &[]);
         called(&db, &ldk, &push, 100).await;
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101, None);
         stable_channels::audit::enable_test_capture();
         // The pass lists the channel still on its old funding; the call's splice locks before the retry's call would go out.
         *ldk.channels_after_listing.lock().unwrap() = Some(vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)]);
@@ -3189,7 +3198,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let push = service(FakeSender::new(true), dir.path(), &[]);
         called(&db, &ldk, &push, 100).await;
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101, None);
         // The operator reads "failed" and cancels, without force: the window stays, so no request replaces the row yet.
         let (ok, _) = cancel(&db, USER_CHANNEL_ID_DECIMAL, 110);
         assert!(ok);
@@ -3208,7 +3217,7 @@ mod tests {
         // Past the window, a plain cancel is the end of the row as before: a new request replaces it.
         queued(&db, 200);
         pass(&db, &ldk, &push, 200).await;
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 201);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 201, None);
         let (ok, _) = cancel(&db, USER_CHANNEL_ID_DECIMAL, 201 + REVIVE_WINDOW_SECS);
         assert!(ok);
         assert_eq!((row(&db).status.as_str(), row(&db).pending_on_node), ("cancelled", false));
@@ -3261,7 +3270,8 @@ mod tests {
         let db = database();
         let ldk = node(true);
         // The operator splices by hand; the channel still shows the funding that call was made on.
-        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 100).await, Ok(false));
+        let press = |made_at| ManualPress { made_at, direction: SpliceDirection::In, amount_sats: Some(AMOUNT_SATS) };
+        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, Some(AMOUNT_SATS), 100).await, Ok(press(100)));
         assert_eq!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().map(|note| note.channel_funding_txo), Some(txo(TX_A, 0)));
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 101).await;
         assert!(!ok && status.contains("made by hand"), "{status}");
@@ -3277,36 +3287,46 @@ mod tests {
         assert_eq!(row(&db).channel_funding_txo, None, "no call yet");
         let (ok, _) = release_shown(&db, &ldk, 103).await;
         assert!(ok);
-        // A hand-made call whose answer is lost may be on the node: its note stays.
+        // A hand-made call whose answer is lost may be on the node: its press stays.
         let lost = LdkServerError::new(LdkServerErrorCode::InternalError, "gRPC request failed");
         let refused = LdkServerError::new(LdkServerErrorCode::LightningError, "no such peer");
-        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 104).await, Ok(false));
-        after_manual_splice_failed(&db, USER_CHANNEL_ID_DECIMAL, false, &lost);
+        let presses = |db: &Database| db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().map(|note| note.presses).unwrap_or_default();
+        let second = ManualPress { made_at: 105, direction: SpliceDirection::In, amount_sats: Some(2 * AMOUNT_SATS) };
+        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, Some(AMOUNT_SATS), 104).await, Ok(press(104)));
+        after_manual_splice_failed(&db, USER_CHANNEL_ID_DECIMAL, &press(104), &lost);
+        assert_eq!(presses(&db), [press(104)]);
+        // A second press the node refuses says nothing about the first splice: only the second comes off, and a request still waits.
+        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, Some(2 * AMOUNT_SATS), 105).await, Ok(second));
+        assert_eq!(presses(&db), [press(104), second], "the node may hold either");
+        after_manual_splice_failed(&db, USER_CHANNEL_ID_DECIMAL, &second, &refused);
+        assert_eq!(presses(&db), [press(104)]);
         assert_eq!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().map(|note| note.made_at), Some(104));
-        // A second press the node refuses says nothing about the first splice: the note stays too, and a request still waits.
-        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 105).await, Ok(true));
-        after_manual_splice_failed(&db, USER_CHANNEL_ID_DECIMAL, true, &refused);
-        assert_eq!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().map(|note| note.made_at), Some(105));
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 106).await;
         assert!(!ok && status.contains("made by hand"), "{status}");
-        // Only a first press the node refuses outright leaves nothing on the channel.
-        assert!(db.clear_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap());
-        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 104).await, Ok(false));
-        after_manual_splice_failed(&db, USER_CHANNEL_ID_DECIMAL, false, &refused);
+        // The node's failed negotiation ends every press made before it arrived, and the note with them.
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 106, None);
+        assert_eq!(presses(&db), [press(104)], "a failure with no receipt time ends nothing");
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 106, Some(104_000));
+        assert_eq!(presses(&db), [press(104)], "nor one that arrived as the press was made");
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 106, Some(104_001));
+        assert!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().is_none());
+        // A press the node refuses outright leaves nothing on the channel.
+        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, Some(AMOUNT_SATS), 104).await, Ok(press(104)));
+        after_manual_splice_failed(&db, USER_CHANNEL_ID_DECIMAL, &press(104), &refused);
         assert!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().is_none());
         // One that never moves the funding is released by the operator's forced cancel, row or no row.
-        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 105).await, Ok(false));
+        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, Some(AMOUNT_SATS), 105).await, Ok(press(105)));
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 106).await;
         assert!(!ok && status.contains("made by hand"), "{status}");
         let (ok, status) = release_shown(&db, &ldk, 107).await;
         assert!(ok && status.contains("made by hand"), "{status}");
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 108).await;
         assert!(ok, "{status}");
-        assert!(before_manual_splice(&db, &ldk, "not a channel", SpliceDirection::In, 109).await.is_err());
+        assert!(before_manual_splice(&db, &ldk, "not a channel", SpliceDirection::In, Some(AMOUNT_SATS), 109).await.is_err());
         // The channel closing takes the note with it.
         let (ok, _) = release_shown(&db, &ldk, 110).await;
         assert!(ok);
-        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 111).await, Ok(false));
+        assert_eq!(before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, None, 111).await.map(|press| press.amount_sats), Ok(None));
         on_channel_closed(&db, USER_CHANNEL_ID_DECIMAL, 112);
         assert!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().is_none());
     }
@@ -3318,7 +3338,7 @@ mod tests {
         let ldk = node(true);
         // A request saved while the manual route lists the channels is seen when the note is made.
         queued(&db, 100);
-        let held = before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, 101).await;
+        let held = before_manual_splice(&db, &ldk, USER_CHANNEL_ID_DECIMAL, SpliceDirection::In, Some(AMOUNT_SATS), 101).await;
         assert!(held.as_ref().is_err_and(|message| message.contains("queued splice-in (queued)")), "{held:?}");
         assert!(db.load_manual_splice(USER_CHANNEL_ID_DECIMAL).unwrap().is_none());
         let (ok, _) = release_shown(&db, &ldk, 102).await;
@@ -3326,7 +3346,7 @@ mod tests {
         // A splice by hand noted while a request reads the wallet is seen when the request is saved.
         let noted = Arc::clone(&db);
         *ldk.balances_hook.lock().unwrap() = Some(Box::new(move || {
-            noted.note_manual_splice_unless(USER_CHANNEL_ID_DECIMAL, &txo(TX_A, 0), SpliceDirection::In, 103, |_| false).unwrap();
+            noted.note_manual_splice_unless(USER_CHANNEL_ID_DECIMAL, &txo(TX_A, 0), ManualPress { made_at: 103, direction: SpliceDirection::In, amount_sats: Some(AMOUNT_SATS) }, |_| false).unwrap();
         }));
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 103).await;
         assert!(!ok && status.contains("made by hand"), "{status}");
@@ -3341,7 +3361,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let push = service(FakeSender::new(true), dir.path(), &[]);
         called(&db, &ldk, &push, 100).await;
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101, None);
         *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
         ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
         // The operator's request fails its lookup; then the row is released and the lookups recover with nothing left to look up.
@@ -3356,7 +3376,7 @@ mod tests {
         assert!(ok, "{status}");
         pass(&db, &ldk, &push, 4_001).await;
         assert_eq!((row(&db).status.as_str(), row(&db).pending_on_node), ("splicing", true));
-        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 4_002);
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 4_002, None);
         *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_C, 1, LSP_SATS + 2 * AMOUNT_SATS)];
         ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
         stable_channels::audit::enable_test_capture();
@@ -3383,7 +3403,7 @@ mod tests {
         let first = row(&db);
         // The event lands after the request's own window check and before its save.
         let released = Arc::clone(&db);
-        *ldk.balances_hook.lock().unwrap() = Some(Box::new(move || on_splice_negotiation_failed(&released, USER_CHANNEL_ID_DECIMAL, 130)));
+        *ldk.balances_hook.lock().unwrap() = Some(Box::new(move || on_splice_negotiation_failed(&released, USER_CHANNEL_ID_DECIMAL, 130, None)));
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, 130).await;
         assert!(!ok && status.contains("can replace it once"), "{status}");
         assert_eq!((row(&db).request_id, row(&db).status.as_str()), (first.request_id, "failed"));
