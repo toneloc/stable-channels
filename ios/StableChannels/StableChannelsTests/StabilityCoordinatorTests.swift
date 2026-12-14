@@ -381,6 +381,65 @@ final class StabilityCoordinatorTests: XCTestCase {
         XCTAssertTrue(h.env.auditEvents.contains { $0.name == "LSP_BOOKS_WAIT_MARK_FAILED" })
     }
 
+    func testBookRepairDefersWhenAccountingPriceExpiresDuringRefresh() {
+        var channel = makeChannel()
+        channel.backingSats = 100_000
+        channel.stableReceiverBTC = Bitcoin(sats: 60_000)
+        let h = makeHarness(channel: channel)
+        h.env.priceSnapshot = StabilityPriceSnapshot(accountingPrice: 100_000.0, isQuarantined: false)
+        h.bookHost.onRefresh = {
+            h.env.priceSnapshot = StabilityPriceSnapshot(accountingPrice: 0.0, isQuarantined: false)
+        }
+
+        h.coordinator.runStabilityCheck()
+
+        XCTAssertTrue(h.bookHost.saveCalls.isEmpty)
+        XCTAssertEqual(h.bookHost.channel.expectedUSD.amount, 100.0, accuracy: 1e-9)
+        XCTAssertEqual(h.bookHost.channel.backingSats, 100_000)
+        XCTAssertTrue(h.bookHost.markedAwaitingLspBooks.isEmpty)
+    }
+
+    func testEmptyIdPendingSendWithPendingAndFailedCandidatesBlocksInsteadOfClearing() {
+        let h = makeHarness()
+        h.sendStore.pendingSend = PendingStabilitySend(
+            paymentId: "",
+            amountMsat: 50_000_000,
+            price: 200_000.0,
+            createdAt: 1_700_000_400
+        )
+        h.lightning.spontaneousMatches = [
+            StabilitySpontaneousPayment(paymentId: "still-pending", status: .pending),
+            StabilitySpontaneousPayment(paymentId: "earlier-failed", status: .failed)
+        ]
+
+        let cleared = h.coordinator.reconcilePendingOutgoingStabilityPayment()
+
+        XCTAssertFalse(cleared)
+        XCTAssertNotNil(h.sendStore.pendingSend)
+        XCTAssertEqual(h.sendStore.clearCalls, 0)
+        XCTAssertTrue(h.paymentStore.recordedPayments.isEmpty)
+    }
+
+    func testEmptyIdMarkerDoesNotAdoptMismatchedAmountSuccess() {
+        let h = makeHarness()
+        h.sendStore.pendingSend = PendingStabilitySend(
+            paymentId: "",
+            amountMsat: 50_000_000,
+            price: 200_000.0,
+            createdAt: 1_700_000_400
+        )
+        h.lightning.outboundAmountsByPaymentId["other-pay"] = 25_000_000
+
+        let status = h.coordinator.handleStabilityPaymentSuccessful(paymentId: "other-pay", feePaidMsat: 50)
+
+        XCTAssertEqual(status, "Payment confirmed; syncing stability payment")
+        XCTAssertEqual(h.sendStore.pendingSend?.paymentId, "")
+        XCTAssertEqual(h.sendStore.clearCalls, 0)
+        XCTAssertTrue(h.paymentStore.recordedPayments.isEmpty)
+        XCTAssertEqual(h.env.pendingPushFlags, [true])
+        XCTAssertEqual(h.paymentStore.statusUpdates.last?.paymentId, "other-pay")
+    }
+
     private func makeLDKChannel(
         channelId: String,
         userChannelId: String,

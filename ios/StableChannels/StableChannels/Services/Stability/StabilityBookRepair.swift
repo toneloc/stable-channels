@@ -53,8 +53,7 @@ extension StabilityCoordinator {
         dollarsFromPar: Double,
         price: Double,
         outboundCapacityMsat: UInt64? = nil,
-        nextOutboundHtlcLimitMsat: UInt64? = nil,
-        userChannelId: String? = nil
+        nextOutboundHtlcLimitMsat: UInt64? = nil
     ) -> UInt64 {
         let capacity: UInt64?
         let htlcLimit: UInt64?
@@ -63,7 +62,7 @@ extension StabilityCoordinator {
             htlcLimit = nextOutboundHtlcLimitMsat
         } else {
             let channels = node.currentChannels()
-            let targetUserChannelId = userChannelId ?? bookHost.currentStableChannel().userChannelId
+            let targetUserChannelId = bookHost.currentStableChannel().userChannelId
             if let readyChannel = StabilityEngine.matchingReadyChannel(
                 in: channels,
                 userChannelId: targetUserChannelId

@@ -59,9 +59,8 @@ enum StabilitySkipReason: Equatable {
     }
 }
 
-/// Outcome of a pure stability check.
-enum SettlementIntent: Equatable {
-    case noAction(StabilityNoActionReason)
+/// Outcome of evaluating channel sizing and Lightning sync freshness on a `.pay`-eligible tick.
+enum StabilityFinalDecision: Equatable {
     case skip(StabilitySkipReason)
     case pay(SettlementDecision)
 }
@@ -128,8 +127,8 @@ enum StabilityEngine {
 
     static func preflight(
         _ inputs: StabilityPreflightInputs,
-        hasAnyChannel: () -> Bool = { true },
-        readAwaitsLspBooks: () -> Bool = { false }
+        hasAnyChannel: () -> Bool,
+        readAwaitsLspBooks: () -> Bool
     ) -> StabilityPreflightOutcome {
         guard inputs.hasDatabase else {
             return .skip(.databaseUnavailable)
@@ -188,7 +187,7 @@ enum StabilityEngine {
         channels: [StabilityChannelState],
         userChannelId: String,
         readSyncAge: () -> UInt64?
-    ) -> SettlementIntent {
+    ) -> StabilityFinalDecision {
         let readyChannel = matchingReadyChannel(in: channels, userChannelId: userChannelId)
         let amountMsat: UInt64 = readyChannel.map {
             settlementAmountMsat(dollarsFromPar: dollarsFromPar, price: price, readyChannel: $0)

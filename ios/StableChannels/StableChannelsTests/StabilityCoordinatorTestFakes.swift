@@ -179,6 +179,7 @@ final class FakeStabilityBookHost: StabilityBookHost {
     var refreshCount = 0
     var loadCount = 0
     var saveCalls: [Bool] = []
+    var onRefresh: (() -> Void)?
     var awaitingLspBooks = false
     var awaitsLspBooksReads = 0
     var markedAwaitingLspBooks: [(paymentId: String, userChannelId: String)] = []
@@ -192,7 +193,11 @@ final class FakeStabilityBookHost: StabilityBookHost {
     func currentRepositories() -> StabilityRepositories? { repos }
     func currentStableChannel() -> StableChannel { channel }
     func applyStableChannel(_ channel: StableChannel) { self.channel = channel }
-    func refreshBalancesAndPosition() { refreshCount += 1 }
+    func refreshBalancesAndPosition() {
+        refreshCount += 1
+        onRefresh?()
+    }
+
     func loadChannelFromDB() {
         loadCount += 1
         if !dbChannels.isEmpty {

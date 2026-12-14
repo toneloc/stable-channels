@@ -37,6 +37,12 @@ final class StabilityEngineTests: XCTestCase {
         )
     }
 
+    private enum EvaluatedOutcome: Equatable {
+        case noAction(StabilityNoActionReason)
+        case skip(StabilitySkipReason)
+        case pay(SettlementDecision)
+    }
+
     private func evaluate(
         hasDatabase: Bool = true,
         hasPendingSendInFlight: Bool = false,
@@ -47,7 +53,7 @@ final class StabilityEngineTests: XCTestCase {
         lightningSyncAgeSecs: UInt64? = 10,
         nowSecs: Int64? = nil,
         awaitingLspBooks: Bool = false
-    ) -> SettlementIntent {
+    ) -> EvaluatedOutcome {
         let sc = stableChannel ?? makeStableChannel()
         let channelList = channels ?? [makeChannel()]
         let preflight = StabilityEngine.preflight(
@@ -68,21 +74,24 @@ final class StabilityEngineTests: XCTestCase {
         case .skip(let reason):
             return .skip(reason)
         case let .needsChannelSizing(dollarsFromPar, percentFromPar):
-            return StabilityEngine.finalizeDecision(
+            switch StabilityEngine.finalizeDecision(
                 dollarsFromPar: dollarsFromPar,
                 percentFromPar: percentFromPar,
                 price: accountingPrice,
                 channels: channelList,
                 userChannelId: sc.userChannelId,
                 readSyncAge: { lightningSyncAgeSecs }
-            )
+            ) {
+            case .skip(let reason): return .skip(reason)
+            case .pay(let decision): return .pay(decision)
+            }
         }
     }
 
     // MARK: - Preconditions & Price Table
 
     func testPreconditionAndPriceGates() {
-        let cases: [(name: String, actual: SettlementIntent, expected: SettlementIntent)] = [
+        let cases: [(name: String, actual: EvaluatedOutcome, expected: EvaluatedOutcome)] = [
             (
                 "missing database skips without log",
                 evaluate(hasDatabase: false),
@@ -123,7 +132,7 @@ final class StabilityEngineTests: XCTestCase {
     // MARK: - No-Action Outcomes Table
 
     func testNoActionOutcomes() {
-        let cases: [(name: String, actual: SettlementIntent, expected: SettlementIntent)] = [
+        let cases: [(name: String, actual: EvaluatedOutcome, expected: EvaluatedOutcome)] = [
             (
                 "no channels returns noAction",
                 evaluate(channels: []),
@@ -187,7 +196,7 @@ final class StabilityEngineTests: XCTestCase {
     // MARK: - Channel Capacity, Sync Gate & Pay Table
 
     func testSkipAndPayOutcomes() {
-        let cases: [(name: String, actual: SettlementIntent, expected: SettlementIntent)] = [
+        let cases: [(name: String, actual: EvaluatedOutcome, expected: EvaluatedOutcome)] = [
             (
                 "unready channel logs missing matching channel",
                 evaluate(channels: [makeChannel(isReady: false)]),

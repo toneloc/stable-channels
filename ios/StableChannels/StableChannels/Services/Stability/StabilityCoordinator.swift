@@ -40,7 +40,8 @@ final class StabilityCoordinator {
             bookHost.refreshBalancesAndPosition()
             let current = bookHost.currentStableChannel()
             if current.backingSats > current.stableReceiverBTC.sats {
-                repairBooksAboveLiveBalance(repos: repos, price: price)
+                // Re-read the clock-dependent accounting price after refreshing balances in case it expired.
+                repairBooksAboveLiveBalance(repos: repos, price: priceSnapshot().accountingPrice)
             }
         }
 
@@ -85,8 +86,6 @@ final class StabilityCoordinator {
 
         let decision: SettlementDecision
         switch intent {
-        case .noAction:
-            return
         case .skip(let reason):
             logSkippedIntent(reason, userChannelId: sc.userChannelId, totalChannels: channels.count)
             return
