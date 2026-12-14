@@ -3,6 +3,7 @@ package com.stablechannels.app.services
 import android.content.Context
 import com.stablechannels.app.util.Constants
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -103,7 +104,7 @@ class TxidlessReceiveResolverTest {
             assertTrue("peak concurrency was ${peak.get()}", peak.get() <= 4)
 
             // Re-running does not re-query previously rejected pairs.
-            val queried = mutableListOf<String>()
+            val queried = ConcurrentHashMap.newKeySet<String>()
             TxidlessReceiveResolver.resolve(
                 inbound = inbound,
                 db = db,
