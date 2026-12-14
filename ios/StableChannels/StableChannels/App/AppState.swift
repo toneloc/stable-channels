@@ -9,16 +9,6 @@ private enum SyncMessageHandlingResult {
     case retry(signedRecord: Data)
 }
 
-private enum IncomingSettlementResult {
-    case valid(settlementId: String)
-    /// Validation failed but the sats arrived: record a Lightning receipt, not backing.
-    case invalid
-    /// Already applied — dropping it is what keeps backing from being credited twice.
-    case replayed
-    /// Local channel state is unreadable, which says nothing about the peer's envelope.
-    case stateUnavailable
-}
-
 @MainActor
 @Observable
 class AppState {
@@ -166,6 +156,7 @@ class AppState {
     let spliceBroadcastChecker: SpliceBroadcastChecking
     private let verifyTradeSignature: (([UInt8], String, String) -> Bool)?
     private let customRepairBooksUseCase: RepairBooksUseCase?
+    @ObservationIgnored private(set) lazy var stabilityCoordinator: StabilityCoordinator = makeStabilityCoordinator()
     /// Where the App Access toggles live; injected so seed access can be tested.
     private let seedAccessDefaults: UserDefaults
     let networkMonitor: any NetworkMonitoring
@@ -1882,7 +1873,7 @@ class AppState {
         guard shared?.bool(forKey: "pending_push_payment") == true else { return }
 
         print("[Push] Processing pending push payment from NSE flag")
-        guard reconcilePendingOutgoingStabilityPayment() else {
+        guard stabilityCoordinator.reconcilePendingOutgoingStabilityPayment() else {
             shared?.set(true, forKey: "pending_push_payment")
             return
         }
@@ -2175,8 +2166,9 @@ class AppState {
         var isStabilityPayment = false
         var incomingSettlementId: String?
         if customRecords.contains(where: { $0.typeNum == Constants.signedStabilityTLVType }) {
-            switch validateIncomingStabilitySettlement(
-                customRecords: customRecords,
+            let tlvRecords = customRecords.map { StabilityTLVRecord(typeNum: $0.typeNum, value: $0.value) }
+            switch stabilityCoordinator.validateIncomingStabilitySettlement(
+                customRecords: tlvRecords,
                 amountMsat: amountMsat,
                 paymentHash: paymentHashStr
             ) {
@@ -2294,59 +2286,6 @@ class AppState {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 self?.paymentFlash = false
             }
-        }
-    }
-
-    /// Validate a signed STABILITY_PAYMENT_V1 record bound to this payment: signature by
-    /// the channel counterparty, lsp_to_user direction, amount and channel binding, and
-    /// freshness. A replayed settlement_id is refused so a settlement never applies twice.
-    /// Anything that fails validation downgrades to an ordinary Lightning receipt.
-    private func validateIncomingStabilitySettlement(
-        customRecords: [CustomTlvRecord],
-        amountMsat: UInt64,
-        paymentHash: String
-    ) -> IncomingSettlementResult {
-        guard let record = customRecords.first(where: { $0.typeNum == Constants.signedStabilityTLVType }) else {
-            return .invalid
-        }
-        // Missing local channel state is a retryable local condition, not a bad envelope.
-        // Demoting it would dedupe the payment id and lose the backing credit for good.
-        guard !stableChannel.channelId.isEmpty else {
-            AuditService.log("STABILITY_PAYMENT_STATE_UNAVAILABLE", data: [
-                "payment_hash": paymentHash,
-                "amount_msat": "\(amountMsat)"
-            ])
-            return .stateUnavailable
-        }
-        switch TradeProtocol.parseSignedStabilitySettlement(
-            data: record.value,
-            expectedDirection: TradeProtocol.stabilityDirectionLspToUser,
-            expectedChannelId: stableChannel.channelId,
-            actualAmountMsat: amountMsat,
-            expectedCounterparty: stableChannel.counterparty,
-            verifySignature: { [weak self] msg, sig, pubkey in
-                self?.nodeService.verifySignature(message: msg, signature: sig, pubkey: pubkey) ?? false
-            }
-        ) {
-        case .valid(let settlement):
-            let seen = databaseService?.paymentRepo.isSettlementSeen(
-                settlementId: settlement.settlementId
-            ) ?? false
-            guard !seen else {
-                AuditService.log("STABILITY_SETTLEMENT_REPLAY_IGNORED", data: [
-                    "settlement_id": settlement.settlementId,
-                    "payment_hash": paymentHash
-                ])
-                return .replayed
-            }
-            return .valid(settlementId: settlement.settlementId)
-        case .invalid(let reason):
-            AuditService.log("STABILITY_PAYMENT_INVALID", data: [
-                "payment_hash": paymentHash,
-                "amount_msat": "\(amountMsat)",
-                "reason": reason
-            ])
-            return .invalid
         }
     }
 
@@ -2641,7 +2580,11 @@ class AppState {
             }
         }
 
-        if handleStabilityPaymentSuccessful(paymentId: paymentId, feePaidMsat: feePaidMsat) {
+        if let status = stabilityCoordinator.handleStabilityPaymentSuccessful(
+            paymentId: paymentId,
+            feePaidMsat: feePaidMsat
+        ) {
+            statusMessage = status
             return
         }
 
@@ -2715,111 +2658,6 @@ class AppState {
             "fee_paid_msat": feePaidMsat.map { "\($0)" } ?? "nil"
         ])
         statusMessage = sentPaymentStatusMessage(paymentId: paymentId)
-    }
-
-    private func handleStabilityPaymentSuccessful(
-        paymentId: PaymentId?,
-        feePaidMsat: UInt64?
-    ) -> Bool {
-        let paymentIdString = paymentId.map { "\($0)" }
-        if var pending = databaseService?.stabilityRepo.loadPendingSend() {
-            if pending.paymentId.isEmpty {
-                // Process died between the keysend and the marker update. Adopt this
-                // event if it is our send (amount matches the marker), then reconcile
-                // through the normal non-empty-id path below.
-                if let paymentId, let paymentIdString,
-                   let details = nodeService.node?.payment(paymentId: paymentId),
-                   details.direction == .outbound,
-                   details.amountMsat == pending.amountMsat {
-                    databaseService?.stabilityRepo.setPendingSendPaymentId(paymentIdString)
-                    pending = PendingStabilitySend(
-                        paymentId: paymentIdString,
-                        amountMsat: pending.amountMsat,
-                        price: pending.price,
-                        createdAt: pending.createdAt
-                    )
-                    AuditService.log("STABILITY_PAYMENT_MARKER_ADOPTED", data: [
-                        "payment_id": paymentIdString,
-                        "amount_msat": "\(pending.amountMsat)"
-                    ])
-                } else {
-                    // Not our send (or node unavailable). Leave the marker for the
-                    // reconcile path and avoid flushing in-memory backing through
-                    // the normal outgoing-payment path.
-                    UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                        .set(true, forKey: "pending_push_payment")
-                    if let paymentIdString {
-                        try? databaseService?.paymentRepo.updatePaymentStatus(
-                            paymentId: paymentIdString,
-                            status: "completed",
-                            feeMsat: feePaidMsat
-                        )
-                    }
-                    saveChannelToDB(preserveBacking: true)
-                    statusMessage = StabilitySurface.current.syncingPaymentStatus
-                    return true
-                }
-            }
-
-            let matchesPendingStabilityPayment = paymentIdString.map { $0 == pending.paymentId } ?? false
-            let reconciled = reconcilePendingOutgoingStabilityPayment(
-                status: matchesPendingStabilityPayment ? "completed" : "pending"
-            )
-            if matchesPendingStabilityPayment {
-                if reconciled {
-                    if let paymentIdString {
-                        try? databaseService?.paymentRepo.updatePaymentStatus(
-                            paymentId: paymentIdString,
-                            status: "completed",
-                            feeMsat: feePaidMsat
-                        )
-                    }
-                    refreshBalances()
-                    updateStableBalances()
-                    statusMessage = "Payment confirmed"
-                } else {
-                    UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                        .set(true, forKey: "pending_push_payment")
-                    saveChannelToDB(preserveBacking: true)
-                    statusMessage = StabilitySurface.current.syncingPaymentStatus
-                }
-                return true
-            }
-
-            if !reconciled {
-                if let paymentIdString {
-                    try? databaseService?.paymentRepo.updatePaymentStatus(
-                        paymentId: paymentIdString,
-                        status: "completed",
-                        feeMsat: feePaidMsat
-                    )
-                }
-                saveChannelToDB(preserveBacking: true)
-                statusMessage = StabilitySurface.current.syncingPaymentStatus
-                return true
-            }
-        }
-
-        guard let paymentIdString else { return false }
-        let isRecordedStabilityPayment: Bool
-        if let databaseService {
-            isRecordedStabilityPayment =
-                (try? databaseService.stabilityRepo.isOutgoingStabilityPayment(paymentId: paymentIdString)) == true
-        } else {
-            isRecordedStabilityPayment = false
-        }
-        guard isRecordedStabilityPayment else { return false }
-
-        try? databaseService?.paymentRepo.updatePaymentStatus(
-            paymentId: paymentIdString,
-            status: "completed",
-            feeMsat: feePaidMsat
-        )
-        refreshBalances()
-        updateStableBalances()
-        saveChannelToDB(preserveBacking: true)
-        statusMessage = "Payment confirmed"
-        return true
     }
 
     // MARK: - Channel Closed
@@ -3652,308 +3490,43 @@ class AppState {
         }
     }
 
-    /// Heal books that claim more backing than the channel holds.
-    /// backing > receiver cannot happen in normal operation: the backing is a slice of that
-    /// balance. It means a withdrawal moved sats out without its stable-books deduction.
+    private func makeStabilityCoordinator() -> StabilityCoordinator {
+        let priceService = self.priceService
+        return StabilityCoordinator(
+            node: AppNodeStabilityAdapter(nodeService: nodeService),
+            bookHost: AppStateStabilityHost(appState: self, customRepairBooksUseCase: customRepairBooksUseCase),
+            priceSnapshot: {
+                StabilityPriceSnapshot(
+                    accountingPrice: priceService.accountingPrice,
+                    isQuarantined: priceService.isQuarantined
+                )
+            },
+            sharedMarkers: .appGroup()
+        )
+    }
+
     func repairBooksAboveLiveBalance() {
-        guard let db = databaseService else { return }
-
-        let paymentAdapter = LDKPaymentStatusAdapter(nodeService: nodeService, databaseService: db)
-        let spliceAdapter = DatabaseSpliceStatusAdapter(databaseService: db)
-        let stabilitySendAdapter = DatabaseStabilitySendStatusAdapter(databaseService: db)
-
-        let useCase = customRepairBooksUseCase ?? RepairBooksUseCase(
-            paymentStatusProvider: paymentAdapter,
-            spliceStatusProvider: spliceAdapter,
-            stabilitySendStatusProvider: stabilitySendAdapter
-        )
-
-        let price = accountingBTCPrice
-        let context = RepairBooksUseCase.Context(
-            hasUserChannelId: !stableChannel.userChannelId.isEmpty,
-            hasReadyChannel: hasReadyChannel,
-            isChannelClosing: isChannelClosing,
-            isSweeping: isSweeping,
-            hasPendingSpliceInMemory: pendingSplice != nil,
-            price: price
-        )
-
-        guard let repair = useCase.execute(channel: &stableChannel, context: context) else {
-            return
-        }
-        saveChannelToDB()
-
-        AuditService.log("BOOKS_REPAIRED_ABOVE_LIVE_BALANCE", data: [
-            "user_channel_id": stableChannel.userChannelId,
-            "overflow_sats": "\(repair.overflowSats)",
-            "usd_deducted": "\(repair.usdDeducted)",
-            "old_expected_usd": "\(repair.oldExpectedUSD)",
-            "new_expected_usd": "\(repair.newExpectedUSD)",
-            "backing_sats": "\(stableChannel.backingSats)",
-            "btc_price": "\(price)"
-        ])
-        // The repair prices what left at today's price; the LSP books it at its own. Payments to it
-        // wait for its books, as after a deferred send (a send whose success the notification
-        // extension handled has no mark of its own).
-        do {
-            try db.channelRepo.markAwaitingLspBooks(
-                paymentId: "repair:\(stableChannel.userChannelId):\(Int64(Date().timeIntervalSince1970))",
-                userChannelId: stableChannel.userChannelId
-            )
-        } catch {
-            AuditService.log("LSP_BOOKS_WAIT_MARK_FAILED", data: ["error": error.localizedDescription])
-        }
+        stabilityCoordinator.repairBooksAboveLiveBalance()
     }
 
-    /// Evaluates stability action for the current channel state, allowing both positive
-    /// targets and zero-target positions with residual backing to settle above-par surplus.
-    func evaluateStabilityAction(price: Double, hasChannels: Bool? = nil) -> StabilityService.StabilityCheckResult? {
-        let channelsAvailable = hasChannels ?? !nodeService.channels.isEmpty
-        guard stableChannel.expectedUSD.amount > 0 || stableChannel.backingSats > 0,
-              channelsAvailable else { return nil }
-        return StabilityService.checkStabilityAction(stableChannel, price: price)
-    }
-
-    /// Computes the stability settlement amount in whole sats, capped to spendable channel capacity
-    /// and single-HTLC limits so payments do not attempt to spend the unspendable channel reserve
-    /// or exceed counterparty HTLC constraints.
     func calculateSettlementAmountMsat(
         dollarsFromPar: Double,
         price: Double,
         outboundCapacityMsat: UInt64? = nil,
         nextOutboundHtlcLimitMsat: UInt64? = nil
     ) -> UInt64 {
-        let capacity: UInt64?
-        let htlcLimit: UInt64?
-        if let outboundCapacityMsat {
-            capacity = outboundCapacityMsat
-            htlcLimit = nextOutboundHtlcLimitMsat
-        } else if let readyChannel = nodeService.channels.first(where: {
-            $0
-                .isChannelReady &&
-                (!stableChannel.userChannelId.isEmpty ? $0.userChannelId == stableChannel.userChannelId : true)
-        }) {
-            capacity = readyChannel.outboundCapacityMsat
-            htlcLimit = readyChannel.nextOutboundHtlcLimitMsat
-        } else {
-            AuditService.log("STABILITY_SETTLEMENT_NO_MATCHING_CHANNEL", data: [
-                "user_channel_id": stableChannel.userChannelId,
-                "total_channels": "\(nodeService.channels.count)"
-            ])
-            return 0
-        }
-        return StabilityService.calculateSettlementAmountMsat(
+        stabilityCoordinator.calculateSettlementAmountMsat(
             dollarsFromPar: dollarsFromPar,
             price: price,
-            outboundCapacityMsat: capacity,
-            nextOutboundHtlcLimitMsat: htlcLimit
+            outboundCapacityMsat: outboundCapacityMsat,
+            nextOutboundHtlcLimitMsat: nextOutboundHtlcLimitMsat
         )
     }
 
     func runStabilityCheck() {
         // An abandoned move's lock must heal while the app stays open, not only at the next restart.
         releaseStaleSpliceLock()
-        guard reconcilePendingOutgoingStabilityPayment() else { return }
-
-        let price = accountingBTCPrice
-        guard price > 0 else {
-            AuditService.log("STABILITY_PAYMENT_SKIPPED", data: [
-                "reason": priceService.isQuarantined ? "quarantined_price" : "stale_price"
-            ])
-            return
-        }
-
-        refreshBalances()
-        updateStableBalances()
-
-        // Retry a repair that was deferred
-        if stableChannel.backingSats > stableChannel.stableReceiverBTC.sats {
-            repairBooksAboveLiveBalance()
-        }
-
-        // Do NOT recalculate backingSats here — it's set at trade time and stays fixed.
-        // As price moves, the stability check detects drift and sends payments to rebalance.
-
-        guard let result = evaluateStabilityAction(price: price), result.action == .pay else { return }
-
-        // A send's stable deduction still waits for the LSP's books (handlePaymentSuccessful
-        // without a trusted price). The LSP priced that send itself, so paying it now would pay the
-        // gap between the two prices. Unreadable counts as waiting.
-        if (try? databaseService?.channelRepo.awaitsLspBooks()) ?? true {
-            AuditService.log("STABILITY_PAYMENT_SKIPPED", data: ["reason": "awaiting_lsp_books"])
-            return
-        }
-
-        // Cooldown check
-        let now = Int64(Date().timeIntervalSince1970)
-        guard now - stableChannel.lastStabilityPayment >= Int64(Constants.stabilityPaymentCooldownSecs) else { return }
-
-        // The signed settlement requires whole sats: floor to a sat boundary so the
-        // signed amount_msat equals the keysend amount exactly, capped to spendable capacity.
-        let amountMsat = calculateSettlementAmountMsat(
-            dollarsFromPar: result.dollarsFromPar,
-            price: price
-        )
-        guard amountMsat > 0 else {
-            AuditService.log("STABILITY_PAYMENT_SKIPPED", data: [
-                "reason": "zero_settlement_amount",
-                "dollars_from_par": "\(result.dollarsFromPar)"
-            ])
-            return
-        }
-
-        let uncappedMsat = USD(amount: abs(result.dollarsFromPar)).toMsats(price: price) / 1000 * 1000
-        if amountMsat < uncappedMsat {
-            AuditService.log("STABILITY_PAYMENT_CAPPED", data: [
-                "uncapped_msat": "\(uncappedMsat)",
-                "capped_msat": "\(amountMsat)",
-                "residue_msat": "\(uncappedMsat - amountMsat)"
-            ])
-        }
-
-        guard let databaseService else { return }
-
-        // Chain-freshness gate (see #243): never pay on a stale chain tip, and check BEFORE
-        // claiming so a deferral leaves no claimed-but-unsent marker. The next stability
-        // tick retries once LDK's background sync catches up.
-        let syncAge = nodeService.lightningSyncAgeSecs()
-        guard let syncAge, syncAge <= Constants.stabilityMaxLightningSyncAgeSecs else {
-            AuditService.log("STABILITY_PAYMENT_SKIPPED", data: [
-                "reason": "stale_lightning_sync",
-                "sync_age_secs": syncAge.map { "\($0)" } ?? "never"
-            ])
-            return
-        }
-
-        // Claim the durable send slot (cross-process atomic via BEGIN IMMEDIATE).
-        // If the NSE — or a previous run — already holds it, abort this run.
-        guard databaseService.stabilityRepo.claimPendingSend(amountMsat: amountMsat, price: price) else {
-            AuditService.log("STABILITY_PAYMENT_SKIPPED", data: [
-                "reason": "pending_send_already_claimed"
-            ])
-            return
-        }
-
-        // Re-validate books from DB now that the send is claimed.
-        // The decision above was made on the tick-top snapshot; an ordinary-send reconcile or
-        // incoming settlement may have committed since, leaving the books already on par.
-        loadChannelFromDB()
-        let recheck = StabilityService.checkStabilityAction(stableChannel, price: price)
-        let recheckedAmountMsat: UInt64
-        if recheck.action == .pay {
-            recheckedAmountMsat = calculateSettlementAmountMsat(
-                dollarsFromPar: recheck.dollarsFromPar,
-                price: price
-            )
-        } else {
-            recheckedAmountMsat = 0
-        }
-        if recheckedAmountMsat != amountMsat {
-            databaseService.stabilityRepo.clearPendingSend()
-            AuditService.log("STABILITY_SKIP", data: [
-                "reason": "books_changed_after_decision",
-                "claimed_amount_msat": "\(amountMsat)",
-                "rechecked_amount_msat": "\(recheckedAmountMsat)"
-            ])
-            return
-        }
-
-        // Send stability payment
-        let paymentId: PaymentId
-        do {
-            // Signed-only (issue #270): attach only the signed STABILITY_PAYMENT_V1
-            // envelope on 13377333 — the legacy [1] marker is gone. If the envelope
-            // cannot be built, skip the payment entirely; the next tick retries.
-            guard let envelope = TradeProtocol.buildSignedStabilitySettlement(
-                channelId: stableChannel.channelId,
-                amountMsat: amountMsat,
-                direction: TradeProtocol.stabilityDirectionUserToLsp,
-                expectedUSD: stableChannel.expectedUSD.amount,
-                sign: { message in try nodeService.signMessage(message) }
-            ) else {
-                databaseService.stabilityRepo.clearPendingSend()
-                AuditService.log("STABILITY_PAYMENT_SKIPPED", data: [
-                    "reason": "settlement_envelope_failed",
-                    "channel_id": stableChannel.channelId,
-                    "amount_msat": "\(amountMsat)"
-                ])
-                return
-            }
-            paymentId = try nodeService.sendStabilityPayment(
-                amountMsat: amountMsat,
-                to: stableChannel.counterparty,
-                tlvs: [CustomTlvRecord(typeNum: Constants.signedStabilityTLVType, value: envelope)]
-            )
-        } catch NodeServiceError.staleLightningSync {
-            // The wrapper's send-boundary gate fired (sync went stale after the precheck
-            // above). Send never happened — release the claim and retry next tick.
-            databaseService.stabilityRepo.clearPendingSend()
-            AuditService.log("STABILITY_PAYMENT_SKIPPED", data: [
-                "reason": "stale_lightning_sync"
-            ])
-            return
-        } catch {
-            databaseService.stabilityRepo.clearPendingSend()
-            AuditService.log("STABILITY_PAYMENT_FAILED", data: [
-                "error": error.localizedDescription
-            ])
-            return
-        }
-
-        let paymentIdString = "\(paymentId)"
-        let guardSaved = databaseService.stabilityRepo.setPendingSendPaymentId(paymentIdString)
-        let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
-        shared?.set(Date().timeIntervalSince1970, forKey: "nse_last_stability_sent")
-        shared?.synchronize()
-        guard guardSaved else {
-            shared?.set(true, forKey: "pending_push_payment")
-            AuditService.log("STABILITY_PAYMENT_PERSISTENCE_FAILED", data: [
-                "error": "payment_sent_but_id_guard_update_failed"
-            ])
-            return
-        }
-
-        do {
-            let paidUSD = StabilityService.settlementPaidUSD(
-                dollarsFromPar: result.dollarsFromPar,
-                amountMsat: amountMsat,
-                price: price
-            )
-            _ = try databaseService.paymentRepo.recordPaymentAndMaybeUpdateBacking(
-                paymentId: paymentIdString,
-                paymentType: "stability",
-                direction: "sent",
-                amountMsat: amountMsat,
-                amountUSD: paidUSD,
-                btcPrice: price,
-                status: "pending",
-                userChannelId: stableChannel.userChannelId,
-                backingDeltaSats: -Int64(amountMsat / 1000)
-            )
-            // Reload books directly from the row: recordPaymentAndMaybeUpdateBacking
-            // atomically decremented backing_sats in SQLite. Re-reading from DB ensures we
-            // do not overwrite any concurrent ordinary-send reconcile with stale in-memory state.
-            loadChannelFromDB()
-            stableChannel.lastStabilityPayment = now
-            stableChannel.paymentMade = true
-            databaseService.stabilityRepo.clearPendingSend()
-
-            AuditService.log("STABILITY_PAYMENT_SENT", data: [
-                "amount_msat": "\(amountMsat)",
-                "dollars_from_par": "\(result.dollarsFromPar)",
-                "percent_from_par": "\(result.percentFromPar)",
-                "btc_price": "\(price)"
-            ])
-        } catch {
-            // The send already succeeded. Keep the durable marker and block all later sends
-            // until the payment row and backing delta can be committed together.
-            stableChannel.lastStabilityPayment = now
-            stableChannel.paymentMade = true
-            shared?.set(true, forKey: "pending_push_payment")
-            AuditService.log("STABILITY_PAYMENT_PERSISTENCE_FAILED", data: [
-                "error": error.localizedDescription
-            ])
-        }
+        stabilityCoordinator.runStabilityCheck()
     }
 
     /// Repair outbound Lightning rows whose terminal event was acknowledged while the app was
@@ -3976,116 +3549,6 @@ class AppState {
         // History and payment details reload only when this epoch moves.
         notifyPaymentsChanged()
         AuditService.log("PENDING_LIGHTNING_RECONCILED", data: ["count": "\(repaired)"])
-    }
-
-    private func reconcilePendingOutgoingStabilityPayment(status: String = "pending") -> Bool {
-        guard let databaseService else { return false }
-        guard var pending = databaseService.stabilityRepo.loadPendingSend() else { return true }
-
-        if pending.paymentId.isEmpty {
-            // Process died mid-keysend. Resolve the marker against LDK's payment
-            // store instead of blocking sends forever.
-            guard let node = nodeService.node else {
-                UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                    .set(true, forKey: "pending_push_payment")
-                AuditService.log("STABILITY_PAYMENT_RECONCILE_BLOCKED", data: [
-                    "error": "unresolved_send_marker"
-                ])
-                return false
-            }
-            let candidates = node.listPayments().filter { payment in
-                guard payment.direction == .outbound,
-                      payment.amountMsat == pending.amountMsat,
-                      Int64(payment.latestUpdateTimestamp) >= pending.createdAt - 10,
-                      case .spontaneous = payment.kind else { return false }
-                return true
-            }
-            if let succeeded = candidates.first(where: {
-                if case .succeeded = $0.status { return true } else { return false }
-            }) {
-                // Sats left the channel — adopt the id and replay the debit below
-                // (recordPaymentAndMaybeUpdateBacking dedups on payment_id).
-                let adoptedId = "\(succeeded.id)"
-                databaseService.stabilityRepo.setPendingSendPaymentId(adoptedId)
-                pending = PendingStabilitySend(
-                    paymentId: adoptedId,
-                    amountMsat: pending.amountMsat,
-                    price: pending.price,
-                    createdAt: pending.createdAt
-                )
-                AuditService.log("STABILITY_PAYMENT_MARKER_ADOPTED", data: [
-                    "payment_id": adoptedId,
-                    "amount_msat": "\(pending.amountMsat)"
-                ])
-            } else if candidates.contains(where: {
-                if case .pending = $0.status { return true } else { return false }
-            }) {
-                // Still in flight — wait for a terminal state.
-                return false
-            } else if let failed = candidates.first(where: {
-                if case .failed = $0.status { return true } else { return false }
-            }) {
-                // Send failed — no sats moved, no debit to record.
-                databaseService.stabilityRepo.clearPendingSend()
-                AuditService.log("STABILITY_PAYMENT_SEND_MARKER_CLEARED", data: [
-                    "payment_id": "\(failed.id)",
-                    "reason": "payment_failed"
-                ])
-                return true
-            } else if Int64(Date().timeIntervalSince1970) - pending.createdAt > 120 {
-                // No matching payment ever appeared — the send never left.
-                databaseService.stabilityRepo.clearPendingSend()
-                AuditService.log("STABILITY_PAYMENT_SEND_MARKER_CLEARED", data: [
-                    "reason": "send_never_left",
-                    "amount_msat": "\(pending.amountMsat)"
-                ])
-                return true
-            } else {
-                // Too young to declare dead — the payment store may not have caught up.
-                return false
-            }
-        }
-
-        guard !stableChannel.userChannelId.isEmpty else {
-            return false
-        }
-
-        do {
-            let amountUSD = pending.price > 0
-                ? BitcoinUnits.usd(msats: pending.amountMsat, price: pending.price)
-                : nil
-            let persistence = try databaseService.paymentRepo.recordPaymentAndMaybeUpdateBacking(
-                paymentId: pending.paymentId,
-                paymentType: "stability",
-                direction: "sent",
-                amountMsat: pending.amountMsat,
-                amountUSD: amountUSD,
-                btcPrice: OnchainAmount.storedPrice(pending.price),
-                status: status,
-                userChannelId: stableChannel.userChannelId,
-                backingDeltaSats: -Int64(pending.amountMsat / 1000)
-            )
-            guard let backing = persistence.backingSats else {
-                AuditService.log("STABILITY_PAYMENT_RECONCILE_NO_BACKING", data: [
-                    "payment_id": pending.paymentId,
-                    "amount_msat": "\(pending.amountMsat)"
-                ])
-                return false
-            }
-            stableChannel.backingSats = backing
-            // Same rule as runStabilityCheck(): reload books from the DB row rather than
-            // overwriting DB state with an in-memory snapshot.
-            loadChannelFromDB()
-            databaseService.stabilityRepo.clearPendingSend()
-            return true
-        } catch {
-            UserDefaults(suiteName: Constants.appGroupIdentifier)?
-                .set(true, forKey: "pending_push_payment")
-            AuditService.log("STABILITY_PAYMENT_RECONCILE_FAILED", data: [
-                "error": error.localizedDescription
-            ])
-            return false
-        }
     }
 
     // MARK: - On-Chain Deposit Detection
@@ -4777,7 +4240,7 @@ class AppState {
     }
 
     /// Update the StableChannel struct from current LDK channel data + price.
-    private func updateStableBalances() {
+    func updateStableBalances() {
         let oldUserChannelId = stableChannel.userChannelId
         let price = spotOrBookedPrice
         StabilityService.updateBalances(
@@ -4857,7 +4320,7 @@ class AppState {
     }
 
     @discardableResult
-    private func loadChannelFromDB() -> Bool {
+    func loadChannelFromDB() -> Bool {
         guard let db = databaseService else { return false }
         do {
             if let record = try db.channelRepo.loadChannel(userChannelId: stableChannel.userChannelId),

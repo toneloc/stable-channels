@@ -65,7 +65,7 @@ struct USD: Codable, Equatable {
 
 // MARK: - StableChannel
 
-struct StableChannel: Codable {
+struct StableChannel: Codable, Equatable {
     var channelId: String // ldk-node ChannelId is a String in Swift bindings
     var userChannelId: String // ldk-node UserChannelId is a String in Swift bindings
     var isStableReceiver: Bool

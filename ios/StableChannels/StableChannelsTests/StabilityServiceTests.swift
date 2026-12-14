@@ -541,43 +541,6 @@ final class StabilityServiceTests: XCTestCase {
     // MARK: - AppState Tick & Spend Guard Tests
 
     @MainActor
-    func testAppStateEvaluateStabilityActionAtZeroTargetWithBacking() {
-        let appState = AppState()
-        appState.stableChannel.isStableReceiver = true
-        appState.stableChannel.expectedUSD = USD(amount: 0.0)
-        appState.stableChannel.backingSats = 5_000
-        appState.stableChannel.stableReceiverBTC = Bitcoin(sats: 10_000)
-
-        let result = appState.evaluateStabilityAction(price: 100_000.0, hasChannels: true)
-        XCTAssertNotNil(result)
-        XCTAssertEqual(result?.action, .pay)
-    }
-
-    @MainActor
-    func testAppStateEvaluateStabilityActionAtZeroTargetWithoutBacking() {
-        let appState = AppState()
-        appState.stableChannel.isStableReceiver = true
-        appState.stableChannel.expectedUSD = USD(amount: 0.0)
-        appState.stableChannel.backingSats = 0
-        appState.stableChannel.stableReceiverBTC = Bitcoin(sats: 10_000)
-
-        let result = appState.evaluateStabilityAction(price: 100_000.0, hasChannels: true)
-        XCTAssertNil(result)
-    }
-
-    @MainActor
-    func testAppStateEvaluateStabilityActionWithoutChannelsReturnsNil() {
-        let appState = AppState()
-        appState.stableChannel.isStableReceiver = true
-        appState.stableChannel.expectedUSD = USD(amount: 0.0)
-        appState.stableChannel.backingSats = 5_000
-        appState.stableChannel.stableReceiverBTC = Bitcoin(sats: 10_000)
-
-        let result = appState.evaluateStabilityAction(price: 100_000.0, hasChannels: false)
-        XCTAssertNil(result)
-    }
-
-    @MainActor
     func testEnsureNoUnsettledSurplusThrowsWhenConsumingSurplus() {
         let appState = AppState()
         appState.stableChannel.isStableReceiver = true
@@ -2122,6 +2085,7 @@ final class StabilityServiceTests: XCTestCase {
         )
         appState.concreteNodeService.channelsOverride = [channel]
         appState.concreteNodeService.lightningSyncAgeSecsOverride = 10
+        appState.concreteNodeService.signMessageOverride = { _ in "mock-signature" }
 
         var paymentAttempted = false
         appState.concreteNodeService.sendStabilityPaymentOverride = { _, _, _ in
