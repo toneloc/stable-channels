@@ -7,24 +7,24 @@ extension StabilityCoordinator {
     /// backing > receiver cannot happen in normal operation: the backing is a slice of that
     /// balance. It means a withdrawal moved sats out without its stable-books deduction.
     func repairBooksAboveLiveBalance() {
-        let repos = repositoryProvider.currentRepositories()
-        let price = priceProvider.priceSnapshot().accountingPrice
+        let repos = bookHost.currentRepositories()
+        let price = priceSnapshot().accountingPrice
         repairBooksAboveLiveBalance(repos: repos, price: price)
     }
 
     func repairBooksAboveLiveBalance(repos: StabilityRepositories?, price: Double) {
         guard let repos else { return }
         let useCase = repos.makeRepairBooksUseCase()
-        var channel = bookSync.currentStableChannel()
-        let context = bookSync.repairContext(price: price)
+        var channel = bookHost.currentStableChannel()
+        let context = bookHost.repairContext(price: price)
 
         guard let repair = useCase.execute(channel: &channel, context: context) else {
             return
         }
-        bookSync.applyStableChannel(channel)
-        bookSync.saveChannelToDB(preserveBacking: false)
+        bookHost.applyStableChannel(channel)
+        bookHost.saveChannelToDB(preserveBacking: false)
 
-        auditLogger.log("BOOKS_REPAIRED_ABOVE_LIVE_BALANCE", data: [
+        auditLog("BOOKS_REPAIRED_ABOVE_LIVE_BALANCE", [
             "user_channel_id": channel.userChannelId,
             "overflow_sats": "\(repair.overflowSats)",
             "usd_deducted": "\(repair.usdDeducted)",
@@ -66,8 +66,8 @@ extension StabilityCoordinator {
             capacity = outboundCapacityMsat
             htlcLimit = nextOutboundHtlcLimitMsat
         } else {
-            let channels = nodeState.currentChannels()
-            let targetUserChannelId = userChannelId ?? bookSync.currentStableChannel().userChannelId
+            let channels = node.currentChannels()
+            let targetUserChannelId = userChannelId ?? bookHost.currentStableChannel().userChannelId
             if let readyChannel = StabilityEngine.matchingReadyChannel(
                 in: channels,
                 userChannelId: targetUserChannelId

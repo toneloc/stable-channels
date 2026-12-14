@@ -39,21 +39,14 @@ struct StabilitySpontaneousPayment: Equatable {
     let status: StabilitySpontaneousPaymentStatus
 }
 
-/// Sends keysend stability settlements and signs `STABILITY_PAYMENT_V1` envelopes.
-protocol StabilityLightningSending {
-    func signMessage(_ message: [UInt8]) throws -> String
-    func sendStabilityPayment(amountMsat: UInt64, to nodeId: String, tlvs: [StabilityTLVRecord]) throws -> String
-}
-
-/// Verifies counterparty signatures on inbound `STABILITY_PAYMENT_V1` envelopes.
-protocol StabilitySignatureVerifying {
-    func verifySignature(message: [UInt8], signature: String, pubkey: String) -> Bool
-}
-
-/// Read-only view of LDK channels, sync freshness, and payment store for the stability cycle.
-protocol StabilityNodeStateProviding {
+/// Lightning, signing, channel-state, and payment-store interface for the stability coordinator.
+protocol StabilityNodePort {
+    var hasChannels: Bool { get }
     func currentChannels() -> [StabilityChannelState]
     func lightningSyncAgeSecs() -> UInt64?
+    func signMessage(_ message: [UInt8]) throws -> String
+    func sendStabilityPayment(amountMsat: UInt64, to nodeId: String, tlvs: [StabilityTLVRecord]) throws -> String
+    func verifySignature(message: [UInt8], signature: String, pubkey: String) -> Bool
     func outboundPaymentAmountMsat(paymentId: String) -> UInt64?
     /// Returns `nil` when the LDK node is unavailable so callers can distinguish unavailable vs. empty.
     func spontaneousOutboundPayments(amountMsat: UInt64, minTimestampSecs: Int64) -> [StabilitySpontaneousPayment]?
@@ -125,20 +118,10 @@ struct StabilityRepositories {
     let makeRepairBooksUseCase: () -> RepairBooksUseCase
 }
 
-/// Supplies database-backed stability repositories when the database is available.
+/// Bridges `StableChannel` state, balance refreshes, and database persistence for `StabilityCoordinator`.
 @MainActor
-protocol StabilityRepositoryProviding {
+protocol StabilityBookHost: AnyObject {
     func currentRepositories() -> StabilityRepositories?
-}
-
-/// Read-only accessor for the current BTC/USD accounting and display price state.
-protocol StabilityPriceProviding {
-    func priceSnapshot() -> StabilityPriceSnapshot
-}
-
-/// Synchronizes in-memory `StableChannel` state with `AppState` balances and SQLite channel rows.
-@MainActor
-protocol StabilityBookSyncing: AnyObject {
     func currentStableChannel() -> StableChannel
     func applyStableChannel(_ channel: StableChannel)
     func refreshBalancesAndPosition()
@@ -147,24 +130,8 @@ protocol StabilityBookSyncing: AnyObject {
     func repairContext(price: Double) -> RepairBooksUseCase.Context
 }
 
-/// Structured audit event sink for stability lifecycle events.
-protocol StabilityAuditLogging {
-    func log(_ event: String, data: [String: String])
-}
-
-/// Time source for cooldowns, stale-send expiry, and settlement envelope freshness.
-protocol StabilityClock {
-    func nowTimeInterval() -> TimeInterval
-}
-
-extension StabilityClock {
-    func nowSecs() -> Int64 {
-        Int64(nowTimeInterval())
-    }
-}
-
-/// Cross-process UserDefaults markers shared with the Notification Service Extension.
-protocol StabilitySharedStateStoring {
-    func recordLastStabilitySent(at timestamp: TimeInterval)
-    func setPendingPushPayment(_ pending: Bool)
+/// Cross-process App Group `UserDefaults` markers shared with the Notification Service Extension.
+struct StabilitySharedMarkers {
+    let recordLastStabilitySent: (TimeInterval) -> Void
+    let setPendingPushPayment: (Bool) -> Void
 }

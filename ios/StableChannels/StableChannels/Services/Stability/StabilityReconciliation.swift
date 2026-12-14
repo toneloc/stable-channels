@@ -6,7 +6,7 @@ extension StabilityCoordinator {
     @discardableResult
     func reconcilePendingOutgoingStabilityPayment(status: String = "pending") -> Bool {
         reconcilePendingOutgoingStabilityPayment(
-            repos: repositoryProvider.currentRepositories(),
+            repos: bookHost.currentRepositories(),
             status: status
         )
     }
@@ -30,7 +30,7 @@ extension StabilityCoordinator {
             }
         }
 
-        let channel = bookSync.currentStableChannel()
+        let channel = bookHost.currentStableChannel()
         guard !channel.userChannelId.isEmpty else {
             return false
         }
@@ -51,7 +51,7 @@ extension StabilityCoordinator {
                 backingDeltaSats: -Int64(pending.amountMsat / 1000)
             )
             guard let backing = persistence.backingSats else {
-                auditLogger.log("STABILITY_PAYMENT_RECONCILE_NO_BACKING", data: [
+                auditLog("STABILITY_PAYMENT_RECONCILE_NO_BACKING", [
                     "payment_id": pending.paymentId,
                     "amount_msat": "\(pending.amountMsat)"
                 ])
@@ -59,15 +59,15 @@ extension StabilityCoordinator {
             }
             var updated = channel
             updated.backingSats = backing
-            bookSync.applyStableChannel(updated)
+            bookHost.applyStableChannel(updated)
             // Same rule as runStabilityCheck(): reload books from the DB row rather than
             // overwriting DB state with an in-memory snapshot.
-            bookSync.loadChannelFromDB()
+            bookHost.loadChannelFromDB()
             repos.stabilityRepo.clearPendingSend()
             return true
         } catch {
-            sharedState.setPendingPushPayment(true)
-            auditLogger.log("STABILITY_PAYMENT_RECONCILE_FAILED", data: [
+            sharedMarkers.setPendingPushPayment(true)
+            auditLog("STABILITY_PAYMENT_RECONCILE_FAILED", [
                 "error": error.localizedDescription
             ])
             return false
@@ -86,12 +86,12 @@ extension StabilityCoordinator {
     ) -> EmptyPaymentIdResolution {
         // Process died mid-keysend. Resolve the marker against LDK's payment
         // store instead of blocking sends forever.
-        guard let candidates = nodeState.spontaneousOutboundPayments(
+        guard let candidates = node.spontaneousOutboundPayments(
             amountMsat: pending.amountMsat,
             minTimestampSecs: pending.createdAt - 10
         ) else {
-            sharedState.setPendingPushPayment(true)
-            auditLogger.log("STABILITY_PAYMENT_RECONCILE_BLOCKED", data: [
+            sharedMarkers.setPendingPushPayment(true)
+            auditLog("STABILITY_PAYMENT_RECONCILE_BLOCKED", [
                 "error": "unresolved_send_marker"
             ])
             return .blocked
@@ -124,7 +124,7 @@ extension StabilityCoordinator {
                 price: pending.price,
                 createdAt: pending.createdAt
             )
-            auditLogger.log("STABILITY_PAYMENT_MARKER_ADOPTED", data: [
+            auditLog("STABILITY_PAYMENT_MARKER_ADOPTED", [
                 "payment_id": adoptedId,
                 "amount_msat": "\(updated.amountMsat)"
             ])
@@ -135,15 +135,15 @@ extension StabilityCoordinator {
         } else if let failedId = firstFailedId {
             // Send failed — no sats moved, no debit to record.
             repos.stabilityRepo.clearPendingSend()
-            auditLogger.log("STABILITY_PAYMENT_SEND_MARKER_CLEARED", data: [
+            auditLog("STABILITY_PAYMENT_SEND_MARKER_CLEARED", [
                 "payment_id": failedId,
                 "reason": "payment_failed"
             ])
             return .cleared
-        } else if clock.nowSecs() - pending.createdAt > 120 {
+        } else if nowSecs - pending.createdAt > 120 {
             // No matching payment ever appeared — the send never left.
             repos.stabilityRepo.clearPendingSend()
-            auditLogger.log("STABILITY_PAYMENT_SEND_MARKER_CLEARED", data: [
+            auditLog("STABILITY_PAYMENT_SEND_MARKER_CLEARED", [
                 "reason": "send_never_left",
                 "amount_msat": "\(pending.amountMsat)"
             ])

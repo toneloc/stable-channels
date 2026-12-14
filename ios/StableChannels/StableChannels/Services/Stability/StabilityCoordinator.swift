@@ -4,72 +4,89 @@ import Foundation
 /// pending-send reconciliation, and incoming/outgoing settlement event handling.
 @MainActor
 final class StabilityCoordinator {
-    let lightningSender: any StabilityLightningSending
-    let signatureVerifier: any StabilitySignatureVerifying
-    let nodeState: any StabilityNodeStateProviding
-    let repositoryProvider: any StabilityRepositoryProviding
-    let priceProvider: any StabilityPriceProviding
-    let bookSync: any StabilityBookSyncing
-    let auditLogger: any StabilityAuditLogging
-    let clock: any StabilityClock
-    let sharedState: any StabilitySharedStateStoring
+    let node: any StabilityNodePort
+    let bookHost: any StabilityBookHost
+    let priceSnapshot: @MainActor () -> StabilityPriceSnapshot
+    let sharedMarkers: StabilitySharedMarkers
+    let auditLog: (String, [String: String]) -> Void
+    let nowTimeInterval: () -> TimeInterval
+
+    var nowSecs: Int64 { Int64(nowTimeInterval()) }
 
     init(
-        lightningSender: any StabilityLightningSending,
-        signatureVerifier: any StabilitySignatureVerifying,
-        nodeState: any StabilityNodeStateProviding,
-        repositoryProvider: any StabilityRepositoryProviding,
-        priceProvider: any StabilityPriceProviding,
-        bookSync: any StabilityBookSyncing,
-        auditLogger: any StabilityAuditLogging,
-        clock: any StabilityClock,
-        sharedState: any StabilitySharedStateStoring
+        node: any StabilityNodePort,
+        bookHost: any StabilityBookHost,
+        priceSnapshot: @escaping @MainActor () -> StabilityPriceSnapshot,
+        sharedMarkers: StabilitySharedMarkers,
+        auditLog: @escaping (String, [String: String]) -> Void = { AuditService.log($0, data: $1) },
+        nowTimeInterval: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 }
     ) {
-        self.lightningSender = lightningSender
-        self.signatureVerifier = signatureVerifier
-        self.nodeState = nodeState
-        self.repositoryProvider = repositoryProvider
-        self.priceProvider = priceProvider
-        self.bookSync = bookSync
-        self.auditLogger = auditLogger
-        self.clock = clock
-        self.sharedState = sharedState
+        self.node = node
+        self.bookHost = bookHost
+        self.priceSnapshot = priceSnapshot
+        self.sharedMarkers = sharedMarkers
+        self.auditLog = auditLog
+        self.nowTimeInterval = nowTimeInterval
     }
 
     // MARK: - Foreground Check Cycle
 
     func runStabilityCheck() {
-        let repos = repositoryProvider.currentRepositories()
+        let repos = bookHost.currentRepositories()
         let pendingSendCleared = reconcilePendingOutgoingStabilityPayment(repos: repos)
-        let priceSnap = priceProvider.priceSnapshot()
+        let priceSnap = priceSnapshot()
         let price = priceSnap.accountingPrice
         if pendingSendCleared, price > 0 {
-            bookSync.refreshBalancesAndPosition()
-            let current = bookSync.currentStableChannel()
+            bookHost.refreshBalancesAndPosition()
+            let current = bookHost.currentStableChannel()
             if current.backingSats > current.stableReceiverBTC.sats {
                 repairBooksAboveLiveBalance(repos: repos, price: price)
             }
         }
 
-        let now = clock.nowSecs()
+        let now = nowSecs
         let readyToEvaluate = pendingSendCleared && price > 0 && repos != nil
-        let sc = bookSync.currentStableChannel()
-        let channels = readyToEvaluate ? nodeState.currentChannels() : []
-        let snapshot = StabilitySnapshot(
+        let sc = bookHost.currentStableChannel()
+        let effectivePrice = price > 0 ? price : priceSnap.displayPrice
+        let preflightOutcome = StabilityEngine.preflight(StabilityPreflightInputs(
             hasDatabase: repos != nil,
             hasPendingSendInFlight: !pendingSendCleared,
-            price: price > 0 ? price : priceSnap.displayPrice,
+            price: effectivePrice,
             isPriceTrusted: price > 0 ? true : priceSnap.isTrustedForAccounting,
             isPriceQuarantined: priceSnap.isQuarantined,
             isPriceStale: price > 0 ? false : priceSnap.isPriceStale,
+            hasAnyChannel: readyToEvaluate ? node.hasChannels : false,
             stableChannel: sc,
-            channels: channels,
-            lightningSyncAgeSecs: readyToEvaluate ? nodeState.lightningSyncAgeSecs() : nil,
             nowSecs: now
+        ))
+
+        let dollarsFromPar: Double
+        let percentFromPar: Double
+        switch preflightOutcome {
+        case .noAction:
+            return
+        case .skip(let reason):
+            logSkippedIntent(reason, userChannelId: sc.userChannelId, totalChannels: 0)
+            return
+        case let .needsChannelSizing(dollars, percent):
+            dollarsFromPar = dollars
+            percentFromPar = percent
+        }
+
+        // Only pay-eligible ticks read full channel capacities, and sync age is read only when amountMsat > 0.
+        let channels = node.currentChannels()
+        let intent = StabilityEngine.finalizeDecision(
+            dollarsFromPar: dollarsFromPar,
+            percentFromPar: percentFromPar,
+            price: effectivePrice,
+            isStableReceiver: sc.isStableReceiver,
+            channels: channels,
+            userChannelId: sc.userChannelId,
+            readSyncAge: { [node] in node.lightningSyncAgeSecs() }
         )
 
         let decision: SettlementDecision
-        switch StabilityEngine.decide(snapshot) {
+        switch intent {
         case .noAction:
             return
         case .skip(let reason):
@@ -95,7 +112,7 @@ final class StabilityCoordinator {
         // Claim the durable send slot (cross-process atomic via BEGIN IMMEDIATE).
         // If the NSE — or a previous run — already holds it, abort this run.
         guard repos.stabilityRepo.claimPendingSend(amountMsat: amountMsat, price: decision.price) else {
-            auditLogger.log("STABILITY_PAYMENT_SKIPPED", data: [
+            auditLog("STABILITY_PAYMENT_SKIPPED", [
                 "reason": "pending_send_already_claimed"
             ])
             return
@@ -104,8 +121,8 @@ final class StabilityCoordinator {
         // Re-validate books from DB now that the send is claimed.
         // The decision above was made on the tick-top snapshot; an ordinary-send reconcile or
         // incoming settlement may have committed since, leaving the books already on par.
-        bookSync.loadChannelFromDB()
-        let reloadedChannel = bookSync.currentStableChannel()
+        bookHost.loadChannelFromDB()
+        let reloadedChannel = bookHost.currentStableChannel()
         let recheck = StabilityEngine.recheckSettlement(
             channel: reloadedChannel,
             price: decision.price,
@@ -117,7 +134,7 @@ final class StabilityCoordinator {
         let recheckedAmountMsat = recheck.amountMsat
         if recheckedAmountMsat != amountMsat {
             repos.stabilityRepo.clearPendingSend()
-            auditLogger.log("STABILITY_SKIP", data: [
+            auditLog("STABILITY_SKIP", [
                 "reason": "books_changed_after_decision",
                 "claimed_amount_msat": "\(amountMsat)",
                 "rechecked_amount_msat": "\(recheckedAmountMsat)"
@@ -136,17 +153,17 @@ final class StabilityCoordinator {
                 amountMsat: amountMsat,
                 direction: TradeProtocol.stabilityDirectionUserToLsp,
                 expectedUSD: reloadedChannel.expectedUSD.amount,
-                sign: { message in try lightningSender.signMessage(message) }
+                sign: { message in try node.signMessage(message) }
             ) else {
                 repos.stabilityRepo.clearPendingSend()
-                auditLogger.log("STABILITY_PAYMENT_SKIPPED", data: [
+                auditLog("STABILITY_PAYMENT_SKIPPED", [
                     "reason": "settlement_envelope_failed",
                     "channel_id": reloadedChannel.channelId,
                     "amount_msat": "\(amountMsat)"
                 ])
                 return
             }
-            paymentId = try lightningSender.sendStabilityPayment(
+            paymentId = try node.sendStabilityPayment(
                 amountMsat: amountMsat,
                 to: reloadedChannel.counterparty,
                 tlvs: [StabilityTLVRecord(typeNum: Constants.signedStabilityTLVType, value: envelope)]
@@ -155,24 +172,23 @@ final class StabilityCoordinator {
             // The wrapper's send-boundary gate fired (sync went stale after the precheck
             // above). Send never happened — release the claim and retry next tick.
             repos.stabilityRepo.clearPendingSend()
-            auditLogger.log("STABILITY_PAYMENT_SKIPPED", data: [
+            auditLog("STABILITY_PAYMENT_SKIPPED", [
                 "reason": "stale_lightning_sync"
             ])
             return
         } catch {
             repos.stabilityRepo.clearPendingSend()
-            auditLogger.log("STABILITY_PAYMENT_FAILED", data: [
+            auditLog("STABILITY_PAYMENT_FAILED", [
                 "error": error.localizedDescription
             ])
             return
         }
 
-        let paymentIdString = "\(paymentId)"
-        let guardSaved = repos.stabilityRepo.setPendingSendPaymentId(paymentIdString)
-        sharedState.recordLastStabilitySent(at: clock.nowTimeInterval())
+        let guardSaved = repos.stabilityRepo.setPendingSendPaymentId(paymentId)
+        sharedMarkers.recordLastStabilitySent(nowTimeInterval())
         guard guardSaved else {
-            sharedState.setPendingPushPayment(true)
-            auditLogger.log("STABILITY_PAYMENT_PERSISTENCE_FAILED", data: [
+            sharedMarkers.setPendingPushPayment(true)
+            auditLog("STABILITY_PAYMENT_PERSISTENCE_FAILED", [
                 "error": "payment_sent_but_id_guard_update_failed"
             ])
             return
@@ -185,7 +201,7 @@ final class StabilityCoordinator {
                 price: decision.price
             )
             _ = try repos.paymentRepo.recordPaymentAndMaybeUpdateBacking(
-                paymentId: paymentIdString,
+                paymentId: paymentId,
                 paymentType: "stability",
                 direction: "sent",
                 amountMsat: amountMsat,
@@ -198,11 +214,11 @@ final class StabilityCoordinator {
             // Reload books directly from the row: recordPaymentAndMaybeUpdateBacking
             // atomically decremented backing_sats in SQLite. Re-reading from DB ensures we
             // do not overwrite any concurrent ordinary-send reconcile with stale in-memory state.
-            bookSync.loadChannelFromDB()
+            bookHost.loadChannelFromDB()
             markStabilityPaymentAttempted(at: now)
             repos.stabilityRepo.clearPendingSend()
 
-            auditLogger.log("STABILITY_PAYMENT_SENT", data: [
+            auditLog("STABILITY_PAYMENT_SENT", [
                 "amount_msat": "\(amountMsat)",
                 "dollars_from_par": "\(decision.dollarsFromPar)",
                 "percent_from_par": "\(decision.percentFromPar)",
@@ -212,18 +228,18 @@ final class StabilityCoordinator {
             // The send already succeeded. Keep the durable marker and block all later sends
             // until the payment row and backing delta can be committed together.
             markStabilityPaymentAttempted(at: now)
-            sharedState.setPendingPushPayment(true)
-            auditLogger.log("STABILITY_PAYMENT_PERSISTENCE_FAILED", data: [
+            sharedMarkers.setPendingPushPayment(true)
+            auditLog("STABILITY_PAYMENT_PERSISTENCE_FAILED", [
                 "error": error.localizedDescription
             ])
         }
     }
 
     private func markStabilityPaymentAttempted(at now: Int64) {
-        var updated = bookSync.currentStableChannel()
+        var updated = bookHost.currentStableChannel()
         updated.lastStabilityPayment = now
         updated.paymentMade = true
-        bookSync.applyStableChannel(updated)
+        bookHost.applyStableChannel(updated)
     }
 
     private func logSkippedIntent(_ reason: StabilitySkipReason, userChannelId: String, totalChannels: Int) {
@@ -238,11 +254,11 @@ final class StabilityCoordinator {
             logStabilityPaymentCapped(cap)
             data["sync_age_secs"] = syncAgeSecs.map { "\($0)" } ?? "never"
         }
-        auditLogger.log("STABILITY_PAYMENT_SKIPPED", data: data)
+        auditLog("STABILITY_PAYMENT_SKIPPED", data)
     }
 
     func logNoMatchingChannel(userChannelId: String, totalChannels: Int) {
-        auditLogger.log("STABILITY_SETTLEMENT_NO_MATCHING_CHANNEL", data: [
+        auditLog("STABILITY_SETTLEMENT_NO_MATCHING_CHANNEL", [
             "user_channel_id": userChannelId,
             "total_channels": "\(totalChannels)"
         ])
@@ -250,7 +266,7 @@ final class StabilityCoordinator {
 
     private func logStabilityPaymentCapped(_ cap: SettlementCap?) {
         guard let cap else { return }
-        auditLogger.log("STABILITY_PAYMENT_CAPPED", data: [
+        auditLog("STABILITY_PAYMENT_CAPPED", [
             "uncapped_msat": "\(cap.uncappedMsat)",
             "capped_msat": "\(cap.cappedMsat)",
             "residue_msat": "\(cap.residueMsat)"

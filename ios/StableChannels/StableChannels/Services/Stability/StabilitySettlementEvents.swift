@@ -17,11 +17,11 @@ extension StabilityCoordinator {
         guard let record = customRecords.first(where: { $0.typeNum == Constants.signedStabilityTLVType }) else {
             return .invalid
         }
-        let channel = bookSync.currentStableChannel()
+        let channel = bookHost.currentStableChannel()
         // Missing local channel state is a retryable local condition, not a bad envelope.
         // Demoting it would dedupe the payment id and lose the backing credit for good.
         guard !channel.channelId.isEmpty else {
-            auditLogger.log("STABILITY_PAYMENT_STATE_UNAVAILABLE", data: [
+            auditLog("STABILITY_PAYMENT_STATE_UNAVAILABLE", [
                 "payment_hash": paymentHash,
                 "amount_msat": "\(amountMsat)"
             ])
@@ -33,17 +33,17 @@ extension StabilityCoordinator {
             expectedChannelId: channel.channelId,
             actualAmountMsat: amountMsat,
             expectedCounterparty: channel.counterparty,
-            now: UInt64(max(0, clock.nowSecs())),
-            verifySignature: { [signatureVerifier] msg, sig, pubkey in
-                signatureVerifier.verifySignature(message: msg, signature: sig, pubkey: pubkey)
+            now: UInt64(max(0, nowSecs)),
+            verifySignature: { [node] msg, sig, pubkey in
+                node.verifySignature(message: msg, signature: sig, pubkey: pubkey)
             }
         ) {
         case .valid(let settlement):
-            let seen = repositoryProvider.currentRepositories()?.paymentRepo.isSettlementSeen(
+            let seen = bookHost.currentRepositories()?.paymentRepo.isSettlementSeen(
                 settlementId: settlement.settlementId
             ) ?? false
             guard !seen else {
-                auditLogger.log("STABILITY_SETTLEMENT_REPLAY_IGNORED", data: [
+                auditLog("STABILITY_SETTLEMENT_REPLAY_IGNORED", [
                     "settlement_id": settlement.settlementId,
                     "payment_hash": paymentHash
                 ])
@@ -51,7 +51,7 @@ extension StabilityCoordinator {
             }
             return .valid(settlementId: settlement.settlementId)
         case .invalid(let reason):
-            auditLogger.log("STABILITY_PAYMENT_INVALID", data: [
+            auditLog("STABILITY_PAYMENT_INVALID", [
                 "payment_hash": paymentHash,
                 "amount_msat": "\(amountMsat)",
                 "reason": reason
@@ -68,24 +68,23 @@ extension StabilityCoordinator {
         paymentId: String?,
         feePaidMsat: UInt64?
     ) -> String? {
-        let repos = repositoryProvider.currentRepositories()
-        let paymentIdString = paymentId.map { "\($0)" }
+        let repos = bookHost.currentRepositories()
         if var pending = repos?.stabilityRepo.loadPendingSend() {
             if pending.paymentId.isEmpty {
                 // Process died between the keysend and the marker update. Adopt this
                 // event if it is our send (amount matches the marker), then reconcile
                 // through the normal non-empty-id path below.
-                if let paymentId, let paymentIdString,
-                   nodeState.outboundPaymentAmountMsat(paymentId: paymentId) == pending.amountMsat {
-                    _ = repos?.stabilityRepo.setPendingSendPaymentId(paymentIdString)
+                if let paymentId,
+                   node.outboundPaymentAmountMsat(paymentId: paymentId) == pending.amountMsat {
+                    _ = repos?.stabilityRepo.setPendingSendPaymentId(paymentId)
                     pending = PendingStabilitySend(
-                        paymentId: paymentIdString,
+                        paymentId: paymentId,
                         amountMsat: pending.amountMsat,
                         price: pending.price,
                         createdAt: pending.createdAt
                     )
-                    auditLogger.log("STABILITY_PAYMENT_MARKER_ADOPTED", data: [
-                        "payment_id": paymentIdString,
+                    auditLog("STABILITY_PAYMENT_MARKER_ADOPTED", [
+                        "payment_id": paymentId,
                         "amount_msat": "\(pending.amountMsat)"
                     ])
                 } else {
@@ -93,7 +92,7 @@ extension StabilityCoordinator {
                     // reconcile path and avoid flushing in-memory backing through
                     // the normal outgoing-payment path.
                     return deferAsSyncing(
-                        paymentIdString: paymentIdString,
+                        paymentIdString: paymentId,
                         feePaidMsat: feePaidMsat,
                         markPendingPush: true,
                         updatePaymentStatus: true,
@@ -102,7 +101,7 @@ extension StabilityCoordinator {
                 }
             }
 
-            let matchesPendingStabilityPayment = paymentIdString.map { $0 == pending.paymentId } ?? false
+            let matchesPendingStabilityPayment = paymentId.map { $0 == pending.paymentId } ?? false
             let reconciled = reconcilePendingOutgoingStabilityPayment(
                 repos: repos,
                 status: matchesPendingStabilityPayment ? "completed" : "pending"
@@ -110,15 +109,15 @@ extension StabilityCoordinator {
             if matchesPendingStabilityPayment {
                 if reconciled {
                     updateCompletedPaymentStatus(
-                        paymentIdString,
+                        paymentId,
                         feePaidMsat: feePaidMsat,
                         paymentRepo: repos?.paymentRepo
                     )
-                    bookSync.refreshBalancesAndPosition()
+                    bookHost.refreshBalancesAndPosition()
                     return Self.confirmedStatusMessage
                 } else {
                     return deferAsSyncing(
-                        paymentIdString: paymentIdString,
+                        paymentIdString: paymentId,
                         feePaidMsat: feePaidMsat,
                         markPendingPush: true,
                         updatePaymentStatus: false,
@@ -129,7 +128,7 @@ extension StabilityCoordinator {
 
             if !reconciled {
                 return deferAsSyncing(
-                    paymentIdString: paymentIdString,
+                    paymentIdString: paymentId,
                     feePaidMsat: feePaidMsat,
                     markPendingPush: false,
                     updatePaymentStatus: true,
@@ -138,19 +137,19 @@ extension StabilityCoordinator {
             }
         }
 
-        guard let paymentIdString else { return nil }
+        guard let paymentId else { return nil }
         let isRecordedStabilityPayment: Bool
         if let repos {
             isRecordedStabilityPayment =
-                (try? repos.stabilityRepo.isOutgoingStabilityPayment(paymentId: paymentIdString)) == true
+                (try? repos.stabilityRepo.isOutgoingStabilityPayment(paymentId: paymentId)) == true
         } else {
             isRecordedStabilityPayment = false
         }
         guard isRecordedStabilityPayment else { return nil }
 
-        updateCompletedPaymentStatus(paymentIdString, feePaidMsat: feePaidMsat, paymentRepo: repos?.paymentRepo)
-        bookSync.refreshBalancesAndPosition()
-        bookSync.saveChannelToDB(preserveBacking: true)
+        updateCompletedPaymentStatus(paymentId, feePaidMsat: feePaidMsat, paymentRepo: repos?.paymentRepo)
+        bookHost.refreshBalancesAndPosition()
+        bookHost.saveChannelToDB(preserveBacking: true)
         return Self.confirmedStatusMessage
     }
 
@@ -175,12 +174,12 @@ extension StabilityCoordinator {
         paymentRepo: (any StabilityPaymentStoring)?
     ) -> String {
         if markPendingPush {
-            sharedState.setPendingPushPayment(true)
+            sharedMarkers.setPendingPushPayment(true)
         }
         if updatePaymentStatus {
             updateCompletedPaymentStatus(paymentIdString, feePaidMsat: feePaidMsat, paymentRepo: paymentRepo)
         }
-        bookSync.saveChannelToDB(preserveBacking: true)
+        bookHost.saveChannelToDB(preserveBacking: true)
         return StabilitySurface.current.syncingPaymentStatus
     }
 }

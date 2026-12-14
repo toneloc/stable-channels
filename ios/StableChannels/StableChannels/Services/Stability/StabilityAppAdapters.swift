@@ -1,12 +1,16 @@
 import Foundation
 import LDKNode
 
-/// Live adapter bridging `AppNodeService` to the stability coordinator's Lightning and node ports.
-struct AppNodeStabilityAdapter: StabilityLightningSending, StabilitySignatureVerifying, StabilityNodeStateProviding {
+/// Live adapter bridging `AppNodeService` to `StabilityNodePort`.
+struct AppNodeStabilityAdapter: StabilityNodePort {
     private let nodeService: any AppNodeService
 
     init(nodeService: any AppNodeService) {
         self.nodeService = nodeService
+    }
+
+    var hasChannels: Bool {
+        !nodeService.channels.isEmpty
     }
 
     func signMessage(_ message: [UInt8]) throws -> String {
@@ -72,61 +76,31 @@ struct AppNodeStabilityAdapter: StabilityLightningSending, StabilitySignatureVer
     }
 }
 
-/// Live adapter reading point-in-time price state from `PriceService`.
-struct PriceServiceStabilityAdapter: StabilityPriceProviding {
-    private let priceService: PriceService
-
-    init(priceService: PriceService) {
-        self.priceService = priceService
-    }
-
-    func priceSnapshot() -> StabilityPriceSnapshot {
-        StabilityPriceSnapshot(
-            accountingPrice: priceService.accountingPrice,
-            displayPrice: priceService.currentPrice,
-            isTrustedForAccounting: priceService.isTrustedForAccounting,
-            isQuarantined: priceService.isQuarantined,
-            isPriceStale: priceService.isPriceStale
-        )
-    }
-}
-
-/// Live audit logger forwarding to `AuditService.log`.
-struct SystemStabilityAuditLogger: StabilityAuditLogging {
-    func log(_ event: String, data: [String: String]) {
-        AuditService.log(event, data: data)
-    }
-}
-
-/// Live wall-clock time source backed by `Date`.
-struct SystemStabilityClock: StabilityClock {
-    func nowTimeInterval() -> TimeInterval {
-        Date().timeIntervalSince1970
-    }
-}
-
-/// Live App Group `UserDefaults` store for NSE handoff flags.
-struct AppGroupStabilitySharedStore: StabilitySharedStateStoring {
+extension StabilitySharedMarkers {
     private enum Keys {
         static let lastStabilitySent = "nse_last_stability_sent"
         static let pendingPushPayment = "pending_push_payment"
     }
 
-    func recordLastStabilitySent(at timestamp: TimeInterval) {
-        let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
-        shared?.set(timestamp, forKey: Keys.lastStabilitySent)
-        shared?.synchronize()
-    }
-
-    func setPendingPushPayment(_ pending: Bool) {
-        UserDefaults(suiteName: Constants.appGroupIdentifier)?
-            .set(pending, forKey: Keys.pendingPushPayment)
+    /// Live App Group `UserDefaults` markers shared with the Notification Service Extension.
+    static func appGroup() -> StabilitySharedMarkers {
+        StabilitySharedMarkers(
+            recordLastStabilitySent: { timestamp in
+                let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
+                shared?.set(timestamp, forKey: Keys.lastStabilitySent)
+                shared?.synchronize()
+            },
+            setPendingPushPayment: { pending in
+                UserDefaults(suiteName: Constants.appGroupIdentifier)?
+                    .set(pending, forKey: Keys.pendingPushPayment)
+            }
+        )
     }
 }
 
 /// Bridges `AppState`'s `@Observable` channel state and mutable DB reference to `StabilityCoordinator`.
 @MainActor
-final class AppStateStabilityHost: StabilityRepositoryProviding, StabilityBookSyncing {
+final class AppStateStabilityHost: StabilityBookHost {
     private weak var appState: AppState?
     private let customRepairBooksUseCase: RepairBooksUseCase?
 

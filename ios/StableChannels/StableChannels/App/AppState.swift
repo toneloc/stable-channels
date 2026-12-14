@@ -156,7 +156,7 @@ class AppState {
     let spliceBroadcastChecker: SpliceBroadcastChecking
     private let verifyTradeSignature: (([UInt8], String, String) -> Bool)?
     private let customRepairBooksUseCase: RepairBooksUseCase?
-    @ObservationIgnored private lazy var stabilityCoordinator: StabilityCoordinator = makeStabilityCoordinator()
+    @ObservationIgnored private(set) lazy var stabilityCoordinator: StabilityCoordinator = makeStabilityCoordinator()
     /// Where the App Access toggles live; injected so seed access can be tested.
     private let seedAccessDefaults: UserDefaults
     let networkMonitor: any NetworkMonitoring
@@ -3491,18 +3491,20 @@ class AppState {
     }
 
     private func makeStabilityCoordinator() -> StabilityCoordinator {
-        let nodeAdapter = AppNodeStabilityAdapter(nodeService: nodeService)
-        let host = AppStateStabilityHost(appState: self, customRepairBooksUseCase: customRepairBooksUseCase)
+        let priceService = self.priceService
         return StabilityCoordinator(
-            lightningSender: nodeAdapter,
-            signatureVerifier: nodeAdapter,
-            nodeState: nodeAdapter,
-            repositoryProvider: host,
-            priceProvider: PriceServiceStabilityAdapter(priceService: priceService),
-            bookSync: host,
-            auditLogger: SystemStabilityAuditLogger(),
-            clock: SystemStabilityClock(),
-            sharedState: AppGroupStabilitySharedStore()
+            node: AppNodeStabilityAdapter(nodeService: nodeService),
+            bookHost: AppStateStabilityHost(appState: self, customRepairBooksUseCase: customRepairBooksUseCase),
+            priceSnapshot: {
+                StabilityPriceSnapshot(
+                    accountingPrice: priceService.accountingPrice,
+                    displayPrice: priceService.currentPrice,
+                    isTrustedForAccounting: priceService.isTrustedForAccounting,
+                    isQuarantined: priceService.isQuarantined,
+                    isPriceStale: priceService.isPriceStale
+                )
+            },
+            sharedMarkers: .appGroup()
         )
     }
 

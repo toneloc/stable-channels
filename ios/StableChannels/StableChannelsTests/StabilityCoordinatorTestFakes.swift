@@ -11,8 +11,7 @@ enum FakeRepoError: LocalizedError {
     var errorDescription: String? { "write failed" }
 }
 
-final class FakeStabilityLightning: StabilityLightningSending, StabilitySignatureVerifying,
-    StabilityNodeStateProviding {
+final class FakeStabilityLightning: StabilityNodePort {
     var signResult: Result<String, Error> = .success("sig")
     var sendResult: Result<String, Error> = .success("pay-1")
     var sentPayments: [(amountMsat: UInt64, nodeId: String, tlvs: [StabilityTLVRecord])] = []
@@ -28,6 +27,10 @@ final class FakeStabilityLightning: StabilityLightningSending, StabilitySignatur
     var syncAgeSecs: UInt64? = 5
     var outboundAmountsByPaymentId: [String: UInt64] = [:]
     var spontaneousMatches: [StabilitySpontaneousPayment]? = []
+    var currentChannelReads = 0
+    var syncAgeReads = 0
+
+    var hasChannels: Bool { !channels.isEmpty }
 
     func signMessage(_: [UInt8]) throws -> String {
         try signResult.get()
@@ -46,9 +49,19 @@ final class FakeStabilityLightning: StabilityLightningSending, StabilitySignatur
         verifyResult
     }
 
-    func currentChannels() -> [StabilityChannelState] { channels }
-    func lightningSyncAgeSecs() -> UInt64? { syncAgeSecs }
-    func outboundPaymentAmountMsat(paymentId: String) -> UInt64? { outboundAmountsByPaymentId[paymentId] }
+    func currentChannels() -> [StabilityChannelState] {
+        currentChannelReads += 1
+        return channels
+    }
+
+    func lightningSyncAgeSecs() -> UInt64? {
+        syncAgeReads += 1
+        return syncAgeSecs
+    }
+
+    func outboundPaymentAmountMsat(paymentId: String) -> UInt64? {
+        outboundAmountsByPaymentId[paymentId]
+    }
 
     func spontaneousOutboundPayments(
         amountMsat _: UInt64,
@@ -158,7 +171,8 @@ final class FakeStabilityPaymentStore: StabilityPaymentStoring {
 }
 
 @MainActor
-final class FakeStabilityBookSync: StabilityBookSyncing {
+final class FakeStabilityBookHost: StabilityBookHost {
+    var repos: StabilityRepositories?
     var channel: StableChannel
     var dbChannel: StableChannel?
     var dbChannels: [StableChannel] = []
@@ -166,10 +180,12 @@ final class FakeStabilityBookSync: StabilityBookSyncing {
     var loadCount = 0
     var saveCalls: [Bool] = []
 
-    init(channel: StableChannel) {
+    init(channel: StableChannel, repos: StabilityRepositories?) {
         self.channel = channel
+        self.repos = repos
     }
 
+    func currentRepositories() -> StabilityRepositories? { repos }
     func currentStableChannel() -> StableChannel { channel }
     func applyStableChannel(_ channel: StableChannel) { self.channel = channel }
     func refreshBalancesAndPosition() { refreshCount += 1 }
@@ -194,42 +210,6 @@ final class FakeStabilityBookSync: StabilityBookSyncing {
             price: price
         )
     }
-}
-
-final class FakeStabilityPrice: StabilityPriceProviding {
-    var snapshot = StabilityPriceSnapshot(
-        accountingPrice: 200_000.0,
-        displayPrice: 200_000.0,
-        isTrustedForAccounting: true,
-        isQuarantined: false,
-        isPriceStale: false
-    )
-
-    func priceSnapshot() -> StabilityPriceSnapshot { snapshot }
-}
-
-final class FakeStabilityAuditLogger: StabilityAuditLogging {
-    var events: [(name: String, data: [String: String])] = []
-    func log(_ event: String, data: [String: String]) { events.append((event, data)) }
-}
-
-final class FakeStabilityClock: StabilityClock {
-    var now: TimeInterval = 1_700_000_500
-    func nowTimeInterval() -> TimeInterval { now }
-}
-
-final class FakeStabilitySharedState: StabilitySharedStateStoring {
-    var lastSentTimestamps: [TimeInterval] = []
-    var pendingPushFlags: [Bool] = []
-    func recordLastStabilitySent(at timestamp: TimeInterval) { lastSentTimestamps.append(timestamp) }
-    func setPendingPushPayment(_ pending: Bool) { pendingPushFlags.append(pending) }
-}
-
-@MainActor
-final class FakeStabilityRepoProvider: StabilityRepositoryProviding {
-    var repos: StabilityRepositories?
-    init(repos: StabilityRepositories?) { self.repos = repos }
-    func currentRepositories() -> StabilityRepositories? { repos }
 }
 
 final class StaticStatusProvider: PaymentStatusProviding, SpliceStatusProviding, StabilitySendStatusProviding {

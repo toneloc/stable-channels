@@ -1,3 +1,4 @@
+import LDKNode
 import XCTest
 @testable import StableChannels
 
@@ -7,16 +8,28 @@ final class StabilityCoordinatorTests: XCTestCase {
     private let settlementId = String(repeating: "cd", count: 32)
     private let counterparty = "02" + String(repeating: "33", count: 32)
 
+    private final class TestEnv {
+        var priceSnapshot = StabilityPriceSnapshot(
+            accountingPrice: 200_000.0,
+            displayPrice: 200_000.0,
+            isTrustedForAccounting: true,
+            isQuarantined: false,
+            isPriceStale: false
+        )
+        var auditEvents: [(name: String, data: [String: String])] = []
+        var now: TimeInterval = 1_700_000_500
+        var lastSentTimestamps: [TimeInterval] = []
+        var pendingPushFlags: [Bool] = []
+        var nowSecs: Int64 { Int64(now) }
+    }
+
     private struct Harness {
         let coordinator: StabilityCoordinator
         let lightning: FakeStabilityLightning
         let sendStore: FakeStabilitySendStore
         let paymentStore: FakeStabilityPaymentStore
-        let bookSync: FakeStabilityBookSync
-        let price: FakeStabilityPrice
-        let audit: FakeStabilityAuditLogger
-        let clock: FakeStabilityClock
-        let shared: FakeStabilitySharedState
+        let bookHost: FakeStabilityBookHost
+        let env: TestEnv
     }
 
     private func makeChannel(expectedUSD: Double = 100.0, backingSats: UInt64 = 100_000) -> StableChannel {
@@ -48,32 +61,26 @@ final class StabilityCoordinatorTests: XCTestCase {
                 )
             }
         )
-        let bookSync = FakeStabilityBookSync(channel: channel ?? makeChannel())
-        let price = FakeStabilityPrice()
-        let audit = FakeStabilityAuditLogger()
-        let clock = FakeStabilityClock()
-        let shared = FakeStabilitySharedState()
+        let bookHost = FakeStabilityBookHost(channel: channel ?? makeChannel(), repos: repos)
+        let env = TestEnv()
         let coordinator = StabilityCoordinator(
-            lightningSender: lightning,
-            signatureVerifier: lightning,
-            nodeState: lightning,
-            repositoryProvider: FakeStabilityRepoProvider(repos: repos),
-            priceProvider: price,
-            bookSync: bookSync,
-            auditLogger: audit,
-            clock: clock,
-            sharedState: shared
+            node: lightning,
+            bookHost: bookHost,
+            priceSnapshot: { env.priceSnapshot },
+            sharedMarkers: StabilitySharedMarkers(
+                recordLastStabilitySent: { env.lastSentTimestamps.append($0) },
+                setPendingPushPayment: { env.pendingPushFlags.append($0) }
+            ),
+            auditLog: { env.auditEvents.append(($0, $1)) },
+            nowTimeInterval: { env.now }
         )
         return Harness(
             coordinator: coordinator,
             lightning: lightning,
             sendStore: sendStore,
             paymentStore: paymentStore,
-            bookSync: bookSync,
-            price: price,
-            audit: audit,
-            clock: clock,
-            shared: shared
+            bookHost: bookHost,
+            env: env
         )
     }
 
@@ -82,7 +89,7 @@ final class StabilityCoordinatorTests: XCTestCase {
         var afterDebit = makeChannel(expectedUSD: 100.0, backingSats: 50_000)
         afterDebit.stableReceiverBTC = Bitcoin(sats: 150_000)
         // First DB reload is the pre-send recheck (still pre-debit); second is after booking.
-        h.bookSync.dbChannels = [h.bookSync.channel, afterDebit]
+        h.bookHost.dbChannels = [h.bookHost.channel, afterDebit]
 
         h.coordinator.runStabilityCheck()
 
@@ -91,6 +98,8 @@ final class StabilityCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.lightning.sentPayments.count, 1)
         XCTAssertEqual(h.lightning.sentPayments.first?.amountMsat, 50_000_000)
         XCTAssertEqual(h.lightning.sentPayments.first?.tlvs.first?.typeNum, Constants.signedStabilityTLVType)
+        XCTAssertEqual(h.lightning.currentChannelReads, 1)
+        XCTAssertEqual(h.lightning.syncAgeReads, 1)
         XCTAssertEqual(h.sendStore.setIdCalls, ["pay-1"])
         XCTAssertEqual(h.paymentStore.recordedPayments.count, 1)
         let recorded = try XCTUnwrap(h.paymentStore.recordedPayments.first)
@@ -102,10 +111,28 @@ final class StabilityCoordinatorTests: XCTestCase {
         XCTAssertEqual(recorded.status, "pending")
         XCTAssertEqual(recorded.backingDeltaSats, -50_000)
         XCTAssertNil(h.sendStore.pendingSend)
-        XCTAssertEqual(h.bookSync.channel.lastStabilityPayment, h.clock.nowSecs())
-        XCTAssertTrue(h.bookSync.channel.paymentMade)
-        XCTAssertEqual(h.shared.lastSentTimestamps, [h.clock.now])
-        XCTAssertTrue(h.audit.events.contains { $0.name == "STABILITY_PAYMENT_SENT" })
+        XCTAssertEqual(h.bookHost.channel.lastStabilityPayment, h.env.nowSecs)
+        XCTAssertTrue(h.bookHost.channel.paymentMade)
+        XCTAssertEqual(h.env.lastSentTimestamps, [h.env.now])
+        XCTAssertTrue(h.env.auditEvents.contains { $0.name == "STABILITY_PAYMENT_SENT" })
+    }
+
+    func testNoActionTicksSkipChannelSizingAndSyncAgeReads() {
+        let onPar = makeChannel(expectedUSD: 100.0, backingSats: 50_000)
+        let h = makeHarness(channel: onPar)
+        h.env.priceSnapshot = StabilityPriceSnapshot(
+            accountingPrice: 200_000.0,
+            displayPrice: 200_000.0,
+            isTrustedForAccounting: true,
+            isQuarantined: false,
+            isPriceStale: false
+        )
+
+        h.coordinator.runStabilityCheck()
+
+        XCTAssertEqual(h.lightning.currentChannelReads, 0)
+        XCTAssertEqual(h.lightning.syncAgeReads, 0)
+        XCTAssertTrue(h.lightning.sentPayments.isEmpty)
     }
 
     func testClaimAlreadyHeldSkips() {
@@ -116,24 +143,24 @@ final class StabilityCoordinatorTests: XCTestCase {
 
         XCTAssertTrue(h.lightning.sentPayments.isEmpty)
         XCTAssertTrue(h.paymentStore.recordedPayments.isEmpty)
-        XCTAssertEqual(h.audit.events.last?.name, "STABILITY_PAYMENT_SKIPPED")
-        XCTAssertEqual(h.audit.events.last?.data["reason"], "pending_send_already_claimed")
+        XCTAssertEqual(h.env.auditEvents.last?.name, "STABILITY_PAYMENT_SKIPPED")
+        XCTAssertEqual(h.env.auditEvents.last?.data["reason"], "pending_send_already_claimed")
     }
 
     func testRecheckThatChangedClearsClaimAndSkips() {
         let h = makeHarness()
         // Simulate concurrent settle committed in DB before post-claim recheck.
-        h.bookSync.dbChannel = makeChannel(expectedUSD: 100.0, backingSats: 50_000)
+        h.bookHost.dbChannel = makeChannel(expectedUSD: 100.0, backingSats: 50_000)
 
         h.coordinator.runStabilityCheck()
 
         XCTAssertEqual(h.sendStore.clearCalls, 1)
         XCTAssertNil(h.sendStore.pendingSend)
         XCTAssertTrue(h.lightning.sentPayments.isEmpty)
-        XCTAssertEqual(h.audit.events.last?.name, "STABILITY_SKIP")
-        XCTAssertEqual(h.audit.events.last?.data["reason"], "books_changed_after_decision")
-        XCTAssertEqual(h.audit.events.last?.data["claimed_amount_msat"], "50000000")
-        XCTAssertEqual(h.audit.events.last?.data["rechecked_amount_msat"], "0")
+        XCTAssertEqual(h.env.auditEvents.last?.name, "STABILITY_SKIP")
+        XCTAssertEqual(h.env.auditEvents.last?.data["reason"], "books_changed_after_decision")
+        XCTAssertEqual(h.env.auditEvents.last?.data["claimed_amount_msat"], "50000000")
+        XCTAssertEqual(h.env.auditEvents.last?.data["rechecked_amount_msat"], "0")
     }
 
     func testFailedKeysendClearsClaim() {
@@ -145,7 +172,7 @@ final class StabilityCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.sendStore.clearCalls, 1)
         XCTAssertNil(h.sendStore.pendingSend)
         XCTAssertTrue(h.paymentStore.recordedPayments.isEmpty)
-        XCTAssertEqual(h.audit.events.last?.name, "STABILITY_PAYMENT_FAILED")
+        XCTAssertEqual(h.env.auditEvents.last?.name, "STABILITY_PAYMENT_FAILED")
     }
 
     func testStaleSyncAtSendBoundaryClearsClaimAndLogsSkip() {
@@ -156,8 +183,8 @@ final class StabilityCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(h.sendStore.clearCalls, 1)
         XCTAssertNil(h.sendStore.pendingSend)
-        XCTAssertEqual(h.audit.events.last?.name, "STABILITY_PAYMENT_SKIPPED")
-        XCTAssertEqual(h.audit.events.last?.data["reason"], "stale_lightning_sync")
+        XCTAssertEqual(h.env.auditEvents.last?.name, "STABILITY_PAYMENT_SKIPPED")
+        XCTAssertEqual(h.env.auditEvents.last?.data["reason"], "stale_lightning_sync")
     }
 
     func testPersistenceFailureAfterSendKeepsClaimAndSetsPendingPushFlag() {
@@ -168,9 +195,9 @@ final class StabilityCoordinatorTests: XCTestCase {
 
         XCTAssertNotNil(h.sendStore.pendingSend)
         XCTAssertEqual(h.sendStore.pendingSend?.paymentId, "pay-1")
-        XCTAssertEqual(h.shared.pendingPushFlags, [true])
-        XCTAssertTrue(h.bookSync.channel.paymentMade)
-        XCTAssertEqual(h.audit.events.last?.name, "STABILITY_PAYMENT_PERSISTENCE_FAILED")
+        XCTAssertEqual(h.env.pendingPushFlags, [true])
+        XCTAssertTrue(h.bookHost.channel.paymentMade)
+        XCTAssertEqual(h.env.auditEvents.last?.name, "STABILITY_PAYMENT_PERSISTENCE_FAILED")
     }
 
     func testPaymentSuccessfulUpdatesBooksAndReturnsConfirmed() {
@@ -190,8 +217,8 @@ final class StabilityCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.paymentStore.statusUpdates.last?.paymentId, "pay-1")
         XCTAssertEqual(h.paymentStore.statusUpdates.last?.status, "completed")
         XCTAssertEqual(h.paymentStore.statusUpdates.last?.feeMsat, 120)
-        XCTAssertEqual(h.bookSync.channel.backingSats, 50_000)
-        XCTAssertEqual(h.bookSync.refreshCount, 1)
+        XCTAssertEqual(h.bookHost.channel.backingSats, 50_000)
+        XCTAssertEqual(h.bookHost.refreshCount, 1)
         XCTAssertNil(h.sendStore.pendingSend)
     }
 
@@ -210,8 +237,8 @@ final class StabilityCoordinatorTests: XCTestCase {
         XCTAssertTrue(cleared)
         XCTAssertEqual(h.paymentStore.recordedPayments.first?.paymentId, "leftover-1")
         XCTAssertEqual(h.paymentStore.recordedPayments.first?.backingDeltaSats, -50_000)
-        XCTAssertEqual(h.bookSync.channel.backingSats, 50_000)
-        XCTAssertEqual(h.bookSync.loadCount, 1)
+        XCTAssertEqual(h.bookHost.channel.backingSats, 50_000)
+        XCTAssertEqual(h.bookHost.loadCount, 1)
         XCTAssertNil(h.sendStore.pendingSend)
     }
 
@@ -230,8 +257,8 @@ final class StabilityCoordinatorTests: XCTestCase {
         XCTAssertTrue(cleared)
         XCTAssertTrue(h.paymentStore.recordedPayments.isEmpty)
         XCTAssertNil(h.sendStore.pendingSend)
-        XCTAssertEqual(h.audit.events.last?.name, "STABILITY_PAYMENT_SEND_MARKER_CLEARED")
-        XCTAssertEqual(h.audit.events.last?.data["reason"], "payment_failed")
+        XCTAssertEqual(h.env.auditEvents.last?.name, "STABILITY_PAYMENT_SEND_MARKER_CLEARED")
+        XCTAssertEqual(h.env.auditEvents.last?.data["reason"], "payment_failed")
     }
 
     func testValidateIncomingSettlementCoversValidAndReplayAndStateUnavailable() throws {
@@ -241,7 +268,7 @@ final class StabilityCoordinatorTests: XCTestCase {
             amountMsat: 25_000,
             direction: TradeProtocol.stabilityDirectionLspToUser,
             expectedUSD: 100.0,
-            now: UInt64(h.clock.nowSecs()),
+            now: UInt64(h.env.nowSecs),
             settlementId: settlementId,
             sign: { _ in "sig" }
         ))
@@ -262,12 +289,98 @@ final class StabilityCoordinatorTests: XCTestCase {
             .replayed
         )
 
-        h.bookSync.channel.channelId = ""
+        h.bookHost.channel.channelId = ""
         XCTAssertEqual(
             h.coordinator.validateIncomingStabilitySettlement(
                 customRecords: tlvs, amountMsat: 25_000, paymentHash: "hash-2"
             ),
             .stateUnavailable
+        )
+    }
+
+    func testWiredAppStateAndSQLiteRoundTripSettlesAndMarksCompleted() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let db = try DatabaseService(dataDir: tempDir)
+
+        let appState = AppState()
+        appState.databaseService = db
+        appState.priceService.setPriceForTesting(200_000.0)
+        appState.stableChannel = makeChannel(expectedUSD: 100.0, backingSats: 100_000)
+        appState.saveChannelToDB()
+
+        appState.concreteNodeService.channelsOverride = [
+            makeLDKChannel(channelId: channelId, userChannelId: "chan-1", outboundCapacityMsat: 200_000_000)
+        ]
+        appState.concreteNodeService.lightningSyncAgeSecsOverride = 5
+        appState.concreteNodeService.signMessageOverride = { _ in "sig" }
+        appState.concreteNodeService.sendStabilityPaymentOverride = { _, _, _ in "live-pay-1" }
+
+        appState.runStabilityCheck()
+
+        XCTAssertNil(db.stabilityRepo.loadPendingSend())
+        XCTAssertEqual(try db.channelRepo.loadChannel(userChannelId: "chan-1")?.backingSats, 50_000)
+        XCTAssertEqual(appState.stableChannel.backingSats, 50_000)
+        XCTAssertEqual(db.paymentRepo.payment(paymentId: "live-pay-1")?.status, "pending")
+
+        let status = appState.stabilityCoordinator.handleStabilityPaymentSuccessful(
+            paymentId: "live-pay-1",
+            feePaidMsat: 150
+        )
+        XCTAssertEqual(status, "Payment confirmed")
+        let settled = db.paymentRepo.payment(paymentId: "live-pay-1")
+        XCTAssertEqual(settled?.status, "completed")
+        XCTAssertEqual(settled?.feeMsat, 150)
+        XCTAssertEqual(try db.channelRepo.loadChannel(userChannelId: "chan-1")?.backingSats, 50_000)
+    }
+
+    private func makeLDKChannel(
+        channelId: String,
+        userChannelId: String,
+        outboundCapacityMsat: UInt64
+    ) -> ChannelDetails {
+        ChannelDetails(
+            channelId: channelId,
+            counterpartyNodeId: counterparty,
+            fundingTxo: nil,
+            fundingRedeemScript: nil,
+            shortChannelId: nil,
+            outboundScidAlias: nil,
+            inboundScidAlias: nil,
+            channelValueSats: 200_000,
+            unspendablePunishmentReserve: 25_000,
+            userChannelId: userChannelId,
+            feerateSatPer1000Weight: 253,
+            outboundCapacityMsat: outboundCapacityMsat,
+            inboundCapacityMsat: 100_000_000,
+            confirmationsRequired: 1,
+            confirmations: 6,
+            isOutbound: true,
+            isChannelReady: true,
+            isUsable: true,
+            isAnnounced: false,
+            cltvExpiryDelta: 144,
+            counterpartyUnspendablePunishmentReserve: 25_000,
+            counterpartyOutboundHtlcMinimumMsat: 1_000,
+            counterpartyOutboundHtlcMaximumMsat: 200_000_000,
+            counterpartyForwardingInfoFeeBaseMsat: 1_000,
+            counterpartyForwardingInfoFeeProportionalMillionths: 100,
+            counterpartyForwardingInfoCltvExpiryDelta: 144,
+            nextOutboundHtlcLimitMsat: outboundCapacityMsat,
+            nextOutboundHtlcMinimumMsat: 1_000,
+            forceCloseSpendDelay: 144,
+            inboundHtlcMinimumMsat: 1_000,
+            inboundHtlcMaximumMsat: 200_000_000,
+            config: ChannelConfig(
+                forwardingFeeProportionalMillionths: 100,
+                forwardingFeeBaseMsat: 1000,
+                cltvExpiryDelta: 144,
+                maxDustHtlcExposure: .fixedLimit(limitMsat: 5_000_000),
+                forceCloseAvoidanceMaxFeeSatoshis: 10_000,
+                acceptUnderpayingHtlcs: false
+            ),
+            channelShutdownState: nil
         )
     }
 }
