@@ -73,6 +73,17 @@
 		49305EA330AACDE100537257 /* LdkDbMaintenanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49305EA230AACDE100537257 /* LdkDbMaintenanceTests.swift */; };
 		49305EA530AACE1500537257 /* LdkDbMaintenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49305EA430AACE1500537257 /* LdkDbMaintenance.swift */; };
 		49305EA630AACE1500537257 /* LdkDbMaintenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49305EA430AACE1500537257 /* LdkDbMaintenance.swift */; };
+		49356DAC30CFB4F900142D60 /* StabilityCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49356DA630CFB4F900142D60 /* StabilityCoordinator.swift */; };
+		49356DAD30CFB4F900142D60 /* StabilityAppAdapters.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49356DA530CFB4F900142D60 /* StabilityAppAdapters.swift */; };
+		49356DAE30CFB4F900142D60 /* StabilitySettlementEvents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49356DA930CFB4F900142D60 /* StabilitySettlementEvents.swift */; };
+		49356DAF30CFB4F900142D60 /* StabilityPorts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49356DAA30CFB4F900142D60 /* StabilityPorts.swift */; };
+		49356DB030CFB4F900142D60 /* StabilityReconciliation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49356DA830CFB4F900142D60 /* StabilityReconciliation.swift */; };
+		49356DB130CFB4F900142D60 /* StabilityBookRepair.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49356DA730CFB4F900142D60 /* StabilityBookRepair.swift */; };
+		49356DB630CFB52200142D60 /* StabilityCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49356DB330CFB52200142D60 /* StabilityCoordinatorTests.swift */; };
+		49356DB730CFB52200142D60 /* WalletRestorePolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49356DB530CFB52200142D60 /* WalletRestorePolicyTests.swift */; };
+		49356DB830CFB52200142D60 /* StabilityCoordinatorTestFakes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49356DB230CFB52200142D60 /* StabilityCoordinatorTestFakes.swift */; };
+		49356DB930CFB52200142D60 /* StabilityEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49356DB430CFB52200142D60 /* StabilityEngineTests.swift */; };
+		49356DBC30CFB54D00142D60 /* StabilityEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49356DBA30CFB54D00142D60 /* StabilityEngine.swift */; };
 		494445793053DB2400B5A146 /* PriceChartFetching.swift in Sources */ = {isa = PBXBuildFile; fileRef = 494445783053DB2400B5A146 /* PriceChartFetching.swift */; };
 		4944457C3053DB3700B5A146 /* PriceChartAlgorithms.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4944457A3053DB3700B5A146 /* PriceChartAlgorithms.swift */; };
 		4944457D3053DB3700B5A146 /* PriceChartPeriod.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4944457B3053DB3700B5A146 /* PriceChartPeriod.swift */; };
@@ -490,6 +501,17 @@
 		492B54C0300CE85C003EC383 /* MempoolWebSocketService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MempoolWebSocketService.swift; sourceTree = "<group>"; };
 		49305EA230AACDE100537257 /* LdkDbMaintenanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LdkDbMaintenanceTests.swift; sourceTree = "<group>"; };
 		49305EA430AACE1500537257 /* LdkDbMaintenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LdkDbMaintenance.swift; sourceTree = "<group>"; };
+		49356DA530CFB4F900142D60 /* StabilityAppAdapters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityAppAdapters.swift; sourceTree = "<group>"; };
+		49356DA630CFB4F900142D60 /* StabilityCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityCoordinator.swift; sourceTree = "<group>"; };
+		49356DA730CFB4F900142D60 /* StabilityBookRepair.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityBookRepair.swift; sourceTree = "<group>"; };
+		49356DA830CFB4F900142D60 /* StabilityReconciliation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityReconciliation.swift; sourceTree = "<group>"; };
+		49356DA930CFB4F900142D60 /* StabilitySettlementEvents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilitySettlementEvents.swift; sourceTree = "<group>"; };
+		49356DAA30CFB4F900142D60 /* StabilityPorts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityPorts.swift; sourceTree = "<group>"; };
+		49356DB230CFB52200142D60 /* StabilityCoordinatorTestFakes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityCoordinatorTestFakes.swift; sourceTree = "<group>"; };
+		49356DB330CFB52200142D60 /* StabilityCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityCoordinatorTests.swift; sourceTree = "<group>"; };
+		49356DB430CFB52200142D60 /* StabilityEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityEngineTests.swift; sourceTree = "<group>"; };
+		49356DB530CFB52200142D60 /* WalletRestorePolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalletRestorePolicyTests.swift; sourceTree = "<group>"; };
+		49356DBA30CFB54D00142D60 /* StabilityEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityEngine.swift; sourceTree = "<group>"; };
 		494445783053DB2400B5A146 /* PriceChartFetching.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceChartFetching.swift; sourceTree = "<group>"; };
 		4944457A3053DB3700B5A146 /* PriceChartAlgorithms.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceChartAlgorithms.swift; sourceTree = "<group>"; };
 		4944457B3053DB3700B5A146 /* PriceChartPeriod.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceChartPeriod.swift; sourceTree = "<group>"; };
@@ -880,6 +902,7 @@
 				1D180A0E509630CCEBB288A7 /* TradeOutcome.swift */,
 				49D9974B3074F5F00024B3A7 /* Network */,
 				D20000000000000000000001 /* Send */,
+				49356DBB30CFB54D00142D60 /* Stability */,
 			);
 			path = Domain;
 			sourceTree = "<group>";
@@ -923,6 +946,27 @@
 				49206E1F3073C2C100217838 /* OnChainReviewSheet.swift */,
 			);
 			path = OnChain;
+			sourceTree = "<group>";
+		};
+		49356DAB30CFB4F900142D60 /* Stability */ = {
+			isa = PBXGroup;
+			children = (
+				49356DA530CFB4F900142D60 /* StabilityAppAdapters.swift */,
+				49356DA630CFB4F900142D60 /* StabilityCoordinator.swift */,
+				49356DA730CFB4F900142D60 /* StabilityBookRepair.swift */,
+				49356DA830CFB4F900142D60 /* StabilityReconciliation.swift */,
+				49356DA930CFB4F900142D60 /* StabilitySettlementEvents.swift */,
+				49356DAA30CFB4F900142D60 /* StabilityPorts.swift */,
+			);
+			path = Stability;
+			sourceTree = "<group>";
+		};
+		49356DBB30CFB54D00142D60 /* Stability */ = {
+			isa = PBXGroup;
+			children = (
+				49356DBA30CFB54D00142D60 /* StabilityEngine.swift */,
+			);
+			path = Stability;
 			sourceTree = "<group>";
 		};
 		4944457E3053E42800B5A146 /* Price */ = {
@@ -1308,6 +1352,7 @@
 				4944457E3053E42800B5A146 /* Price */,
 				49DDB0002FF0000000000001 /* Repositories */,
 				49B22AB030983C0000447D17 /* Splice */,
+				49356DAB30CFB4F900142D60 /* Stability */,
 				495CB4013017917400560837 /* WebSocket */,
 			);
 			path = Services;
@@ -1524,6 +1569,9 @@
 				5C279A012FEA00010074ACD2 /* SpliceRepositoryTests.swift */,
 				D1A60F120000000000000004 /* SPVHeaderChainServiceTests.swift */,
 				4993591730712D1500D6B50E /* SQLitePaymentDatabaseTests.swift */,
+				49356DB230CFB52200142D60 /* StabilityCoordinatorTestFakes.swift */,
+				49356DB330CFB52200142D60 /* StabilityCoordinatorTests.swift */,
+				49356DB430CFB52200142D60 /* StabilityEngineTests.swift */,
 				4991305F30B75CD30092EEA7 /* StabilityNotificationCopyTests.swift */,
 				8ABF9700FAF2E4B9C85D8CB7 /* StabilityServiceTests.swift */,
 				5C279A032FEA00030074ACD2 /* StabilitySettlementTests.swift */,
@@ -1536,6 +1584,7 @@
 				498CE37830B5EAB5009D89F5 /* TradeServiceGateTests.swift */,
 				490A1338304F147D005CDA39 /* TradeSyncParityTests.swift */,
 				49A3297C300CC81D003EC383 /* WalletErrorMessagesTests.swift */,
+				49356DB530CFB52200142D60 /* WalletRestorePolicyTests.swift */,
 				498CE37630B5DD0B009D89F5 /* Support */,
 			);
 			path = StableChannelsTests;
@@ -1718,6 +1767,10 @@
 				49D4DB0A2FD02F4E0074ACD2 /* DatabaseServiceTests.swift in Sources */,
 				5C279A022FEA00020074ACD2 /* SpliceRepositoryTests.swift in Sources */,
 				5C279A042FEA00040074ACD2 /* StabilitySettlementTests.swift in Sources */,
+				49356DB630CFB52200142D60 /* StabilityCoordinatorTests.swift in Sources */,
+				49356DB730CFB52200142D60 /* WalletRestorePolicyTests.swift in Sources */,
+				49356DB830CFB52200142D60 /* StabilityCoordinatorTestFakes.swift in Sources */,
+				49356DB930CFB52200142D60 /* StabilityEngineTests.swift in Sources */,
 				499B40AC2F9D46C70004CB73 /* PendingPushPaymentTests.swift in Sources */,
 				4944458530540C3500B5A146 /* BinarySearchTests.swift in Sources */,
 				49A3297D300CC81D003EC383 /* WalletErrorMessagesTests.swift in Sources */,
@@ -1925,6 +1978,12 @@
 				4904A0903055544100582069 /* UnifiedBalanceLaunchView.swift in Sources */,
 				4904A0913055544100582069 /* BalanceScaleKinematics.swift in Sources */,
 				499DBE7C2FD2F06F003E89F9 /* DepositRecorder.swift in Sources */,
+				49356DAC30CFB4F900142D60 /* StabilityCoordinator.swift in Sources */,
+				49356DAD30CFB4F900142D60 /* StabilityAppAdapters.swift in Sources */,
+				49356DAE30CFB4F900142D60 /* StabilitySettlementEvents.swift in Sources */,
+				49356DAF30CFB4F900142D60 /* StabilityPorts.swift in Sources */,
+				49356DB030CFB4F900142D60 /* StabilityReconciliation.swift in Sources */,
+				49356DB130CFB4F900142D60 /* StabilityBookRepair.swift in Sources */,
 				49F0B0DF2FC0EF3A003A3B89 /* ChannelSettingsView.swift in Sources */,
 				49F0B0E02FC0EF3A003A3B89 /* NodeSettingsView.swift in Sources */,
 				497A42503067156C003B908A /* PriceChartGraphView.swift in Sources */,
@@ -1982,6 +2041,7 @@
 				49780D8A30C96BC60083EF95 /* OnboardingIntroStore.swift in Sources */,
 				49780D8B30C96BC60083EF95 /* WalletFiles.swift in Sources */,
 				A20400000000000000000002 /* TradeProtocol.swift in Sources */,
+				49356DBC30CFB54D00142D60 /* StabilityEngine.swift in Sources */,
 				2C4A664F5F0343319A539889 /* BackupModels.swift in Sources */,
 				A9F8B3821ACA38AD4DF869BD /* CloudBackupService.swift in Sources */,
 				498CE38030B6F9E7009D89F5 /* StabilitySurface.swift in Sources */,
