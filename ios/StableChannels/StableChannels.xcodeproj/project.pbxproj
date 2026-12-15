@@ -188,6 +188,15 @@
 		4993593230712F2600D6B50E /* SQLitePaymentDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4991277E2FFEB50B00D9C81F /* SQLitePaymentDatabase.swift */; };
 		4993593430712F3200D6B50E /* PaymentDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499127872FFEB51600D9C81F /* PaymentDatabase.swift */; };
 		49948C312FBB9DF900327290 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = 49948C302FBB9DF900327290 /* Localizable.xcstrings */; };
+		499531CB30CFFD9A0095AB7C /* SpliceCoordinatorTestFakes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499531C830CFFD9A0095AB7C /* SpliceCoordinatorTestFakes.swift */; };
+		499531CC30CFFD9A0095AB7C /* SpliceCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499531C930CFFD9A0095AB7C /* SpliceCoordinatorTests.swift */; };
+		499531CD30CFFD9A0095AB7C /* SpliceEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499531CA30CFFD9A0095AB7C /* SpliceEngineTests.swift */; };
+		499531D330CFFDF70095AB7C /* SpliceAppAdapters.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499531CE30CFFDF70095AB7C /* SpliceAppAdapters.swift */; };
+		499531D430CFFDF70095AB7C /* SpliceEventHandling.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499531D130CFFDF70095AB7C /* SpliceEventHandling.swift */; };
+		499531D530CFFDF70095AB7C /* SpliceCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499531D030CFFDF70095AB7C /* SpliceCoordinator.swift */; };
+		499531D630CFFDF70095AB7C /* SpliceConfirmationMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499531CF30CFFDF70095AB7C /* SpliceConfirmationMonitor.swift */; };
+		499531D730CFFDF70095AB7C /* SplicePorts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499531D230CFFDF70095AB7C /* SplicePorts.swift */; };
+		499531DA30CFFE320095AB7C /* SpliceEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499531D830CFFE320095AB7C /* SpliceEngine.swift */; };
 		499B40AC2F9D46C70004CB73 /* PendingPushPaymentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499B40AB2F9D46C70004CB73 /* PendingPushPaymentTests.swift */; };
 		499DBE702FD2DACF003E89F9 /* OnchainTxidResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499DBE6D2FD2DACF003E89F9 /* OnchainTxidResolver.swift */; };
 		499DBE712FD2DACF003E89F9 /* ResilientEsploraClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499DBE6E2FD2DACF003E89F9 /* ResilientEsploraClient.swift */; };
@@ -609,6 +618,15 @@
 		4993591D30712DDF00D6B50E /* Base58Check.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Base58Check.swift; sourceTree = "<group>"; };
 		4993591E30712DDF00D6B50E /* SendDestination.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendDestination.swift; sourceTree = "<group>"; };
 		49948C302FBB9DF900327290 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		499531C830CFFD9A0095AB7C /* SpliceCoordinatorTestFakes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceCoordinatorTestFakes.swift; sourceTree = "<group>"; };
+		499531C930CFFD9A0095AB7C /* SpliceCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceCoordinatorTests.swift; sourceTree = "<group>"; };
+		499531CA30CFFD9A0095AB7C /* SpliceEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceEngineTests.swift; sourceTree = "<group>"; };
+		499531CE30CFFDF70095AB7C /* SpliceAppAdapters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceAppAdapters.swift; sourceTree = "<group>"; };
+		499531CF30CFFDF70095AB7C /* SpliceConfirmationMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceConfirmationMonitor.swift; sourceTree = "<group>"; };
+		499531D030CFFDF70095AB7C /* SpliceCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceCoordinator.swift; sourceTree = "<group>"; };
+		499531D130CFFDF70095AB7C /* SpliceEventHandling.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceEventHandling.swift; sourceTree = "<group>"; };
+		499531D230CFFDF70095AB7C /* SplicePorts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SplicePorts.swift; sourceTree = "<group>"; };
+		499531D830CFFE320095AB7C /* SpliceEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceEngine.swift; sourceTree = "<group>"; };
 		499B40AB2F9D46C70004CB73 /* PendingPushPaymentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingPushPaymentTests.swift; sourceTree = "<group>"; };
 		499DBE6D2FD2DACF003E89F9 /* OnchainTxidResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnchainTxidResolver.swift; sourceTree = "<group>"; };
 		499DBE6E2FD2DACF003E89F9 /* ResilientEsploraClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResilientEsploraClient.swift; sourceTree = "<group>"; };
@@ -902,6 +920,7 @@
 				1D180A0E509630CCEBB288A7 /* TradeOutcome.swift */,
 				49D9974B3074F5F00024B3A7 /* Network */,
 				D20000000000000000000001 /* Send */,
+				499531D930CFFE320095AB7C /* Splice */,
 				49356DBB30CFB54D00142D60 /* Stability */,
 			);
 			path = Domain;
@@ -1111,6 +1130,14 @@
 			path = Protocols;
 			sourceTree = "<group>";
 		};
+		499531D930CFFE320095AB7C /* Splice */ = {
+			isa = PBXGroup;
+			children = (
+				499531D830CFFE320095AB7C /* SpliceEngine.swift */,
+			);
+			path = Splice;
+			sourceTree = "<group>";
+		};
 		49ACB1D0301BCBEB00C3B1A7 /* Backup */ = {
 			isa = PBXGroup;
 			children = (
@@ -1175,8 +1202,13 @@
 		49B22AB030983C0000447D17 /* Splice */ = {
 			isa = PBXGroup;
 			children = (
+				499531CE30CFFDF70095AB7C /* SpliceAppAdapters.swift */,
 				490A1332304F1467005CDA39 /* SpliceBroadcastChecker.swift */,
 				49B22A9E30983AF200447D17 /* SpliceCompletionService.swift */,
+				499531CF30CFFDF70095AB7C /* SpliceConfirmationMonitor.swift */,
+				499531D030CFFDF70095AB7C /* SpliceCoordinator.swift */,
+				499531D130CFFDF70095AB7C /* SpliceEventHandling.swift */,
+				499531D230CFFDF70095AB7C /* SplicePorts.swift */,
 				49B22A9F30983AF200447D17 /* SpliceStartService.swift */,
 			);
 			path = Splice;
@@ -1565,6 +1597,9 @@
 				49206DFB3073A90200217838 /* SlideToSendButtonTests.swift */,
 				490A1336304F147D005CDA39 /* SpliceBroadcastCheckerTests.swift */,
 				DA5CDE09198A922915380E55 /* SpliceCompletionPolicyTests.swift */,
+				499531C830CFFD9A0095AB7C /* SpliceCoordinatorTestFakes.swift */,
+				499531C930CFFD9A0095AB7C /* SpliceCoordinatorTests.swift */,
+				499531CA30CFFD9A0095AB7C /* SpliceEngineTests.swift */,
 				407FF957B8C27164D619752C /* SpliceEventRecorderTests.swift */,
 				5C279A012FEA00010074ACD2 /* SpliceRepositoryTests.swift */,
 				D1A60F120000000000000004 /* SPVHeaderChainServiceTests.swift */,
@@ -1731,6 +1766,9 @@
 				49206E233073C2F200217838 /* SendMultiStepViewTests.swift in Sources */,
 				490224CC302F90A500DF84AA /* PriceServiceTests.swift in Sources */,
 				4944457E3053DB5000B5A146 /* PriceChartAlgorithmsTests.swift in Sources */,
+				499531CB30CFFD9A0095AB7C /* SpliceCoordinatorTestFakes.swift in Sources */,
+				499531CC30CFFD9A0095AB7C /* SpliceCoordinatorTests.swift in Sources */,
+				499531CD30CFFD9A0095AB7C /* SpliceEngineTests.swift in Sources */,
 				49FEF36D30124CEE0089850F /* MempoolWebSocketServiceTests.swift in Sources */,
 				49D7BFE930795E8C0089BF1C /* SendChannelSpendPolicyTests.swift in Sources */,
 				495895DD3051824D002CF62A /* QRCodeExtractorTests.swift in Sources */,
@@ -1843,6 +1881,7 @@
 				49DDD0043054000100B5A146 /* PriceHistoryProviding.swift in Sources */,
 				49DDD0063054000100B5A146 /* PriceHistoryService.swift in Sources */,
 				49DDD0083054000100B5A146 /* TactileCardButtonStyle.swift in Sources */,
+				499531DA30CFFE320095AB7C /* SpliceEngine.swift in Sources */,
 				49DDD00A3054000100B5A146 /* HomeBalanceSectionView.swift in Sources */,
 				49DDD00C3054000100B5A146 /* HomeSyncStatusSectionView.swift in Sources */,
 				49DDD0103054000100B5A146 /* BookRepairPolicy.swift in Sources */,
@@ -1927,6 +1966,11 @@
 				96B467E3F04FC01EB23B8413 /* FundWalletView.swift in Sources */,
 				E7E816D3AF095B47E1F58407 /* HistoricalPrices.swift in Sources */,
 				498CE37430B5DC6E009D89F5 /* ReceiveRoutePolicy.swift in Sources */,
+				499531D330CFFDF70095AB7C /* SpliceAppAdapters.swift in Sources */,
+				499531D430CFFDF70095AB7C /* SpliceEventHandling.swift in Sources */,
+				499531D530CFFDF70095AB7C /* SpliceCoordinator.swift in Sources */,
+				499531D630CFFDF70095AB7C /* SpliceConfirmationMonitor.swift in Sources */,
+				499531D730CFFDF70095AB7C /* SplicePorts.swift in Sources */,
 				4983BC9B2FCCA2B800E3B378 /* ShareableQRGenerator.swift in Sources */,
 				494445793053DB2400B5A146 /* PriceChartFetching.swift in Sources */,
 				88769D82377C43BCF549A52C /* HistoryView.swift in Sources */,
