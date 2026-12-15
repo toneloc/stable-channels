@@ -2248,7 +2248,7 @@ class DatabaseService(context: Context) :
                     before != null &&
                     after != null &&
                     db.compileStatement(
-                            "UPDATE channels SET stable_sats = ?, updated_at = strftime('%s','now') WHERE user_channel_id = ? AND stable_sats = ?"
+                            "UPDATE channels SET stable_sats = ? WHERE user_channel_id = ? AND stable_sats = ?"
                         )
                         .use {
                             it.bindLong(1, before)

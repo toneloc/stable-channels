@@ -8,6 +8,7 @@ import com.stablechannels.app.models.USD
 import com.stablechannels.app.push.StabilityProcessingService
 import com.stablechannels.app.services.DatabaseService
 import com.stablechannels.app.services.NodeService
+import com.stablechannels.app.services.PaymentFailureRecorder
 import com.stablechannels.app.services.StabilityPaymentProtocol
 import com.stablechannels.app.util.Constants
 import java.io.File
@@ -318,5 +319,27 @@ class StabilitySendChannelTest {
         assertTrue(reconcileInApp(appOnChannelB()))
         assertEquals(100_000L - 9_090L, db.loadChannel("7")!!.backingSats)
         assertEquals(100_000L, db.loadChannel("8")!!.backingSats)
+    }
+
+    @Test
+    fun failingRecoveredOldChannelSendKeepsNewerChannelCurrentInBackground() {
+        sentFromAWithoutItsDebit()
+        db.writableDatabase.execSQL(
+            "UPDATE channels SET updated_at = 1000 WHERE user_channel_id = '7'"
+        )
+        db.writableDatabase.execSQL(
+            "UPDATE channels SET updated_at = 2000 WHERE user_channel_id = '8'"
+        )
+
+        assertTrue(reconcileInApp(appOnChannelB()))
+        assertEquals(90_000L, db.loadChannel("7")!!.backingSats)
+
+        val failure = PaymentFailureRecorder.record(db, sentId, "RecipientRejected") { null }
+        assertTrue(failure.isStability)
+        assertEquals(100_000L, db.loadChannel("7")!!.backingSats)
+
+        val service = Robolectric.buildService(StabilityProcessingService::class.java).get()
+        assertEquals("8", backgroundUserChannelId(service))
+        assertTrue(isClassifiedAsStability(service, "cd".repeat(32), 5_000_000L))
     }
 }
