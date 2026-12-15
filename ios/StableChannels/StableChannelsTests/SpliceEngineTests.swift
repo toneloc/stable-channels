@@ -119,6 +119,12 @@ final class SpliceEngineTests: XCTestCase {
             stableChannel: sc, price: 100_000.0, amountSats: 60_000, overrideCapacityMsat: nil, channels: []
         )
         XCTAssertEqual(missing?.missingChannelTotal, 0)
+
+        // Zero capacity with no matching channel still reports missingChannelTotal while releasing owedUSD.
+        let missingZeroCap = SpliceEngine.evaluateUnsettledSurplus(
+            stableChannel: sc, price: 100_000.0, amountSats: 60_000, overrideCapacityMsat: 0, channels: []
+        )
+        XCTAssertEqual(missingZeroCap, UnsettledSurplusCheck(owedUSD: nil, missingChannelTotal: 0))
     }
 
     func testShouldSkipGenerationBumpOnResume() {

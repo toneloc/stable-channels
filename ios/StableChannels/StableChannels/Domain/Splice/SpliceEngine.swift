@@ -41,14 +41,15 @@ enum SpliceNegotiationFailureAction: Equatable {
 
 /// Result of checking whether an outgoing spend or splice-out consumes unsettled LSP surplus.
 struct UnsettledSurplusCheck: Equatable {
-    let owedUSD: Double
+    let owedUSD: Double?
     let missingChannelTotal: Int?
 }
 
 /// Pure domain rules for splice target selection, recovery lookups, ownership classification,
 /// negotiation failures, and unsettled-surplus spend guards.
 enum SpliceEngine {
-    /// Returns the single confirmed ready channel eligible for Move splice-in.
+    /// Returns the single confirmed ready channel eligible for Move splice-in. A zero-conf channel
+    /// is ready before its funding reaches the chain, and a splice of it could never broadcast (#467).
     static func moveTargetChannel(in channels: [SpliceChannelSnapshot]) -> SpliceChannelSnapshot? {
         channels.first {
             ChannelPresence.isMoveTarget(isChannelReady: $0.isChannelReady, confirmations: $0.confirmations)
@@ -115,17 +116,17 @@ enum SpliceEngine {
         let matchingChannel = channels.first {
             $0.isChannelReady && $0.userChannelId == stableChannel.userChannelId
         }
+        let missingChannelTotal = matchingChannel == nil ? channels.count : nil
+        // When remaining residue cannot be settled via keysend (only unspendable reserve remains or
+        // next outbound HTLC limit is 0), release the guard so user funds never stay permanently trapped.
         let capacity = overrideCapacityMsat ?? matchingChannel.map {
             min($0.outboundCapacityMsat, $0.nextOutboundHtlcLimitMsat)
         }
         if let capacity, capacity == 0 {
-            return nil
+            return missingChannelTotal.map { UnsettledSurplusCheck(owedUSD: nil, missingChannelTotal: $0) }
         }
         let owedUSD = BitcoinUnits.usd(sats: stableChannel.backingSats, price: price) - stableChannel.expectedUSD.amount
-        return UnsettledSurplusCheck(
-            owedUSD: owedUSD,
-            missingChannelTotal: matchingChannel == nil ? channels.count : nil
-        )
+        return UnsettledSurplusCheck(owedUSD: owedUSD, missingChannelTotal: missingChannelTotal)
     }
 
     /// Avoids bumping `spliceGeneration` when resuming an already-active confirmation monitor.

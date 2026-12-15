@@ -14,13 +14,14 @@ extension SpliceCoordinator {
             }
             let capturedTxid = try host.spliceTxid ?? store.getPendingSpliceTxid()
             let pendingRowId = host.pendingSplice?.rowId
-            let lspHolds = (capturedTxid == nil || capturedTxid?.isEmpty == true) && !expectsLspSplice
+            let expectsLsp = expectsLspSplice
+            let lspHolds = (capturedTxid == nil || capturedTxid?.isEmpty == true) && !expectsLsp
                 ? try store.lspSpliceHoldsFailableSplice(rowId: pendingRowId)
                 : false
 
             let action = SpliceEngine.negotiationFailureAction(
                 capturedTxid: capturedTxid,
-                expectsLspSplice: expectsLspSplice,
+                expectsLspSplice: expectsLsp,
                 lspHoldsMove: lspHolds
             )
             switch action {
@@ -44,6 +45,8 @@ extension SpliceCoordinator {
         }
     }
 
+    /// A splice cannot complete once its channel has closed; queues the check that fails it
+    /// if its tx never reached the network so it stops blocking Move and on-chain sends (#467).
     func checkSpliceOfClosedChannel(txid: String, channelId: String, userChannelId: String) {
         do {
             try host.currentStore()?.deferFailureCheck(

@@ -136,6 +136,21 @@ final class SpliceCoordinatorTests: XCTestCase {
         XCTAssertEqual(host.statusMessage, "Splice pending")
         XCTAssertEqual(coordinator.monitoredSpliceTxid, "tx-user")
         coordinator.stopMonitoring()
+
+        // Unmatched replay logs SPLICE_TXID_UNMATCHED without touching Move lock or saved funding.
+        let fundingsBeforeUnmatched = host.savedFundings.count
+        host.isSweeping = false
+        host.spliceTxid = nil
+        coordinator.handleSplicePending(
+            channelId: "chan-1",
+            userChannelId: "user-chan-1",
+            outpoint: SpliceOutpoint(txid: "tx-unmatched", vout: 2),
+            ackToken: nil
+        )
+        XCTAssertEqual(host.savedFundings.count, fundingsBeforeUnmatched)
+        XCTAssertFalse(host.isSweeping)
+        XCTAssertNil(coordinator.monitoredSpliceTxid)
+        XCTAssertTrue(events.contains { $0.0 == "SPLICE_TXID_UNMATCHED" && $0.1["txid"] == "tx-unmatched" })
     }
 
     func testRetryPendingFailureChecksSkipsTeardownWhenGenerationChangesAcrossAwait() async {
@@ -186,16 +201,22 @@ final class SpliceCoordinatorTests: XCTestCase {
         XCTAssertTrue(events.contains { $0.0 == "SPLICE_RECONCILE_DEFERRED" && $0.1["reason"] == "no_trusted_price" })
 
         host.accountingBTCPrice = 100_000.0
-        host.stableChannel.expectedUSD = USD(amount: 90.0)
-        store.reconcileResult = StabilityService.RepairResult(
-            overflowSats: 10_000, usdDeducted: 10.0, oldExpectedUSD: 100.0, newExpectedUSD: 90.0
-        )
+        host.stableChannel.expectedUSD = USD(amount: 100.0)
+        host.stableChannel.backingSats = 100_000
+        store.reconcileHandler = { channel, _ in
+            channel.expectedUSD = USD(amount: 90.0)
+            channel.backingSats = 90_000
+            return StabilityService.RepairResult(
+                overflowSats: 10_000, usdDeducted: 10.0, oldExpectedUSD: 100.0, newExpectedUSD: 90.0
+            )
+        }
         store.selfSendBaselineResult = 75_000
 
         XCTAssertTrue(coordinator.completeConfirmedSplice(txid: "tx-1", expectedGeneration: 0))
         XCTAssertFalse(host.isSweeping)
         XCTAssertNil(host.spliceTxid)
         XCTAssertEqual(host.stableChannel.expectedUSD.amount, 90.0, accuracy: 1e-9)
+        XCTAssertEqual(host.stableChannel.backingSats, 90_000)
         XCTAssertEqual(host.stableChannel.lastStabilityPayment, 1_700_000_000)
         XCTAssertEqual(host.saveChannelCalls, [true])
         XCTAssertEqual(host.absorbedBaselines.count, 1)
@@ -203,6 +224,34 @@ final class SpliceCoordinatorTests: XCTestCase {
         XCTAssertEqual(store.completedTxids, ["tx-1"])
         XCTAssertEqual(host.statusMessage, "Move confirmed")
         XCTAssertEqual(host.clearStatusScheduledCount, 1)
+    }
+
+    func testStartSpliceConfirmationMonitorPassesLookupURLsAndCompletes() async throws {
+        let node = FakeSpliceNode()
+        let chain = FakeSpliceChain()
+        chain.chainLookupURLs = ["https://explorer.example/api"]
+        chain.confirmedTxids = ["tx-poll"]
+        let host = FakeSpliceStateHost()
+        let store = host.fakeStore
+        let coordinator = SpliceCoordinator(
+            node: node,
+            chain: chain,
+            host: host,
+            confirmationPollIntervalNs: 1_000_000
+        )
+
+        host.isSweeping = true
+        host.spliceTxid = "tx-poll"
+        host.accountingBTCPrice = 100_000.0
+        coordinator.startSpliceConfirmationMonitor(txid: "tx-poll")
+
+        for _ in 0..<200 where host.isSweeping {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertFalse(host.isSweeping)
+        XCTAssertEqual(node.syncCount, 1)
+        XCTAssertEqual(store.completedTxids, ["tx-poll"])
+        XCTAssertEqual(chain.confirmationCheckURLs, [["https://explorer.example/api"]])
     }
 
     func testCompleteConfirmedSpliceRecreatesMissingChannelRowBeforeNextCompletion() {

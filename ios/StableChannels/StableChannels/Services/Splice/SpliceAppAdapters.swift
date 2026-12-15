@@ -51,22 +51,22 @@ struct LDKSpliceNodeAdapter: SpliceNodePort {
 
 /// Bridges Esplora broadcast checks and confirmation polling to `SpliceChainPort`.
 struct ChainSpliceAdapter: SpliceChainPort {
-    private let lookupURLs: () -> [String]
+    private let lookupURLs: @MainActor () -> [String]
     private let broadcastChecker: any SpliceBroadcastChecking
 
-    init(lookupURLs: @escaping () -> [String], broadcastChecker: any SpliceBroadcastChecking) {
+    init(lookupURLs: @escaping @MainActor () -> [String], broadcastChecker: any SpliceBroadcastChecking) {
         self.lookupURLs = lookupURLs
         self.broadcastChecker = broadcastChecker
     }
 
-    var chainLookupURLs: [String] { lookupURLs() }
+    @MainActor var chainLookupURLs: [String] { lookupURLs() }
 
     func checkBroadcastStatus(txid: String, endpointURLs: [String]) async -> TxBroadcastStatus {
         await broadcastChecker.checkStatus(txid: txid, endpointURLs: endpointURLs)
     }
 
-    func isTxConfirmed(_ txid: String) async -> Bool {
-        let lookup = try? await TxConfirmationResolver.singlePass(chainURLs: chainLookupURLs).status(for: txid)
+    func isTxConfirmed(_ txid: String, endpointURLs: [String]) async -> Bool {
+        let lookup = try? await TxConfirmationResolver.singlePass(chainURLs: endpointURLs).status(for: txid)
         guard case .found(let status)? = lookup else {
             AuditService.log("SPLICE_CONFIRMATION_CHECK_FAILED", data: ["txid": txid])
             return false

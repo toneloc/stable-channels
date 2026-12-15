@@ -52,6 +52,8 @@ final class SpliceCoordinator {
 
     // MARK: - Unsettled Surplus Guard
 
+    /// Blocks a spend that would consume sats owed to the LSP (#322, #344) until stability
+    /// settlement completes, releasing only when remaining outbound capacity is zero.
     func ensureNoUnsettledSurplus(
         amountSats: UInt64,
         price overridePrice: Double? = nil,
@@ -72,7 +74,9 @@ final class SpliceCoordinator {
                 "total_channels": "\(totalChannels)"
             ])
         }
-        throw StabilitySpendError.surplusSettling(owedUSD: evaluation.owedUSD)
+        if let owedUSD = evaluation.owedUSD {
+            throw StabilitySpendError.surplusSettling(owedUSD: owedUSD)
+        }
     }
 
     // MARK: - Splice Start (Splice-Out & Sweep Splice-In)

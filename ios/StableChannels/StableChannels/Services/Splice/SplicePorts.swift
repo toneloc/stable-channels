@@ -23,9 +23,9 @@ protocol SpliceNodePort {
 
 /// Chain-explorer broadcast and confirmation lookups used by splice recovery and monitoring.
 protocol SpliceChainPort {
-    var chainLookupURLs: [String] { get }
+    @MainActor var chainLookupURLs: [String] { get }
     func checkBroadcastStatus(txid: String, endpointURLs: [String]) async -> TxBroadcastStatus
-    func isTxConfirmed(_ txid: String) async -> Bool
+    func isTxConfirmed(_ txid: String, endpointURLs: [String]) async -> Bool
 }
 
 /// Outcome of persisting an inbound splice or channel-ready event via `SpliceStorePort`.

@@ -17,7 +17,8 @@ extension SpliceCoordinator {
             var walletSyncedForThisTxid = false
             while !Task.isCancelled {
                 guard let self else { return }
-                if await self.chain.isTxConfirmed(normalizedTxid) {
+                let endpointURLs = self.chain.chainLookupURLs
+                if await self.chain.isTxConfirmed(normalizedTxid, endpointURLs: endpointURLs) {
                     if !walletSyncedForThisTxid {
                         let node = self.node
                         walletSyncedForThisTxid = await Task.detached(priority: .utility) {
@@ -64,13 +65,21 @@ extension SpliceCoordinator {
         } catch {
             auditLog("SPLICE_READY_RECOVERY_FAILED", ["error": error.localizedDescription])
         }
-        guard let hasSplice = try? store.hasPendingSplice() else { return }
-        guard hasSplice else {
-            releaseStaleSpliceLock()
+        let hasSplice: Bool
+        let pendingTxid: String?
+        do {
+            hasSplice = try store.hasPendingSplice()
+            guard hasSplice else {
+                releaseStaleSpliceLock()
+                return
+            }
+            host.isSweeping = true
+            pendingTxid = try store.getPendingSpliceTxid()
+        } catch {
+            auditLog("SPLICE_RESUME_LOOKUP_FAILED", ["error": error.localizedDescription])
             return
         }
-        host.isSweeping = true
-        guard let txid = (try? store.getPendingSpliceTxid()) ?? nil else { return }
+        guard let txid = pendingTxid else { return }
         if node.isRunning, node.channels.isEmpty {
             checkSpliceOfClosedChannel(txid: txid, channelId: "", userChannelId: "")
         }

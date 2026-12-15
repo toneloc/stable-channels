@@ -30,9 +30,22 @@ extension SpliceCoordinator {
             return
         }
 
+        // A replay for a finished or unknown operation must not hijack in-memory splice state.
+        let isPendingUserMove: Bool
+        let isLspSplice: Bool
+        do {
+            isPendingUserMove = try store.isPendingSplice(txid: outpoint.txid)
+            isLspSplice = try store.isLspSplice(txid: outpoint.txid)
+        } catch {
+            auditLog("SPLICE_OWNERSHIP_LOOKUP_FAILED", [
+                "txid": outpoint.txid,
+                "error": error.localizedDescription
+            ])
+            return
+        }
         let ownership = SpliceEngine.classifyPendingSplice(
-            isPendingUserMove: (try? store.isPendingSplice(txid: outpoint.txid)) == true,
-            isLspSplice: (try? store.isLspSplice(txid: outpoint.txid)) == true
+            isPendingUserMove: isPendingUserMove,
+            isLspSplice: isLspSplice
         )
         switch ownership {
         case .userMove:
@@ -77,12 +90,21 @@ extension SpliceCoordinator {
     }
 
     func handleChannelClosed(channelId: String, userChannelId: String) {
-        guard let txid = try? host.currentStore()?.getPendingSpliceTxid(
-            userChannelId: userChannelId,
-            channelId: channelId
-        ) else {
+        let txid: String?
+        do {
+            txid = try host.currentStore()?.getPendingSpliceTxid(
+                userChannelId: userChannelId,
+                channelId: channelId
+            )
+        } catch {
+            auditLog("SPLICE_CLOSED_LOOKUP_FAILED", [
+                "channel_id": channelId,
+                "user_channel_id": userChannelId,
+                "error": error.localizedDescription
+            ])
             return
         }
+        guard let txid else { return }
         checkSpliceOfClosedChannel(txid: txid, channelId: channelId, userChannelId: userChannelId)
     }
 

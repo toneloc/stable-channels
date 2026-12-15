@@ -38,9 +38,10 @@ final class FakeSpliceNode: SpliceNodePort {
 }
 
 final class FakeSpliceChain: SpliceChainPort {
-    var chainLookupURLs: [String] = ["https://mempool.space/api"]
+    @MainActor var chainLookupURLs: [String] = ["https://mempool.space/api"]
     var broadcastStatusByTxid: [String: TxBroadcastStatus] = [:]
     var confirmedTxids: Set<String> = []
+    var confirmationCheckURLs: [[String]] = []
     var onBroadcastCheck: ((String) async -> Void)?
 
     func checkBroadcastStatus(txid: String, endpointURLs _: [String]) async -> TxBroadcastStatus {
@@ -48,8 +49,9 @@ final class FakeSpliceChain: SpliceChainPort {
         return broadcastStatusByTxid[txid] ?? .inconclusive
     }
 
-    func isTxConfirmed(_ txid: String) async -> Bool {
-        confirmedTxids.contains(txid)
+    func isTxConfirmed(_ txid: String, endpointURLs: [String]) async -> Bool {
+        confirmationCheckURLs.append(endpointURLs)
+        return confirmedTxids.contains(txid)
     }
 }
 
@@ -83,6 +85,7 @@ final class FakeSpliceStore: SpliceStorePort {
     var hasPendingSpliceRow = false
     var recoverCompletionCalls = 0
     var reconcileResult: StabilityService.RepairResult?
+    var reconcileHandler: ((inout StableChannel, Double) -> StabilityService.RepairResult?)?
     var reconcileError: Error?
     var selfSendBaselineResult: UInt64?
     var completeRowResult = true
@@ -186,8 +189,9 @@ final class FakeSpliceStore: SpliceStorePort {
     func hasPendingSplice() throws -> Bool { hasPendingSpliceRow }
     func recoverCompletionAssignments() { recoverCompletionCalls += 1 }
 
-    func reconcileBooks(_: inout StableChannel, price _: Double) throws -> StabilityService.RepairResult? {
+    func reconcileBooks(_ channel: inout StableChannel, price: Double) throws -> StabilityService.RepairResult? {
         if let reconcileError { throw reconcileError }
+        if let reconcileHandler { return reconcileHandler(&channel, price) }
         return reconcileResult
     }
 
