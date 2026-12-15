@@ -199,8 +199,9 @@ fun ChannelView(appState: AppState) {
             text = {
                 Column {
                     ForceCloseWarning(
-                        before = "The app first tries a normal close. ",
-                        red = "If the provider is offline or the close is stuck, it force closes.",
+                        before = "The app tries a normal close when possible. ",
+                        red =
+                            "It force closes if the provider is offline, a close is already in progress, or the normal close fails.",
                     )
                     Spacer(Modifier.height(8.dp))
                     ForceCloseWarning(

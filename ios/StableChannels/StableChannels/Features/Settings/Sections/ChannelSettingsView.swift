@@ -307,12 +307,12 @@ private struct ForceCloseSheet: View {
                 Section {
                     Text(String(
                         localized: "info_force_close_normal_first",
-                        defaultValue: "The app first tries a normal close."
+                        defaultValue: "The app tries a normal close when possible."
                     ))
                         + Text(" ")
                         + Text(String(
                             localized: "info_force_close_when",
-                            defaultValue: "If the provider is offline or the close is stuck, it force closes."
+                            defaultValue: "It force closes if the provider is offline, a close is already in progress, or the normal close fails."
                         ))
                         .foregroundStyle(.red)
                     Text(String(
