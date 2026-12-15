@@ -87,13 +87,15 @@ actor ToRemoteRecovery {
         chainURLs: [String],
         defaults: UserDefaults = .standard,
         now: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 },
-        log: @escaping @Sendable (String, [String: Any]) -> Void = { AuditService.log($0, data: $1) }
+        log: @escaping @Sendable (String, [String: Any]) -> Void = { AuditService.log($0, data: $1) },
+        precomputedKeys: (seed: Data, keys: ToRemoteKeys)? = nil
     ) {
         self.session = session
         self.chainURLs = chainURLs
         self.defaults = defaults
         self.now = now
         self.log = log
+        self.cachedKeys = precomputedKeys
         state = defaults.data(forKey: Self.stateKey)
             .flatMap { try? JSONCoding.decode(State.self, from: $0) } ?? State()
         state = Self.cleaned(state)
@@ -280,40 +282,64 @@ actor ToRemoteRecovery {
         let indices = vout.map { [Int($0)] } ?? Array(spends.indices)
         var spenders: [Int: String] = [:]
         var confirmedCloses: Set<String> = []
-        var found: [Output] = []
-        var dropped = false
-        var paid = false
+        var spentIndices: [(index: Int, closeTxid: String, confirmed: Bool)] = []
+        var uniqueCloseTxids: [String] = []
+        var seenCloseTxids: Set<String> = []
         for index in indices {
             // A spend without its txid is no answer for this output.
             guard index < spends.count, let closeTxid = Self.spentBy(spends[index]) else { continue }
             spenders[index] = closeTxid
             let confirmed = Self.isSpentAndConfirmed(spends[index])
             if confirmed { confirmedCloses.insert(closeTxid) }
-            guard let close = await getJSON("/tx/\(closeTxid)") as? [String: Any] else { return nil }
-            let outputs = close["vout"] as? [[String: Any]] ?? []
-            let matched = outputs.enumerated().compactMap { n, out -> Output? in
-                guard let script = (out["scriptpubkey"] as? String).flatMap({ Data(hex: $0) }),
-                      let key = keys.match(script) else { return nil }
-                guard let value = OnchainAmount.outputSats(json: out["value"]) else {
-                    dropped = true
-                    return nil
-                }
-                return Output(
-                    txid: closeTxid,
-                    vout: UInt32(n),
-                    valueSats: value,
-                    keyIndex: key.index,
-                    fundingTxid: txid,
-                    fundingVout: UInt32(index),
-                    closeConfirmed: confirmed
-                )
+            spentIndices.append((index: index, closeTxid: closeTxid, confirmed: confirmed))
+            if seenCloseTxids.insert(closeTxid).inserted {
+                uniqueCloseTxids.append(closeTxid)
             }
-            if matched.isEmpty { continue }
+        }
+
+        let fetchedCloses = await boundedMap(uniqueCloseTxids) { closeTxid in
+            await self.fetchCloseOutputs(closeTxid, keys: keys)
+        }
+        var closeByTxid: [String: FetchedCloseTx] = [:]
+        var matchedCloseTxids: [String] = []
+        for (closeTxid, fetched) in zip(uniqueCloseTxids, fetchedCloses) {
+            guard let fetched else { return nil }
+            closeByTxid[closeTxid] = fetched
+            if !fetched.matched.isEmpty {
+                matchedCloseTxids.append(closeTxid)
+            }
+        }
+
+        let outspendsResults = await boundedMap(matchedCloseTxids) { closeTxid in
+            await self.fetchOutspendConfirmedFlags(closeTxid)
+        }
+        var confirmedOutspendsByTxid: [String: [Bool]] = [:]
+        for (closeTxid, flags) in zip(matchedCloseTxids, outspendsResults) {
+            guard let flags else { return nil }
+            confirmedOutspendsByTxid[closeTxid] = flags
+        }
+
+        var found: [Output] = []
+        var dropped = false
+        var paid = false
+        for entry in spentIndices {
+            guard let fetched = closeByTxid[entry.closeTxid] else { continue }
+            if fetched.dropped { dropped = true }
+            guard !fetched.matched.isEmpty else { continue }
             paid = true
-            guard let closeSpends = await getJSON("/tx/\(closeTxid)/outspends") as? [Any] else { return nil }
-            found += matched.filter {
-                let spend = Int($0.vout) < closeSpends.count ? closeSpends[Int($0.vout)] : nil
-                return !Self.isSpentAndConfirmed(spend)
+            let spendFlags = confirmedOutspendsByTxid[entry.closeTxid] ?? []
+            for item in fetched.matched {
+                let alreadySpentAndConfirmed = Int(item.vout) < spendFlags.count && spendFlags[Int(item.vout)]
+                guard !alreadySpentAndConfirmed else { continue }
+                found.append(Output(
+                    txid: entry.closeTxid,
+                    vout: item.vout,
+                    valueSats: item.valueSats,
+                    keyIndex: item.keyIndex,
+                    fundingTxid: txid,
+                    fundingVout: UInt32(entry.index),
+                    closeConfirmed: entry.confirmed
+                ))
             }
         }
         // Looked up only once something spends the funding tx; nil when no explorer replies.
@@ -333,11 +359,24 @@ actor ToRemoteRecovery {
         // A tracked output was replaced when a confirmed close of another txid spends its funding output and its own
         // close is no longer confirmed, or no longer known. One seen confirmed, or swept, is kept: only a reorg or an
         // explorer that disagrees could name another spender.
-        var replaced: Set<String> = []
+        var candidateTracked: [Output] = []
+        var candidateTxids: [String] = []
+        var seenCandidateTxids: Set<String> = []
         for output in tracked {
             guard output.fundingTxid == txid, output.swept != true, output.closeConfirmed != true,
                   let index = output.fundingVout.map(Int.init), let spender = spenders[index], spender != output.txid,
-                  Self.isSpentAndConfirmed(spends[index]), await isConfirmed(output.txid) == false else { continue }
+                  Self.isSpentAndConfirmed(spends[index]) else { continue }
+            candidateTracked.append(output)
+            if seenCandidateTxids.insert(output.txid).inserted {
+                candidateTxids.append(output.txid)
+            }
+        }
+        let confirmedStatuses = await boundedMap(candidateTxids) { txid in
+            await self.isConfirmed(txid)
+        }
+        let confirmedByTxid = Dictionary(uniqueKeysWithValues: zip(candidateTxids, confirmedStatuses))
+        var replaced: Set<String> = []
+        for output in candidateTracked where confirmedByTxid[output.txid] == .some(false) {
             replaced.insert(output.outpoint)
         }
         return FundingSpend(
@@ -349,6 +388,77 @@ actor ToRemoteRecovery {
             paid: paid,
             dropped: dropped
         )
+    }
+
+    private struct MatchedCloseOutput: Sendable {
+        let vout: UInt32
+        let valueSats: UInt64
+        let keyIndex: Int
+    }
+
+    private struct FetchedCloseTx: Sendable {
+        let matched: [MatchedCloseOutput]
+        let dropped: Bool
+    }
+
+    private enum SettleOutspendProbe: Sendable {
+        case unreachable
+        case confirmedSpent
+        case unconfirmedSpent
+        case unspent
+    }
+
+    private nonisolated func boundedMap<Item: Sendable, Value: Sendable>(
+        _ items: [Item],
+        maxConcurrent: Int = Constants.esploraMaxConcurrentLookups,
+        _ work: @escaping @Sendable (Item) async -> Value
+    ) async -> [Value] {
+        guard !items.isEmpty else { return [] }
+        let limit = max(1, maxConcurrent)
+        return await withTaskGroup(of: (Int, Value).self) { group in
+            var results = [Value?](repeating: nil, count: items.count)
+            for (index, item) in items.enumerated() {
+                if index >= limit, let finished = await group.next() {
+                    results[finished.0] = finished.1
+                }
+                group.addTask { await (index, work(item)) }
+            }
+            for await (done, value) in group {
+                results[done] = value
+            }
+            return results.map { $0! }
+        }
+    }
+
+    private nonisolated func fetchCloseOutputs(_ closeTxid: String, keys: ToRemoteKeys) async -> FetchedCloseTx? {
+        guard let close = await getJSON("/tx/\(closeTxid)") as? [String: Any] else { return nil }
+        let outputs = close["vout"] as? [[String: Any]] ?? []
+        var dropped = false
+        let matched = outputs.enumerated().compactMap { n, out -> MatchedCloseOutput? in
+            guard let script = (out["scriptpubkey"] as? String).flatMap({ Data(hex: $0) }),
+                  let key = keys.match(script) else { return nil }
+            guard let value = OnchainAmount.outputSats(json: out["value"]) else {
+                dropped = true
+                return nil
+            }
+            return MatchedCloseOutput(vout: UInt32(n), valueSats: value, keyIndex: key.index)
+        }
+        return FetchedCloseTx(matched: matched, dropped: dropped)
+    }
+
+    private nonisolated func fetchOutspendConfirmedFlags(_ closeTxid: String) async -> [Bool]? {
+        guard let closeSpends = await getJSON("/tx/\(closeTxid)/outspends") as? [Any] else { return nil }
+        return closeSpends.map { Self.isSpentAndConfirmed($0) }
+    }
+
+    private nonisolated func probeOutspend(txid: String, vout: UInt32) async -> SettleOutspendProbe {
+        guard let spend = await getJSON("/tx/\(txid)/outspend/\(vout)") as? [String: Any] else {
+            return .unreachable
+        }
+        if spend["spent"] as? Bool == true {
+            return Self.isSpentAndConfirmed(spend) ? .confirmedSpent : .unconfirmedSpent
+        }
+        return .unspent
     }
 
     private struct FundingSpend {
@@ -367,12 +477,12 @@ actor ToRemoteRecovery {
     }
 
     /// False when `txid` is unconfirmed or no explorer knows it, nil when none replies.
-    private func isConfirmed(_ txid: String) async -> Bool? {
+    private nonisolated func isConfirmed(_ txid: String) async -> Bool? {
         guard let reply = await getJSON("/tx/\(txid)/status", emptyIfMissing: true) else { return nil }
         return (reply as? [String: Any])?["confirmed"] as? Bool == true
     }
 
-    private static func spentBy(_ spend: Any?) -> String? {
+    private nonisolated static func spentBy(_ spend: Any?) -> String? {
         guard let spend = spend as? [String: Any], spend["spent"] as? Bool == true,
               let txid = spend["txid"] as? String, !txid.isEmpty else { return nil }
         return txid
@@ -403,17 +513,37 @@ actor ToRemoteRecovery {
         // Outputs whose sweep is broadcast. They are kept until it confirms, so a sweep that drops out is broadcast
         // again.
         var swept: [Output] = []
-        for output in state.found {
-            guard let spend = await getJSON("/tx/\(output.txid)/outspend/\(output.vout)") as? [String: Any] else {
-                continue
+        let initialFound = state.found
+        let outspendProbes = await boundedMap(initialFound) { output in
+            await self.probeOutspend(txid: output.txid, vout: output.vout)
+        }
+        var unspentTxids: [String] = []
+        var seenUnspentTxids: Set<String> = []
+        for (output, probe) in zip(initialFound, outspendProbes) where probe == .unspent {
+            if seenUnspentTxids.insert(output.txid).inserted {
+                unspentTxids.append(output.txid)
             }
-            if spend["spent"] as? Bool == true {
-                if Self.isSpentAndConfirmed(spend) { done.append(output) } else { swept.append(output) }
+        }
+        let closeStatuses = await boundedMap(unspentTxids) { txid in
+            await self.isConfirmed(txid) == true
+        }
+        let confirmedCloseByTxid = Dictionary(uniqueKeysWithValues: zip(unspentTxids, closeStatuses))
+
+        for (output, probe) in zip(initialFound, outspendProbes) {
+            switch probe {
+            case .unreachable:
                 continue
+            case .confirmedSpent:
+                done.append(output)
+                continue
+            case .unconfirmedSpent:
+                swept.append(output)
+                continue
+            case .unspent:
+                break
             }
             // The output is locked until one block after the close confirms (1 OP_CSV).
-            guard let status = await getJSON("/tx/\(output.txid)/status") as? [String: Any],
-                  status["confirmed"] as? Bool == true else { continue }
+            guard confirmedCloseByTxid[output.txid] == true else { continue }
             guard state.generation == generation else { return }
             var address = state.destination
             if address == nil, let fresh = await destination() {
@@ -490,7 +620,7 @@ actor ToRemoteRecovery {
         if !state.active { log("TO_REMOTE_RECOVERY_END", ["found": true]) }
     }
 
-    private static func isSpentAndConfirmed(_ spend: Any?) -> Bool {
+    private nonisolated static func isSpentAndConfirmed(_ spend: Any?) -> Bool {
         guard let spend = spend as? [String: Any], spend["spent"] as? Bool == true else { return false }
         return (spend["status"] as? [String: Any])?["confirmed"] as? Bool == true
     }
