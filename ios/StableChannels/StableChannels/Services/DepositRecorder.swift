@@ -63,14 +63,15 @@ struct OnchainDepositReconciler {
             recorded: recorded,
             walletSats: wallet.sats
         )
-        for (txid, sats) in attribution.amountCorrections {
-            do {
-                try repository.correctReceiveAmount(txid: txid, sats: sats)
+        repository.correctReceiveAmounts(
+            attribution.amountCorrections.sorted { $0.key < $1.key }.map { (txid: $0.key, sats: $0.value) },
+            onCorrected: { txid, sats in
                 AuditService.log("ONCHAIN_RECEIVE_AMOUNT_CORRECTED", data: ["txid": txid, "sats": "\(sats)"])
-            } catch {
+            },
+            onFailure: { error in
                 AuditService.log("ONCHAIN_RECEIVE_AMOUNT_CORRECT_FAILED", data: ["error": "\(error)"])
             }
-        }
+        )
         if attribution.matchedRecordedReceive {
             AuditService.log("ONCHAIN_DEPOSIT_MATCHED_WEBSOCKET", data: [
                 "amount_sats": "\(depositSats)",
