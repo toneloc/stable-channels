@@ -22,7 +22,7 @@ class PriceChartService(
 ) : PriceChartFetcher {
 
     /**
-     * Fetch hourly OHLC candles from Kraken for the last ~30 days. Returns list of
+     * Fetch committed hourly OHLC candles from Kraken for the last ~30 days. Returns list of
      * Pair(unix_timestamp, close_price).
      */
     override suspend fun fetchKrakenHourlyOHLC(since: Long?): List<Pair<Long, Double>>? {
@@ -45,7 +45,9 @@ class PriceChartService(
                     ?: result.optJSONArray("XBTUSD")
                     ?: return emptyList()
             val candles = mutableListOf<Pair<Long, Double>>()
-            for (i in 0 until xxbtzusd.length()) {
+            // Kraken always includes the open hour as the last row, even with a since cursor.
+            // Hourly backfill will not replace a sample at that timestamp once it is cached.
+            for (i in 0 until (xxbtzusd.length() - 1)) {
                 val candle = xxbtzusd.optJSONArray(i) ?: continue
                 val ts = candle.optLong(0)
                 val close = candle.optString(4).toDoubleOrNull() ?: continue
