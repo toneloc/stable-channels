@@ -285,6 +285,48 @@ final class OnchainReceiveRepository {
         ) > 0
     }
 
+    /// Runs missed-receive recording for a batch inside one IMMEDIATE transaction while keeping
+    /// per-row failure isolation so one bad item never rolls back valid siblings.
+    func recordMissedReceives(
+        _ receives: [(txid: String, sats: Int64)],
+        price: Double,
+        address: String,
+        sinceSecs: Int64,
+        balanceCounts: (String) -> Bool,
+        hasSpliceWithoutTxid: Bool,
+        onFailure: (Error) -> Void
+    ) -> [(txid: String, sats: Int64)] {
+        guard !receives.isEmpty, !hasSpliceWithoutTxid else { return [] }
+        let btcPrice = OnchainAmount.storedPrice(price)
+        var recorded: [(txid: String, sats: Int64)] = []
+        do {
+            try rawSQL.inTransaction(mode: "IMMEDIATE") {
+                for receive in receives {
+                    do {
+                        let inserted = try recordMissedReceive(
+                            txid: receive.txid,
+                            amountSats: receive.sats,
+                            amountUSD: OnchainAmount.usd(sats: receive.sats, price: price),
+                            btcPrice: btcPrice,
+                            address: address,
+                            sinceSecs: sinceSecs,
+                            balanceCounted: balanceCounts(receive.txid),
+                            hasSpliceWithoutTxid: hasSpliceWithoutTxid
+                        )
+                        if inserted {
+                            recorded.append(receive)
+                        }
+                    } catch {
+                        onFailure(error)
+                    }
+                }
+            }
+        } catch {
+            onFailure(error)
+        }
+        return recorded
+    }
+
     /// Sets the receive row for [txid] to the node's amount, scaling its USD value with it. The row's
     /// amount came from the WebSocket feed.
     func correctReceiveAmount(txid: String, sats: Int64) throws {
@@ -298,6 +340,29 @@ final class OnchainReceiveRepository {
             """,
             params: [.integer(msat.partialValue), .integer(msat.partialValue), .text(txid)]
         )
+    }
+
+    /// Applies multiple amount corrections inside one IMMEDIATE transaction, isolating per-row failures.
+    func correctReceiveAmounts(
+        _ corrections: [(txid: String, sats: Int64)],
+        onCorrected: (String, Int64) -> Void,
+        onFailure: (Error) -> Void
+    ) {
+        guard !corrections.isEmpty else { return }
+        do {
+            try rawSQL.inTransaction(mode: "IMMEDIATE") {
+                for (txid, sats) in corrections {
+                    do {
+                        try correctReceiveAmount(txid: txid, sats: sats)
+                        onCorrected(txid, sats)
+                    } catch {
+                        onFailure(error)
+                    }
+                }
+            }
+        } catch {
+            onFailure(error)
+        }
     }
 
     /// Sats of the on-chain receives already recorded for [txids], by txid, failed ones excluded,
