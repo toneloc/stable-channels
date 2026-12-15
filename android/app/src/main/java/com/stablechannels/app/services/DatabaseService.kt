@@ -2027,6 +2027,7 @@ class DatabaseService(context: Context) :
         userChannelId: String? = null,
         backingDeltaSats: Long? = null,
         settlementId: String? = null,
+        touchChannelTimestamp: Boolean = true,
     ): PaymentPersistenceResult {
         val db = writableDatabase
         // BEGIN IMMEDIATE acquires the write lock before the dedup SELECT, preventing
@@ -2139,10 +2140,16 @@ class DatabaseService(context: Context) :
                         ),
                     )
                 }
-                val stmt =
-                    db.compileStatement(
+                // Only the current channel's writes refresh updated_at; a recovered debit on an
+                // older channel must not move the background service's recency selection back to
+                // it.
+                val updateSql =
+                    if (touchChannelTimestamp) {
                         "UPDATE channels SET stable_sats = ?, updated_at = strftime('%s','now') WHERE user_channel_id = ?"
-                    )
+                    } else {
+                        "UPDATE channels SET stable_sats = ? WHERE user_channel_id = ?"
+                    }
+                val stmt = db.compileStatement(updateSql)
                 stmt.bindLong(1, newBacking)
                 stmt.bindString(2, ucid)
                 val rows = stmt.executeUpdateDelete()

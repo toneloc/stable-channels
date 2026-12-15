@@ -892,6 +892,33 @@ class StabilityProcessingService : Service() {
         userChannelId: String? = null,
         settlementId: String? = null,
         liveReceiverSats: Long? = null,
+    ): InsertResult =
+        persistPaymentAtomicInDB(
+            dbPath = dbPath,
+            paymentId = paymentId,
+            paymentType = paymentType,
+            direction = direction,
+            amountMsat = amountMsat,
+            btcPrice = btcPrice,
+            backingDeltaSats = backingDeltaSats,
+            userChannelId = userChannelId,
+            settlementId = settlementId,
+            liveReceiverSats = liveReceiverSats,
+            touchChannelTimestamp = true,
+        )
+
+    private fun persistPaymentAtomicInDB(
+        dbPath: String,
+        paymentId: String?,
+        paymentType: String,
+        direction: String,
+        amountMsat: Long,
+        btcPrice: Double,
+        backingDeltaSats: Long?,
+        userChannelId: String? = null,
+        settlementId: String? = null,
+        liveReceiverSats: Long? = null,
+        touchChannelTimestamp: Boolean = true,
     ): InsertResult {
         return try {
             val db = SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READWRITE)
@@ -1010,10 +1037,15 @@ class StabilityProcessingService : Service() {
                     // balance with the credit, as the app does after each save. Adding the
                     // credit instead would count it twice if the app already saved a balance
                     // that includes it. If the balance could not be read, keep the stored one.
-                    val updateStmt =
-                        db.compileStatement(
+                    // Only the current channel refreshes updated_at so a recovered debit on an
+                    // older channel never moves loadChannelStateFromDB() back to it.
+                    val updateSql =
+                        if (touchChannelTimestamp) {
                             "UPDATE channels SET stable_sats = ?, receiver_sats = COALESCE(?, receiver_sats), updated_at = strftime('%s','now') WHERE user_channel_id = ?"
-                        )
+                        } else {
+                            "UPDATE channels SET stable_sats = ?, receiver_sats = COALESCE(?, receiver_sats) WHERE user_channel_id = ?"
+                        }
+                    val updateStmt = db.compileStatement(updateSql)
                     updateStmt.bindLong(1, newBacking)
                     if (liveReceiverSats != null) updateStmt.bindLong(2, liveReceiverSats)
                     else updateStmt.bindNull(2)
@@ -1545,11 +1577,12 @@ class StabilityProcessingService : Service() {
         // The debit belongs to the channel that claimed the send; a marker saved by an older build
         // names none and falls back to the current one. A closed channel's books went with it, so
         // its payment is recorded without taking it from another channel's backing.
-        val userChannelId = pending.userChannelId ?: activeUserChannelId()
+        val currentUserChannelId = activeUserChannelId()
+        val userChannelId = pending.userChannelId ?: currentUserChannelId
         val channelGone =
             pending.userChannelId != null && !channelRowExistsInDB(dbPath, pending.userChannelId)
         val result =
-            recordPaymentAtomicInDB(
+            persistPaymentAtomicInDB(
                 dbPath,
                 pendingPaymentId,
                 "stability",
@@ -1558,6 +1591,8 @@ class StabilityProcessingService : Service() {
                 pending.price,
                 if (channelGone) null else -amountSats,
                 userChannelId = userChannelId,
+                touchChannelTimestamp =
+                    userChannelId != null && userChannelId == currentUserChannelId,
             )
         if (result == InsertResult.FAILED || result == InsertResult.MISSING_CHANNEL) {
             Log.e(TAG, "Could not reconcile previously sent payment — will retry later")

@@ -8,16 +8,19 @@ import com.stablechannels.app.models.USD
 import com.stablechannels.app.push.StabilityProcessingService
 import com.stablechannels.app.services.DatabaseService
 import com.stablechannels.app.services.NodeService
+import com.stablechannels.app.services.StabilityPaymentProtocol
 import com.stablechannels.app.util.Constants
 import java.io.File
 import java.util.Date
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.lightningdevkit.ldknode.ChannelDetails
+import org.lightningdevkit.ldknode.CustomTlvRecord
 import org.lightningdevkit.ldknode.Node
 import org.mockito.Answers
 import org.mockito.Mockito
@@ -159,6 +162,106 @@ class StabilitySendChannelTest {
 
         assertEquals(90_000L, db.loadChannel("7")!!.backingSats)
         assertEquals(100_000L, db.loadChannel("8")!!.backingSats)
+    }
+
+    private fun backgroundUserChannelId(service: StabilityProcessingService): String? {
+        val state =
+            StabilityProcessingService::class
+                .java
+                .getDeclaredMethod("loadChannelStateFromDB")
+                .apply { isAccessible = true }
+                .invoke(service) ?: return null
+        return state.javaClass
+            .getDeclaredField("userChannelId")
+            .apply { isAccessible = true }
+            .get(state) as String
+    }
+
+    private fun isClassifiedAsStability(
+        service: StabilityProcessingService,
+        channelId: String,
+        amountMsat: Long,
+    ): Boolean {
+        val now = System.currentTimeMillis() / 1000L
+        val payload =
+            StabilityPaymentProtocol.buildPayload(
+                settlementId = "11".repeat(32),
+                channelId = channelId,
+                amountMsat = amountMsat,
+                direction = StabilityPaymentProtocol.DIRECTION_LSP_TO_USER,
+                expectedUsd = 100.0,
+                createdAt = now,
+                expiresAt = now + Constants.STABILITY_PAYMENT_TTL_SECS,
+            )!!
+        val envelope =
+            JSONObject().apply {
+                put("payload", payload)
+                put("signature", "sig")
+            }
+        val record =
+            CustomTlvRecord(
+                Constants.SIGNED_STABILITY_TLV_TYPE.toULong(),
+                envelope.toString().toByteArray(Charsets.UTF_8),
+            )
+        val node =
+            Mockito.mock(
+                Node::class.java,
+                Answer<Any?> { call ->
+                    when (call.method.name) {
+                        "verifySignature" -> true
+                        else -> Answers.RETURNS_DEFAULTS.answer(call)
+                    }
+                },
+            )
+        val classification =
+            StabilityProcessingService::class
+                .java
+                .getDeclaredMethod(
+                    "classifyInboundPayment",
+                    Node::class.java,
+                    List::class.java,
+                    Long::class.javaPrimitiveType,
+                )
+                .apply { isAccessible = true }
+                .invoke(service, node, listOf(record), amountMsat)!!
+        return classification.javaClass
+            .getDeclaredField("isStability")
+            .apply { isAccessible = true }
+            .getBoolean(classification)
+    }
+
+    @Test
+    fun recoveringOldChannelKeepsNewerChannelCurrentInBackground() {
+        sentFromAWithoutItsDebit()
+        db.writableDatabase.execSQL(
+            "UPDATE channels SET updated_at = 1000 WHERE user_channel_id = '7'"
+        )
+        db.writableDatabase.execSQL(
+            "UPDATE channels SET updated_at = 2000 WHERE user_channel_id = '8'"
+        )
+
+        assertTrue(reconcileInBackground())
+
+        val service = Robolectric.buildService(StabilityProcessingService::class.java).get()
+        assertEquals("8", backgroundUserChannelId(service))
+        assertTrue(isClassifiedAsStability(service, "cd".repeat(32), 5_000_000L))
+    }
+
+    @Test
+    fun recoveringOldChannelInAppKeepsNewerChannelCurrentForBackground() {
+        sentFromAWithoutItsDebit()
+        db.writableDatabase.execSQL(
+            "UPDATE channels SET updated_at = 1000 WHERE user_channel_id = '7'"
+        )
+        db.writableDatabase.execSQL(
+            "UPDATE channels SET updated_at = 2000 WHERE user_channel_id = '8'"
+        )
+
+        assertTrue(reconcileInApp(appOnChannelB()))
+
+        val service = Robolectric.buildService(StabilityProcessingService::class.java).get()
+        assertEquals("8", backgroundUserChannelId(service))
+        assertTrue(isClassifiedAsStability(service, "cd".repeat(32), 5_000_000L))
     }
 
     @Test

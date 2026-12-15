@@ -4645,6 +4645,7 @@ class AppState(private val context: Context) : ViewModel() {
                         counterparty = sc.counterparty.takeIf { userChannelId == sc.userChannelId },
                         userChannelId = userChannelId,
                         backingDeltaSats = -(pending.amountMsat / 1000),
+                        touchChannelTimestamp = userChannelId == sc.userChannelId,
                     )
                 persistence.backingSats
                     ?: throw IllegalStateException(
