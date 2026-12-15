@@ -147,7 +147,7 @@ pub(crate) struct EventBuffer {
 }
 
 /// Run an inbox call on the blocking pool, so a save holding the inbox doesn't hold up a runtime worker and the subscription reader with it.
-async fn off_worker<T: Send + 'static>(inbox: &Arc<Inbox>, call: impl FnOnce(&Inbox) -> T + Send + 'static) -> T {
+pub(crate) async fn off_worker<T: Send + 'static>(inbox: &Arc<Inbox>, call: impl FnOnce(&Inbox) -> T + Send + 'static) -> T {
     let inbox = Arc::clone(inbox);
     joined(tokio::task::spawn_blocking(move || call(&inbox))).await
 }
@@ -835,6 +835,9 @@ fn resubscribe_delay(read_an_event: bool, lived: Duration, backoff: &mut Duratio
 async fn run(state: AppState) {
     let mut backoff = Duration::from_secs(1);
     let inbox = start_inbox(&state.data_dir).await;
+    // The startup reconcile can hold the manager across slow LDK calls, so the books get the inbox without delaying the first subscription; until then they skip.
+    let (manager, books_inbox) = (Arc::clone(&state.stable_manager), Arc::clone(&inbox));
+    tokio::spawn(async move { manager.lock().await.attach_event_inbox(books_inbox) });
     // Reload the durable boundary, including unresolved gaps surviving earlier processes. The
     // compatibility AppState timestamp is never used as a substitute for a failed database read.
     let mut health = StreamHealth::new(begin_gap_with_retry(state.db.as_ref()).await);
@@ -1273,9 +1276,10 @@ pub(crate) async fn dispatch_event(
                 prev.and_then(|h| h.node_id.clone()).unwrap_or_default(),
                 next.and_then(|h| h.node_id.clone()).unwrap_or_default(),
                 e.outbound_amount_forwarded_msat,
-                e.total_fee_earned_msat.unwrap_or(0),
+                e.total_fee_earned_msat,
                 e.skimmed_fee_msat,
                 received_ms,
+                crate::books::counted_by_ldk(e.prev_htlcs.len(), e.next_htlcs.len(), e.total_fee_earned_msat),
                 ldk,
                 btc_price,
             )
@@ -1347,6 +1351,8 @@ pub(crate) async fn dispatch_event(
                         return DispatchOutcome::Reconcile;
                     },
                 }
+                // Raises the user's books by what arrived; a top-up was already booked by its claim above.
+                crate::stable_manager::StableChannelManager::book_lsp_payment(db, payment_id, amount_msat);
             }
             if !settlement_handled {
                 stable_channels::audit::audit_event(
@@ -1660,6 +1666,36 @@ mod tests {
         assert_eq!(payment_id_of(events.take().await), "pay-1");
         assert_eq!(events.take().await, Some(Entry::Connected), "the new subscription's row goes behind them");
         drop(sender);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_first_subscription_does_not_wait_for_a_busy_manager() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::access::testing::offline_state_before_logins(dir.path(), &crate::access::testing::FakeLdk::new());
+        let manager = Arc::clone(&state.stable_manager);
+        // The startup reconcile holds the manager across its LDK calls.
+        let busy = manager.lock().await;
+        stable_channels::audit::enable_test_capture();
+        let event_loop = tokio::spawn(run(state));
+        let subscribed = tokio::time::timeout(Duration::from_secs(10), async {
+            while !stable_channels::audit::drain_test_capture().iter().any(|(name, _)| name == "EVENT_STREAM_CONNECT_FAILED") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        stable_channels::audit::disable_test_capture();
+        assert!(subscribed.is_ok(), "the subscription was tried while the manager was held");
+        drop(busy);
+        let attached = tokio::time::timeout(Duration::from_secs(10), async {
+            while !manager.lock().await.has_event_inbox() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        event_loop.abort();
+        assert!(attached.is_ok(), "the books get the inbox once the manager is free");
     }
 
     #[tokio::test(start_paused = true)]

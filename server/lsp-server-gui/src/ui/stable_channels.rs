@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::actions;
-use crate::format::format_usd;
+use crate::format::{format_sats, format_usd, local_datetime};
 use crate::health::{stable_drift, Drift};
 use sc_rest_client::sc_protos::stable::{EDIT_STABLE_CHANNEL_PATH, LIST_STABLE_CHANNELS_PATH};
 
@@ -19,6 +19,7 @@ const HELP_STABLE_USD: &str = "The USD value this channel is kept at.";
 const HELP_BACKING: &str = "Bitcoin that backs the USD target.";
 const HELP_ROLE: &str = "Whether this side is acting as the stable-value receiver or provider.";
 const HELP_NOTE: &str = "Your note for this channel. Don't put secrets here.";
+const HELP_BOOKS: &str = "How the LSP's books of the user's balance compare with the channel: Books OK when they agree or the user holds more, Checking while the user holds less than the books or the stable part is above them, Disagrees once that gap lasts. The books only log; they change no payment.";
 
 #[derive(Clone, PartialEq)]
 struct StableRow {
@@ -34,6 +35,32 @@ struct StableRow {
 	location: Option<sc_rest_client::sc_protos::stable::PeerLocation>,
 	/// Live connection state from the loaded peer list; None when it is not loaded.
 	connected: Option<bool>,
+	/// The books' state (ok, watching or paused), the balance they hold and their last gap; all None until the books start.
+	books_state: Option<String>,
+	booked_sats: Option<u64>,
+	gap_sats: Option<u64>,
+	gap_since_ms: Option<i64>,
+	gap_kind: Option<String>,
+}
+
+/// The Books column's badge and its tone; None until the books start.
+fn books_badge(state: Option<&str>) -> Option<(&'static str, &'static str)> {
+	match state? {
+		"ok" => Some(("Books OK", "success")),
+		"watching" => Some(("Checking", "warning")),
+		"paused" => Some(("Disagrees", "danger")),
+		_ => None,
+	}
+}
+
+/// What a lasting gap is, and since when.
+fn paused_line(gap_kind: Option<&str>, since_ms: Option<i64>, gap_sats: u64) -> String {
+	let since = since_ms.and_then(|ms| u64::try_from(ms / 1000).ok()).map(|secs| format!(" since {}", local_datetime(secs))).unwrap_or_default();
+	let gap = format_sats(gap_sats);
+	match gap_kind {
+		Some("backing") => format!("Disagrees{since}: the stable part is {gap} sats above the books"),
+		_ => format!("Disagrees{since}: the user holds {gap} sats less than the books"),
+	}
 }
 
 /// Rows to list, positions only unless `show_all`, and how many channels without a target are hidden.
@@ -79,6 +106,11 @@ pub fn StableChannels() -> Element {
 				drift: stable_drift(ch, price),
 				location: ch.recent_locations.first().cloned(),
 				connected: peers.as_ref().and_then(|list| list.iter().find(|p| p.node_id == ch.counterparty).map(|p| p.is_connected)),
+				books_state: ch.books_state.clone(),
+				booked_sats: ch.booked_sats,
+				gap_sats: ch.books_gap_sats,
+				gap_since_ms: ch.books_gap_since_ms,
+				gap_kind: ch.books_gap_kind.clone(),
 			})
 			.collect()
 	});
@@ -129,7 +161,7 @@ pub fn StableChannels() -> Element {
 			match rows {
 				Some(rows) if !rows.is_empty() => rsx! {
 					div { class: "table-wrap",
-						table { class: "table clickable", style: "min-width: 1000px;",
+						table { class: "table clickable", style: "min-width: 1120px;",
 							thead {
 								tr {
 									Th { label: "Peer", help: HELP_COUNTERPARTY }
@@ -137,6 +169,7 @@ pub fn StableChannels() -> Element {
 									Th { label: "Target", help: HELP_STABLE_USD, class: "right" }
 									Th { label: "Backing", help: HELP_BACKING, class: "right" }
 									Th { label: "Value now", help: HELP_DRIFT, class: "right" }
+									Th { label: "Books", help: HELP_BOOKS }
 									Th { label: "Role", help: HELP_ROLE }
 									Th { label: "Note", help: HELP_NOTE }
 									th { class: "right", "Actions" }
@@ -182,6 +215,7 @@ fn StableRowView(row: StableRow) -> Element {
 	let ledger_id = row.user_channel_id.clone();
 	let drawer_id = row.user_channel_id.clone();
 	let edit_row = row.clone();
+	let paused_text = (row.books_state.as_deref() == Some("paused")).then(|| paused_line(row.gap_kind.as_deref(), row.gap_since_ms, row.gap_sats.unwrap_or(0)));
 	rsx! {
 		tr { onclick: move |_| open_drawer(ctx, Drawer::Channel(drawer_id.clone())),
 			td { Peer { node_id: row.counterparty.clone() } }
@@ -210,6 +244,19 @@ fn StableRowView(row: StableRow) -> Element {
 							span { class: "amount",
 								span { class: "num", "{format_usd(drift.value_usd)}" }
 								span { class: "pill {tone}", style: "height: 18px; padding: 0 6px; margin-top: 2px;", "{text}" }
+							}
+						}
+					},
+					None => rsx! { span { class: "faint", "—" } },
+				}
+			}
+			td {
+				match books_badge(row.books_state.as_deref()) {
+					Some((text, tone)) => rsx! {
+						span { class: "amount", style: "align-items: flex-start;", title: row.booked_sats.map(|sats| format!("Books: {} sats", format_sats(sats))).unwrap_or_default(),
+							Pill { tone, "{text}" }
+							if let Some(line) = paused_text {
+								span { class: "amount-sub", style: "white-space: normal; max-width: 240px;", "{line}" }
 							}
 						}
 					},
@@ -290,6 +337,11 @@ mod tests {
 			drift: None,
 			location: None,
 			connected: None,
+			books_state: None,
+			booked_sats: None,
+			gap_sats: None,
+			gap_since_ms: None,
+			gap_kind: None,
 		}
 	}
 

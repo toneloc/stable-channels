@@ -52,6 +52,21 @@ pub struct StableChannelInfo {
 	/// Unix seconds when the daemon started tracking the channel; 0 when unknown.
 	#[prost(int64, tag = "10")]
 	pub created_at: i64,
+	/// The user's balance by the LSP's books, in sats; None until the books start.
+	#[prost(uint64, optional, tag = "11")]
+	pub booked_sats: ::core::option::Option<u64>,
+	/// How the books compare with the live balance: ok, watching or paused (a lasting gap, logged only); None until the books start.
+	#[prost(string, optional, tag = "12")]
+	pub books_state: ::core::option::Option<::prost::alloc::string::String>,
+	/// Sats the books' last check found apart from the live balance; None until the books start.
+	#[prost(uint64, optional, tag = "13")]
+	pub books_gap_sats: ::core::option::Option<u64>,
+	/// Unix milliseconds when the current gap was first seen; None without one.
+	#[prost(int64, optional, tag = "14")]
+	pub books_gap_since_ms: ::core::option::Option<i64>,
+	/// Which figure the gap is: balance (the user holds less than the books) or backing (the stable part stands above them); None without one, or when the check did not record it.
+	#[prost(string, optional, tag = "16")]
+	pub books_gap_kind: ::core::option::Option<::prost::alloc::string::String>,
 }
 
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -433,6 +448,23 @@ mod tests {
 		assert_eq!(ReleaseStabilityPaymentRequest::decode(request.encode_to_vec().as_slice()).unwrap(), request);
 		let response = ReleaseStabilityPaymentResponse { ok: false, status: "confirm".into(), needs_acknowledgement: true };
 		assert_eq!(ReleaseStabilityPaymentResponse::decode(response.encode_to_vec().as_slice()).unwrap(), response);
+	}
+
+	#[test]
+	fn books_fields_roundtrip() {
+		let info = StableChannelInfo {
+			channel_id: "7c3e9a".into(),
+			booked_sats: Some(50_000),
+			books_state: Some("paused".into()),
+			books_gap_sats: Some(20_000),
+			books_gap_since_ms: Some(1_764_200_000_000),
+			books_gap_kind: Some("backing".into()),
+			..Default::default()
+		};
+		assert_eq!(StableChannelInfo::decode(info.encode_to_vec().as_slice()).unwrap(), info);
+		// A reader built before the books fields still reads the rest of the row.
+		let old = StableChannelInfo { channel_id: "7c3e9a".into(), ..Default::default() };
+		assert_eq!(StableChannelInfo::decode(old.encode_to_vec().as_slice()).unwrap().booked_sats, None);
 	}
 
 	#[test]

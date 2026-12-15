@@ -302,6 +302,12 @@ async fn reconcile_pending_settlement_outcomes(
         .map_err(|error| {
             format!("failed to persist successful settlement {payment_id}: {error}")
         })?;
+        // A payment to a user whose event was missed reaches the books as its event would have booked it.
+        crate::stable_manager::StableChannelManager::book_lsp_payment(
+            db,
+            &payment_id,
+            payment.amount_msat,
+        );
     }
     Ok(())
 }

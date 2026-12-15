@@ -11,6 +11,7 @@ use sc_protos::stable::{
     ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse, SettlementPayment,
     StableChannelInfo,
 };
+use stable_channels::db::BookedBalance;
 use stable_channels::price_feeds::get_fresh_cached_price_no_fetch;
 
 use crate::access::sessions::Caller;
@@ -38,6 +39,17 @@ fn recent_locations(db: &stable_channels::db::Database, record_ips: bool, node_i
     to_proto_locations(db.recent_peer_locations(node_id, 10).unwrap_or_default())
 }
 
+/// Fills a channel's books fields from its open books; a channel without books leaves them empty.
+fn add_books(info: &mut StableChannelInfo, books: Option<&BookedBalance>) {
+    let Some(books) = books else { return };
+    let check = &books.check;
+    info.booked_sats = Some(books.booked_user_msat / 1000);
+    info.books_state = Some(check.state.as_str().to_owned());
+    info.books_gap_sats = Some(check.gap_msat / 1000);
+    info.books_gap_since_ms = check.first_seen_ms;
+    info.books_gap_kind = check.gap_kind.map(|kind| kind.as_str().to_owned());
+}
+
 pub async fn list_stable_channels(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -50,6 +62,9 @@ pub async fn list_stable_channels(
     let latest_price = get_fresh_cached_price_no_fetch();
     // One read for every row; a missing entry reports 0 so old readers see nothing new.
     let created_at = state.db.channel_created_at().unwrap_or_default();
+    // One read for every row's books; books that cannot be read are left out, and the tick reports the failure.
+    let books: std::collections::HashMap<u128, BookedBalance> =
+        state.db.booked_balances().unwrap_or_default().into_iter().map(|books| (books.user_channel_id, books)).collect();
 
     // Where a user connects from is peer data: it needs peers:read.
     let may_see_locations = sc_protos::access::allows(&caller.permissions, "peers:read");
@@ -57,17 +72,22 @@ pub async fn list_stable_channels(
     let channels = mgr
         .stable_channels
         .iter()
-        .map(|sc| StableChannelInfo {
-            channel_id: sc.channel_id.to_string(),
-            counterparty: sc.counterparty.to_string(),
-            expected_usd: sc.expected_usd.0,
-            expected_msats: sc.backing_sats.saturating_mul(1_000),
-            latest_price,
-            note: sc.note.clone().unwrap_or_default(),
-            is_stable_receiver: sc.is_stable_receiver,
-            user_channel_id: format!("{}", sc.user_channel_id),
-            recent_locations: recent_locations(&state.db, state.geoip_record_ips && may_see_locations, &sc.counterparty.to_string()),
-            created_at: created_at.get(&sc.user_channel_id.to_string()).copied().unwrap_or(0),
+        .map(|sc| {
+            let mut info = StableChannelInfo {
+                channel_id: sc.channel_id.to_string(),
+                counterparty: sc.counterparty.to_string(),
+                expected_usd: sc.expected_usd.0,
+                expected_msats: sc.backing_sats.saturating_mul(1_000),
+                latest_price,
+                note: sc.note.clone().unwrap_or_default(),
+                is_stable_receiver: sc.is_stable_receiver,
+                user_channel_id: format!("{}", sc.user_channel_id),
+                recent_locations: recent_locations(&state.db, state.geoip_record_ips && may_see_locations, &sc.counterparty.to_string()),
+                created_at: created_at.get(&sc.user_channel_id.to_string()).copied().unwrap_or(0),
+                ..Default::default()
+            };
+            add_books(&mut info, books.get(&sc.user_channel_id));
+            info
         })
         .collect::<Vec<_>>();
     drop(mgr);
@@ -180,6 +200,46 @@ mod tests {
         for unclear in ["", "Arrived", "true", "false", "not arrived"] {
             assert_eq!(release_decision(unclear), None, "{unclear:?}");
         }
+    }
+
+    #[test]
+    fn the_list_reports_each_channels_books() {
+        use stable_channels::db::{BooksCheck, CheckState, ForwardCursor, GapDirection, GapKind};
+        let mut info = StableChannelInfo { channel_id: "c".into(), ..Default::default() };
+        add_books(&mut info, None);
+        assert_eq!((info.booked_sats, info.books_state.as_deref(), info.books_gap_sats), (None, None, None), "no books yet");
+        assert_eq!(info.books_gap_kind, None);
+        let books = BookedBalance {
+            user_channel_id: 42,
+            channel_id: "c".into(),
+            booked_user_msat: 50_000_700,
+            channel_value_sats: 100_000,
+            cursor: ForwardCursor::default(),
+            check: BooksCheck {
+                state: CheckState::Paused,
+                direction: Some(GapDirection::Below),
+                gap_msat: 20_000_400,
+                first_seen_ms: Some(1_764_200_000_000),
+                sightings: 2,
+                accepted_gap_msat: 0,
+                accepted_backing_gap_msat: 0,
+                checked_at_ms: Some(1_764_200_060_000),
+                gap_kind: Some(GapKind::Backing),
+            },
+            closed_at: None,
+        };
+        add_books(&mut info, Some(&books));
+        assert_eq!((info.booked_sats, info.books_state.as_deref(), info.books_gap_sats), (Some(50_000), Some("paused"), Some(20_000)));
+        assert_eq!(info.books_gap_since_ms, Some(1_764_200_000_000));
+        assert_eq!(info.books_gap_kind.as_deref(), Some("backing"));
+        let mut balance = books.clone();
+        balance.check.gap_kind = Some(GapKind::Balance);
+        add_books(&mut info, Some(&balance));
+        assert_eq!(info.books_gap_kind.as_deref(), Some("balance"));
+        // A check written before the side was recorded names none.
+        balance.check.gap_kind = None;
+        add_books(&mut info, Some(&balance));
+        assert_eq!(info.books_gap_kind, None);
     }
 
     #[test]
