@@ -157,6 +157,7 @@ class AppState {
     private let verifyTradeSignature: (([UInt8], String, String) -> Bool)?
     private let customRepairBooksUseCase: RepairBooksUseCase?
     @ObservationIgnored private(set) lazy var stabilityCoordinator: StabilityCoordinator = makeStabilityCoordinator()
+    @ObservationIgnored private(set) lazy var spliceCoordinator: SpliceCoordinator = makeSpliceCoordinator()
     /// Where the App Access toggles live; injected so seed access can be tested.
     private let seedAccessDefaults: UserDefaults
     let networkMonitor: any NetworkMonitoring
@@ -553,9 +554,7 @@ class AppState {
     // Auto-sweep state
     var isSweeping = false
     var spliceTxid: String?
-    private var spliceConfirmationTask: Task<Void, Never>?
-    private var monitoredSpliceTxid: String?
-    private var sweepOnchainStart: UInt64 = 0
+    var sweepOnchainStart: UInt64 = 0
     /// Persisted so a deposit deferred during a splice/close is still detected after a restart;
     /// seeded once from the balance and wallet txids cached at the last refresh.
     @ObservationIgnored var depositBaseline = OnchainDepositBaselineStore.load(
@@ -590,7 +589,7 @@ class AppState {
 
     /// Sets the funding txid and saves its output index with it ("txid:vout"), so a recovery search checks only our
     /// channel's output (#364).
-    private func saveFunding(_ txo: OutPoint) {
+    func saveFunding(_ txo: OutPoint) {
         fundingTxid = "\(txo.txid)"
         UserDefaults(suiteName: Constants.appGroupIdentifier)?
             .set("\(txo.txid):\(txo.vout)", forKey: "funding_outpoint")
@@ -985,13 +984,8 @@ class AppState {
         paymentFlash = false
         isChannelClosing = false
         channelOpenService.reset()
-        isSweeping = false
-        spliceTxid = nil
-        spliceConfirmationTask?.cancel()
-        spliceConfirmationTask = nil
+        spliceCoordinator.resetState()
         blockHeightService.stop()
-        monitoredSpliceTxid = nil
-        sweepOnchainStart = 0
         depositBaseline = OnchainDepositBaseline(sats: 0, txids: nil)
         walletInbound = WalletInboundOnchain()
         fundingTxid = nil
@@ -1009,7 +1003,6 @@ class AppState {
         transactionLinkService.clearCloseTxid()
         transactionLinkService.clearReceiveTxid()
         pendingTradePayments.removeAll()
-        pendingSplice = nil
         pendingOnlineRetry = false
 
         let shared = UserDefaults(suiteName: Constants.appGroupIdentifier)
@@ -1571,10 +1564,8 @@ class AppState {
         stabilityTimer = nil
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
-        spliceConfirmationTask?.cancel()
-        spliceConfirmationTask = nil
+        spliceCoordinator.stopMonitoring()
         blockHeightService.stop()
-        monitoredSpliceTxid = nil
         if let observer = eventObserver {
             NotificationCenter.default.removeObserver(observer)
             eventObserver = nil
@@ -1669,9 +1660,7 @@ class AppState {
         stabilityTimer = nil
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
-        spliceConfirmationTask?.cancel()
-        spliceConfirmationTask = nil
-        monitoredSpliceTxid = nil
+        spliceCoordinator.stopMonitoring()
         mempoolWebSocketService.disconnect()
         nodeService.stop()
         runGossipMaintenance("extract") { try $0.extractGossip() }
@@ -1989,11 +1978,12 @@ class AppState {
                 "funding_txo": "\(fundingTxo)"
             ])
 
-        case .channelReady(let channelId, let userChannelId, _, _):
-            nodeService.refreshChannels()
-            persistSpliceEvent(
-                SpliceEventReceipt(event: event, channels: nodeService.channels),
-                ackToken: ackToken, lspSplice: expectsLspSplice
+        case .channelReady(let channelId, let userChannelId, _, let fundingTxo):
+            spliceCoordinator.handleChannelReady(
+                channelId: "\(channelId)",
+                userChannelId: "\(userChannelId)",
+                outpoint: fundingTxo.map { SpliceOutpoint(txid: "\($0.txid)", vout: $0.vout) },
+                ackToken: ackToken
             )
 
             stableChannel.channelId = channelId
@@ -2056,10 +2046,10 @@ class AppState {
             )
 
         case .spliceNegotiated(let channelId, let userChannelId, _, let newFundingTxo):
-            handleSplicePending(
-                channelId: channelId,
-                userChannelId: userChannelId,
-                newFundingTxo: newFundingTxo,
+            spliceCoordinator.handleSplicePending(
+                channelId: "\(channelId)",
+                userChannelId: "\(userChannelId)",
+                outpoint: SpliceOutpoint(txid: "\(newFundingTxo.txid)", vout: newFundingTxo.vout),
                 ackToken: ackToken
             )
 
@@ -2741,13 +2731,7 @@ class AppState {
             data["counterparty_node_id"] = "\(counterpartyNodeId)"
         }
         AuditService.log("CHANNEL_CLOSED", data: data)
-        let spliceOfClosedChannel = try? databaseService?.spliceRepo.getPendingSpliceTxid(
-            userChannelId: "\(userChannelId)",
-            channelId: "\(channelId)"
-        )
-        if let txid = spliceOfClosedChannel {
-            checkSpliceOfClosedChannel(txid: txid, channelId: "\(channelId)", userChannelId: "\(userChannelId)")
-        }
+        spliceCoordinator.handleChannelClosed(channelId: "\(channelId)", userChannelId: "\(userChannelId)")
 
         // Funding txid is NOT close txid; defer payments row to handleCloseTxidResolved
 
@@ -2849,273 +2833,52 @@ class AppState {
         ])
     }
 
-    // MARK: - Splice Pending
+    // MARK: - Splice Coordination
 
-    private func handleSplicePending(
-        channelId: ChannelId,
-        userChannelId: UserChannelId,
-        newFundingTxo: OutPoint,
-        ackToken: EventAckToken? = nil
-    ) {
-        AuditService.log("SPLICE_PENDING", data: [
-            "channel_id": "\(channelId)",
-            "user_channel_id": "\(userChannelId)",
-            "funding_txo": "\(newFundingTxo)"
-        ])
-
-        let txidStr = "\(newFundingTxo.txid)"
-        nodeService.refreshChannels()
-        let receipt = SpliceEventReceipt(
-            kind: .negotiated, userChannelId: userChannelId, channelId: channelId,
-            identityTxid: txidStr, funding: newFundingTxo, channels: nodeService.channels
+    private func makeSpliceCoordinator() -> SpliceCoordinator {
+        SpliceCoordinator(
+            node: LDKSpliceNodeAdapter(nodeService: nodeService),
+            chain: ChainSpliceAdapter(
+                lookupURLs: { [weak self] in self?.chainLookupURLs ?? [] },
+                broadcastChecker: spliceBroadcastChecker
+            ),
+            host: AppStateSpliceHost(appState: self)
         )
-        guard persistSpliceEvent(receipt, ackToken: ackToken, lspSplice: expectsLspSplice) else { return }
-        // The recorder matched this event to the operation that started it. A replay for a
-        // finished or unknown operation must not take over the in-memory splice state or monitor.
-        guard (try? databaseService?.spliceRepo.isPendingSplice(txid: txidStr)) == true else {
-            if (try? databaseService?.spliceRepo.isLspSplice(txid: txidStr)) == true {
-                // The LSP's own splice: no Move of the user's, so only the funding and the balances
-                // change.
-                saveFunding(newFundingTxo)
-                refreshBalances()
-                updateStableBalances()
-                return
-            }
-            AuditService.log("SPLICE_TXID_UNMATCHED", data: [
-                "channel_id": "\(channelId)",
-                "user_channel_id": "\(userChannelId)",
-                "txid": txidStr
-            ])
-            return
-        }
-
-        saveFunding(newFundingTxo)
-        isSweeping = true
-        spliceTxid = txidStr
-        pendingSplice = nil
-        refreshBalances()
-        updateStableBalances()
-        statusMessage = "Splice pending"
-        startSpliceConfirmationMonitor(txid: txidStr)
     }
 
     /// Where the extension notes the LSP's splice push.
     @ObservationIgnored var lspSpliceDefaults = UserDefaults(suiteName: Constants.appGroupIdentifier)
-
-    private var expectsLspSplice: Bool {
-        SpliceOwnership.expectsLspSplice(lspSpliceDefaults, moveInFlight: pendingSplice != nil)
-    }
-
-    /// Commits a splice event before NodeService acknowledges it; on failure the event stays in
-    /// LDK and is redelivered. `lspSplice` says the splice is known to be the LSP's.
-    @discardableResult
-    private func persistSpliceEvent(
-        _ receipt: SpliceEventReceipt?,
-        ackToken: EventAckToken?,
-        lspSplice: Bool = false
-    ) -> Bool {
-        guard let receipt else { return true }
-        do {
-            guard let databaseService else {
-                throw DatabaseError.executeFailed("Database unavailable for splice history")
-            }
-            if let change = try databaseService.spliceRepo.recordEvent(receipt, lspSplice: lspSplice) {
-                let name = switch change {
-                case .negotiated: "LSP_SPLICE_NEGOTIATED"
-                case .locked: "LSP_SPLICE_LOCKED"
-                case .wasSpliceOut: "LSP_SPLICE_WAS_SPLICE_OUT"
-                }
-                AuditService.log(name, data: [
-                    "channel_id": receipt.channelId,
-                    "user_channel_id": receipt.userChannelId,
-                    "txid": receipt.fundingTxid ?? ""
-                ])
-            }
-            return true
-        } catch {
-            ackToken?.shouldAck = false
-            AuditService.log("SPLICE_EVENT_PERSIST_FAILED", data: [
-                "event_key": receipt.eventKey,
-                "error": error.localizedDescription
-            ])
-            return false
-        }
-    }
-
-    // MARK: - Splice Negotiation Failure & State Teardown
-
-    private func teardownSpliceState(
-        channelId: ChannelId,
-        capturedTxid: String?,
-        userChannelId: UserChannelId? = nil,
-        reason: String? = nil
-    ) {
-        isSweeping = false
-        spliceConfirmationTask?.cancel()
-        spliceConfirmationTask = nil
-        monitoredSpliceTxid = nil
-        pendingSplice = nil
-        if let capturedTxid {
-            if spliceTxid == capturedTxid {
-                spliceTxid = nil
-            }
-        } else {
-            spliceTxid = nil
-        }
-        sweepOnchainStart = 0
-        var logData = ["channel_id": "\(channelId)"]
-        if let capturedTxid {
-            logData["splice_txid"] = capturedTxid
-        }
-        if let userChannelId {
-            logData["user_channel_id"] = "\(userChannelId)"
-        }
-        if let reason {
-            logData["reason"] = reason
-        }
-        AuditService.log("SPLICE_FAILED", data: logData)
-        statusMessage = "Splice failed"
-    }
 
     func handleSpliceNegotiationFailed(
         channelId: ChannelId,
         userChannelId: UserChannelId,
         ackToken: EventAckToken? = nil
     ) {
-        do {
-            guard let databaseService else {
-                throw DatabaseError.executeFailed("Database unavailable for splice recovery")
-            }
-            let capturedTxid = try spliceTxid ?? databaseService.spliceRepo.getPendingSpliceTxid()
-            if let capturedTxid, !capturedTxid.isEmpty {
-                // Persist before returning to NodeService: the network check can outlive
-                // this event, lose connectivity, or be interrupted by a process restart.
-                try databaseService.spliceRepo.deferFailureCheck(
-                    txid: capturedTxid, channelId: "\(channelId)", userChannelId: "\(userChannelId)"
-                )
-                Task { [weak self] in await self?.retryPendingSpliceFailureChecks() }
-            } else if expectsLspSplice {
-                // No Move of the app's own is in flight and the LSP's splice is expected, so the
-                // negotiation that failed is taken to be the LSP's. A Move left without its
-                // transaction expires on its own after 10 minutes, unless an LSP splice named it:
-                // then it waits until that splice locks, at most a day from the first one that did.
-                AuditService.log("LSP_SPLICE_FAILED", data: [
-                    "channel_id": "\(channelId)",
-                    "user_channel_id": "\(userChannelId)"
-                ])
-            } else if try databaseService.spliceRepo.lspSpliceHoldsFailableSplice(rowId: pendingSplice?.rowId) {
-                // An LSP splice named the Move, so the negotiation that failed is not the Move's:
-                // it stays pending until that splice locks.
-                AuditService.log("LSP_SPLICE_FAILED", data: [
-                    "channel_id": "\(channelId)",
-                    "user_channel_id": "\(userChannelId)"
-                ])
-            } else {
-                guard databaseService.spliceRepo.failPendingSplice(rowId: pendingSplice?.rowId) else {
-                    throw DatabaseError.executeFailed("Could not persist splice failure")
-                }
-                teardownSpliceState(channelId: channelId, capturedTxid: nil, userChannelId: userChannelId)
-            }
-        } catch {
-            ackToken?.shouldAck = false
-            AuditService.log("SPLICE_FAILURE_QUEUE_FAILED", data: ["error": error.localizedDescription])
-        }
+        spliceCoordinator.handleSpliceNegotiationFailed(
+            channelId: "\(channelId)",
+            userChannelId: "\(userChannelId)",
+            ackToken: ackToken
+        )
     }
 
-    private var isCheckingSpliceFailures = false
-
-    /// A splice can't complete once its channel has closed. Queues the check that fails it if its
-    /// tx never reached the network, so it stops blocking Move and on-chain sends (#467).
     func checkSpliceOfClosedChannel(txid: String, channelId: String, userChannelId: String) {
-        do {
-            try databaseService?.spliceRepo.deferFailureCheck(
-                txid: txid, channelId: channelId, userChannelId: userChannelId
-            )
-        } catch {
-            AuditService.log("SPLICE_FAILURE_QUEUE_FAILED", data: ["error": error.localizedDescription])
-            return
-        }
-        Task { [weak self] in await self?.retryPendingSpliceFailureChecks() }
+        spliceCoordinator.checkSpliceOfClosedChannel(txid: txid, channelId: channelId, userChannelId: userChannelId)
     }
 
     func retryPendingSpliceFailureChecks() async {
-        guard !isCheckingSpliceFailures, let databaseService else { return }
-        isCheckingSpliceFailures = true
-        defer { isCheckingSpliceFailures = false }
-        do {
-            let checks = try databaseService.spliceRepo.pendingFailureChecks()
-            let results = await checks.boundedConcurrentMap { [self, urls = chainLookupURLs] in
-                await (spliceGeneration, spliceBroadcastChecker.checkStatus(txid: $0.txid, endpointURLs: urls))
-            }
-            for (check, (capturedGeneration, status)) in zip(checks, results) {
-                // A reset or a new splice can happen across the await. Leave the obligation
-                // intact for a later pass; this result must not tear down newer state.
-                guard !Task.isCancelled, self.databaseService === databaseService,
-                      spliceGeneration == capturedGeneration else { continue }
-                switch status {
-                case .exists:
-                    try databaseService.spliceRepo.clearFailureCheck(txid: check.txid)
-                    AuditService.log("SPLICE_FAILED_IGNORED_STALE", data: ["splice_txid": check.txid])
-                case .inconclusive:
-                    AuditService.log("SPLICE_FAILED_CHECK_INCONCLUSIVE", data: ["splice_txid": check.txid])
-                case .notFound:
-                    let failed = try databaseService.spliceRepo.failUnbroadcastSplice(txid: check.txid)
-                    if failed && spliceTxid == check.txid {
-                        teardownSpliceState(
-                            channelId: check.channelId,
-                            capturedTxid: check.txid,
-                            userChannelId: check.userChannelId,
-                            reason: "txid_never_broadcast"
-                        )
-                    }
-                }
-            }
-        } catch {
-            AuditService.log("SPLICE_FAILURE_REPLAY_FAILED", data: ["error": error.localizedDescription])
-        }
+        await spliceCoordinator.retryPendingSpliceFailureChecks()
     }
 
-    private var spliceGeneration: UInt64 = 0
-
-    /// Blocks a spend that would consume sats owed to the LSP (#322, #344). When the position is
-    /// above par the backing sats beyond the target belong to the LSP until a stability
-    /// payment settles them. Spends covered by the native balance or by the stable target itself
-    /// always pass — only a spend that exhausts the target eats the surplus. Fails open when no trusted
-    /// price is available — the same "never block money movement on a missing price" rule the stability
-    /// timer follows.
     func ensureNoUnsettledSurplus(
         amountSats: UInt64,
         price overridePrice: Double? = nil,
         outboundCapacityMsat: UInt64? = nil
     ) throws {
-        let sc = stableChannel
-        guard sc.isStableReceiver, !sc.userChannelId.isEmpty else { return }
-        let price = overridePrice ?? priceService.accountingPrice
-        guard price > 0.0 else { return }
-        if StabilityService.spendConsumesLspSurplus(sc, price: price, amountSats: amountSats) {
-            let matchingChannel = nodeService.channels.first(where: {
-                $0.isChannelReady && (!sc.userChannelId.isEmpty ? $0.userChannelId == sc.userChannelId : true)
-            })
-            if matchingChannel == nil, !sc.userChannelId.isEmpty {
-                AuditService.log("UNSETTLED_SURPLUS_NO_MATCHING_CHANNEL", data: [
-                    "user_channel_id": sc.userChannelId,
-                    "total_channels": "\(nodeService.channels.count)"
-                ])
-            }
-            // When remaining residue cannot be settled via keysend (e.g. only unspendable channel
-            // reserve remains or next outbound HTLC limit is 0), release the guard so user funds
-            // are not trapped. Note: This releases sends even if reserve sats are owed to the LSP
-            // — a bounded, deliberate trade-off so user funds never become permanently stuck.
-            let capacity = outboundCapacityMsat ?? matchingChannel.map {
-                min($0.outboundCapacityMsat, $0.nextOutboundHtlcLimitMsat)
-            }
-            if let capacity, capacity == 0 {
-                return
-            }
-            let owedUsd = BitcoinUnits.usd(sats: sc.backingSats, price: price)
-                - sc.expectedUSD.amount
-            throw StabilitySpendError.surplusSettling(owedUSD: owedUsd)
-        }
+        try spliceCoordinator.ensureNoUnsettledSurplus(
+            amountSats: amountSats,
+            price: overridePrice,
+            outboundCapacityMsat: outboundCapacityMsat
+        )
     }
 
     func ensureNoUnsettledSurplus(
@@ -3123,7 +2886,7 @@ class AppState {
         price overridePrice: Double? = nil,
         outboundCapacityMsat: UInt64? = nil
     ) throws {
-        try ensureNoUnsettledSurplus(
+        try spliceCoordinator.ensureNoUnsettledSurplus(
             amountSats: amountMsat / 1000,
             price: overridePrice,
             outboundCapacityMsat: outboundCapacityMsat
@@ -3131,125 +2894,19 @@ class AppState {
     }
 
     func beginSpliceOut(amountSats: UInt64, address: String, channel: SpliceChannelIdentity) throws {
-        guard !isSweeping else {
-            throw SpliceOperationError.inProgress
-        }
-        try ensureNoUnsettledSurplus(amountSats: amountSats)
-        guard let db = databaseService else {
-            throw SpliceOperationError.databaseUnavailable
-        }
-        // Persist before the native call so the operation survives a process
-        // restart: on mainnet spliceNegotiated can arrive minutes after the
-        // user taps send, and without a durable row the splice would vanish
-        // from history (and from Stable USD accounting) if the app died first.
-        // The channel identity is saved with the row so its events can only match this operation.
-        do {
-            try lockSplice(
-                SpliceStartRequest(
-                    paymentType: .spliceOut,
-                    amountSats: amountSats,
-                    price: accountingBTCPrice,
-                    address: address,
-                    selfSend: db.onchainRepo.isOwnReceiveAddress(
-                        address, currentReceiveAddress: transactionLinkService.onchainReceiveAddress
-                    ),
-                    channel: channel
-                ),
-                database: db
-            )
-        } catch {
-            AuditService.log("SPLICE_OUT_PERSISTENCE_FAILED", data: [
-                "address": address,
-                "amount_sats": "\(amountSats)",
-                "error": error.localizedDescription
-            ])
-            throw SpliceOperationError.persistenceFailed(underlyingDescription: error.localizedDescription)
-        }
-        spliceGeneration &+= 1
-        statusMessage = "Move pending..."
+        try spliceCoordinator.beginSpliceOut(amountSats: amountSats, address: address, channel: channel)
     }
 
-    /// Saves the splice's row and takes the splice lock: the first half of the one start sequence
-    /// (`SpliceStartService`) for splice-out sends and sweeps.
-    private func lockSplice(_ request: SpliceStartRequest, database: DatabaseService) throws {
-        let rowId = try SpliceStartService(spliceRepo: database.spliceRepo).record(request)
-        isSweeping = true
-        pendingSplice = PendingSplice(
-            paymentType: request.paymentType,
-            amountSats: request.amountSats,
-            address: request.address,
-            rowId: rowId
-        )
-    }
-
-    /// Asks the node to start the locked splice: the second half of the one start sequence. A
-    /// failed call releases the lock and fails the saved row.
     func startLockedSplice(_ nativeCall: () throws -> Void) throws {
-        do {
-            try nativeCall()
-        } catch {
-            cancelPendingSpliceStart()
-            throw error
-        }
-        spliceStartAccepted()
+        try spliceCoordinator.startLockedSplice(nativeCall)
     }
 
-    /// The node accepted the splice just started; older overdue attempts on its channel are dead.
     func spliceStartAccepted() {
-        guard let rowId = pendingSplice?.rowId, let databaseService else { return }
-        SpliceStartService(spliceRepo: databaseService.spliceRepo).accepted(rowId: rowId)
+        spliceCoordinator.spliceStartAccepted()
     }
 
     func cancelPendingSpliceStart() {
-        guard spliceTxid == nil else { return }
-        isSweeping = false
-        // The initiation row was persisted before the native call; the native
-        // call failed, so mark that (NULL-txid) row failed. Failed rows are
-        // terminal — no later event can stamp or resurrect them.
-        if let pendingSplice, let databaseService {
-            SpliceStartService(spliceRepo: databaseService.spliceRepo).failed(rowId: pendingSplice.rowId)
-        }
-        pendingSplice = nil
-        statusMessage = ""
-    }
-
-    private func startSpliceConfirmationMonitor(txid: String) {
-        let normalizedTxid = txid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedTxid.isEmpty else { return }
-        if monitoredSpliceTxid == normalizedTxid, spliceConfirmationTask != nil {
-            return
-        }
-
-        spliceConfirmationTask?.cancel()
-        monitoredSpliceTxid = normalizedTxid
-        let monitorGeneration = spliceGeneration
-        spliceConfirmationTask = Task { [weak self] in
-            // Sync once per confirmed txid, not every retry: completion can stay deferred for
-            // reasons unrelated to wallet freshness (e.g. no trusted price yet).
-            var walletSyncedForThisTxid = false
-            while !Task.isCancelled {
-                guard let self else { return }
-                if await self.isTxConfirmed(normalizedTxid) {
-                    // Sync the on-chain wallet before accounting for completion, or the enlarged
-                    // Lightning balance can be read alongside a stale on-chain balance and briefly
-                    // double-count the spliced amount.
-                    if !walletSyncedForThisTxid {
-                        let nodeService = self.nodeService
-                        walletSyncedForThisTxid = await Task.detached(priority: .utility) {
-                            (try? nodeService.syncWallets()) != nil
-                        }.value
-                    }
-                    if walletSyncedForThisTxid,
-                       self.completeConfirmedSplice(
-                           txid: normalizedTxid,
-                           expectedGeneration: monitorGeneration
-                       ) {
-                        return
-                    }
-                }
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
-            }
-        }
+        spliceCoordinator.cancelPendingSpliceStart()
     }
 
     nonisolated static func shouldSkipGenerationBumpOnResume(
@@ -3257,169 +2914,24 @@ class AppState {
         monitoredTxid: String?,
         resumedTxid: String?
     ) -> Bool {
-        let normalizedResumed = resumedTxid?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return monitorActive && monitoredTxid != nil && monitoredTxid == normalizedResumed
+        SpliceEngine.shouldSkipGenerationBumpOnResume(
+            monitorActive: monitorActive,
+            monitoredTxid: monitoredTxid,
+            resumedTxid: resumedTxid
+        )
     }
 
-    /// A lock restored for a pre-negotiation row outlives that row's expiry only in memory; drop it
-    /// once the row is gone. A failed check reads as "still pending".
     private func releaseStaleSpliceLock() {
-        let shouldRelease = SpliceCompletionPolicy.shouldReleaseStaleLock(
-            isSweeping: isSweeping,
-            hasSpliceTxid: spliceTxid != nil,
-            isMonitoringConfirmation: spliceConfirmationTask != nil,
-            hasPendingSpliceRow: isSweeping ? (try? databaseService?.spliceRepo.hasPendingSplice()) : nil
-        )
-        guard shouldRelease else { return }
-        isSweeping = false
-        pendingSplice = nil
-        AuditService.log("SPLICE_STALE_LOCK_RELEASED", data: [:])
+        spliceCoordinator.releaseStaleSpliceLock()
     }
 
     private func resumePendingSpliceConfirmation() {
-        retryDeferredTradeResponses()
-        Task { [weak self] in await self?.retryPendingSpliceFailureChecks() }
-        guard let spliceRepo = databaseService?.spliceRepo else { return }
-        do {
-            let channels = nodeService.channels
-            let liveFunding: (String, String) -> (txid: String, vout: UInt32)? = { userChannelId, channelId in
-                SpliceEventReceipt.liveFunding(in: channels, userChannelId: userChannelId, channelId: channelId)
-                    .map { (txid: $0.txid, vout: $0.vout) }
-            }
-            try spliceRepo.recoverReadyEvents(liveFunding: liveFunding)
-            try spliceRepo.recoverUnboundNegotiations(liveFunding: liveFunding)
-        } catch {
-            AuditService.log("SPLICE_READY_RECOVERY_FAILED", data: ["error": error.localizedDescription])
-        }
-        guard let hasSplice = try? spliceRepo.hasPendingSplice() else { return }
-        guard hasSplice else {
-            releaseStaleSpliceLock()
-            return
-        }
-        // A saved pre-negotiation operation still blocks a second splice after restart, even
-        // before its txid has arrived.
-        isSweeping = true
-        guard let txid = (try? spliceRepo.getPendingSpliceTxid()) ?? nil else { return }
-        // No channel is left: the splice's channel closed, maybe while the app was not running.
-        if nodeService.isRunning, nodeService.channels.isEmpty {
-            checkSpliceOfClosedChannel(txid: txid, channelId: "", userChannelId: "")
-        }
-        let alreadyMonitoring = Self.shouldSkipGenerationBumpOnResume(
-            monitorActive: spliceConfirmationTask != nil,
-            monitoredTxid: monitoredSpliceTxid,
-            resumedTxid: txid
-        )
-        if !alreadyMonitoring {
-            spliceGeneration &+= 1
-        }
-        spliceTxid = txid
-        startSpliceConfirmationMonitor(txid: txid)
-    }
-
-    private func isTxConfirmed(_ txid: String) async -> Bool {
-        let lookup = try? await TxConfirmationResolver.singlePass(chainURLs: chainLookupURLs).status(for: txid)
-        guard case .found(let status)? = lookup else {
-            AuditService.log("SPLICE_CONFIRMATION_CHECK_FAILED", data: ["txid": txid])
-            return false
-        }
-        return status.blockHeight != nil
+        spliceCoordinator.resumePendingSpliceConfirmation()
     }
 
     @discardableResult
-    func completeConfirmedSplice(
-        txid: String,
-        expectedGeneration: UInt64
-    ) -> Bool {
-        let completion = databaseService.map { SpliceCompletionService(databaseService: $0) }
-        completion?.recoverAssignments()
-        let price = accountingBTCPrice
-        guard price > 0.0 else {
-            // Defer: without a trusted price, don't finalize or clear state. Retry on next tick.
-            AuditService.log("SPLICE_RECONCILE_DEFERRED", data: ["txid": txid, "reason": "no_trusted_price"])
-            return false
-        }
-
-        refreshBalances()
-        updateStableBalances()
-
-        // Reconcile stable books FIRST, before marking row completed.
-        guard let completion else { return false }
-        let repair: StabilityService.RepairResult?
-        do {
-            repair = try completion.reconcileBooks(&stableChannel, price: price)
-        } catch {
-            if case DatabaseError.missingChannelRow = error {
-                // Recreate the row from in-memory state; the next tick reconciles against it.
-                saveChannelToDB()
-            }
-            AuditService.log("SPLICE_RECONCILE_DEFERRED", data: [
-                "txid": txid,
-                "reason": "persistence_failed",
-                "error": error.localizedDescription
-            ])
-            return false
-        }
-        if let repair {
-            stableChannel.lastStabilityPayment = Int64(Date().timeIntervalSince1970)
-            AuditService.log("SPLICE_OUT_STABLE_DEDUCTED", data: [
-                "usd_deducted": "\(repair.usdDeducted)",
-                "new_expected_usd": "\(stableChannel.expectedUSD.amount)",
-                "btc_price": "\(price)"
-            ])
-        }
-        saveChannelToDB(preserveBacking: true)
-
-        // A self-send splice-out raises the on-chain balance by its own amount; advance the frozen
-        // deposit-detector baseline (persisted) before the row completes and the lock clears, so
-        // neither the next tick nor a relaunch after a crash in between records that rise as a
-        // phantom deposit. Absorbed once per txid, so a retry does not add it again.
-        if spliceGeneration == expectedGeneration, let baseline = completion.selfSendBaseline(
-            txid: txid,
-            baseline: depositBaseline,
-            onchainSats: onchainBalanceSats,
-            currentReceiveAddress: transactionLinkService.onchainReceiveAddress
-        ) {
-            depositBaseline.absorbSelfSend(txid: txid, sats: baseline)
-        }
-
-        let completed = completion.completeRow(txid: txid)
-        guard completed else {
-            AuditService.log("SPLICE_COMPLETE_DEFERRED", data: [
-                "txid": txid,
-                "reason": "db_not_completed"
-            ])
-            return false
-        }
-        // History only reloads when this epoch moves; bump to ensure confirmation badge updates.
-        notifyPaymentsChanged()
-        refreshBalances()
-        updateStableBalances()
-
-        if spliceGeneration == expectedGeneration {
-            isSweeping = false
-            pendingSplice = nil
-            sweepOnchainStart = 0
-            if spliceTxid == txid {
-                spliceTxid = nil
-            }
-            monitoredSpliceTxid = nil
-            spliceConfirmationTask = nil
-            statusMessage = "Move confirmed"
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                if self?.statusMessage == "Move confirmed" {
-                    self?.statusMessage = ""
-                }
-            }
-        } else {
-            AuditService.log("SPLICE_CONFIRM_STALE_GENERATION", data: ["txid": txid])
-        }
-
-        AuditService.log("SPLICE_CONFIRMED", data: [
-            "txid": txid,
-            "completed_row": "\(completed)"
-        ])
-        return true
+    func completeConfirmedSplice(txid: String, expectedGeneration: UInt64) -> Bool {
+        spliceCoordinator.completeConfirmedSplice(txid: txid, expectedGeneration: expectedGeneration)
     }
 
     // MARK: - Stability Timer
@@ -3781,75 +3293,7 @@ class AppState {
     }
 
     func sweepToChannel() {
-        guard !isSweeping else {
-            statusMessage = "Sweep already in progress"
-            return
-        }
-        isSweeping = true
-        statusMessage = "Starting move..."
-
-        // No suspension before the row is saved: the stale-lock release frees a lock without one.
-        guard let channel = Self.moveChannel(in: nodeService.channels) else {
-            statusMessage = channelPresence.hasReadyChannel
-                ? "Move is available once the channel confirms"
-                : "No ready channel"
-            isSweeping = false
-            return
-        }
-        guard let balances = nodeService.balances() else {
-            statusMessage = "Could not read balances"
-            isSweeping = false
-            return
-        }
-
-        let spendable = balances.spendableOnchainBalanceSats
-        guard spendable > 0 else {
-            statusMessage = "Insufficient onchain balance"
-            isSweeping = false
-            return
-        }
-        let sweepAmount = spendable
-
-        // Persist before the native call so spliceNegotiated always has a
-        // row to stamp with the txid, even if the event is delivered before
-        // spliceInWithAll returns (and so the operation survives a restart).
-        let request = SpliceStartRequest(
-            paymentType: .spliceIn,
-            amountSats: sweepAmount,
-            price: spotOrBookedPrice,
-            channel: SpliceChannelIdentity(
-                userChannelId: channel.userChannelId,
-                channelId: channel.channelId,
-                previousFundingTxid: channel.fundingTxo?.txid
-            )
-        )
-        guard let databaseService, (try? lockSplice(request, database: databaseService)) != nil else {
-            statusMessage = "Could not save pending move — move not started"
-            isSweeping = false
-            return
-        }
-
-        do {
-            try startLockedSplice {
-                try nodeService.spliceInWithAll(
-                    userChannelId: channel.userChannelId,
-                    counterpartyNodeId: channel.counterpartyNodeId
-                )
-            }
-            sweepOnchainStart = balances.totalOnchainBalanceSats
-            spliceGeneration &+= 1
-            statusMessage = "Moving all onchain funds to channel..."
-
-            AuditService.log("SWEEP_TO_CHANNEL", data: [
-                "amount_sats": "\(sweepAmount)",
-                "mode": "splice_in_with_all"
-            ])
-        } catch {
-            statusMessage = "Sweep failed: \(error.localizedDescription)"
-            AuditService.log("SWEEP_FAILED", data: [
-                "error": error.localizedDescription
-            ])
-        }
+        spliceCoordinator.sweepToChannel()
     }
 
     /// Starts the node with the current chainURL and, on an Esplora fee-rate estimation
