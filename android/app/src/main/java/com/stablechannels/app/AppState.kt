@@ -4333,8 +4333,12 @@ class AppState(private val context: Context) : ViewModel() {
             val preimage = KeysendPreimage.random()
             val claimed =
                 try {
-                    databaseService?.claimPendingSend(amountMsat, price, preimage.paymentId)
-                        ?: false
+                    databaseService?.claimPendingSend(
+                        amountMsat,
+                        price,
+                        preimage.paymentId,
+                        sc.userChannelId.ifEmpty { null },
+                    ) ?: false
                 } catch (e: Exception) {
                     AuditService.log(
                         "STABILITY_PAYMENT_FAILED",
@@ -4580,9 +4584,52 @@ class AppState(private val context: Context) : ViewModel() {
         }
 
         val sc = _stableChannel.value
-        if (sc.userChannelId.isEmpty()) {
+        // The debit belongs to the channel that claimed the send, not to whichever is current now;
+        // a marker saved by an older build names none and falls back to the current one.
+        val userChannelId = pending.userChannelId ?: sc.userChannelId
+        if (userChannelId.isEmpty()) {
             FCMService.flagPendingPayment(context)
             return false
+        }
+        val amountUsd =
+            (pending.amountMsat.toDouble() / 1000 / Constants.SATS_IN_BTC) * pending.price
+        val channelGone =
+            try {
+                pending.userChannelId != null && db.loadChannel(userChannelId) == null
+            } catch (_: Exception) {
+                return false
+            }
+        if (channelGone) {
+            // The channel that paid it has closed and its books went with it. The payment is
+            // recorded for history; no other channel's backing pays for it.
+            return try {
+                db.recordPaymentAndMaybeUpdateBacking(
+                    paymentId = pendingPaymentId,
+                    paymentType = "stability",
+                    direction = "sent",
+                    amountMsat = pending.amountMsat,
+                    amountUSD = amountUsd,
+                    btcPrice = pending.price,
+                    userChannelId = userChannelId,
+                )
+                db.clearPendingSendIfSame(pending)
+                AuditService.log(
+                    "STABILITY_PAYMENT_CHANNEL_GONE",
+                    mapOf(
+                        "payment_id" to pendingPaymentId,
+                        "user_channel_id" to userChannelId,
+                        "amount_msat" to pending.amountMsat,
+                    ),
+                )
+                true
+            } catch (e: Exception) {
+                FCMService.flagPendingPayment(context)
+                AuditService.log(
+                    "STABILITY_PAYMENT_RECONCILE_FAILED",
+                    mapOf("error" to (e.message ?: "")),
+                )
+                false
+            }
         }
 
         return try {
@@ -4593,13 +4640,12 @@ class AppState(private val context: Context) : ViewModel() {
                         paymentType = "stability",
                         direction = "sent",
                         amountMsat = pending.amountMsat,
-                        amountUSD =
-                            (pending.amountMsat.toDouble() / 1000 / Constants.SATS_IN_BTC) *
-                                pending.price,
+                        amountUSD = amountUsd,
                         btcPrice = pending.price,
-                        counterparty = sc.counterparty,
-                        userChannelId = sc.userChannelId,
+                        counterparty = sc.counterparty.takeIf { userChannelId == sc.userChannelId },
+                        userChannelId = userChannelId,
                         backingDeltaSats = -(pending.amountMsat / 1000),
+                        touchChannelTimestamp = userChannelId == sc.userChannelId,
                     )
                 persistence.backingSats
                     ?: throw IllegalStateException(
