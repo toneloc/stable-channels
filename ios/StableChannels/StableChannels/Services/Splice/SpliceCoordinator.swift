@@ -33,7 +33,7 @@ final class SpliceCoordinator {
     }
 
     var expectsLspSplice: Bool {
-        SpliceOwnership.expectsLspSplice(host.lspSpliceDefaults, moveInFlight: host.pendingSplice != nil)
+        host.expectsLspSplice(moveInFlight: host.pendingSplice != nil)
     }
 
     func stopMonitoring() {
@@ -118,21 +118,17 @@ final class SpliceCoordinator {
         host.statusMessage = "Starting move..."
 
         guard let channel = SpliceEngine.moveTargetChannel(in: node.channels) else {
-            host.statusMessage = host.hasReadyChannel
-                ? "Move is available once the channel confirms"
-                : "No ready channel"
-            host.isSweeping = false
-            return
+            return failSweep(
+                host.hasReadyChannel
+                    ? "Move is available once the channel confirms"
+                    : "No ready channel"
+            )
         }
         guard let balances = node.spendableAndTotalOnchainSats() else {
-            host.statusMessage = "Could not read balances"
-            host.isSweeping = false
-            return
+            return failSweep("Could not read balances")
         }
         guard balances.spendable > 0 else {
-            host.statusMessage = "Insufficient onchain balance"
-            host.isSweeping = false
-            return
+            return failSweep("Insufficient onchain balance")
         }
         let sweepAmount = balances.spendable
         let request = SpliceStartRequest(
@@ -146,9 +142,7 @@ final class SpliceCoordinator {
             )
         )
         guard let store = host.currentStore(), (try? lockSplice(request, store: store)) != nil else {
-            host.statusMessage = "Could not save pending move — move not started"
-            host.isSweeping = false
-            return
+            return failSweep("Could not save pending move — move not started")
         }
 
         do {
@@ -169,6 +163,11 @@ final class SpliceCoordinator {
             host.statusMessage = "Sweep failed: \(error.localizedDescription)"
             auditLog("SWEEP_FAILED", ["error": error.localizedDescription])
         }
+    }
+
+    private func failSweep(_ message: String) {
+        host.statusMessage = message
+        host.isSweeping = false
     }
 
     func lockSplice(_ request: SpliceStartRequest, store: any SpliceStorePort) throws {

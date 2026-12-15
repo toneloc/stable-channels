@@ -327,7 +327,7 @@ class AppState {
         return ud?.bool(forKey: BalanceCacheKey.hasReadyChannel) ?? false
     }()
 
-    /// A channel Move can splice into (`moveChannel(in:)`).
+    /// A channel Move can splice into (`SpliceEngine.moveTargetChannel(in:)`).
     var canMoveToChannel = false
 
     var pendingOutboundSend: BalanceCalculator.PendingOutboundSend = {
@@ -2909,23 +2909,12 @@ class AppState {
         spliceCoordinator.cancelPendingSpliceStart()
     }
 
-    nonisolated static func shouldSkipGenerationBumpOnResume(
-        monitorActive: Bool,
-        monitoredTxid: String?,
-        resumedTxid: String?
-    ) -> Bool {
-        SpliceEngine.shouldSkipGenerationBumpOnResume(
-            monitorActive: monitorActive,
-            monitoredTxid: monitoredTxid,
-            resumedTxid: resumedTxid
-        )
-    }
-
     private func releaseStaleSpliceLock() {
         spliceCoordinator.releaseStaleSpliceLock()
     }
 
     private func resumePendingSpliceConfirmation() {
+        retryDeferredTradeResponses()
         spliceCoordinator.resumePendingSpliceConfirmation()
     }
 
@@ -3284,13 +3273,6 @@ class AppState {
     }
 
     // MARK: - Sweep to Channel
-
-    /// The channel Move splices into: ready, with its funding confirmed. A zero-conf channel is ready
-    /// before its funding reaches the chain, and a splice of it could then never be broadcast (#467).
-    nonisolated static func moveChannel(in channels: [ChannelDetails]) -> ChannelDetails? {
-        channels
-            .first { ChannelPresence.isMoveTarget(isChannelReady: $0.isChannelReady, confirmations: $0.confirmations) }
-    }
 
     func sweepToChannel() {
         spliceCoordinator.sweepToChannel()

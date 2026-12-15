@@ -9,7 +9,6 @@ struct SpliceChannelSnapshot: Equatable {
     let outboundCapacityMsat: UInt64
     let nextOutboundHtlcLimitMsat: UInt64
     let confirmations: UInt32?
-    let channelValueSats: UInt64
     let fundingTxid: String?
     let fundingVout: UInt32?
 }

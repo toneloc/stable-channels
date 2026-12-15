@@ -28,6 +28,19 @@ protocol SpliceChainPort {
     func isTxConfirmed(_ txid: String) async -> Bool
 }
 
+/// Outcome of persisting an inbound splice or channel-ready event via `SpliceStorePort`.
+struct SpliceEventPersistenceResult: Equatable {
+    let change: LspSpliceChange?
+    let eventKey: String
+    let resolvedTxid: String
+}
+
+/// Preserves the resolved event key when `SpliceStorePort` fails to persist an event.
+struct SpliceEventPersistFailure: Error {
+    let eventKey: String
+    let underlying: Error
+}
+
 /// Durable storage for splice failure tracking, row locking, and confirmation reconciliation.
 @MainActor
 protocol SpliceStorePort: AnyObject {
@@ -38,13 +51,13 @@ protocol SpliceStorePort: AnyObject {
         userChannelId: String,
         outpoint: SpliceOutpoint,
         lspSplice: Bool
-    ) throws -> LspSpliceChange?
+    ) throws -> SpliceEventPersistenceResult
     func recordReadyEvent(
         channelId: String,
         userChannelId: String,
         outpoint: SpliceOutpoint?,
         lspSplice: Bool
-    ) throws -> LspSpliceChange?
+    ) throws -> SpliceEventPersistenceResult
     func getPendingSpliceTxid() throws -> String?
     func getPendingSpliceTxid(userChannelId: String, channelId: String) throws -> String?
     func deferFailureCheck(txid: String, channelId: String, userChannelId: String) throws
@@ -89,9 +102,9 @@ protocol SpliceStateHost: AnyObject {
     var stableChannel: StableChannel { get set }
     var onchainBalanceSats: UInt64 { get }
     var onchainReceiveAddress: String? { get }
-    var lspSpliceDefaults: UserDefaults? { get }
     var depositBaseline: OnchainDepositBaseline { get }
 
+    func expectsLspSplice(moveInFlight: Bool) -> Bool
     func currentStore() -> (any SpliceStorePort)?
     func saveFunding(_ outpoint: SpliceOutpoint)
     func refreshBalancesAndPosition()

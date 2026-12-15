@@ -108,7 +108,8 @@ extension SpliceCoordinator {
             repair = try store.reconcileBooks(&channel, price: price)
         } catch {
             if case DatabaseError.missingChannelRow = error {
-                host.saveChannelToDB(preserveBacking: true)
+                // Recreate the row from in-memory state so the next poll can reconcile and complete.
+                host.saveChannelToDB(preserveBacking: false)
             }
             auditLog("SPLICE_RECONCILE_DEFERRED", [
                 "txid": txid,

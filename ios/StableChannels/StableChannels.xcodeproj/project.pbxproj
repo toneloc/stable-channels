@@ -259,6 +259,9 @@
 		49D13059527F63344795B77C /* HomeSavingsSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D213CA84EA308A42C9AB71 /* HomeSavingsSectionView.swift */; };
 		49D14393B7D122254E3EBBD4 /* HomeNotificationBannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D27DDAAF62D43344798ADC /* HomeNotificationBannerView.swift */; };
 		49D1E98B36290E1046BCBD0C /* ActionButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D2229F078D1812443B9072 /* ActionButton.swift */; };
+		49D2846130D1412D0027A836 /* SpliceFailureHandling.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D2846030D1412D0027A836 /* SpliceFailureHandling.swift */; };
+		49D2846230D1412D0027A836 /* AppStateSpliceHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D2845E30D1412D0027A836 /* AppStateSpliceHost.swift */; };
+		49D2846330D1412D0027A836 /* LiveSpliceStoreAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D2845F30D1412D0027A836 /* LiveSpliceStoreAdapter.swift */; };
 		49D4DB062FD02F400074ACD2 /* CloseTxidResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D4DB052FD02F400074ACD2 /* CloseTxidResolver.swift */; };
 		49D4DB092FD02F4E0074ACD2 /* CloseTxidResolverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D4DB072FD02F4E0074ACD2 /* CloseTxidResolverTests.swift */; };
 		49D4DB0A2FD02F4E0074ACD2 /* DatabaseServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D4DB082FD02F4E0074ACD2 /* DatabaseServiceTests.swift */; };
@@ -686,6 +689,9 @@
 		49D213CA84EA308A42C9AB71 /* HomeSavingsSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeSavingsSectionView.swift; sourceTree = "<group>"; };
 		49D2229F078D1812443B9072 /* ActionButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionButton.swift; sourceTree = "<group>"; };
 		49D27DDAAF62D43344798ADC /* HomeNotificationBannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeNotificationBannerView.swift; sourceTree = "<group>"; };
+		49D2845E30D1412D0027A836 /* AppStateSpliceHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStateSpliceHost.swift; sourceTree = "<group>"; };
+		49D2845F30D1412D0027A836 /* LiveSpliceStoreAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveSpliceStoreAdapter.swift; sourceTree = "<group>"; };
+		49D2846030D1412D0027A836 /* SpliceFailureHandling.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceFailureHandling.swift; sourceTree = "<group>"; };
 		49D2E016357DA1F64326A795 /* HomeActionButtonsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeActionButtonsView.swift; sourceTree = "<group>"; };
 		49D4DB052FD02F400074ACD2 /* CloseTxidResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloseTxidResolver.swift; sourceTree = "<group>"; };
 		49D4DB072FD02F4E0074ACD2 /* CloseTxidResolverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloseTxidResolverTests.swift; sourceTree = "<group>"; };
@@ -1202,12 +1208,15 @@
 		49B22AB030983C0000447D17 /* Splice */ = {
 			isa = PBXGroup;
 			children = (
+				49D2845E30D1412D0027A836 /* AppStateSpliceHost.swift */,
+				49D2845F30D1412D0027A836 /* LiveSpliceStoreAdapter.swift */,
 				499531CE30CFFDF70095AB7C /* SpliceAppAdapters.swift */,
 				490A1332304F1467005CDA39 /* SpliceBroadcastChecker.swift */,
 				49B22A9E30983AF200447D17 /* SpliceCompletionService.swift */,
 				499531CF30CFFDF70095AB7C /* SpliceConfirmationMonitor.swift */,
 				499531D030CFFDF70095AB7C /* SpliceCoordinator.swift */,
 				499531D130CFFDF70095AB7C /* SpliceEventHandling.swift */,
+				49D2846030D1412D0027A836 /* SpliceFailureHandling.swift */,
 				499531D230CFFDF70095AB7C /* SplicePorts.swift */,
 				49B22A9F30983AF200447D17 /* SpliceStartService.swift */,
 			);
@@ -1885,6 +1894,9 @@
 				49DDD00A3054000100B5A146 /* HomeBalanceSectionView.swift in Sources */,
 				49DDD00C3054000100B5A146 /* HomeSyncStatusSectionView.swift in Sources */,
 				49DDD0103054000100B5A146 /* BookRepairPolicy.swift in Sources */,
+				49D2846130D1412D0027A836 /* SpliceFailureHandling.swift in Sources */,
+				49D2846230D1412D0027A836 /* AppStateSpliceHost.swift in Sources */,
+				49D2846330D1412D0027A836 /* LiveSpliceStoreAdapter.swift in Sources */,
 				498CE37B30B5EACE009D89F5 /* LspBackingPolicy.swift in Sources */,
 				49DDD0123054000100B5A146 /* StabilityRepairProtocols.swift in Sources */,
 				494A93673095FD9F00CC0FF5 /* EmailCapture.swift in Sources */,

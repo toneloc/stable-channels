@@ -60,8 +60,12 @@ final class SendChannelSpendPolicyTests: XCTestCase {
         let notReady = createChannel(id: "not-ready", outboundSats: 1_000, isReady: false)
         let confirmed = createChannel(id: "confirmed", outboundSats: 1_000, confirmations: 1)
 
-        XCTAssertNil(AppState.moveChannel(in: [unconfirmed, notReady]))
-        XCTAssertEqual(AppState.moveChannel(in: [unconfirmed, confirmed])?.channelId, "confirmed")
+        let snapshots = [unconfirmed, notReady].map(SpliceChannelSnapshot.init)
+        XCTAssertNil(SpliceEngine.moveTargetChannel(in: snapshots))
+        XCTAssertEqual(
+            SpliceEngine.moveTargetChannel(in: [unconfirmed, confirmed].map(SpliceChannelSnapshot.init))?.channelId,
+            "confirmed"
+        )
     }
 
     func testAvailableSpendableSats_lightningAggregatesChannels() throws {

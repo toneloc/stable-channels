@@ -49,7 +49,6 @@ final class SpliceCoordinatorTests: XCTestCase {
             outboundCapacityMsat: 100_000_000,
             nextOutboundHtlcLimitMsat: 100_000_000,
             confirmations: 0,
-            channelValueSats: 200_000,
             fundingTxid: "fund-0",
             fundingVout: 0
         )
@@ -66,7 +65,6 @@ final class SpliceCoordinatorTests: XCTestCase {
             outboundCapacityMsat: 100_000_000,
             nextOutboundHtlcLimitMsat: 100_000_000,
             confirmations: 3,
-            channelValueSats: 200_000,
             fundingTxid: "fund-0",
             fundingVout: 0
         )
@@ -171,7 +169,13 @@ final class SpliceCoordinatorTests: XCTestCase {
         let host = FakeSpliceStateHost()
         let store = host.fakeStore
         var events: [(String, [String: String])] = []
-        let coordinator = SpliceCoordinator(node: node, chain: chain, host: host, auditLog: { events.append(($0, $1)) })
+        let coordinator = SpliceCoordinator(
+            node: node,
+            chain: chain,
+            host: host,
+            auditLog: { events.append(($0, $1)) },
+            nowSecs: { 1_700_000_000 }
+        )
 
         host.isSweeping = true
         host.spliceTxid = "tx-1"
@@ -182,6 +186,7 @@ final class SpliceCoordinatorTests: XCTestCase {
         XCTAssertTrue(events.contains { $0.0 == "SPLICE_RECONCILE_DEFERRED" && $0.1["reason"] == "no_trusted_price" })
 
         host.accountingBTCPrice = 100_000.0
+        host.stableChannel.expectedUSD = USD(amount: 90.0)
         store.reconcileResult = StabilityService.RepairResult(
             overflowSats: 10_000, usdDeducted: 10.0, oldExpectedUSD: 100.0, newExpectedUSD: 90.0
         )
@@ -190,11 +195,60 @@ final class SpliceCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.completeConfirmedSplice(txid: "tx-1", expectedGeneration: 0))
         XCTAssertFalse(host.isSweeping)
         XCTAssertNil(host.spliceTxid)
+        XCTAssertEqual(host.stableChannel.expectedUSD.amount, 90.0, accuracy: 1e-9)
+        XCTAssertEqual(host.stableChannel.lastStabilityPayment, 1_700_000_000)
+        XCTAssertEqual(host.saveChannelCalls, [true])
         XCTAssertEqual(host.absorbedBaselines.count, 1)
         XCTAssertEqual(host.absorbedBaselines.first?.sats, 75_000)
         XCTAssertEqual(store.completedTxids, ["tx-1"])
         XCTAssertEqual(host.statusMessage, "Move confirmed")
         XCTAssertEqual(host.clearStatusScheduledCount, 1)
+    }
+
+    func testCompleteConfirmedSpliceRecreatesMissingChannelRowBeforeNextCompletion() {
+        let node = FakeSpliceNode()
+        let chain = FakeSpliceChain()
+        let host = FakeSpliceStateHost()
+        let store = host.fakeStore
+        let coordinator = SpliceCoordinator(node: node, chain: chain, host: host)
+
+        host.isSweeping = true
+        host.spliceTxid = "tx-missing-row"
+        store.reconcileError = DatabaseError.missingChannelRow("user-chan-1")
+
+        XCTAssertFalse(coordinator.completeConfirmedSplice(txid: "tx-missing-row", expectedGeneration: 0))
+        XCTAssertEqual(host.saveChannelCalls, [false])
+        XCTAssertTrue(host.isSweeping)
+
+        store.reconcileError = nil
+        XCTAssertTrue(coordinator.completeConfirmedSplice(txid: "tx-missing-row", expectedGeneration: 0))
+        XCTAssertEqual(host.saveChannelCalls, [false, true])
+        XCTAssertFalse(host.isSweeping)
+        XCTAssertEqual(store.completedTxids, ["tx-missing-row"])
+    }
+
+    func testBeginSpliceOutRejectsSpendThatConsumesUnsettledLspSurplus() {
+        let node = FakeSpliceNode()
+        let chain = FakeSpliceChain()
+        let host = FakeSpliceStateHost()
+        let coordinator = SpliceCoordinator(node: node, chain: chain, host: host)
+
+        host.stableChannel.expectedUSD = USD(amount: 50.0)
+        host.stableChannel.backingSats = 100_000
+        host.stableChannel.stableReceiverBTC = Bitcoin(sats: 100_000)
+
+        XCTAssertThrowsError(try coordinator.beginSpliceOut(
+            amountSats: 60_000,
+            address: "bc1qtest",
+            channel: channelIdentity
+        )) { error in
+            guard case StabilitySpendError.surplusSettling(let owedUSD) = error else {
+                return XCTFail("Expected surplusSettling, got \(error)")
+            }
+            XCTAssertEqual(owedUSD, 50.0, accuracy: 1e-9)
+        }
+        XCTAssertFalse(host.isSweeping)
+        XCTAssertTrue(host.fakeStore.recordedStarts.isEmpty)
     }
 
     func testResumePendingSpliceConfirmationReleasesStaleLockAndResumesActiveTxid() {

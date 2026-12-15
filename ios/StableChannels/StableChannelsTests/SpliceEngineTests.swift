@@ -20,7 +20,6 @@ final class SpliceEngineTests: XCTestCase {
             outboundCapacityMsat: outboundMsat,
             nextOutboundHtlcLimitMsat: htlcLimitMsat,
             confirmations: confirmations,
-            channelValueSats: 200_000,
             fundingTxid: fundingTxid,
             fundingVout: fundingVout
         )
@@ -124,6 +123,9 @@ final class SpliceEngineTests: XCTestCase {
 
     func testShouldSkipGenerationBumpOnResume() {
         XCTAssertTrue(SpliceEngine.shouldSkipGenerationBumpOnResume(
+            monitorActive: true, monitoredTxid: "tx-1", resumedTxid: "tx-1"
+        ))
+        XCTAssertTrue(SpliceEngine.shouldSkipGenerationBumpOnResume(
             monitorActive: true, monitoredTxid: "tx-1", resumedTxid: " tx-1\n"
         ))
         XCTAssertFalse(SpliceEngine.shouldSkipGenerationBumpOnResume(
@@ -131,6 +133,9 @@ final class SpliceEngineTests: XCTestCase {
         ))
         XCTAssertFalse(SpliceEngine.shouldSkipGenerationBumpOnResume(
             monitorActive: true, monitoredTxid: "tx-1", resumedTxid: "tx-2"
+        ))
+        XCTAssertFalse(SpliceEngine.shouldSkipGenerationBumpOnResume(
+            monitorActive: true, monitoredTxid: nil, resumedTxid: "tx-1"
         ))
     }
 }

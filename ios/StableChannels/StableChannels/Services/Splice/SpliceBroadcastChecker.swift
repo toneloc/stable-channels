@@ -60,13 +60,20 @@ public final class SpliceBroadcastChecker: SpliceBroadcastChecking, Sendable {
         }
         guard !requests.isEmpty else { return .inconclusive }
 
+        guard retries > 0 else { return .inconclusive }
+
         for attempt in 0..<retries {
             let outcome = await queryAttempt(requests: requests, normalizedTxid: normalizedTxid)
-            if outcome == .exists {
+            switch outcome {
+            case .exists:
                 return .exists
-            }
-            if attempt == retries - 1 {
-                return outcome
+            case .inconclusive:
+                // Never treat a transient failure followed by a 404 as proof the tx never broadcast.
+                return .inconclusive
+            case .notFound:
+                if attempt == retries - 1 {
+                    return .notFound
+                }
             }
             do {
                 try await sleeper(retryDelayNanoseconds)
@@ -83,16 +90,7 @@ public final class SpliceBroadcastChecker: SpliceBroadcastChecking, Sendable {
         requests: [(baseURL: String, url: URL)],
         normalizedTxid: String
     ) async -> TxBroadcastStatus {
-        if requests.count == 1, let single = requests.first {
-            let result = await fetchEndpoint(url: single.url, baseURL: single.baseURL, normalizedTxid: normalizedTxid)
-            switch result {
-            case .exists: return .exists
-            case .notFound: return .notFound
-            case .error: return .inconclusive
-            }
-        }
-
-        return await withTaskGroup(of: EndpointOutcome.self) { group in
+        await withTaskGroup(of: EndpointOutcome.self) { group in
             for item in requests {
                 group.addTask {
                     await self.fetchEndpoint(url: item.url, baseURL: item.baseURL, normalizedTxid: normalizedTxid)

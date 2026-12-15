@@ -17,7 +17,6 @@ final class FakeSpliceNode: SpliceNodePort {
             outboundCapacityMsat: 100_000_000,
             nextOutboundHtlcLimitMsat: 100_000_000,
             confirmations: 6,
-            channelValueSats: 200_000,
             fundingTxid: "fund-0",
             fundingVout: 0
         )
@@ -60,7 +59,10 @@ final class FakeSpliceStore: SpliceStorePort {
     var lspSpliceTxids: Set<String> = []
     var lspSpliceChangeResult: LspSpliceChange?
     var recordEventError: Error?
+    var recordedNegotiatedEvents: [(channelId: String, userChannelId: String, outpoint: SpliceOutpoint)] = []
     var recordedReadyEvents: [(channelId: String, userChannelId: String, outpoint: SpliceOutpoint?)] = []
+    var resolvedEventTxidOverride: String?
+    var resolvedEventKeyOverride: String?
     var pendingTxid: String?
     var pendingTxidByChannel: [String: String] = [:]
     var deferredFailureChecks: [PendingSpliceFailureCheck] = []
@@ -90,13 +92,21 @@ final class FakeSpliceStore: SpliceStorePort {
     func isLspSplice(txid: String) throws -> Bool { lspSpliceTxids.contains(txid) }
 
     func recordNegotiatedEvent(
-        channelId _: String,
-        userChannelId _: String,
-        outpoint _: SpliceOutpoint,
+        channelId: String,
+        userChannelId: String,
+        outpoint: SpliceOutpoint,
         lspSplice _: Bool
-    ) throws -> LspSpliceChange? {
-        if let recordEventError { throw recordEventError }
-        return lspSpliceChangeResult
+    ) throws -> SpliceEventPersistenceResult {
+        let key = resolvedEventKeyOverride ?? "negotiated:\(userChannelId):\(channelId):\(outpoint.txid)"
+        if let recordEventError {
+            throw SpliceEventPersistFailure(eventKey: key, underlying: recordEventError)
+        }
+        recordedNegotiatedEvents.append((channelId, userChannelId, outpoint))
+        return SpliceEventPersistenceResult(
+            change: lspSpliceChangeResult,
+            eventKey: key,
+            resolvedTxid: resolvedEventTxidOverride ?? outpoint.txid
+        )
     }
 
     func recordReadyEvent(
@@ -104,10 +114,18 @@ final class FakeSpliceStore: SpliceStorePort {
         userChannelId: String,
         outpoint: SpliceOutpoint?,
         lspSplice _: Bool
-    ) throws -> LspSpliceChange? {
-        if let recordEventError { throw recordEventError }
+    ) throws -> SpliceEventPersistenceResult {
+        let txid = resolvedEventTxidOverride ?? outpoint?.txid ?? "unknown"
+        let key = resolvedEventKeyOverride ?? "ready:\(userChannelId):\(channelId):\(txid)"
+        if let recordEventError {
+            throw SpliceEventPersistFailure(eventKey: key, underlying: recordEventError)
+        }
         recordedReadyEvents.append((channelId, userChannelId, outpoint))
-        return lspSpliceChangeResult
+        return SpliceEventPersistenceResult(
+            change: lspSpliceChangeResult,
+            eventKey: key,
+            resolvedTxid: resolvedEventTxidOverride ?? outpoint?.txid ?? ""
+        )
     }
 
     func getPendingSpliceTxid() throws -> String? { pendingTxid }
@@ -203,7 +221,7 @@ final class FakeSpliceStateHost: SpliceStateHost {
     var stableChannel: StableChannel
     var onchainBalanceSats: UInt64 = 50_000
     var onchainReceiveAddress: String?
-    var lspSpliceDefaults: UserDefaults?
+    var expectsLspSpliceResult = false
     var depositBaseline = OnchainDepositBaseline(sats: 0, txids: nil)
 
     var savedFundings: [SpliceOutpoint] = []
@@ -224,6 +242,7 @@ final class FakeSpliceStateHost: SpliceStateHost {
         self.stableChannel = sc
     }
 
+    func expectsLspSplice(moveInFlight: Bool) -> Bool { !moveInFlight && expectsLspSpliceResult }
     func currentStore() -> (any SpliceStorePort)? { storeUnavailable ? nil : fakeStore }
     func saveFunding(_ outpoint: SpliceOutpoint) { savedFundings.append(outpoint) }
     func refreshBalancesAndPosition() { refreshCount += 1 }
