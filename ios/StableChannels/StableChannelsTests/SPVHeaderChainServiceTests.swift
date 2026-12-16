@@ -501,6 +501,50 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
         XCTAssertLessThan(elapsed, .milliseconds(600), "one by one takes ~1000 ms")
     }
 
+    func testRevalidationChecksPendingPaymentsAFewAtATime() async throws {
+        for index in 0..<20 {
+            _ = try recordPendingPayment(txid: "pending_timed_\(index)")
+            // Confirmed before the 12-block revalidation window so step 2 does not re-check them.
+            mockProvider.heightMap["pending_timed_\(index)"] = 80
+        }
+        mockProvider.mockCurrentHeight = 105
+        mockProvider.lookupDelayNanoseconds = 50_000_000
+
+        let start = ContinuousClock.now
+        await pollingService.revalidateRecentPayments()
+        let elapsed = ContinuousClock.now - start
+
+        print("PERF revalidate 20 pending x 50ms lookups: \(elapsed)")
+        XCTAssertEqual(mockProvider.lookupCount, 20)
+        XCTAssertLessThan(elapsed, .milliseconds(600), "one by one takes ~1000 ms")
+    }
+
+    func testRevalidationAppliesPendingOutcomesInPaymentOrder() async throws {
+        let first = try recordPendingPayment(txid: "pending_first")
+        _ = try recordPendingPayment(txid: "pending_failing")
+        let second = try recordPendingPayment(txid: "pending_second")
+        mockProvider.mockCurrentHeight = 105
+        mockProvider.heightMap = ["pending_first": 102, "pending_second": 103]
+        mockProvider.failingTxids = ["pending_failing"]
+        mockProvider.delayByTxid = ["pending_first": 120_000_000]
+        try db.rawSQL.execute("CREATE TABLE pending_update_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER)")
+        try db.rawSQL.execute("""
+            CREATE TRIGGER log_pending_update AFTER UPDATE ON payments
+            BEGIN INSERT INTO pending_update_log(pid) VALUES (NEW.id); END
+        """)
+        var results: [ConfirmationRefreshResult] = []
+        pollingService.onRefreshResult = { results.append($0) }
+
+        await pollingService.revalidateRecentPayments()
+
+        let logged = try db.rawSQL.query("SELECT pid FROM pending_update_log ORDER BY seq").map { $0.int64(0) }
+        let order = logged.reduce(into: [Int64]()) { if $0.last != $1 { $0.append($1) } }
+        XCTAssertEqual(order, [first, second])
+        XCTAssertEqual(results, [.completed(failedLookups: 1)])
+        XCTAssertEqual(try db.paymentRepo.getPayment(byId: first)?.confirmations, 4)
+        XCTAssertEqual(try db.paymentRepo.getPayment(byId: second)?.confirmations, 3)
+    }
+
     func testRefreshFetchesTipAndUpdatesConfirmations() async throws {
         let id = try recordPendingPayment(txid: "tx_refresh_ok")
         mockProvider.mockCurrentHeight = 105
@@ -680,7 +724,7 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
         let (gate, release) = AsyncStream<Void>.makeStream()
         let automaticProvider = MockTxConfirmationProvider()
         automaticProvider.lookupGate = gate
-        mockProvider.lookupDelayNanoseconds = 300_000_000
+        mockProvider.lookupDelayNanoseconds = 500_000_000
         pollingService = ConfirmationPollingService(
             databaseService: db,
             blockHeightService: blockHeightService,
@@ -730,7 +774,8 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
         let ids = try (0..<3).map { try recordPendingPayment(txid: "slow_\($0)") }
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HangingConfirmationURLProtocol.self]
-        let requestStopped = expectation(description: "Deadline cancels the underlying request")
+        let requestStopped = expectation(description: "Deadline cancels the underlying requests")
+        requestStopped.expectedFulfillmentCount = ids.count
         requestStopped.assertForOverFulfill = true
         HangingConfirmationURLProtocol.reset(requestStopped: requestStopped)
         let session = URLSession(configuration: config)
@@ -753,10 +798,10 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
         let result = try await pollingService.refresh()
         XCTAssertEqual(result, .timedOut)
         XCTAssertLessThan(start.duration(to: .now), .seconds(1))
-        XCTAssertEqual(HangingConfirmationURLProtocol.startedCount, 1)
+        XCTAssertEqual(HangingConfirmationURLProtocol.startedCount, ids.count)
         // URLSession can resume data(for:) before its protocol queue delivers stopLoading.
         await fulfillment(of: [requestStopped], timeout: 1)
-        XCTAssertEqual(HangingConfirmationURLProtocol.stoppedCount, 1)
+        XCTAssertEqual(HangingConfirmationURLProtocol.stoppedCount, ids.count)
         for id in ids {
             XCTAssertEqual(try db.paymentRepo.getPayment(byId: id)?.confirmations, 0)
         }
@@ -1135,6 +1180,62 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
         XCTAssertEqual(droppedReceives, ["tx_recv_gone": 100_000])
     }
 
+    func testRefreshResolvesMultiplePendingPaymentsConcurrently() async throws {
+        let txids = (0 ..< 8).map { "refresh_concurrent_\($0)" }
+        let ids = try txids.map { try recordPendingPayment(txid: $0) }
+        blockHeightService.setHeightSilently(105)
+        mockProvider.mockCurrentHeight = 105
+        for txid in txids {
+            mockProvider.heightMap[txid] = 103
+        }
+        mockProvider.lookupDelayNanoseconds = 100_000_000
+        pollingService = makePollingService(timeout: .seconds(5), manual: true)
+
+        let start = ContinuousClock.now
+        let result = try await pollingService.refresh()
+        let elapsed = start.duration(to: .now)
+
+        XCTAssertEqual(result, .completed(failedLookups: 0))
+        XCTAssertLessThan(elapsed, .milliseconds(550), "Expected concurrent bounded resolution, took \(elapsed)")
+        for id in ids {
+            XCTAssertEqual(try db.paymentRepo.getPayment(byId: id)?.confirmations, 3)
+        }
+    }
+
+    func testRetryRemovalChecksQueriesExplorersConcurrently() async throws {
+        let txids = (0 ..< 8).map { String(format: "%064x", $0 + 1) }
+        for txid in txids {
+            _ = try db.paymentRepo.recordPayment(
+                paymentId: "send-\(txid)",
+                paymentType: "onchain",
+                direction: "sent",
+                amountMsat: 50_000_000,
+                amountUSD: nil,
+                btcPrice: nil,
+                counterparty: nil,
+                status: "pending",
+                txid: txid
+            )
+            try db.paymentRepo.deferRemovalCheck(txid: txid)
+        }
+        let presence = DelayedStubTxPresence(known: false, delayNanoseconds: 100_000_000)
+        let service = ConfirmationPollingService(
+            databaseService: db,
+            blockHeightService: blockHeightService,
+            confirmationService: ConfirmationService(provider: mockProvider),
+            presenceProvider: presence
+        )
+
+        let start = ContinuousClock.now
+        await service.retryRemovalChecks()
+        let elapsed = start.duration(to: .now)
+
+        XCTAssertLessThan(elapsed, .milliseconds(550), "Expected concurrent removal checks, took \(elapsed)")
+        for txid in txids {
+            XCTAssertEqual(db.paymentRepo.payment(paymentId: "send-\(txid)")?.status, "failed")
+        }
+    }
+
     private func makePollingService(timeout: Duration, manual: Bool = false) -> ConfirmationPollingService {
         ConfirmationPollingService(
             databaseService: db,
@@ -1200,6 +1301,16 @@ private final class SettableTxPresence: TxPresenceProviding, @unchecked Sendable
 private struct StubTxPresence: TxPresenceProviding {
     let known: Bool?
     func isKnown(txid _: String) async -> Bool? { known }
+}
+
+private struct DelayedStubTxPresence: TxPresenceProviding {
+    let known: Bool?
+    let delayNanoseconds: UInt64
+
+    func isKnown(txid _: String) async -> Bool? {
+        try? await Task.sleep(nanoseconds: delayNanoseconds)
+        return known
+    }
 }
 
 final class HeaderChainPolicyTests: XCTestCase {

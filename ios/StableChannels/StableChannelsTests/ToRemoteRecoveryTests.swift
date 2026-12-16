@@ -91,7 +91,7 @@ final class ToRemoteRecoveryTests: XCTestCase {
         defaults = UserDefaults(suiteName: "ToRemoteRecoveryTests-\(UUID().uuidString)")
     }
 
-    private func recovery() -> ToRemoteRecovery {
+    private func recovery(usePrecomputedKeys: Bool = true) -> ToRemoteRecovery {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ToRemoteMockURLProtocol.self]
         let clock = clock
@@ -100,7 +100,8 @@ final class ToRemoteRecoveryTests: XCTestCase {
             chainURLs: ["https://esplora.test/api"],
             defaults: defaults,
             now: { clock },
-            log: { _, _ in }
+            log: { _, _ in },
+            precomputedKeys: usePrecomputedKeys ? (Self.seed, Self.keys) : nil
         )
     }
 
@@ -1502,5 +1503,45 @@ final class ToRemoteRecoveryTests: XCTestCase {
         XCTAssertNil(state.destination)
         XCTAssertNil(state.checkedFundingTxid)
         XCTAssertEqual(state.fundingTxid, other)
+    }
+
+    func testDerivesKeysFromSeedWithoutPrecomputedCache() async {
+        closePaysUs()
+        let recovery = recovery(usePrecomputedKeys: false)
+        await recovery.start(fundingTxid: funding, fundingVout: 0)
+        await runNow(recovery)
+        let found = await recovery.state.found
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.keyIndex, 45)
+    }
+
+    func testSettleDeduplicatesSharedCloseStatusAndSweepsBothOutputs() async {
+        // One close tx pays our key in two outputs; /status is fetched once for the shared close txid.
+        ToRemoteMockURLProtocol.routes["/api/tx/\(funding)"] =
+            "{\"vout\":[{\"scriptpubkey\":\"\(p2wsh)\",\"value\":200000}]}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(funding)/outspends"] =
+            "[{\"spent\":true,\"txid\":\"\(close)\",\"vin\":0,\"status\":{\"confirmed\":true}}]"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)"] =
+            "{\"vout\":[{\"scriptpubkey\":\"\(ours)\",\"value\":50000},{\"scriptpubkey\":\"\(ours)\",\"value\":60000}]}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)/outspends"] = "[{\"spent\":false},{\"spent\":false}]"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)/outspend/0"] = "{\"spent\":false}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)/outspend/1"] = "{\"spent\":false}"
+        ToRemoteMockURLProtocol.routes["/api/tx/\(close)/status"] = "{\"confirmed\":true}"
+
+        var recovery = recovery()
+        await recovery.start(fundingTxid: funding, fundingVout: 0)
+        await runNow(recovery)
+        var found = await recovery.state.found
+        XCTAssertEqual(found.count, 2)
+
+        ToRemoteMockURLProtocol.lock.withLock { ToRemoteMockURLProtocol.requested.removeAll() }
+        recovery = later(by: ToRemoteRecovery.settleIntervalSeconds)
+        await runNow(recovery)
+
+        let requested = ToRemoteMockURLProtocol.lock.withLock { ToRemoteMockURLProtocol.requested }
+        XCTAssertEqual(requested.filter { $0 == "/api/tx/\(close)/status" }.count, 1)
+        XCTAssertEqual(ToRemoteMockURLProtocol.posted.count, 2)
+        found = await recovery.state.found
+        XCTAssertTrue(found.allSatisfy { $0.swept == true })
     }
 }

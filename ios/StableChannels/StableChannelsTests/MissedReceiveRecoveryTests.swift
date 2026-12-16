@@ -532,6 +532,44 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
         print("PERF recordDepositCandidates 200 txids: \(insert)")
         print("PERF recordedReceiveSats 200 txids: \(lookup)")
     }
+
+    func testRecordMissedReceivesBatchSkipsInvalidAmountsAndDuplicates() throws {
+        try missed("existing_rx", 2_500)
+        var failures = 0
+        let batch: [(txid: String, sats: Int64)] = [
+            (txid: "existing_rx", sats: 2_500),
+            (txid: "bad_negative", sats: -5),
+            (txid: "batch_a", sats: 4_000),
+            (txid: "batch_b", sats: 6_500)
+        ]
+
+        let recorded = repo.recordMissedReceives(
+            batch,
+            price: 100_000,
+            address: "bc1qaddr",
+            sinceSecs: 0,
+            balanceCounts: { _ in false },
+            hasSpliceWithoutTxid: false,
+            onFailure: { _ in failures += 1 }
+        )
+
+        XCTAssertEqual(failures, 0)
+        XCTAssertEqual(recorded.map(\.txid), ["batch_a", "batch_b"])
+        XCTAssertEqual(
+            (try pending()).map { "\($0.txid ?? ""):\($0.sats)" }.sorted(),
+            ["batch_a:4000", "batch_b:6500", "existing_rx:2500"]
+        )
+
+        var corrected: [String] = []
+        repo.correctReceiveAmounts(
+            [(txid: "batch_a", sats: 4_200), (txid: "batch_b", sats: 6_700)],
+            onCorrected: { txid, _ in corrected.append(txid) },
+            onFailure: { _ in XCTFail("Unexpected correction failure") }
+        )
+        XCTAssertEqual(corrected, ["batch_a", "batch_b"])
+        XCTAssertEqual(service.paymentRepo.payment(txid: "batch_a")?.amountMsat, 4_200_000)
+        XCTAssertEqual(service.paymentRepo.payment(txid: "batch_b")?.amountMsat, 6_700_000)
+    }
 }
 
 /// The one "outputs paying an address" rule, shared by recovery, txid resolution and the
