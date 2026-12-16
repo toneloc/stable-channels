@@ -4841,33 +4841,24 @@ class AppState(private val context: Context) : ViewModel() {
                         httpClient.newCall(request).execute().use { response ->
                             if (response.isSuccessful) response.body?.string() else null
                         } ?: continue
-                    val price = priceService.currentPrice.value
-                    var recorded = false
-                    MissedReceiveRecovery.recentReceives(body, address, now).forEach { receive ->
-                        val rowId =
-                            db.recordMissedReceive(
-                                txid = receive.txid,
-                                amountSats = receive.sats,
-                                amountUSD =
-                                    if (price > 0) {
-                                        receive.sats.toDouble() / Constants.SATS_IN_BTC * price
-                                    } else null,
-                                btcPrice = price.takeIf { it > 0 },
-                                address = address,
-                                sinceSecs = now - MissedReceiveRecovery.WINDOW_SECS,
-                            )
-                        if (rowId != -1L) {
-                            recorded = true
-                            // Lets the balance-delta path see this txid already has a row, as the
-                            // websocket path does, instead of adding a second placeholder row.
-                            setLastReceiveTxid(receive.txid, address)
-                            AuditService.log(
-                                "ONCHAIN_RECEIVE_RECOVERED",
-                                mapOf("txid" to receive.txid, "sats" to receive.sats),
-                            )
-                        }
+                    val receives = MissedReceiveRecovery.recentReceives(body, address, now)
+                    val recorded =
+                        db.recordMissedReceives(
+                            receives = receives,
+                            btcPrice = priceService.currentPrice.value,
+                            address = address,
+                            sinceSecs = now - MissedReceiveRecovery.WINDOW_SECS,
+                        )
+                    recorded.forEach { receive ->
+                        // Lets the balance-delta path see this txid already has a row, as the
+                        // websocket path does, instead of adding a second placeholder row.
+                        setLastReceiveTxid(receive.txid, address)
+                        AuditService.log(
+                            "ONCHAIN_RECEIVE_RECOVERED",
+                            mapOf("txid" to receive.txid, "sats" to receive.sats),
+                        )
                     }
-                    if (recorded) notifyPaymentRecorded()
+                    if (recorded.isNotEmpty()) notifyPaymentRecorded()
                     return@launch
                 } catch (e: Exception) {
                     Log.w("AppState", "Missed receive check failed: ${e.message}")
