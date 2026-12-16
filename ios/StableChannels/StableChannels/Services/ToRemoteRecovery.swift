@@ -281,8 +281,6 @@ actor ToRemoteRecovery {
         var spenders: [Int: String] = [:]
         var confirmedCloses: Set<String> = []
         var spentIndices: [(index: Int, closeTxid: String, confirmed: Bool)] = []
-        var uniqueCloseTxids: [String] = []
-        var seenCloseTxids: Set<String> = []
         for index in indices {
             // A spend without its txid is no answer for this output.
             guard index < spends.count, let closeTxid = Self.spentBy(spends[index]) else { continue }
@@ -290,11 +288,9 @@ actor ToRemoteRecovery {
             let confirmed = Self.isSpentAndConfirmed(spends[index])
             if confirmed { confirmedCloses.insert(closeTxid) }
             spentIndices.append((index: index, closeTxid: closeTxid, confirmed: confirmed))
-            if seenCloseTxids.insert(closeTxid).inserted {
-                uniqueCloseTxids.append(closeTxid)
-            }
         }
-
+        var seenCloseTxids: Set<String> = []
+        let uniqueCloseTxids = spentIndices.map(\.closeTxid).filter { seenCloseTxids.insert($0).inserted }
         let fetchedCloses = await uniqueCloseTxids.boundedConcurrentMap { closeTxid in
             await self.fetchCloseOutputs(closeTxid, keys: keys)
         }
@@ -357,24 +353,15 @@ actor ToRemoteRecovery {
         // A tracked output was replaced when a confirmed close of another txid spends its funding output and its own
         // close is no longer confirmed, or no longer known. One seen confirmed, or swept, is kept: only a reorg or an
         // explorer that disagrees could name another spender.
-        var candidateTracked: [Output] = []
-        var candidateTxids: [String] = []
-        var seenCandidateTxids: Set<String> = []
-        for output in tracked {
+        let candidateTracked = tracked.filter { output in
             guard output.fundingTxid == txid, output.swept != true, output.closeConfirmed != true,
-                  let index = output.fundingVout.map(Int.init), let spender = spenders[index], spender != output.txid,
-                  Self.isSpentAndConfirmed(spends[index]) else { continue }
-            candidateTracked.append(output)
-            if seenCandidateTxids.insert(output.txid).inserted {
-                candidateTxids.append(output.txid)
-            }
+                  let index = output.fundingVout.map(Int.init), let spender = spenders[index], spender != output.txid
+            else { return false }
+            return Self.isSpentAndConfirmed(spends[index])
         }
-        let confirmedStatuses = await candidateTxids.boundedConcurrentMap { txid in
-            await self.isConfirmed(txid)
-        }
-        let confirmedByTxid = Dictionary(uniqueKeysWithValues: zip(candidateTxids, confirmedStatuses))
+        let confirmedByTxid = await confirmedStatuses(of: candidateTracked.map(\.txid))
         var replaced: Set<String> = []
-        for output in candidateTracked where confirmedByTxid[output.txid] == .some(false) {
+        for output in candidateTracked where confirmedByTxid[output.txid] == false {
             replaced.insert(output.outpoint)
         }
         return FundingSpend(
@@ -453,6 +440,17 @@ actor ToRemoteRecovery {
     }
 
     /// False when `txid` is unconfirmed or no explorer knows it, nil when none replies.
+    /// Whether each distinct txid is confirmed, looked up a few at a time; a txid no explorer
+    /// answered for is left out.
+    private func confirmedStatuses(of txids: [String]) async -> [String: Bool] {
+        var seen: Set<String> = []
+        let unique = txids.filter { seen.insert($0).inserted }
+        let statuses = await unique.boundedConcurrentMap { txid in await self.isConfirmed(txid) }
+        return Dictionary(uniqueKeysWithValues: zip(unique, statuses).compactMap { txid, status in
+            status.map { (txid, $0) }
+        })
+    }
+
     private nonisolated func isConfirmed(_ txid: String) async -> Bool? {
         guard let reply = await getJSON("/tx/\(txid)/status", emptyIfMissing: true) else { return nil }
         return (reply as? [String: Any])?["confirmed"] as? Bool == true
@@ -493,17 +491,9 @@ actor ToRemoteRecovery {
         let outspendProbes = await initialFound.boundedConcurrentMap { output in
             await self.probeOutspend(txid: output.txid, vout: output.vout)
         }
-        var unspentTxids: [String] = []
-        var seenUnspentTxids: Set<String> = []
-        for (output, probe) in zip(initialFound, outspendProbes) where probe == .unspent {
-            if seenUnspentTxids.insert(output.txid).inserted {
-                unspentTxids.append(output.txid)
-            }
-        }
-        let closeStatuses = await unspentTxids.boundedConcurrentMap { txid in
-            await self.isConfirmed(txid) == true
-        }
-        let confirmedCloseByTxid = Dictionary(uniqueKeysWithValues: zip(unspentTxids, closeStatuses))
+        let confirmedCloseByTxid = await confirmedStatuses(
+            of: zip(initialFound, outspendProbes).filter { $0.1 == .unspent }.map(\.0.txid)
+        )
 
         for (output, probe) in zip(initialFound, outspendProbes) {
             switch probe {

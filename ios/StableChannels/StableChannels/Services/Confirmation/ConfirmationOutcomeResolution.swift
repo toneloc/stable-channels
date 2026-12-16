@@ -7,7 +7,7 @@ extension ConfirmationPollingService {
         case failed
     }
 
-    func resolve(
+    private func resolve(
         payment: PaymentRecord,
         currentHeight: UInt32,
         using service: ConfirmationService? = nil,

@@ -3,7 +3,8 @@ import Foundation
 extension ConfirmationPollingService {
     /// Resolves pending payments concurrently (bounded) and applies each outcome in payment order as
     /// soon as it and every earlier one finished, so a deadline keeps what completed before it. After
-    /// a cancellation nothing is written: a cancelled lookup returns `.error`.
+    /// a cancellation nothing is written: a cancelled lookup returns `.error`. A "not found" may be
+    /// stale by then, so those rows are looked up again one at a time, each applied before the next.
     func resolvePendingPayments(
         _ pending: [PaymentRecord],
         currentHeight: UInt32,
@@ -12,22 +13,23 @@ extension ConfirmationPollingService {
         let activeService = service ?? confirmationService
         var anyUpdated = false
         var failedLookups = 0
-        _ = await pending.boundedConcurrentMap { payment in
-            await activeService.resolve(
-                payment: payment,
-                currentBlockHeight: currentHeight,
-                checksReceiveAddress: true
-            )
-        } inOrder: { payment, outcome in
+        func lookUp(_ payment: PaymentRecord) async -> ConfirmationOutcome {
+            await activeService.resolve(payment: payment, currentBlockHeight: currentHeight, checksReceiveAddress: true)
+        }
+        func apply(_ outcome: ConfirmationOutcome, _ payment: PaymentRecord) async {
             // applyResolvedOutcome writes nothing once the pass is cancelled.
             switch await applyResolvedOutcome(outcome, payment: payment, currentHeight: currentHeight, using: service) {
-            case .updated:
-                anyUpdated = true
-            case .failed:
-                failedLookups += 1
-            case .unchanged:
-                break
+            case .updated: anyUpdated = true
+            case .failed: failedLookups += 1
+            case .unchanged: break
             }
+        }
+        var absent: [PaymentRecord] = []
+        _ = await pending.boundedConcurrentMap { await lookUp($0) } inOrder: { payment, outcome in
+            if case .notFound = outcome { absent.append(payment) } else { await apply(outcome, payment) }
+        }
+        for payment in absent {
+            await apply(lookUp(payment), payment)
         }
         return (anyUpdated, failedLookups)
     }
@@ -74,7 +76,7 @@ extension ConfirmationPollingService {
                 )
             }
             // Commit all revalidation updates in a single transaction instead of per-row autocommits.
-            try databaseService.paymentRepo.inTransaction {
+            try databaseService.inTransaction {
                 for (payment, outcome) in zip(recentConfirmed, outcomes) {
                     if Task.isCancelled { return }
                     let stepResult = applyRevalidatedOutcome(outcome, payment: payment, currentHeight: currentHeight)

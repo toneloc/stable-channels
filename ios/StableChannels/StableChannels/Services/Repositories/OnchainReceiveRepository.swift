@@ -285,45 +285,6 @@ final class OnchainReceiveRepository {
         ) > 0
     }
 
-    /// Records a batch of missed receives, each in its own transaction (`recordMissedReceive`), so a
-    /// failed row rolls back alone and a row is returned only once its transaction committed. The splice
-    /// flag is read once; a failed read skips that row and is retried for the next. Nothing is recorded
-    /// while a splice has no txid.
-    func recordMissedReceives(
-        _ receives: [(txid: String, sats: Int64)],
-        price: Double,
-        address: String,
-        sinceSecs: Int64,
-        balanceCounts: (String) -> Bool,
-        hasSpliceWithoutTxid: () throws -> Bool,
-        onFailure: (Error) -> Void
-    ) -> [(txid: String, sats: Int64)] {
-        let btcPrice = OnchainAmount.storedPrice(price)
-        var spliceWithoutTxid: Bool?
-        var recorded: [(txid: String, sats: Int64)] = []
-        for receive in receives {
-            do {
-                let splice = try spliceWithoutTxid ?? hasSpliceWithoutTxid()
-                spliceWithoutTxid = splice
-                if splice { break }
-                let inserted = try recordMissedReceive(
-                    txid: receive.txid,
-                    amountSats: receive.sats,
-                    amountUSD: OnchainAmount.usd(sats: receive.sats, price: price),
-                    btcPrice: btcPrice,
-                    address: address,
-                    sinceSecs: sinceSecs,
-                    balanceCounted: balanceCounts(receive.txid),
-                    hasSpliceWithoutTxid: false
-                )
-                if inserted { recorded.append(receive) }
-            } catch {
-                onFailure(error)
-            }
-        }
-        return recorded
-    }
-
     /// Sets the receive row for [txid] to the node's amount, scaling its USD value with it. The row's
     /// amount came from the WebSocket feed.
     func correctReceiveAmount(txid: String, sats: Int64) throws {
@@ -339,27 +300,26 @@ final class OnchainReceiveRepository {
         )
     }
 
-    /// Applies multiple amount corrections inside one IMMEDIATE transaction, isolating per-row failures.
-    func correctReceiveAmounts(
-        _ corrections: [(txid: String, sats: Int64)],
-        onCorrected: (String, Int64) -> Void,
-        onFailure: (Error) -> Void
-    ) {
-        guard !corrections.isEmpty else { return }
+    /// Applies [corrections] in one transaction and returns those committed with the errors seen. A
+    /// row that fails alone is skipped; a failed commit returns none.
+    func correctReceiveAmounts(_ corrections: [(txid: String, sats: Int64)])
+        -> (corrected: [(txid: String, sats: Int64)], errors: [Error]) {
+        guard !corrections.isEmpty else { return ([], []) }
+        var corrected: [(txid: String, sats: Int64)] = []
+        var errors: [Error] = []
         do {
             try rawSQL.inTransaction(mode: "IMMEDIATE") {
-                for (txid, sats) in corrections {
+                for correction in corrections {
                     do {
-                        try correctReceiveAmount(txid: txid, sats: sats)
-                        onCorrected(txid, sats)
-                    } catch {
-                        onFailure(error)
-                    }
+                        try correctReceiveAmount(txid: correction.txid, sats: correction.sats)
+                        corrected.append(correction)
+                    } catch { errors.append(error) }
                 }
             }
         } catch {
-            onFailure(error)
+            return ([], errors + [error])
         }
+        return (corrected, errors)
     }
 
     /// Sats of the on-chain receives already recorded for [txids], by txid, failed ones excluded,

@@ -14,6 +14,8 @@ final class MockTxConfirmationProvider: TxConfirmationProvider, BlockHeightProvi
     var lookupDelayNanoseconds: UInt64 = 0
     /// Per-txid lookup latency, overriding `lookupDelayNanoseconds`.
     var delayByTxid: [String: UInt64] = [:]
+    /// Called with each txid once its lookup has its answer.
+    var afterLookup: ((String) -> Void)?
     /// When set, every tx lookup suspends until the stream finishes.
     var lookupGate: AsyncStream<Void>?
     private let lock = NSLock()
@@ -42,6 +44,7 @@ final class MockTxConfirmationProvider: TxConfirmationProvider, BlockHeightProvi
         if delay > 0 {
             try await Task.sleep(nanoseconds: delay)
         }
+        afterLookup?(txid)
         if fails {
             return .unavailable
         }
@@ -1049,6 +1052,34 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
         XCTAssertEqual(updateCount, 1)
     }
 
+    func testAbsentRowIsLookedUpAgainBeforeItFails() async throws {
+        let slow = try recordOnchain(paymentId: "slow", txid: "tx_slow", ageSeconds: Self.fifteenDays)
+        let back = try recordOnchain(
+            paymentId: "back",
+            direction: "received",
+            txid: "tx_back",
+            address: "bc1qexpected",
+            ageSeconds: Self.fifteenDays
+        )
+        // Newest first: the slow row comes before the one that reappears.
+        try db.rawSQL.execute("UPDATE payments SET created_at = created_at + 10 WHERE id = ?", params: [.integer(slow)])
+        pollingService.onReceiveDropped = { [weak self] txid, sats in self?.droppedReceives[txid] = sats }
+        mockProvider.mockCurrentHeight = 105
+        mockProvider.notFoundTxids = ["tx_back"]
+        mockProvider.delayByTxid = ["tx_slow": 100_000_000]
+        // tx_back is back in the mempool by the time the slow lookup answers.
+        mockProvider.afterLookup = { [mockProvider] txid in
+            if txid == "tx_slow" { mockProvider?.notFoundTxids = [] }
+        }
+
+        let result = try await pollingService.refresh()
+
+        XCTAssertEqual(result, .completed(failedLookups: 0))
+        XCTAssertEqual(try db.paymentRepo.getPayment(byId: slow)?.status, "pending")
+        XCTAssertEqual(try db.paymentRepo.getPayment(byId: back)?.status, "pending")
+        XCTAssertEqual(droppedReceives, [:])
+    }
+
     func testOutageLeavesStaleRowPollable() async throws {
         let id = try recordOnchain(paymentId: "outage", txid: "tx_outage", ageSeconds: Self.fifteenDays)
         mockProvider.mockCurrentHeight = 105
@@ -1226,13 +1257,14 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
         }
     }
 
-    func testRetryRemovalChecksQueriesExplorersConcurrently() async throws {
-        let txids = (0 ..< 8).map { String(format: "%064x", $0 + 1) }
-        for txid in txids {
+    func testQueuedRemovalKeepsReceiveThatReappearedDuringEarlierLookup() async throws {
+        let first = String(repeating: "a", count: 64)
+        let second = String(repeating: "b", count: 64)
+        for txid in [first, second] {
             _ = try db.paymentRepo.recordPayment(
-                paymentId: "send-\(txid)",
+                paymentId: "receive-\(txid)",
                 paymentType: "onchain",
-                direction: "sent",
+                direction: "received",
                 amountMsat: 50_000_000,
                 amountUSD: nil,
                 btcPrice: nil,
@@ -1242,22 +1274,18 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
             )
             try db.paymentRepo.deferRemovalCheck(txid: txid)
         }
-        let presence = DelayedStubTxPresence(known: false, delayNanoseconds: 100_000_000)
         let service = ConfirmationPollingService(
             databaseService: db,
             blockHeightService: blockHeightService,
             confirmationService: ConfirmationService(provider: mockProvider),
-            presenceProvider: presence
+            presenceProvider: ReappearingTxPresence(slowTxid: first)
         )
+        service.onReceiveDropped = { [weak self] txid, sats in self?.droppedReceives[txid] = sats }
 
-        let start = ContinuousClock.now
         await service.retryRemovalChecks()
-        let elapsed = start.duration(to: .now)
 
-        XCTAssertLessThan(elapsed, .milliseconds(550), "Expected concurrent removal checks, took \(elapsed)")
-        for txid in txids {
-            XCTAssertEqual(db.paymentRepo.payment(paymentId: "send-\(txid)")?.status, "failed")
-        }
+        XCTAssertEqual(db.paymentRepo.payment(paymentId: "receive-\(second)")?.status, "pending")
+        XCTAssertEqual(droppedReceives, [:], "an absence seen before the receive came back fails nothing")
     }
 
     private func makePollingService(timeout: Duration, manual: Bool = false) -> ConfirmationPollingService {
@@ -1327,13 +1355,22 @@ private struct StubTxPresence: TxPresenceProviding {
     func isKnown(txid _: String) async -> Bool? { known }
 }
 
-private struct DelayedStubTxPresence: TxPresenceProviding {
-    let known: Bool?
-    let delayNanoseconds: UInt64
+/// The slow txid's lookup is known; every other transaction is absent until it returns, as if it
+/// reappeared in the mempool while that lookup ran.
+private final class ReappearingTxPresence: TxPresenceProviding, @unchecked Sendable {
+    let slowTxid: String
+    private let lock = NSLock()
+    private var reappeared = false
 
-    func isKnown(txid _: String) async -> Bool? {
-        try? await Task.sleep(nanoseconds: delayNanoseconds)
-        return known
+    init(slowTxid: String) {
+        self.slowTxid = slowTxid
+    }
+
+    func isKnown(txid: String) async -> Bool? {
+        guard txid == slowTxid else { return lock.withLock { reappeared } }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        lock.withLock { reappeared = true }
+        return true
     }
 }
 

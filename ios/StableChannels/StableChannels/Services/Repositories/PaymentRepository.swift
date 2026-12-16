@@ -563,10 +563,6 @@ final class PaymentRepository {
         return paymentRecord(from: row)
     }
 
-    func inTransaction<T>(mode: String = "IMMEDIATE", _ body: () throws -> T) throws -> T {
-        try rawSQL.inTransaction(mode: mode, body)
-    }
-
     func updateConfirmations(
         paymentId: Int64,
         paymentType: String? = nil,

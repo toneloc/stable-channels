@@ -60,7 +60,7 @@ final class ConfirmationPollingService {
     let logger = Logger(subsystem: "com.stablechannels", category: "confirmation")
 
     /// True while a poll cycle is in progress, prevents concurrent runs.
-    private(set) var isPolling = false
+    private var isPolling = false
     /// Manual refreshes waiting for the in-flight cycle to finish.
     private var idleWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 

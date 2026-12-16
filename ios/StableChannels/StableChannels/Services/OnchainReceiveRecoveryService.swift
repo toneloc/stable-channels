@@ -46,13 +46,21 @@ final class OnchainReceiveRecoveryService {
                 resultParser: { EsploraTransaction.recentReceives(json: $0, address: address, nowSecs: now) }
             )
             guard let self, let receives, self.databaseService === databaseService else { return }
-            let recorded = databaseService.onchainRepo.recordMissedReceives(
-                receives.map { (txid: $0.txid, sats: $0.sats) },
-                price: price,
-                address: address,
-                sinceSecs: now - MissedReceiveRecovery.windowSeconds,
-                balanceCounts: balanceCounts,
-                hasSpliceWithoutTxid: databaseService.spliceRepo.hasPendingSpliceWithoutTxid,
+            let recorded = MissedReceiveRecovery.recordEach(
+                receives,
+                spliceWithoutTxid: databaseService.spliceRepo.hasPendingSpliceWithoutTxid,
+                record: { receive in
+                    try databaseService.onchainRepo.recordMissedReceive(
+                        txid: receive.txid,
+                        amountSats: receive.sats,
+                        amountUSD: OnchainAmount.usd(sats: receive.sats, price: price),
+                        btcPrice: OnchainAmount.storedPrice(price),
+                        address: address,
+                        sinceSecs: now - MissedReceiveRecovery.windowSeconds,
+                        balanceCounted: balanceCounts(receive.txid),
+                        hasSpliceWithoutTxid: false
+                    )
+                },
                 onFailure: { error in
                     AuditService.log("ONCHAIN_RECEIVE_RECOVERY_FAILED", data: ["error": "\(error)"])
                 }
