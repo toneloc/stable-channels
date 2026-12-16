@@ -60,7 +60,7 @@ final class ConfirmationPollingService {
     let logger = Logger(subsystem: "com.stablechannels", category: "confirmation")
 
     /// True while a poll cycle is in progress, prevents concurrent runs.
-    var isPolling = false
+    private(set) var isPolling = false
     /// Manual refreshes waiting for the in-flight cycle to finish.
     private var idleWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 
@@ -96,8 +96,7 @@ final class ConfirmationPollingService {
     /// Called by BlockHeightService whenever the chain tip changes.
     /// Also safe to call manually for an initial sync on app launch.
     func pollOnce() async {
-        guard !isPolling else { return }
-        isPolling = true
+        guard beginPass() else { return }
         defer { finishPass() }
 
         var anyUpdated = completeOrFailStalePlaceholders()
@@ -221,6 +220,13 @@ final class ConfirmationPollingService {
         if result.anyUpdated { anyUpdated = true }
         try Task.checkCancellation()
         return .completed(failedLookups: result.failedLookups)
+    }
+
+    /// Starts a pass unless one is running; the pass ends with `finishPass`.
+    func beginPass() -> Bool {
+        guard !isPolling else { return false }
+        isPolling = true
+        return true
     }
 
     func finishPass() {

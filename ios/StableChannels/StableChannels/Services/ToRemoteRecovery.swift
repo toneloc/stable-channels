@@ -87,15 +87,13 @@ actor ToRemoteRecovery {
         chainURLs: [String],
         defaults: UserDefaults = .standard,
         now: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 },
-        log: @escaping @Sendable (String, [String: Any]) -> Void = { AuditService.log($0, data: $1) },
-        precomputedKeys: (seed: Data, keys: ToRemoteKeys)? = nil
+        log: @escaping @Sendable (String, [String: Any]) -> Void = { AuditService.log($0, data: $1) }
     ) {
         self.session = session
         self.chainURLs = chainURLs
         self.defaults = defaults
         self.now = now
         self.log = log
-        self.cachedKeys = precomputedKeys
         state = defaults.data(forKey: Self.stateKey)
             .flatMap { try? JSONCoding.decode(State.self, from: $0) } ?? State()
         state = Self.cleaned(state)
@@ -297,7 +295,7 @@ actor ToRemoteRecovery {
             }
         }
 
-        let fetchedCloses = await boundedMap(uniqueCloseTxids) { closeTxid in
+        let fetchedCloses = await uniqueCloseTxids.boundedConcurrentMap { closeTxid in
             await self.fetchCloseOutputs(closeTxid, keys: keys)
         }
         var closeByTxid: [String: FetchedCloseTx] = [:]
@@ -310,7 +308,7 @@ actor ToRemoteRecovery {
             }
         }
 
-        let outspendsResults = await boundedMap(matchedCloseTxids) { closeTxid in
+        let outspendsResults = await matchedCloseTxids.boundedConcurrentMap { closeTxid in
             await self.fetchOutspendConfirmedFlags(closeTxid)
         }
         var confirmedOutspendsByTxid: [String: [Bool]] = [:]
@@ -371,7 +369,7 @@ actor ToRemoteRecovery {
                 candidateTxids.append(output.txid)
             }
         }
-        let confirmedStatuses = await boundedMap(candidateTxids) { txid in
+        let confirmedStatuses = await candidateTxids.boundedConcurrentMap { txid in
             await self.isConfirmed(txid)
         }
         let confirmedByTxid = Dictionary(uniqueKeysWithValues: zip(candidateTxids, confirmedStatuses))
@@ -406,28 +404,6 @@ actor ToRemoteRecovery {
         case confirmedSpent
         case unconfirmedSpent
         case unspent
-    }
-
-    private nonisolated func boundedMap<Item: Sendable, Value: Sendable>(
-        _ items: [Item],
-        maxConcurrent: Int = Constants.esploraMaxConcurrentLookups,
-        _ work: @escaping @Sendable (Item) async -> Value
-    ) async -> [Value] {
-        guard !items.isEmpty else { return [] }
-        let limit = max(1, maxConcurrent)
-        return await withTaskGroup(of: (Int, Value).self) { group in
-            var results = [Value?](repeating: nil, count: items.count)
-            for (index, item) in items.enumerated() {
-                if index >= limit, let finished = await group.next() {
-                    results[finished.0] = finished.1
-                }
-                group.addTask { await (index, work(item)) }
-            }
-            for await (done, value) in group {
-                results[done] = value
-            }
-            return results.map { $0! }
-        }
     }
 
     private nonisolated func fetchCloseOutputs(_ closeTxid: String, keys: ToRemoteKeys) async -> FetchedCloseTx? {
@@ -514,7 +490,7 @@ actor ToRemoteRecovery {
         // again.
         var swept: [Output] = []
         let initialFound = state.found
-        let outspendProbes = await boundedMap(initialFound) { output in
+        let outspendProbes = await initialFound.boundedConcurrentMap { output in
             await self.probeOutspend(txid: output.txid, vout: output.vout)
         }
         var unspentTxids: [String] = []
@@ -524,7 +500,7 @@ actor ToRemoteRecovery {
                 unspentTxids.append(output.txid)
             }
         }
-        let closeStatuses = await boundedMap(unspentTxids) { txid in
+        let closeStatuses = await unspentTxids.boundedConcurrentMap { txid in
             await self.isConfirmed(txid) == true
         }
         let confirmedCloseByTxid = Dictionary(uniqueKeysWithValues: zip(unspentTxids, closeStatuses))

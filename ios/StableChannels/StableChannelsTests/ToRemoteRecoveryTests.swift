@@ -91,7 +91,7 @@ final class ToRemoteRecoveryTests: XCTestCase {
         defaults = UserDefaults(suiteName: "ToRemoteRecoveryTests-\(UUID().uuidString)")
     }
 
-    private func recovery(usePrecomputedKeys: Bool = true) -> ToRemoteRecovery {
+    private func recovery() -> ToRemoteRecovery {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ToRemoteMockURLProtocol.self]
         let clock = clock
@@ -100,8 +100,7 @@ final class ToRemoteRecoveryTests: XCTestCase {
             chainURLs: ["https://esplora.test/api"],
             defaults: defaults,
             now: { clock },
-            log: { _, _ in },
-            precomputedKeys: usePrecomputedKeys ? (Self.seed, Self.keys) : nil
+            log: { _, _ in }
         )
     }
 
@@ -1503,16 +1502,6 @@ final class ToRemoteRecoveryTests: XCTestCase {
         XCTAssertNil(state.destination)
         XCTAssertNil(state.checkedFundingTxid)
         XCTAssertEqual(state.fundingTxid, other)
-    }
-
-    func testDerivesKeysFromSeedWithoutPrecomputedCache() async {
-        closePaysUs()
-        let recovery = recovery(usePrecomputedKeys: false)
-        await recovery.start(fundingTxid: funding, fundingVout: 0)
-        await runNow(recovery)
-        let found = await recovery.state.found
-        XCTAssertEqual(found.count, 1)
-        XCTAssertEqual(found.first?.keyIndex, 45)
     }
 
     func testSettleDeduplicatesSharedCloseStatusAndSweepsBothOutputs() async {

@@ -35,8 +35,7 @@ extension ConfirmationPollingService {
     /// Revalidates both pending payments and recently completed payments (last ~12 blocks)
     /// against Esplora. Triggered during an offline gap or reorg event.
     func revalidateRecentPayments(windowDepth: UInt32 = 12) async {
-        guard !isPolling else { return }
-        isPolling = true
+        guard beginPass() else { return }
         defer { finishPass() }
 
         var anyUpdated = completeOrFailStalePlaceholders()
