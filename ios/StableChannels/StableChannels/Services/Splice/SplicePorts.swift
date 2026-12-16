@@ -5,12 +5,6 @@ protocol SpliceEventAcking: AnyObject {
     func deferAcknowledgement()
 }
 
-extension EventAckToken: SpliceEventAcking {
-    func deferAcknowledgement() {
-        shouldAck = false
-    }
-}
-
 /// Lightning node operations and channel snapshots needed by `SpliceCoordinator`.
 protocol SpliceNodePort {
     var isRunning: Bool { get }
@@ -31,7 +25,6 @@ protocol SpliceChainPort {
 /// Outcome of persisting an inbound splice or channel-ready event via `SpliceStorePort`.
 struct SpliceEventPersistenceResult: Equatable {
     let change: LspSpliceChange?
-    let eventKey: String
     let resolvedTxid: String
 }
 
@@ -94,7 +87,6 @@ protocol SpliceStateHost: AnyObject {
     var isSweeping: Bool { get set }
     var spliceTxid: String? { get set }
     var pendingSplice: PendingSplice? { get set }
-    var sweepOnchainStart: UInt64 { get set }
     var statusMessage: String { get set }
     var hasReadyChannel: Bool { get }
     var accountingBTCPrice: Double { get }
@@ -106,6 +98,7 @@ protocol SpliceStateHost: AnyObject {
 
     func expectsLspSplice(moveInFlight: Bool) -> Bool
     func currentStore() -> (any SpliceStorePort)?
+    func clearStoreCache()
     func saveFunding(_ outpoint: SpliceOutpoint)
     func refreshBalancesAndPosition()
     func saveChannelToDB(preserveBacking: Bool)

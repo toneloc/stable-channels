@@ -1,5 +1,109 @@
 import Foundation
+import LDKNode
 @testable import StableChannels
+
+final class StubSpliceAppNodeService: AppNodeService {
+    var node: Node? { nil }
+    var isRunning = true
+    var isStarting = false
+    var nodeId = ""
+    var activeNetwork: Network?
+    var channels: [ChannelDetails] = []
+    var savedMnemonic: String?
+    var databaseService: DatabaseService?
+    let dataDir = FileManager.default.temporaryDirectory.appendingPathComponent("stub-splice-\(UUID().uuidString)")
+
+    func saveSeedPhrase(_: String) throws {}
+    func wipeWalletData() {}
+    func start(network _: Network, esploraURL _: String, mnemonic _: String, lspConfig _: LSPConfig) async throws {}
+    func stop() {}
+    func syncWallets() throws {}
+    func clearSavedMnemonic() {}
+    func refreshChannels() {}
+    func balances() -> BalanceDetails? { nil }
+    func inboundOnchain() -> WalletInboundOnchain? { nil }
+    func spendableOnchainSats() -> UInt64 { 0 }
+    func lightningSyncAgeSecs() -> UInt64? { nil }
+    func newOnchainAddress() throws -> String { throw NodeServiceError.notRunning }
+    func signMessage(_: [UInt8]) throws -> String { throw NodeServiceError.notRunning }
+    func verifySignature(message _: [UInt8], signature _: String, pubkey _: PublicKey) -> Bool { false }
+    func connect(pubkey _: String, address _: String) async throws { throw NodeServiceError.notRunning }
+    func openChannelWithAll(pubkey _: String, address _: String) async throws -> String {
+        throw NodeServiceError.notRunning
+    }
+
+    func syncOnchainAndListChannels() async throws -> [ChannelSnapshot] { throw NodeServiceError.notRunning }
+    func listChannels() -> [ChannelSnapshot] { [] }
+    func listsOnchainTx(_: String) -> Bool { false }
+    func lastOnchainSyncEndedAt() -> Date? { nil }
+    func depositSatsNewestFirst() -> [UInt64] { [] }
+    func newestDepositConfirmations() -> Int? { nil }
+    func closeChannel(userChannelId _: String, counterpartyNodeId _: String) throws {
+        throw NodeServiceError.notRunning
+    }
+
+    func requestChannelClose(
+        userChannelId _: UserChannelId,
+        counterpartyNodeId _: PublicKey,
+        fundingOutpointTxid _: String,
+        fundingOutpointVout _: UInt32,
+        balanceSats _: UInt64,
+        balanceUsd _: Double?,
+        btcPrice _: Double?,
+        counterparty _: String?,
+        force _: Bool
+    ) async throws {
+        throw NodeServiceError.notRunning
+    }
+
+    func spliceInWithAll(userChannelId _: UserChannelId, counterpartyNodeId _: PublicKey) throws {
+        throw NodeServiceError.notRunning
+    }
+
+    func spliceOut(
+        userChannelId _: UserChannelId,
+        counterpartyNodeId _: PublicKey,
+        address _: String,
+        amountSats _: UInt64
+    ) throws {
+        throw NodeServiceError.notRunning
+    }
+
+    func outboundPaymentStatus(paymentHash _: PaymentHash) -> PaymentStatus? { nil }
+    func sendPayment(invoice _: Bolt11Invoice) throws -> PaymentId { throw NodeServiceError.notRunning }
+    func sendPaymentUsingAmount(invoice _: Bolt11Invoice, amountMsat _: UInt64) throws -> PaymentId {
+        throw NodeServiceError.notRunning
+    }
+
+    func sendBolt12UsingAmount(offer _: Offer, amountMsat _: UInt64) throws -> PaymentId {
+        throw NodeServiceError.notRunning
+    }
+
+    func sendKeysendWithTLV(amountMsat _: UInt64, to _: PublicKey, tlvs _: [CustomTlvRecord]) throws -> PaymentId {
+        throw NodeServiceError.notRunning
+    }
+
+    func sendStabilityPayment(amountMsat _: UInt64, to _: PublicKey, tlvs _: [CustomTlvRecord]) throws -> PaymentId {
+        throw NodeServiceError.notRunning
+    }
+
+    func sendOnchain(address _: String, amountSats _: UInt64, feeRateSatVb _: Double?) throws -> Txid {
+        throw NodeServiceError.notRunning
+    }
+
+    func sendAllOnchain(address _: String, feeRateSatVb _: Double?) throws -> Txid {
+        throw NodeServiceError.notRunning
+    }
+
+    func receivePayment(amountMsat _: UInt64, description _: String) throws -> Bolt11Invoice {
+        throw NodeServiceError.notRunning
+    }
+
+    func receiveVariablePayment(description _: String) throws -> Bolt11Invoice { throw NodeServiceError.notRunning }
+    func receiveViaJitChannel(amountMsat _: UInt64, description _: String) throws -> Bolt11Invoice {
+        throw NodeServiceError.notRunning
+    }
+}
 
 final class FakeSpliceAck: SpliceEventAcking {
     var didDefer = false
@@ -59,12 +163,13 @@ final class FakeSpliceChain: SpliceChainPort {
 final class FakeSpliceStore: SpliceStorePort {
     var pendingSpliceTxids: Set<String> = []
     var lspSpliceTxids: Set<String> = []
+    var isPendingSpliceError: Error?
+    var isLspSpliceError: Error?
     var lspSpliceChangeResult: LspSpliceChange?
     var recordEventError: Error?
     var recordedNegotiatedEvents: [(channelId: String, userChannelId: String, outpoint: SpliceOutpoint)] = []
     var recordedReadyEvents: [(channelId: String, userChannelId: String, outpoint: SpliceOutpoint?)] = []
     var resolvedEventTxidOverride: String?
-    var resolvedEventKeyOverride: String?
     var pendingTxid: String?
     var pendingTxidByChannel: [String: String] = [:]
     var deferredFailureChecks: [PendingSpliceFailureCheck] = []
@@ -91,8 +196,15 @@ final class FakeSpliceStore: SpliceStorePort {
     var completeRowResult = true
     var completedTxids: [String] = []
 
-    func isPendingSplice(txid: String) throws -> Bool { pendingSpliceTxids.contains(txid) }
-    func isLspSplice(txid: String) throws -> Bool { lspSpliceTxids.contains(txid) }
+    func isPendingSplice(txid: String) throws -> Bool {
+        if let isPendingSpliceError { throw isPendingSpliceError }
+        return pendingSpliceTxids.contains(txid)
+    }
+
+    func isLspSplice(txid: String) throws -> Bool {
+        if let isLspSpliceError { throw isLspSpliceError }
+        return lspSpliceTxids.contains(txid)
+    }
 
     func recordNegotiatedEvent(
         channelId: String,
@@ -100,14 +212,13 @@ final class FakeSpliceStore: SpliceStorePort {
         outpoint: SpliceOutpoint,
         lspSplice _: Bool
     ) throws -> SpliceEventPersistenceResult {
-        let key = resolvedEventKeyOverride ?? "negotiated:\(userChannelId):\(channelId):\(outpoint.txid)"
+        let key = "negotiated:\(userChannelId):\(channelId):\(outpoint.txid)"
         if let recordEventError {
             throw SpliceEventPersistFailure(eventKey: key, underlying: recordEventError)
         }
         recordedNegotiatedEvents.append((channelId, userChannelId, outpoint))
         return SpliceEventPersistenceResult(
             change: lspSpliceChangeResult,
-            eventKey: key,
             resolvedTxid: resolvedEventTxidOverride ?? outpoint.txid
         )
     }
@@ -119,14 +230,13 @@ final class FakeSpliceStore: SpliceStorePort {
         lspSplice _: Bool
     ) throws -> SpliceEventPersistenceResult {
         let txid = resolvedEventTxidOverride ?? outpoint?.txid ?? "unknown"
-        let key = resolvedEventKeyOverride ?? "ready:\(userChannelId):\(channelId):\(txid)"
+        let key = "ready:\(userChannelId):\(channelId):\(txid)"
         if let recordEventError {
             throw SpliceEventPersistFailure(eventKey: key, underlying: recordEventError)
         }
         recordedReadyEvents.append((channelId, userChannelId, outpoint))
         return SpliceEventPersistenceResult(
             change: lspSpliceChangeResult,
-            eventKey: key,
             resolvedTxid: resolvedEventTxidOverride ?? outpoint?.txid ?? ""
         )
     }
@@ -217,7 +327,6 @@ final class FakeSpliceStateHost: SpliceStateHost {
     var isSweeping = false
     var spliceTxid: String?
     var pendingSplice: PendingSplice?
-    var sweepOnchainStart: UInt64 = 0
     var statusMessage = ""
     var hasReadyChannel = true
     var accountingBTCPrice: Double = 100_000.0
@@ -234,6 +343,7 @@ final class FakeSpliceStateHost: SpliceStateHost {
     var absorbedBaselines: [(txid: String, sats: UInt64)] = []
     var notifyPaymentsCount = 0
     var clearStatusScheduledCount = 0
+    var clearStoreCacheCount = 0
 
     init() {
         var sc = StableChannel.default
@@ -248,6 +358,7 @@ final class FakeSpliceStateHost: SpliceStateHost {
 
     func expectsLspSplice(moveInFlight: Bool) -> Bool { !moveInFlight && expectsLspSpliceResult }
     func currentStore() -> (any SpliceStorePort)? { storeUnavailable ? nil : fakeStore }
+    func clearStoreCache() { clearStoreCacheCount += 1 }
     func saveFunding(_ outpoint: SpliceOutpoint) { savedFundings.append(outpoint) }
     func refreshBalancesAndPosition() { refreshCount += 1 }
     func saveChannelToDB(preserveBacking: Bool) { saveChannelCalls.append(preserveBacking) }

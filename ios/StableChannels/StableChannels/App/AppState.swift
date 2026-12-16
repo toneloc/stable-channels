@@ -554,7 +554,6 @@ class AppState {
     // Auto-sweep state
     var isSweeping = false
     var spliceTxid: String?
-    var sweepOnchainStart: UInt64 = 0
     /// Persisted so a deposit deferred during a splice/close is still detected after a restart;
     /// seeded once from the balance and wallet txids cached at the last refresh.
     @ObservationIgnored var depositBaseline = OnchainDepositBaselineStore.load(
@@ -1975,7 +1974,7 @@ class AppState {
                 "channel_id": channelId,
                 "user_channel_id": userChannelId,
                 "counterparty": counterpartyNodeId,
-                "funding_txo": "\(fundingTxo)"
+                "funding_txo": "\(fundingTxo.txid):\(fundingTxo.vout)"
             ])
 
         case .channelReady(let channelId, let userChannelId, _, let fundingTxo):

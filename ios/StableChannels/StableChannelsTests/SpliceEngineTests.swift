@@ -48,6 +48,20 @@ final class SpliceEngineTests: XCTestCase {
         )
         XCTAssertNil(index[SpliceChannelLookupKey(userChannelId: "u2", channelId: "c2")])
         XCTAssertNil(index[SpliceChannelLookupKey(userChannelId: "u3", channelId: "c3")])
+
+        XCTAssertEqual(
+            SpliceEngine.liveFunding(in: [unique, dupA, dupB, noFunding], userChannelId: "u1", channelId: "c1"),
+            SpliceOutpoint(txid: "tx-1", vout: 2)
+        )
+        XCTAssertNil(
+            SpliceEngine.liveFunding(in: [unique, dupA, dupB, noFunding], userChannelId: "u2", channelId: "c2")
+        )
+        XCTAssertNil(
+            SpliceEngine.liveFunding(in: [unique, dupA, dupB, noFunding], userChannelId: "u3", channelId: "c3")
+        )
+        XCTAssertNil(
+            SpliceEngine.liveFunding(in: [unique, dupA, dupB, noFunding], userChannelId: "missing", channelId: "c1")
+        )
     }
 
     func testNegotiationFailureActionRoutesPriorities() {

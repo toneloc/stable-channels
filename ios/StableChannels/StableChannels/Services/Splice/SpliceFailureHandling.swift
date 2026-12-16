@@ -26,8 +26,7 @@ extension SpliceCoordinator {
             )
             switch action {
             case .deferNetworkCheck(let txid):
-                try store.deferFailureCheck(txid: txid, channelId: channelId, userChannelId: userChannelId)
-                Task { [weak self] in await self?.retryPendingSpliceFailureChecks() }
+                try queueFailureCheck(txid: txid, channelId: channelId, userChannelId: userChannelId, on: store)
             case .logLspSpliceFailed:
                 auditLog("LSP_SPLICE_FAILED", [
                     "channel_id": channelId,
@@ -48,14 +47,21 @@ extension SpliceCoordinator {
     /// A splice cannot complete once its channel has closed; queues the check that fails it
     /// if its tx never reached the network so it stops blocking Move and on-chain sends (#467).
     func checkSpliceOfClosedChannel(txid: String, channelId: String, userChannelId: String) {
+        guard let store = host.currentStore() else { return }
         do {
-            try host.currentStore()?.deferFailureCheck(
-                txid: txid, channelId: channelId, userChannelId: userChannelId
-            )
+            try queueFailureCheck(txid: txid, channelId: channelId, userChannelId: userChannelId, on: store)
         } catch {
             auditLog("SPLICE_FAILURE_QUEUE_FAILED", ["error": error.localizedDescription])
-            return
         }
+    }
+
+    private func queueFailureCheck(
+        txid: String,
+        channelId: String,
+        userChannelId: String,
+        on store: any SpliceStorePort
+    ) throws {
+        try store.deferFailureCheck(txid: txid, channelId: channelId, userChannelId: userChannelId)
         Task { [weak self] in await self?.retryPendingSpliceFailureChecks() }
     }
 
@@ -109,17 +115,7 @@ extension SpliceCoordinator {
         userChannelId: String? = nil,
         reason: String? = nil
     ) {
-        host.isSweeping = false
-        stopMonitoring()
-        host.pendingSplice = nil
-        if let capturedTxid {
-            if host.spliceTxid == capturedTxid {
-                host.spliceTxid = nil
-            }
-        } else {
-            host.spliceTxid = nil
-        }
-        host.sweepOnchainStart = 0
+        clearActiveSpliceLock(matchingTxid: capturedTxid)
         var logData = ["channel_id": channelId]
         if let capturedTxid { logData["splice_txid"] = capturedTxid }
         if let userChannelId { logData["user_channel_id"] = userChannelId }

@@ -70,7 +70,6 @@ final class SpliceCoordinatorTests: XCTestCase {
         )
         coordinator.sweepToChannel()
         XCTAssertTrue(host.isSweeping)
-        XCTAssertEqual(host.sweepOnchainStart, 52_000)
         XCTAssertEqual(store.recordedStarts.first?.paymentType, .spliceIn)
         XCTAssertEqual(store.acceptedRowIds, [42])
         XCTAssertEqual(node.spliceInCalls.count, 1)
@@ -393,5 +392,132 @@ final class SpliceCoordinatorTests: XCTestCase {
         let rows = try db.rawSQL.query("SELECT status, txid FROM payments WHERE payment_type = 'splice_out'")
         XCTAssertEqual(rows.first?.string(0), "completed")
         XCTAssertEqual(rows.first?.string(1), negotiatedTxid)
+    }
+
+    func testMatchedMoveStartsMonitorDespiteUnneededLspLookupFailure() {
+        let node = FakeSpliceNode()
+        let chain = FakeSpliceChain()
+        let host = FakeSpliceStateHost()
+        let store = host.fakeStore
+        var events: [(String, [String: String])] = []
+        let coordinator = SpliceCoordinator(node: node, chain: chain, host: host, auditLog: { events.append(($0, $1)) })
+
+        // User Move matches first: a failing isLspSplice lookup must not block takeover.
+        store.pendingSpliceTxids.insert("tx-user-move")
+        store.isLspSpliceError = DatabaseError.executeFailed("sqlite busy")
+        host.pendingSplice = PendingSplice(paymentType: .spliceOut, amountSats: 10_000, address: "bc1q", rowId: 7)
+        coordinator.handleSplicePending(
+            channelId: "chan-1",
+            userChannelId: "user-chan-1",
+            outpoint: SpliceOutpoint(txid: "tx-user-move", vout: 0)
+        )
+        XCTAssertTrue(host.isSweeping)
+        XCTAssertEqual(host.spliceTxid, "tx-user-move")
+        XCTAssertNil(host.pendingSplice)
+        XCTAssertEqual(coordinator.monitoredSpliceTxid, "tx-user-move")
+        XCTAssertFalse(events.contains { $0.0 == "SPLICE_OWNERSHIP_LOOKUP_FAILED" })
+        coordinator.stopMonitoring()
+
+        // Unmatched txid must still query isLspSplice and log lookup failures.
+        host.isSweeping = false
+        host.spliceTxid = nil
+        coordinator.handleSplicePending(
+            channelId: "chan-1",
+            userChannelId: "user-chan-1",
+            outpoint: SpliceOutpoint(txid: "tx-other", vout: 0)
+        )
+        XCTAssertTrue(events.contains { $0.0 == "SPLICE_OWNERSHIP_LOOKUP_FAILED" && $0.1["txid"] == "tx-other" })
+        XCTAssertFalse(host.isSweeping)
+        XCTAssertNil(host.spliceTxid)
+    }
+
+    func testRetryPendingFailureChecksSkipsTeardownWhenNewSpliceReplacedTxid() async {
+        let node = FakeSpliceNode()
+        let chain = FakeSpliceChain()
+        let host = FakeSpliceStateHost()
+        let store = host.fakeStore
+        var events: [(String, [String: String])] = []
+        let coordinator = SpliceCoordinator(node: node, chain: chain, host: host, auditLog: { events.append(($0, $1)) })
+
+        host.isSweeping = true
+        host.spliceTxid = "tx-new"
+        store.deferredFailureChecks = [
+            PendingSpliceFailureCheck(txid: "tx-old", channelId: "chan-1", userChannelId: "user-chan-1")
+        ]
+        chain.broadcastStatusByTxid["tx-old"] = .notFound
+
+        await coordinator.retryPendingSpliceFailureChecks()
+
+        XCTAssertEqual(store.failedUnbroadcastTxids, ["tx-old"])
+        XCTAssertTrue(host.isSweeping)
+        XCTAssertEqual(host.spliceTxid, "tx-new")
+        XCTAssertFalse(events.contains { $0.0 == "SPLICE_FAILED" })
+    }
+
+    func testResetStateClearsCachedStoreAndActiveLocks() {
+        let node = FakeSpliceNode()
+        let chain = FakeSpliceChain()
+        let host = FakeSpliceStateHost()
+        let coordinator = SpliceCoordinator(node: node, chain: chain, host: host)
+
+        host.isSweeping = true
+        host.spliceTxid = "tx-active"
+        host.pendingSplice = PendingSplice(paymentType: .spliceOut, amountSats: 1_000, address: "bc1q", rowId: 1)
+        coordinator.startSpliceConfirmationMonitor(txid: "tx-active")
+
+        coordinator.resetState()
+
+        XCTAssertFalse(host.isSweeping)
+        XCTAssertNil(host.spliceTxid)
+        XCTAssertNil(host.pendingSplice)
+        XCTAssertNil(coordinator.monitoredSpliceTxid)
+        XCTAssertEqual(host.clearStoreCacheCount, 1)
+    }
+
+    func testHandleChannelReadyWithoutOutpointResolvesLiveFundingFallbackKeyAndWiredSQLiteEvent() throws {
+        let node = FakeSpliceNode()
+        let chain = FakeSpliceChain()
+        let host = FakeSpliceStateHost()
+        host.storeUnavailable = true
+        var events: [(String, [String: String])] = []
+        let coordinator = SpliceCoordinator(node: node, chain: chain, host: host, auditLog: { events.append(($0, $1)) })
+
+        let failedAck = FakeSpliceAck()
+        XCTAssertFalse(coordinator.handleChannelReady(
+            channelId: "chan-1",
+            userChannelId: "user-chan-1",
+            outpoint: nil,
+            ackToken: failedAck
+        ))
+        XCTAssertTrue(failedAck.didDefer)
+        XCTAssertTrue(events.contains {
+            $0.0 == "SPLICE_EVENT_PERSIST_FAILED" && $0.1["event_key"] == "ready:user-chan-1:chan-1:fund-0"
+        })
+
+        // Wired SQLite check: outpoint == nil pulls live funding from AppNodeService and saves it.
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let db = try DatabaseService(dataDir: tempDir)
+        let stubNode = StubSpliceAppNodeService()
+        let liveTxid = String(repeating: "cd", count: 32)
+        stubNode.channels = [ChannelDetailsFixture.channel(id: "chan-1", fundingTxid: liveTxid)]
+
+        let appState = AppState(nodeService: stubNode)
+        appState.databaseService = db
+        let wiredAck = FakeSpliceAck()
+        let recorded = appState.spliceCoordinator.handleChannelReady(
+            channelId: "chan-1",
+            userChannelId: "chan-1",
+            outpoint: nil,
+            ackToken: wiredAck
+        )
+
+        XCTAssertTrue(recorded)
+        XCTAssertFalse(wiredAck.didDefer)
+        let saved = try db.rawSQL.query("SELECT event_key, txid, vout FROM splice_events WHERE event_type = 'ready'")
+        XCTAssertEqual(saved.first?.string(0), "ready:chan-1:chan-1:\(liveTxid)")
+        XCTAssertEqual(saved.first?.string(1), liveTxid)
+        XCTAssertEqual(saved.first?.int64(2), 0)
     }
 }

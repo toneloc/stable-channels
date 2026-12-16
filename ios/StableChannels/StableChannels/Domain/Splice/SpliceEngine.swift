@@ -56,6 +56,21 @@ enum SpliceEngine {
         }
     }
 
+    /// Returns the single live funding outpoint for `(userChannelId, channelId)`, or `nil` when absent or ambiguous.
+    static func liveFunding(
+        in channels: [SpliceChannelSnapshot],
+        userChannelId: String,
+        channelId: String
+    ) -> SpliceOutpoint? {
+        var match: SpliceChannelSnapshot?
+        for channel in channels where channel.userChannelId == userChannelId && channel.channelId == channelId {
+            if match != nil { return nil }
+            match = channel
+        }
+        guard let txid = match?.fundingTxid, let vout = match?.fundingVout else { return nil }
+        return SpliceOutpoint(txid: txid, vout: vout)
+    }
+
     /// Indexes live channel fundings once in `O(C)` so batch recovery runs in `O(E + C)` instead of
     /// scanning `channels` per pending event; duplicate keys resolve to `nil` (ambiguous).
     static func liveFundingIndex(in channels: [SpliceChannelSnapshot]) -> [SpliceChannelLookupKey: SpliceOutpoint] {

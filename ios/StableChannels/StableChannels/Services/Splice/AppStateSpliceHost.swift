@@ -5,7 +5,7 @@ import LDKNode
 @MainActor
 final class AppStateSpliceHost: SpliceStateHost {
     private weak var appState: AppState?
-    private var cachedDb: DatabaseService?
+    private weak var cachedDb: DatabaseService?
     private var cachedAdapter: LiveSpliceStoreAdapter?
 
     init(appState: AppState) { self.appState = appState }
@@ -23,11 +23,6 @@ final class AppStateSpliceHost: SpliceStateHost {
     var pendingSplice: PendingSplice? {
         get { appState?.pendingSplice }
         set { appState?.pendingSplice = newValue }
-    }
-
-    var sweepOnchainStart: UInt64 {
-        get { appState?.sweepOnchainStart ?? 0 }
-        set { appState?.sweepOnchainStart = newValue }
     }
 
     var statusMessage: String {
@@ -67,6 +62,11 @@ final class AppStateSpliceHost: SpliceStateHost {
         cachedDb = db
         cachedAdapter = adapter
         return adapter
+    }
+
+    func clearStoreCache() {
+        cachedDb = nil
+        cachedAdapter = nil
     }
 
     func saveFunding(_ outpoint: SpliceOutpoint) {

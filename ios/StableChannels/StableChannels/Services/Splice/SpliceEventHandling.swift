@@ -16,7 +16,9 @@ extension SpliceCoordinator {
         ])
 
         node.refreshChannels()
-        let fallbackKey = "negotiated:\(userChannelId):\(channelId):\(outpoint.txid)"
+        let fallbackKey = fallbackEventKey(
+            "negotiated", userChannelId: userChannelId, channelId: channelId, txid: outpoint.txid
+        )
         guard persistSpliceEvent(
             fallbackEventKey: fallbackKey,
             channelId: channelId,
@@ -35,7 +37,8 @@ extension SpliceCoordinator {
         let isLspSplice: Bool
         do {
             isPendingUserMove = try store.isPendingSplice(txid: outpoint.txid)
-            isLspSplice = try store.isLspSplice(txid: outpoint.txid)
+            // Short-circuit so a failing isLspSplice lookup never aborts an already-matched Move.
+            isLspSplice = isPendingUserMove ? false : try store.isLspSplice(txid: outpoint.txid)
         } catch {
             auditLog("SPLICE_OWNERSHIP_LOOKUP_FAILED", [
                 "txid": outpoint.txid,
@@ -76,7 +79,14 @@ extension SpliceCoordinator {
         ackToken: (any SpliceEventAcking)? = nil
     ) -> Bool {
         node.refreshChannels()
-        let fallbackKey = "ready:\(userChannelId):\(channelId):\(outpoint?.txid ?? "unknown")"
+        let resolvedTxid = outpoint?.txid ?? SpliceEngine.liveFunding(
+            in: node.channels,
+            userChannelId: userChannelId,
+            channelId: channelId
+        )?.txid
+        let fallbackKey = fallbackEventKey(
+            "ready", userChannelId: userChannelId, channelId: channelId, txid: resolvedTxid
+        )
         return persistSpliceEvent(
             fallbackEventKey: fallbackKey,
             channelId: channelId,
@@ -119,6 +129,15 @@ extension SpliceCoordinator {
             "user_channel_id": userChannelId,
             "txid": txid
         ])
+    }
+
+    private func fallbackEventKey(
+        _ kind: String,
+        userChannelId: String,
+        channelId: String,
+        txid: String?
+    ) -> String {
+        "\(kind):\(userChannelId):\(channelId):\(txid ?? "unknown")"
     }
 
     private func persistSpliceEvent(

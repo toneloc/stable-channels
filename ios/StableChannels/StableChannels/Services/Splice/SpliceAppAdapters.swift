@@ -1,6 +1,12 @@
 import Foundation
 import LDKNode
 
+extension EventAckToken: SpliceEventAcking {
+    func deferAcknowledgement() {
+        shouldAck = false
+    }
+}
+
 extension SpliceChannelSnapshot {
     init(_ details: ChannelDetails) {
         self.init(

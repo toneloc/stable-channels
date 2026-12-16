@@ -62,7 +62,6 @@ final class LiveSpliceStoreAdapter: SpliceStorePort {
             let change = try databaseService.spliceRepo.recordEvent(receipt, lspSplice: lspSplice)
             return SpliceEventPersistenceResult(
                 change: change,
-                eventKey: receipt.eventKey,
                 resolvedTxid: receipt.fundingTxid ?? ""
             )
         } catch {

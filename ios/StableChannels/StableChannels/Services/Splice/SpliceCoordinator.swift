@@ -43,11 +43,21 @@ final class SpliceCoordinator {
     }
 
     func resetState() {
+        clearActiveSpliceLock()
+        host.clearStoreCache()
+    }
+
+    func clearActiveSpliceLock(matchingTxid: String? = nil) {
         host.isSweeping = false
-        host.spliceTxid = nil
         stopMonitoring()
-        host.sweepOnchainStart = 0
         host.pendingSplice = nil
+        if let matchingTxid {
+            if host.spliceTxid == matchingTxid {
+                host.spliceTxid = nil
+            }
+        } else {
+            host.spliceTxid = nil
+        }
     }
 
     // MARK: - Unsettled Surplus Guard
@@ -145,7 +155,13 @@ final class SpliceCoordinator {
                 previousFundingTxid: channel.fundingTxid
             )
         )
-        guard let store = host.currentStore(), (try? lockSplice(request, store: store)) != nil else {
+        guard let store = host.currentStore() else {
+            return failSweep("Could not save pending move — move not started")
+        }
+        do {
+            try lockSplice(request, store: store)
+        } catch {
+            auditLog("SWEEP_PERSISTENCE_FAILED", ["error": error.localizedDescription])
             return failSweep("Could not save pending move — move not started")
         }
 
@@ -156,7 +172,6 @@ final class SpliceCoordinator {
                     counterpartyNodeId: channel.counterpartyNodeId
                 )
             }
-            host.sweepOnchainStart = balances.total
             spliceGeneration &+= 1
             host.statusMessage = "Moving all onchain funds to channel..."
             auditLog("SWEEP_TO_CHANNEL", [
