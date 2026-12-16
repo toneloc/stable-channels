@@ -1,6 +1,7 @@
 package com.stablechannels.app.services
 
 import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.boundedConcurrentMap
 import fr.acinq.bitcoin.Bitcoin
 import fr.acinq.bitcoin.ByteVector
 import fr.acinq.bitcoin.Chain
@@ -188,7 +189,7 @@ class ToRemoteRecovery(
         }
     }
 
-    private fun search(keys: ToRemoteKeys, generation: Int) {
+    private suspend fun search(keys: ToRemoteKeys, generation: Int) {
         val s = state
         val fundingTxid = s.fundingTxid ?: return
         if (s.generation != generation || now() < s.nextAt) return
@@ -249,7 +250,15 @@ class ToRemoteRecovery(
      * counts as closed once every one of them is. Null when the explorer can't be reached. Outputs
      * already swept and confirmed are left out.
      */
-    private fun findByFunding(
+    private data class MatchedCloseOutput(val vout: Int, val valueSats: Long, val keyIndex: Int)
+
+    private data class SpentFundingIndex(
+        val index: Int,
+        val closeTxid: String,
+        val confirmed: Boolean,
+    )
+
+    private suspend fun findByFunding(
         txid: String,
         vout: Int?,
         keys: ToRemoteKeys,
@@ -260,8 +269,9 @@ class ToRemoteRecovery(
         val indices = vout?.let { listOf(it) } ?: (0 until spends.length()).toList()
         val spenders = mutableMapOf<Int, String>()
         val confirmedCloses = mutableSetOf<String>()
-        val found = mutableListOf<Output>()
-        var paid = false
+        val spentEntries = mutableListOf<SpentFundingIndex>()
+        val uniqueCloseTxids = LinkedHashSet<String>()
+
         for (index in indices) {
             val spend = spends.optJSONObject(index) ?: continue
             // A spend without its txid is no answer for this output.
@@ -269,27 +279,54 @@ class ToRemoteRecovery(
             spenders[index] = closeTxid
             val confirmed = isSpentAndConfirmed(spend)
             if (confirmed) confirmedCloses += closeTxid
-            val close = getObject("/tx/$closeTxid") ?: return null
-            val outputs = close.optJSONArray("vout") ?: JSONArray()
-            val matched =
-                (0 until outputs.length()).mapNotNull { n ->
-                    val out = outputs.getJSONObject(n)
-                    keys.match(ByteVector(out.getString("scriptpubkey")).toByteArray())?.let {
-                        Output(
-                            closeTxid,
-                            n,
-                            out.getLong("value"),
-                            it.index,
-                            fundingTxid = txid,
-                            fundingVout = index,
-                            closeConfirmed = confirmed,
+            spentEntries.add(SpentFundingIndex(index, closeTxid, confirmed))
+            uniqueCloseTxids.add(closeTxid)
+        }
+
+        val closeList = uniqueCloseTxids.toList()
+        val fetchedMatches = closeList.boundedConcurrentMap { closeTxid ->
+            fetchMatchedOutputs(closeTxid, keys)
+        }
+        val matchedByTxid = mutableMapOf<String, List<MatchedCloseOutput>>()
+        for ((closeTxid, matched) in closeList.zip(fetchedMatches)) {
+            matchedByTxid[closeTxid] = matched ?: return null
+        }
+
+        val matchedTxids = closeList.filter { matchedByTxid[it].orEmpty().isNotEmpty() }
+        val closeOutspends = matchedTxids.boundedConcurrentMap { closeTxid ->
+            getArray("/tx/$closeTxid/outspends")
+        }
+        val outspendsByTxid = mutableMapOf<String, JSONArray>()
+        for ((closeTxid, outspends) in matchedTxids.zip(closeOutspends)) {
+            outspendsByTxid[closeTxid] = outspends ?: return null
+        }
+
+        val found = mutableListOf<Output>()
+        val seenOutpoints = HashSet<String>()
+        var paid = false
+        for (entry in spentEntries) {
+            val matched = matchedByTxid[entry.closeTxid].orEmpty()
+            if (matched.isEmpty()) continue
+            paid = true
+            val closeSpends = outspendsByTxid[entry.closeTxid] ?: continue
+            for (item in matched) {
+                if (!isSpentAndConfirmed(closeSpends.optJSONObject(item.vout))) {
+                    val outpoint = "${entry.closeTxid}:${item.vout}"
+                    if (seenOutpoints.add(outpoint)) {
+                        found.add(
+                            Output(
+                                txid = entry.closeTxid,
+                                vout = item.vout,
+                                valueSats = item.valueSats,
+                                keyIndex = item.keyIndex,
+                                fundingTxid = txid,
+                                fundingVout = entry.index,
+                                closeConfirmed = entry.confirmed,
+                            )
                         )
                     }
                 }
-            if (matched.isEmpty()) continue
-            paid = true
-            val closeSpends = getArray("/tx/$closeTxid/outspends") ?: return null
-            found += matched.filterNot { isSpentAndConfirmed(closeSpends.optJSONObject(it.vout)) }
+            }
         }
         // Looked up only once something spends the funding tx; null when no explorer replies.
         val channelOutputs =
@@ -304,24 +341,47 @@ class ToRemoteRecovery(
         val closed = spent && channelSpends.all { isSpentAndConfirmed(it) }
         // Not knowing the channel outputs counts as pending too.
         val pending = channelOutputs == null || spent && !closed
-        // A tracked output was replaced when a confirmed close of another txid spends its funding
-        // output and its own close is no longer confirmed, or no longer known. One seen confirmed,
-        // or swept, is kept: only a reorg or an explorer that disagrees could name another spender.
-        val replaced =
-            tracked
-                .filter { o ->
-                    val index = o.fundingVout ?: return@filter false
-                    val spender = spenders[index] ?: return@filter false
-                    o.fundingTxid == txid &&
-                        !o.swept &&
-                        !o.closeConfirmed &&
-                        spender != o.txid &&
-                        isSpentAndConfirmed(spends.optJSONObject(index)) &&
-                        isConfirmed(o.txid) == false
-                }
-                .map { it.outpoint }
-                .toSet()
+        val replaced = collectReplacedOutpoints(txid, tracked, spenders, spends)
         return FundingSpend(found, replaced, confirmedCloses, closed, pending, paid)
+    }
+
+    private suspend fun fetchMatchedOutputs(
+        closeTxid: String,
+        keys: ToRemoteKeys,
+    ): List<MatchedCloseOutput>? {
+        val close = getObject("/tx/$closeTxid") ?: return null
+        val outputs = close.optJSONArray("vout") ?: JSONArray()
+        return (0 until outputs.length()).mapNotNull { n ->
+            val out = outputs.getJSONObject(n)
+            keys.match(ByteVector(out.getString("scriptpubkey")).toByteArray())?.let {
+                MatchedCloseOutput(n, out.getLong("value"), it.index)
+            }
+        }
+    }
+
+    // A tracked output was replaced when a confirmed close of another txid spends its funding
+    // output and its own close is no longer confirmed, or no longer known. One seen confirmed,
+    // or swept, is kept: only a reorg or an explorer that disagrees could name another spender.
+    private suspend fun collectReplacedOutpoints(
+        fundingTxid: String,
+        tracked: List<Output>,
+        spenders: Map<Int, String>,
+        spends: JSONArray,
+    ): Set<String> {
+        val candidates = tracked.filter { o ->
+            val index = o.fundingVout ?: return@filter false
+            val spender = spenders[index] ?: return@filter false
+            o.fundingTxid == fundingTxid &&
+                !o.swept &&
+                !o.closeConfirmed &&
+                spender != o.txid &&
+                isSpentAndConfirmed(spends.optJSONObject(index))
+        }
+        if (candidates.isEmpty()) return emptySet()
+        val txids = candidates.map { it.txid }.distinct()
+        val confirmations = txids.boundedConcurrentMap { isConfirmed(it) }
+        val confirmedByTxid = txids.zip(confirmations).toMap()
+        return candidates.filter { confirmedByTxid[it.txid] == false }.map { it.outpoint }.toSet()
     }
 
     private class FundingSpend(
@@ -339,7 +399,7 @@ class ToRemoteRecovery(
     )
 
     /** False when [txid] is unconfirmed or no explorer knows it, null when none replies. */
-    private fun isConfirmed(txid: String): Boolean? {
+    private suspend fun isConfirmed(txid: String): Boolean? {
         val reply = get("/tx/$txid/status", emptyIfMissing = true) ?: return null
         return runCatching { JSONObject(reply) }.getOrNull()?.optBoolean("confirmed") ?: false
     }
@@ -351,7 +411,7 @@ class ToRemoteRecovery(
      * The funding tx's P2WSH outputs, the kind a channel's is: empty when no explorer knows the tx,
      * null when none replies.
      */
-    private fun p2wshOutputs(txid: String): List<Int>? {
+    private suspend fun p2wshOutputs(txid: String): List<Int>? {
         val reply = get("/tx/$txid", emptyIfMissing = true) ?: return null
         val outputs =
             runCatching { JSONObject(reply) }.getOrNull()?.optJSONArray("vout")
@@ -362,7 +422,7 @@ class ToRemoteRecovery(
         }
     }
 
-    private fun settle(
+    private suspend fun settle(
         keys: ToRemoteKeys,
         generation: Int,
         destination: () -> String?,
@@ -375,78 +435,43 @@ class ToRemoteRecovery(
         // Outputs whose sweep is broadcast. They are kept until it confirms, so a sweep that
         // drops out is broadcast again.
         val swept = mutableListOf<Output>()
-        for (output in state.found) {
-            val spend = getObject("/tx/${output.txid}/outspend/${output.vout}") ?: continue
+        val spends =
+            state.found.boundedConcurrentMap { output ->
+                getObject("/tx/${output.txid}/outspend/${output.vout}")
+            }
+        val unspentTxids =
+            state.found
+                .zip(spends)
+                .mapNotNull { (output, spend) ->
+                    if (spend != null && !spend.optBoolean("spent")) output.txid else null
+                }
+                .distinct()
+        val statusesByTxid =
+            unspentTxids
+                .zip(unspentTxids.boundedConcurrentMap { getObject("/tx/$it/status") })
+                .toMap()
+
+        for ((output, spend) in state.found.zip(spends)) {
+            if (spend == null) continue
             if (spend.optBoolean("spent")) {
                 if (isSpentAndConfirmed(spend)) done += output else swept += output
                 continue
             }
             // The output is locked until one block after the close confirms (1 OP_CSV).
-            val status = getObject("/tx/${output.txid}/status") ?: continue
+            val status = statusesByTxid[output.txid] ?: continue
             if (!status.optBoolean("confirmed")) continue
             if (state.generation != generation) return
-            val address = state.destination ?: destination() ?: continue
-            if (state.destination == null) {
-                update { if (it.generation == generation) it.copy(destination = address) else it }
-            }
-            val script =
-                Bitcoin.addressToPublicKeyScript(Chain.Mainnet.chainHash, address).right?.let {
-                    Script.write(it)
-                } ?: continue
-            // The explorer's estimate can round to 0 and has no ceiling: the sweep pays at least
-            // 1 sat/vB, and at most what a manual send may.
-            val estimate =
-                (feeRateSatVb() ?: continue).coerceIn(1, Constants.MAX_FEE_RATE_SAT_VB.toLong())
-            val key = keys.keys[output.keyIndex]
-            val atFloor =
-                ToRemoteSweep.build(key, output.txid, output.vout, output.valueSats, script, 1)
-            if (atFloor == null) {
-                // Dropped only when even 1 sat/vB would leave dust.
-                log(
-                    "TO_REMOTE_DUST",
-                    mapOf(
-                        "outpoint" to "${output.txid}:${output.vout}",
-                        "sats" to output.valueSats,
-                    ),
-                )
-                done += output
-                dust += output.outpoint
-                continue
-            }
-            // Waiting for lower fees costs nothing, as only our key can spend the output, so it
-            // waits while the fee is over a tenth of the output. When even 1 sat/vB is, waiting
-            // would never end, so it pays 1 sat/vB.
-            val maxFee = output.valueSats / 10
-            val feeRate =
-                if (output.valueSats - atFloor.txOut.single().amount.sat > maxFee) 1L else estimate
-            val tx =
-                if (feeRate == 1L) atFloor
-                else
-                    ToRemoteSweep.build(
-                            key,
-                            output.txid,
-                            output.vout,
-                            output.valueSats,
-                            script,
-                            feeRate,
-                        )
-                        ?.takeIf { output.valueSats - it.txOut.single().amount.sat <= maxFee }
-                        ?: continue
-            if (state.generation != generation) return
-            val result = broadcast(ByteVector(Transaction.write(tx)).toHex())
-            log(
-                "TO_REMOTE_SWEEP_BROADCAST",
-                mapOf(
-                    "outpoint" to "${output.txid}:${output.vout}",
-                    "result" to result,
-                    "sats" to output.valueSats,
-                    "fee_rate" to feeRate,
-                ),
+            sweepConfirmedOutput(
+                output,
+                keys,
+                generation,
+                destination,
+                feeRateSatVb,
+                done,
+                dust,
+                swept,
             )
-            if (!result.startsWith("error:")) {
-                swept += output
-                onSwept(tx.txid.toString(), tx.txOut.single().amount.sat, address)
-            }
+            if (state.generation != generation) return
         }
         if (done.isEmpty() && swept.all { it.swept }) return
         update { s ->
@@ -460,6 +485,76 @@ class ToRemoteRecovery(
             )
         }
         if (!state.active) log("TO_REMOTE_RECOVERY_END", mapOf("found" to true))
+    }
+
+    private suspend fun sweepConfirmedOutput(
+        output: Output,
+        keys: ToRemoteKeys,
+        generation: Int,
+        destination: () -> String?,
+        feeRateSatVb: () -> Long?,
+        done: MutableList<Output>,
+        dust: MutableList<String>,
+        swept: MutableList<Output>,
+    ) {
+        val address = state.destination ?: destination() ?: return
+        if (state.destination == null) {
+            update { if (it.generation == generation) it.copy(destination = address) else it }
+        }
+        val script =
+            Bitcoin.addressToPublicKeyScript(Chain.Mainnet.chainHash, address).right?.let {
+                Script.write(it)
+            } ?: return
+        // The explorer's estimate can round to 0 and has no ceiling: the sweep pays at least
+        // 1 sat/vB, and at most what a manual send may.
+        val estimate =
+            (feeRateSatVb() ?: return).coerceIn(1, Constants.MAX_FEE_RATE_SAT_VB.toLong())
+        val key = keys.keys[output.keyIndex]
+        val atFloor =
+            ToRemoteSweep.build(key, output.txid, output.vout, output.valueSats, script, 1)
+        if (atFloor == null) {
+            // Dropped only when even 1 sat/vB would leave dust.
+            log(
+                "TO_REMOTE_DUST",
+                mapOf("outpoint" to "${output.txid}:${output.vout}", "sats" to output.valueSats),
+            )
+            done += output
+            dust += output.outpoint
+            return
+        }
+        // Waiting for lower fees costs nothing, as only our key can spend the output, so it
+        // waits while the fee is over a tenth of the output. When even 1 sat/vB is, waiting
+        // would never end, so it pays 1 sat/vB.
+        val maxFee = output.valueSats / 10
+        val feeRate =
+            if (output.valueSats - atFloor.txOut.single().amount.sat > maxFee) 1L else estimate
+        val tx =
+            if (feeRate == 1L) atFloor
+            else
+                ToRemoteSweep.build(
+                        key,
+                        output.txid,
+                        output.vout,
+                        output.valueSats,
+                        script,
+                        feeRate,
+                    )
+                    ?.takeIf { output.valueSats - it.txOut.single().amount.sat <= maxFee } ?: return
+        if (state.generation != generation) return
+        val result = broadcast(ByteVector(Transaction.write(tx)).toHex())
+        log(
+            "TO_REMOTE_SWEEP_BROADCAST",
+            mapOf(
+                "outpoint" to "${output.txid}:${output.vout}",
+                "result" to result,
+                "sats" to output.valueSats,
+                "fee_rate" to feeRate,
+            ),
+        )
+        if (!result.startsWith("error:")) {
+            swept += output
+            onSwept(tx.txid.toString(), tx.txOut.single().amount.sat, address)
+        }
     }
 
     private fun isSpentAndConfirmed(spend: JSONObject?) =
@@ -476,40 +571,48 @@ class ToRemoteRecovery(
     /**
      * The reply, or with [emptyIfMissing] "[]" when an explorer has no such path and none replied.
      */
-    private fun get(path: String, emptyIfMissing: Boolean = false): String? {
+    private suspend fun get(path: String, emptyIfMissing: Boolean = false): String? {
         var missing = false
         for (base in chainUrls()) {
-            try {
-                val request = Request.Builder().url(base.trimEnd('/') + path).build()
-                http.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) return response.body?.string()
-                    if (response.code == 404) missing = true
+            val response =
+                try {
+                    http.awaitBody(Request.Builder().url(base.trimEnd('/') + path).build())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    HttpBody.Failed()
                 }
-            } catch (_: Exception) {
-                /* try next */
+            when (response) {
+                is HttpBody.Ok -> return response.body
+                HttpBody.NotFound -> missing = true
+                is HttpBody.Failed -> Unit
             }
         }
         return if (missing && emptyIfMissing) "[]" else null
     }
 
-    private fun getObject(path: String) =
+    private suspend fun getObject(path: String) =
         get(path)?.let { runCatching { JSONObject(it) }.getOrNull() }
 
-    private fun getArray(path: String, emptyIfMissing: Boolean = false) =
+    private suspend fun getArray(path: String, emptyIfMissing: Boolean = false) =
         get(path, emptyIfMissing)?.let { runCatching { JSONArray(it) }.getOrNull() }
 
     /** Returns the txid, or the last error when no explorer accepted the transaction. */
-    private fun broadcast(hex: String): String {
+    private suspend fun broadcast(hex: String): String {
         var error = "unreachable"
         for (base in chainUrls()) {
             try {
                 val body = hex.toRequestBody("text/plain".toMediaType())
                 val request = Request.Builder().url(base.trimEnd('/') + "/tx").post(body).build()
-                http.newCall(request).execute().use { response ->
-                    val text = response.body?.string().orEmpty()
-                    if (response.isSuccessful) return text.trim()
-                    error = "${response.code} ${text.take(200)}"
+                when (val result = http.awaitBody(request)) {
+                    is HttpBody.Ok -> return result.body.trim()
+                    HttpBody.NotFound -> error = "404 "
+                    is HttpBody.Failed -> {
+                        error = result.code?.let { "$it ${result.detail}" } ?: "unreachable"
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 error = e.message ?: e.javaClass.simpleName
             }
