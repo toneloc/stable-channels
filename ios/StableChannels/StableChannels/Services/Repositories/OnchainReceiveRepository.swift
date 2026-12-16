@@ -285,44 +285,41 @@ final class OnchainReceiveRepository {
         ) > 0
     }
 
-    /// Runs missed-receive recording for a batch inside one IMMEDIATE transaction while keeping
-    /// per-row failure isolation so one bad item never rolls back valid siblings.
+    /// Records a batch of missed receives, each in its own transaction (`recordMissedReceive`), so a
+    /// failed row rolls back alone and a row is returned only once its transaction committed. The splice
+    /// flag is read once; a failed read skips that row and is retried for the next. Nothing is recorded
+    /// while a splice has no txid.
     func recordMissedReceives(
         _ receives: [(txid: String, sats: Int64)],
         price: Double,
         address: String,
         sinceSecs: Int64,
         balanceCounts: (String) -> Bool,
-        hasSpliceWithoutTxid: Bool,
+        hasSpliceWithoutTxid: () throws -> Bool,
         onFailure: (Error) -> Void
     ) -> [(txid: String, sats: Int64)] {
-        guard !receives.isEmpty, !hasSpliceWithoutTxid else { return [] }
         let btcPrice = OnchainAmount.storedPrice(price)
+        var spliceWithoutTxid: Bool?
         var recorded: [(txid: String, sats: Int64)] = []
-        do {
-            try rawSQL.inTransaction(mode: "IMMEDIATE") {
-                for receive in receives {
-                    do {
-                        let inserted = try recordMissedReceive(
-                            txid: receive.txid,
-                            amountSats: receive.sats,
-                            amountUSD: OnchainAmount.usd(sats: receive.sats, price: price),
-                            btcPrice: btcPrice,
-                            address: address,
-                            sinceSecs: sinceSecs,
-                            balanceCounted: balanceCounts(receive.txid),
-                            hasSpliceWithoutTxid: hasSpliceWithoutTxid
-                        )
-                        if inserted {
-                            recorded.append(receive)
-                        }
-                    } catch {
-                        onFailure(error)
-                    }
-                }
+        for receive in receives {
+            do {
+                let splice = try spliceWithoutTxid ?? hasSpliceWithoutTxid()
+                spliceWithoutTxid = splice
+                if splice { break }
+                let inserted = try recordMissedReceive(
+                    txid: receive.txid,
+                    amountSats: receive.sats,
+                    amountUSD: OnchainAmount.usd(sats: receive.sats, price: price),
+                    btcPrice: btcPrice,
+                    address: address,
+                    sinceSecs: sinceSecs,
+                    balanceCounted: balanceCounts(receive.txid),
+                    hasSpliceWithoutTxid: false
+                )
+                if inserted { recorded.append(receive) }
+            } catch {
+                onFailure(error)
             }
-        } catch {
-            onFailure(error)
         }
         return recorded
     }

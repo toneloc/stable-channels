@@ -536,6 +536,7 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
     func testRecordMissedReceivesBatchSkipsInvalidAmountsAndDuplicates() throws {
         try missed("existing_rx", 2_500)
         var failures = 0
+        var spliceReads = 0
         let batch: [(txid: String, sats: Int64)] = [
             (txid: "existing_rx", sats: 2_500),
             (txid: "bad_negative", sats: -5),
@@ -549,11 +550,12 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
             address: "bc1qaddr",
             sinceSecs: 0,
             balanceCounts: { _ in false },
-            hasSpliceWithoutTxid: false,
+            hasSpliceWithoutTxid: { spliceReads += 1; return false },
             onFailure: { _ in failures += 1 }
         )
 
         XCTAssertEqual(failures, 0)
+        XCTAssertEqual(spliceReads, 1, "the splice flag is read once per batch")
         XCTAssertEqual(recorded.map(\.txid), ["batch_a", "batch_b"])
         XCTAssertEqual(
             (try pending()).map { "\($0.txid ?? ""):\($0.sats)" }.sorted(),
@@ -569,6 +571,71 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
         XCTAssertEqual(corrected, ["batch_a", "batch_b"])
         XCTAssertEqual(service.paymentRepo.payment(txid: "batch_a")?.amountMsat, 4_200_000)
         XCTAssertEqual(service.paymentRepo.payment(txid: "batch_b")?.amountMsat, 6_700_000)
+    }
+
+    func testRecordMissedReceivesRollsBackOnlyTheRowWhoseInsertFails() throws {
+        // The split shrinks the placeholder, then its insert fails: that row must roll back whole.
+        try placeholder(10_000, candidates: ["txFail"])
+        try service.rawSQL.execute(
+            """
+            CREATE TRIGGER fail_insert BEFORE INSERT ON payments WHEN NEW.txid = 'txFail'
+            BEGIN SELECT RAISE(ABORT, 'forced'); END
+            """
+        )
+        var failures = 0
+
+        let recorded = repo.recordMissedReceives(
+            [(txid: "txFail", sats: 4_000), (txid: "txOk", sats: 2_500)],
+            price: 100_000,
+            address: "addr",
+            sinceSecs: since,
+            balanceCounts: { _ in true },
+            hasSpliceWithoutTxid: { false },
+            onFailure: { _ in failures += 1 }
+        )
+
+        XCTAssertEqual(failures, 1)
+        XCTAssertEqual(recorded.map(\.txid), ["txOk"], "only committed rows are returned")
+        XCTAssertEqual(try pending(), [Pending(txid: nil, sats: 10_000), Pending(txid: "txOk", sats: 2_500)])
+    }
+
+    func testRecordMissedReceivesSkipsOnlyTheRowWhoseSpliceReadFails() {
+        struct ReadFailed: Error {}
+        var reads = 0
+        var failures = 0
+
+        let recorded = repo.recordMissedReceives(
+            [(txid: "txA", sats: 4_000), (txid: "txB", sats: 2_500), (txid: "txC", sats: 3_000)],
+            price: 100_000,
+            address: "addr",
+            sinceSecs: since,
+            balanceCounts: { _ in false },
+            hasSpliceWithoutTxid: {
+                reads += 1
+                if reads == 1 { throw ReadFailed() }
+                return false
+            },
+            onFailure: { _ in failures += 1 }
+        )
+
+        XCTAssertEqual(failures, 1)
+        XCTAssertEqual(reads, 2, "a failed read is retried for the next row, then reused")
+        XCTAssertEqual(recorded.map(\.txid), ["txB", "txC"])
+    }
+
+    func testRecordMissedReceivesRecordsNothingWhileASpliceHasNoTxid() {
+        let recorded = repo.recordMissedReceives(
+            [(txid: "txA", sats: 4_000), (txid: "txB", sats: 2_500)],
+            price: 100_000,
+            address: "addr",
+            sinceSecs: since,
+            balanceCounts: { _ in false },
+            hasSpliceWithoutTxid: { true },
+            onFailure: { _ in XCTFail("no failure expected") }
+        )
+
+        XCTAssertTrue(recorded.isEmpty)
+        XCTAssertEqual(try pending(), [])
     }
 }
 

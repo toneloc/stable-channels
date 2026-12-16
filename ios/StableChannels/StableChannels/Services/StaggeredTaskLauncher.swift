@@ -60,25 +60,36 @@ final class StaggeredTaskLauncher {
 
 extension Array {
     /// Maps every element with at most `maxConcurrent` transforms in flight and returns the results
-    /// in input order, so callers can apply them exactly as a sequential loop would.
+    /// in input order, so callers can apply them exactly as a sequential loop would. `deliver` gets
+    /// each result as soon as it and every earlier one finished, so work done before a cancellation
+    /// is handed over in input order rather than held back for the slowest transform.
     @MainActor
     func boundedConcurrentMap<T: Sendable>(
         maxConcurrent: Int = Constants.esploraMaxConcurrentLookups,
-        _ transform: @escaping @MainActor (Element) async -> T
+        _ transform: @escaping @MainActor (Element) async -> T,
+        inOrder deliver: @MainActor (Element, T) async -> Void = { _, _ in }
     ) async -> [T] {
         guard !isEmpty else { return [] }
         // At least one in flight: a limit of zero or less would otherwise start them all at once.
         let limit = Swift.max(1, maxConcurrent)
         return await withTaskGroup(of: (Int, T).self) { group in
             var results = [T?](repeating: nil, count: count)
+            var delivered = 0
+            func collect(_ finished: (Int, T)) async {
+                results[finished.0] = finished.1
+                while delivered < count, let value = results[delivered] {
+                    await deliver(self[delivered], value)
+                    delivered += 1
+                }
+            }
             for (index, element) in enumerated() {
                 if index >= limit, let finished = await group.next() {
-                    results[finished.0] = finished.1
+                    await collect(finished)
                 }
                 group.addTask { @MainActor in await (index, transform(element)) }
             }
-            for await (done, value) in group {
-                results[done] = value
+            for await finished in group {
+                await collect(finished)
             }
             return results.compactMap { $0 }
         }

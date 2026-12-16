@@ -217,9 +217,8 @@ final class ConfirmationPollingService {
             currentHeight: currentHeight,
             using: manualConfirmationService ?? confirmationService
         )
-        try Task.checkCancellation()
+        // Rows written before the deadline still notify observers.
         if result.anyUpdated { anyUpdated = true }
-
         try Task.checkCancellation()
         return .completed(failedLookups: result.failedLookups)
     }

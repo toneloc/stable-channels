@@ -810,6 +810,30 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
         XCTAssertEqual(mockProvider.lookupCount, 3)
     }
 
+    func testManualRefreshKeepsOutcomesFinishedBeforeTheDeadline() async throws {
+        let fast = try recordPendingPayment(txid: "deadline_fast")
+        let slow = try recordPendingPayment(txid: "deadline_slow")
+        // Newest first: the fast row comes before the slow one in payment order.
+        try db.rawSQL.execute("UPDATE payments SET created_at = created_at + 10 WHERE id = ?", params: [.integer(fast)])
+        blockHeightService.setHeightSilently(105)
+        mockProvider.mockCurrentHeight = 105
+        mockProvider.heightMap = ["deadline_fast": 103, "deadline_slow": 103]
+        mockProvider.delayByTxid = ["deadline_slow": 5_000_000_000]
+        pollingService = makePollingService(timeout: .milliseconds(300), manual: true)
+        pollingService.onUpdate = { [weak self] in self?.updateCount += 1 }
+
+        let result = try await pollingService.refresh()
+
+        XCTAssertEqual(result, .timedOut)
+        XCTAssertEqual(try db.paymentRepo.getPayment(byId: fast)?.confirmations, 3)
+        XCTAssertEqual(
+            try db.paymentRepo.getPayment(byId: slow)?.confirmations,
+            0,
+            "a cancelled lookup is never written"
+        )
+        XCTAssertEqual(updateCount, 1, "rows written before the deadline notify observers")
+    }
+
     func testViewCancellationStopsRealRequestAndThrowsCancellation() async throws {
         _ = try recordPendingPayment(txid: "cancel_network")
         let config = URLSessionConfiguration.ephemeral

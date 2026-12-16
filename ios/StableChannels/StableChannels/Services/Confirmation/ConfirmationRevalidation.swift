@@ -1,24 +1,25 @@
 import Foundation
 
 extension ConfirmationPollingService {
-    /// Resolves pending payments concurrently (bounded), then applies DB updates in payment order.
+    /// Resolves pending payments concurrently (bounded) and applies each outcome in payment order as
+    /// soon as it and every earlier one finished, so a deadline keeps what completed before it. After
+    /// a cancellation nothing is written: a cancelled lookup returns `.error`.
     func resolvePendingPayments(
         _ pending: [PaymentRecord],
         currentHeight: UInt32,
         using service: ConfirmationService? = nil
     ) async -> (anyUpdated: Bool, failedLookups: Int) {
         let activeService = service ?? confirmationService
-        let outcomes = await pending.boundedConcurrentMap { payment in
+        var anyUpdated = false
+        var failedLookups = 0
+        _ = await pending.boundedConcurrentMap { payment in
             await activeService.resolve(
                 payment: payment,
                 currentBlockHeight: currentHeight,
                 checksReceiveAddress: true
             )
-        }
-        var anyUpdated = false
-        var failedLookups = 0
-        for (payment, outcome) in zip(pending, outcomes) {
-            guard !Task.isCancelled else { return (anyUpdated, failedLookups) }
+        } inOrder: { payment, outcome in
+            // applyResolvedOutcome writes nothing once the pass is cancelled.
             switch await applyResolvedOutcome(outcome, payment: payment, currentHeight: currentHeight, using: service) {
             case .updated:
                 anyUpdated = true
