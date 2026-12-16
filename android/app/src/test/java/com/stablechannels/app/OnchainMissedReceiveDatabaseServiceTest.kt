@@ -8,6 +8,7 @@ import java.io.File
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -552,6 +553,48 @@ class OnchainMissedReceiveDatabaseServiceTest {
             )
         assertTrue(deferred.isEmpty())
         assertEquals(3, service.getPendingOnchainReceives().size)
+        service.close()
+    }
+
+    @Test
+    fun recordMissedReceivesReportsOnlyCommittedRowsAndNeverHalfWrites() {
+        val service = DatabaseService(context)
+        service.recordPayment(
+            paymentId = "onchain_deposit_x",
+            paymentType = "onchain",
+            direction = "received",
+            amountMsat = 10_000_000,
+            status = "pending",
+            address = "addr",
+        )
+        val sql = service.writableDatabase
+        val batch =
+            listOf(
+                MissedReceiveRecovery.Receive("tx-b", 20_000, since),
+                MissedReceiveRecovery.Receive("tx-a", 10_000, since),
+            )
+        fun record() =
+            service.recordMissedReceives(batch, 100_000.0, address = "addr", sinceSecs = since)
+
+        // A statement that throws (here tx-a adopting the placeholder) rolls back the whole batch,
+        // tx-b included, and reports nothing.
+        sql.execSQL(
+            "CREATE TRIGGER fail_a BEFORE UPDATE ON payments WHEN NEW.txid = 'tx-a' " +
+                "BEGIN SELECT RAISE(ABORT, 'io'); END"
+        )
+        assertThrows(Exception::class.java) { record() }
+        val untouched = service.getRecentPayments().single()
+        assertEquals("onchain_deposit_x", untouched.paymentId)
+        assertEquals(null, untouched.txid)
+
+        // A failed insert writes nothing for that row and is not reported; the others commit.
+        sql.execSQL("DROP TRIGGER fail_a")
+        sql.execSQL(
+            "CREATE TRIGGER fail_b BEFORE INSERT ON payments WHEN NEW.txid = 'tx-b' " +
+                "BEGIN SELECT RAISE(ABORT, 'io'); END"
+        )
+        assertEquals(listOf(batch[1]), record())
+        assertEquals(listOf("tx-a"), service.getRecentPayments().map { it.txid })
         service.close()
     }
 
