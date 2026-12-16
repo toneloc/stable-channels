@@ -2,6 +2,7 @@ package com.stablechannels.app
 
 import android.content.Context
 import com.stablechannels.app.services.DatabaseService
+import com.stablechannels.app.services.MissedReceiveRecovery
 import com.stablechannels.app.util.Constants
 import java.io.File
 import org.junit.After
@@ -502,6 +503,55 @@ class OnchainMissedReceiveDatabaseServiceTest {
         assertEquals("pending", service.statusOf(oldConfirming))
         assertEquals("completed", service.statusOf(oldCompleted))
         assertEquals("pending", service.statusOf(recent))
+        service.close()
+    }
+
+    @Test
+    fun recordMissedReceivesBatchesInsertsSkipsDuplicatesAndRespectsPendingSplice() {
+        val service = DatabaseService(context)
+        val batch =
+            listOf(
+                MissedReceiveRecovery.Receive("tx-a", 10_000, since),
+                MissedReceiveRecovery.Receive("tx-b", 20_000, since),
+            )
+        val first =
+            service.recordMissedReceives(
+                batch,
+                btcPrice = 100_000.0,
+                address = "addr",
+                sinceSecs = since,
+            )
+        assertEquals(batch, first)
+        assertEquals(2, service.getPendingOnchainReceives().size)
+
+        val second =
+            service.recordMissedReceives(
+                batch + MissedReceiveRecovery.Receive("tx-c", 30_000, since),
+                btcPrice = 100_000.0,
+                address = "addr",
+                sinceSecs = since,
+            )
+        assertEquals(listOf(MissedReceiveRecovery.Receive("tx-c", 30_000, since)), second)
+        assertEquals(3, service.getPendingOnchainReceives().size)
+
+        // When any pending splice lacks a txid, the entire batch defers without extra inserts.
+        service.recordPayment(
+            paymentId = "splice_1",
+            paymentType = "splice_out",
+            direction = "sent",
+            amountMsat = 50_000_000,
+            status = "pending",
+            txid = null,
+        )
+        val deferred =
+            service.recordMissedReceives(
+                listOf(MissedReceiveRecovery.Receive("tx-d", 40_000, since)),
+                btcPrice = 100_000.0,
+                address = "addr",
+                sinceSecs = since,
+            )
+        assertTrue(deferred.isEmpty())
+        assertEquals(3, service.getPendingOnchainReceives().size)
         service.close()
     }
 

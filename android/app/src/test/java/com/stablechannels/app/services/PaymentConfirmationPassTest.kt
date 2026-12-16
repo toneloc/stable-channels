@@ -5,6 +5,7 @@ import com.stablechannels.app.models.PaymentRecord
 import com.stablechannels.app.util.Constants
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -68,12 +69,16 @@ class PaymentConfirmationPassTest {
         deleteDatabaseFiles()
     }
 
-    private fun pass(onRowsUpdated: (Boolean) -> Unit = { rowsUpdatedCalls += it }) =
+    private fun pass(
+        maxConcurrentLookups: Int = Constants.ESPLORA_MAX_CONCURRENT_LOOKUPS,
+        onRowsUpdated: (Boolean) -> Unit = { rowsUpdatedCalls += it },
+    ) =
         PaymentConfirmationPass(
             httpClient = httpClient,
             chainUrls = { listOf(server.url("/").toString()) },
             database = { db },
             onRowsUpdated = onRowsUpdated,
+            maxConcurrentLookups = maxConcurrentLookups,
         )
 
     private fun ok(body: String) = { MockResponse().setResponseCode(200).setBody(body) }
@@ -313,7 +318,9 @@ class PaymentConfirmationPassTest {
             routes["/tx/tx1/status"] = { MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE) }
             routes["/tx/tx2/status"] = { MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE) }
             val coordinator =
-                ConfirmationRefreshCoordinator(nowMs = { 0L }) { manual -> pass().run(manual) }
+                ConfirmationRefreshCoordinator(nowMs = { 0L }) { manual ->
+                    pass(maxConcurrentLookups = 1).run(manual)
+                }
 
             val startedAt = System.nanoTime()
             val result = coordinator.refresh(deadlineMs = 1_000)
@@ -354,6 +361,57 @@ class PaymentConfirmationPassTest {
         assertTrue("refresh took ${elapsedMs}ms", elapsedMs < 5_000)
         assertNoRunningCalls()
     }
+
+    @Test
+    fun `checks pending payments concurrently within limit and cancels stalled batch on deadline`() =
+        runBlocking {
+            val active = AtomicInteger(0)
+            val peak = AtomicInteger(0)
+            val barrier = java.util.concurrent.CountDownLatch(2)
+            routes["/blocks/tip/height"] = ok("105")
+            for (i in 1..6) {
+                recordSent("p$i", "tx$i")
+                routes["/tx/tx$i/status"] = {
+                    val concurrent = active.incrementAndGet()
+                    peak.accumulateAndGet(concurrent, ::maxOf)
+                    barrier.countDown()
+                    barrier.await(2, TimeUnit.SECONDS)
+                    active.decrementAndGet()
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"confirmed":true,"block_height":100}""")
+                }
+            }
+
+            val result = pass(maxConcurrentLookups = 3).run()
+            assertEquals(ConfirmationPollResult.Completed(failedLookups = 0), result)
+            assertTrue("expected peak concurrency in 2..3, got ${peak.get()}", peak.get() in 2..3)
+            for (i in 1..6) {
+                assertEquals(
+                    "completed",
+                    db.getRecentPayments().first { it.paymentId == "p$i" }.status,
+                )
+            }
+
+            // Verify deadline cancels concurrent in-flight requests while respecting
+            // maxConcurrentLookups.
+            val db2Payments = (7..11).map { i -> recordSent("p$i", "tx$i") }
+            for (i in 7..11) {
+                routes["/tx/tx$i/status"] = {
+                    MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                }
+            }
+            val beforeCount = server.requestCount
+            val coordinator =
+                ConfirmationRefreshCoordinator(nowMs = { 0L }) { manual ->
+                    pass(maxConcurrentLookups = 2).run(manual)
+                }
+            assertEquals(ConfirmationPollResult.TimedOut, coordinator.refresh(deadlineMs = 1_000))
+            assertNoRunningCalls()
+            val attempted = server.requestCount - beforeCount
+            assertTrue("expected tip + at most 2 stalled lookups, got $attempted", attempted <= 3)
+            assertEquals(0, payment(db2Payments.first()).confirmations)
+        }
 
     private fun assertNoRunningCalls() {
         val until = System.currentTimeMillis() + 2_000
