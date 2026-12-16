@@ -4778,7 +4778,7 @@ dependencies = [
 [[package]]
 name = "ldk-server-client"
 version = "0.1.0"
-source = "git+https://github.com/lightningdevkit/ldk-server?rev=d7e7a2e708664af922c53c786ad6a5df622f5dd8#d7e7a2e708664af922c53c786ad6a5df622f5dd8"
+source = "git+https://github.com/lightningdevkit/ldk-server?rev=e5a539676f7a7203a0df377c945cc506bbbbb8aa#e5a539676f7a7203a0df377c945cc506bbbbb8aa"
 dependencies = [
  "hyper",
  "ldk-server-grpc",
@@ -4792,7 +4792,7 @@ dependencies = [
 [[package]]
 name = "ldk-server-grpc"
 version = "0.1.0"
-source = "git+https://github.com/lightningdevkit/ldk-server?rev=d7e7a2e708664af922c53c786ad6a5df622f5dd8#d7e7a2e708664af922c53c786ad6a5df622f5dd8"
+source = "git+https://github.com/lightningdevkit/ldk-server?rev=e5a539676f7a7203a0df377c945cc506bbbbb8aa#e5a539676f7a7203a0df377c945cc506bbbbb8aa"
 dependencies = [
  "bytes",
  "http",
@@ -4806,7 +4806,7 @@ dependencies = [
 [[package]]
 name = "ldk-server-macaroons"
 version = "0.1.0"
-source = "git+https://github.com/lightningdevkit/ldk-server?rev=d7e7a2e708664af922c53c786ad6a5df622f5dd8#d7e7a2e708664af922c53c786ad6a5df622f5dd8"
+source = "git+https://github.com/lightningdevkit/ldk-server?rev=e5a539676f7a7203a0df377c945cc506bbbbb8aa#e5a539676f7a7203a0df377c945cc506bbbbb8aa"
 dependencies = [
  "bitcoin_hashes",
  "hex-conservative",
