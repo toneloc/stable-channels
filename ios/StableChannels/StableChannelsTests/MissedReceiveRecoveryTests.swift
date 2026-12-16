@@ -118,7 +118,7 @@ final class MissedReceiveRecoveryTests: XCTestCase {
 
         XCTAssertEqual(reads, 1)
         XCTAssertEqual(failures, 1)
-        XCTAssertEqual(recorded.map(.txid), [txC], "a failed or already recorded receive is not returned")
+        XCTAssertEqual(recorded.map(\.txid), [txC], "a failed or already recorded receive is not returned")
     }
 
     func testRecordEachSkipsOnlyTheReceiveWhoseSpliceReadFails() {
@@ -139,7 +139,7 @@ final class MissedReceiveRecoveryTests: XCTestCase {
 
         XCTAssertEqual(failures, 1)
         XCTAssertEqual(reads, 2, "a failed read is retried for the next receive, then reused")
-        XCTAssertEqual(recorded.map(.txid), [txB, txC])
+        XCTAssertEqual(recorded.map(\.txid), [txB, txC])
     }
 
     func testRecordEachRecordsNothingWhileASpliceHasNoTxid() {
