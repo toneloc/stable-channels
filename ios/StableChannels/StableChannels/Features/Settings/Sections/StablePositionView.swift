@@ -5,6 +5,15 @@ struct StablePositionView: View {
     @Environment(AppState.self) private var appState
     @State private var copiedCounterparty = false
 
+    private var allocation: ChannelAllocation {
+        ChannelAllocation(
+            stableUSD: appState.stableUSD,
+            lightningBalanceSats: appState.lightningBalanceSats,
+            btcPrice: appState.btcPrice,
+            backingSatsOverride: appState.stableChannel.backingSats
+        )
+    }
+
     var body: some View {
         List {
             Section {
@@ -22,7 +31,7 @@ struct StablePositionView: View {
                 HStack {
                     Text(String(localized: "label_native_btc", defaultValue: "Native BTC"))
                     Spacer()
-                    Text("\(appState.stableChannel.nativeChannelBTC.sats.btcSpacedFormatted) BTC")
+                    Text("\(allocation.nativeSats.btcSpacedFormatted) BTC")
                 }
 
                 if appState.btcPrice > 0 && appState.stableChannel.expectedUSD.amount > 0 {

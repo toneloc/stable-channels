@@ -83,6 +83,20 @@ fun ChannelView(appState: AppState) {
                 "${(ch.inboundCapacityMsat.toLong() / 1000).btcSpacedFormatted()} BTC",
             )
 
+            val reserveSats = ch.unspendablePunishmentReserve?.toLong() ?: 0L
+            if (reserveSats > 0L) {
+                Spacer(Modifier.height(16.dp))
+                ChannelDetailRow("Channel Reserve", "${reserveSats.btcSpacedFormatted()} BTC")
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text =
+                    "Outbound is your spendable Lightning balance. The channel reserve and onchain commitment and anchor reserves are held in the channel until it closes.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
             FundingTxCard(appState.fundingTxid)
 
             if (hasReadyChannel) {

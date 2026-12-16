@@ -28,10 +28,9 @@ fun BalanceBarLabels(
     stableColor: Color,
     nativeColor: Color,
     modifier: Modifier = Modifier,
+    stableSats: Long =
+        if (btcPrice > 0) (stableUSD / btcPrice * Constants.SATS_IN_BTC).toLong() else 0L,
 ) {
-    val stableSats =
-        if (btcPrice > 0) (stableUSD / btcPrice * Constants.SATS_IN_BTC).toLong() else 0L
-
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,

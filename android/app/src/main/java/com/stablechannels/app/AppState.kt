@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.messaging.FirebaseMessaging
+import com.stablechannels.app.domain.balance.ChannelAllocation
 import com.stablechannels.app.models.*
 import com.stablechannels.app.push.CpuHold
 import com.stablechannels.app.push.FCMService
@@ -233,6 +234,7 @@ class AppState(private val context: Context) : ViewModel() {
             const val CACHED_CHANNEL_ID = "cached_channel_id"
             const val CACHED_USER_CHANNEL_ID = "cached_user_channel_id"
             const val CACHED_EXPECTED_USD = "cached_expected_usd"
+            const val CACHED_BACKING_SATS = "cached_backing_sats"
             /** Payment id of the last trade failure already shown in the status capsule. */
             const val LAST_SHOWN_TRADE_FAILURE = "last_shown_trade_failure"
             const val PENDING_TXIDS = "pending_outbound_txids"
@@ -944,6 +946,7 @@ class AppState(private val context: Context) : ViewModel() {
         val cachedChannelId = prefs.getString(BalanceCacheKey.CACHED_CHANNEL_ID, null)
         val cachedUserChannelId = prefs.getString(BalanceCacheKey.CACHED_USER_CHANNEL_ID, null)
         val cachedExpectedUsd = prefs.getFloat(BalanceCacheKey.CACHED_EXPECTED_USD, 0f)
+        val cachedBackingSats = prefs.getLong(BalanceCacheKey.CACHED_BACKING_SATS, 0L)
         if (cachedUserChannelId != null) {
             _stableChannel.value =
                 StableChannel.defaultWithLsp(context)
@@ -951,6 +954,7 @@ class AppState(private val context: Context) : ViewModel() {
                         channelId = cachedChannelId ?: "",
                         userChannelId = cachedUserChannelId,
                         expectedUSD = USD(cachedExpectedUsd.toDouble()),
+                        backingSats = cachedBackingSats,
                     )
         }
 
@@ -6253,14 +6257,18 @@ class AppState(private val context: Context) : ViewModel() {
         ldkFundsLeftOut = closedChannelFundsLeftOut(ldkClosedChannelFunds, lightning, channelState)
         publishClosedChannelFunds()
 
-        // Calculate native sats (lightning minus stable portion) for slider position
+        // Calculate native sats (claimable lightning minus stable backing) for slider position
         // On-chain funds excluded — they're not in the channel yet
         val sc = _stableChannel.value
         val btcPrice = priceService.currentPrice.value
-        val stableSats =
-            if (btcPrice > 0) (sc.expectedUSD.amount / btcPrice * Constants.SATS_IN_BTC).toLong()
-            else 0L
-        val native = (lightning - stableSats).coerceAtLeast(0L)
+        val native =
+            ChannelAllocation.forChannel(
+                    stableUSD = sc.expectedUSD.amount,
+                    lightningBalanceSats = lightning,
+                    btcPrice = btcPrice,
+                    backingSats = sc.backingSats,
+                )
+                .nativeSats
         _nativeSats.value = native
 
         // Cache for instant display on next launch
@@ -6449,6 +6457,7 @@ class AppState(private val context: Context) : ViewModel() {
             .putString("cached_channel_id", sc.channelId)
             .putString("cached_user_channel_id", sc.userChannelId)
             .putFloat("cached_expected_usd", sc.expectedUSD.amount.toFloat())
+            .putLong(BalanceCacheKey.CACHED_BACKING_SATS, sc.backingSats)
             .apply()
     }
 
