@@ -9,10 +9,9 @@ struct HomeSavingsSectionView: View {
     @State private var showOpenSheet = false
     @State private var confirmCancelOpen = false
 
-    private var onchainUSD: Double {
-        appState.btcPrice > 0
-            ? BitcoinUnits.usd(sats: appState.onchainBalanceSats, price: appState.btcPrice)
-            : 0
+    private var onchainUSDText: String {
+        HomeOnchainRows.headerUSDText(sats: appState.onchainBalanceSats, btcPrice: appState.btcPrice)
+            ?? String(localized: "label_dash", defaultValue: "—")
     }
 
     var body: some View {
@@ -117,7 +116,7 @@ struct HomeSavingsSectionView: View {
             Spacer()
             Text(showBTC
                 ? "\(appState.onchainBalanceSats.btcSpacedFormatted) BTC"
-                : onchainUSD.usdFormatted)
+                : onchainUSDText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if card.isExpandable {
