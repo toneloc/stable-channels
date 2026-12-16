@@ -343,6 +343,29 @@ class PaymentConfirmationPassTest {
         }
 
     @Test
+    fun `manual refresh deadline still applies lookups that finished before it`() = runBlocking {
+        val stalledRow = recordSent("p1", "tx1")
+        // Older, so it comes after the stalled row in the pass order (newest first).
+        val answeredRow = recordSent("p2", "tx2").also { age(it, 1) }
+        routes["/blocks/tip/height"] = ok("105")
+        routes["/tx/tx1/status"] = { MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE) }
+        routes["/tx/tx2/status"] = ok("""{"confirmed":true,"block_height":100}""")
+        val coordinator =
+            ConfirmationRefreshCoordinator(nowMs = { 0L }) { manual ->
+                pass(maxConcurrentLookups = 2).run(manual)
+            }
+
+        assertEquals(ConfirmationPollResult.TimedOut, coordinator.refresh(deadlineMs = 1_000))
+
+        assertNoRunningCalls()
+        assertEquals("completed", payment(answeredRow).status)
+        // The cancelled lookup is never written.
+        assertEquals(0, payment(stalledRow).confirmations)
+        assertEquals("pending", payment(stalledRow).status)
+        assertEquals(listOf(false), rowsUpdatedCalls)
+    }
+
+    @Test
     fun `deadline cancels a response whose body stalls`() = runBlocking {
         recordSent("p1", "tx1")
         routes["/blocks/tip/height"] = ok("105")
