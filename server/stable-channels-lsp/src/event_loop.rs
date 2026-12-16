@@ -1861,7 +1861,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_byte_limit_counts_encoded_size_and_an_empty_buffer_takes_any_one_event() {
-        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let size = prost::Message::encoded_len(&claimable("pay-0"));
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let asks = Arc::new(AtomicUsize::new(0));
@@ -2030,7 +2030,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_write_reconciles_in_place_and_keeps_the_events_behind_it() {
-        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (manager, db) = serving_fixture();
         db.record_settlement("sync-1", "sync").unwrap();
         fail_settlement_outcomes(&manager).await;
@@ -2063,7 +2063,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_failed_write_on_a_healthy_stream_reopens_the_gap_from_its_last_checkpoint() {
-        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (manager, db) = serving_fixture();
         db.record_settlement("sync-3", "sync").unwrap();
         fail_settlement_outcomes(&manager).await;
@@ -3361,7 +3361,7 @@ mod tests {
         use crate::record_limits::NEVER_USABLE_RECORDS_PER_PEER;
         use crate::stable_manager::tests::{make_manager, FakeLdkServer, AUDIT_TEST_GUARD, COUNTERPARTY_HEX};
         use ldk_server_client::ldk_server_grpc::events::ChannelStateChanged;
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let dir = tempfile::tempdir().unwrap();
         let db = stable_channels::db::Database::open(dir.path()).unwrap();

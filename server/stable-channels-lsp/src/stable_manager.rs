@@ -6255,7 +6255,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_channel_registered_by_the_load_records_its_funding_outpoint() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = restarted(&make_manager());
         let mut channel = make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 60_000_000, true);
         channel.funding_txo = Some(ldk_server_client::ldk_server_grpc::types::OutPoint { txid: "ab".repeat(32), vout: 1 });
@@ -6273,7 +6273,7 @@ pub(crate) mod tests {
     async fn closes_of_channels_never_in_use_are_recorded_within_the_peers_daily_limit() {
         use crate::record_limits::NEVER_USABLE_RECORDS_PER_PEER;
         const OTHER_PEER: &str = "0380ba01cf1f8232298198ce1c6da12a7bd159656e79cbc22a5dfbea62ab1aef4b";
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let ldk = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 60_000_000, true)]);
         mgr.handle_channel_ready(CHANNEL_ID_HEX.into(), USER_CHANNEL_ID_DECIMAL.into(), None, &ldk as &dyn LdkServerCalls, 100_000.0).await;
@@ -6314,7 +6314,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_opening_the_daily_limit_held_back_is_recorded_once_its_funding_confirms() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         // A ledger whose directory is gone refuses every write.
         let gone = tempdir().unwrap();
@@ -6354,7 +6354,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_opening_already_on_record_or_a_ready_channel_is_not_recorded_again() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         // The CHANNEL_PENDING the event wrote while the limit allowed it, read back after a restart.
         let data = crate::channel_audit::pending_audit_data(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, Some(COUNTERPARTY_HEX), Some(&format!("{OPENING_TXID}:1")), None);
@@ -6387,7 +6387,7 @@ pub(crate) mod tests {
     async fn previously_usable_close_survives_reconcile_past_daily_limits() {
         use crate::record_limits::{RecordKind, NEVER_USABLE_RECORDS_PER_DAY, NEVER_USABLE_RECORDS_PER_PEER};
         use ldk_server_client::ldk_server_grpc::events::ChannelStateChangeReasonKind;
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for all_peers in [false, true] {
             let mut mgr = make_manager();
             let ldk = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 60_000_000, true)]);
@@ -6429,7 +6429,7 @@ pub(crate) mod tests {
     #[test]
     fn close_is_preserved_when_channel_history_cannot_be_read() {
         use crate::record_limits::{RecordKind, NEVER_USABLE_RECORDS_PER_PEER};
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let now = crate::revenue::now_secs();
         for _ in 0..NEVER_USABLE_RECORDS_PER_PEER {
@@ -6489,6 +6489,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_channel_that_could_not_be_registered_is_registered_at_the_next_tick() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let ldk = FakeLdkServer::new(vec![make_channel(
             CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 60_000_000, true,
@@ -6505,6 +6506,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_event_waits_until_the_list_loads() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mgr, ldk) = fifty_dollars_then_restart().await;
         ldk.list_channels_fails.store(true, Ordering::SeqCst);
         let manager = std::sync::Arc::new(tokio::sync::Mutex::new(mgr));
@@ -8078,7 +8080,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn claimed_top_up_without_a_channel_row_is_held_not_repaid() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = top_up_in_flight().await;
         let conn = save_test_connection(&mgr);
         conn.execute("UPDATE channels SET user_channel_id = 'unreadable'", []).unwrap();
@@ -8152,7 +8154,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn event_is_not_held_forever_when_the_node_cannot_be_asked() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mgr, ldk, _push) = top_up_in_flight().await;
         ldk.payment_lookup_failures.store(usize::MAX, Ordering::SeqCst);
         let shared = tokio::sync::Mutex::new(mgr);
@@ -8180,7 +8182,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unreadable_list_of_top_ups_makes_an_event_wait_and_is_reported_once() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, _push) = top_up_in_flight().await;
         save_test_connection(&mgr).execute(
             "INSERT INTO settlement_payments (payment_id, kind, user_channel_id, top_up_sats) VALUES ('unreadable', 'stability', '7', -1)",
@@ -8203,7 +8205,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn claim_that_cannot_be_written_holds_the_event_and_is_not_paid_again() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = top_up_in_flight().await;
         node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
         set_receiver_sats(&ldk, 62_500);
@@ -8249,7 +8251,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn old_top_up_that_keeps_waiting_is_reported() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let ldk = FakeLdkServer::new(vec![make_channel(
             CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
@@ -8327,7 +8329,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn top_up_pending_for_a_long_time_is_reported_once() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = top_up_in_flight().await;
         node_reports(&ldk, "fake-payment-id", PaymentStatus::Pending);
         let still_pending = |events: &[(String, serde_json::Value)]| {
@@ -8361,6 +8363,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn no_top_up_is_sent_while_the_top_ups_on_the_way_cannot_be_read() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let ldk = FakeLdkServer::new(vec![make_channel(
             CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
@@ -8413,6 +8416,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn top_up_that_cannot_be_recorded_is_not_sent() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = drift_on_ldk_node().await;
         let conn = save_test_connection(&mgr);
         conn.execute_batch(
@@ -8467,7 +8471,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn top_up_the_node_sent_but_could_not_store_is_never_paid_again() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = drift_on_ldk_node().await;
         ldk.sends_unrecorded.store(1, Ordering::SeqCst);
         stable_channels::audit::enable_test_capture();
@@ -8487,7 +8491,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn top_up_lost_before_the_node_waits_for_an_operator() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = drift_on_ldk_node().await;
         ldk.sends_lost.store(1, Ordering::SeqCst);
         stable_channels::audit::enable_test_capture();
@@ -8651,7 +8655,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn top_up_the_node_does_not_know_waits_for_a_release_and_is_reported_each_day() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = top_up_in_flight().await;
         let unknown = |events: &[(String, serde_json::Value)]| {
             events.iter().filter(|(e, _)| e == "STABILITY_TOP_UP_DEFERRED_OUTCOME_UNKNOWN").count()
@@ -8708,7 +8712,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn release_shows_the_figures_and_does_nothing_until_it_is_confirmed() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = top_up_too_old_to_be_in_flight().await;
         stable_channels::audit::enable_test_capture();
         for (their_sats, arrived, expected) in [
@@ -8736,7 +8740,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn top_up_released_as_not_arrived_is_paid_again_once() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = top_up_too_old_to_be_in_flight().await;
         tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
         assert_eq!(top_up_sats_sent(&ldk), [12_500], "the node has no record of it, so it waits");
@@ -8765,7 +8769,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn released_top_up_the_node_reports_claimed_after_all_is_still_booked_once() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = top_up_too_old_to_be_in_flight().await;
         assert!(release(&mut mgr, &ldk, "fake-payment-id", false, true).await.ok);
         tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
@@ -8820,7 +8824,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn top_up_released_as_arrived_is_booked_once_and_not_paid_again() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = top_up_in_flight().await;
         set_receiver_sats(&ldk, 62_500);
         let outcome = release(&mut mgr, &ldk, "fake-payment-id", true, true).await;
@@ -8885,7 +8889,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn pay_back_handled_before_an_arrived_top_up_is_booked_is_not_charged_as_a_spend() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // The top-up landed (62,500 on the user's side) but its claim was missed and the node could not be asked when the wallet's pay-back arrived.
         let (mut mgr, ldk, push) = top_up_in_flight().await;
         node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
@@ -9024,7 +9028,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn payment_the_node_cannot_be_asked_about_waits_while_it_could_still_be_in_flight() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = top_up_in_flight().await;
         // The wallet is asleep with the payment in flight, and for hours the node fails every lookup while it answers everything else.
         node_reports(&ldk, "fake-payment-id", PaymentStatus::Pending);
@@ -9057,7 +9061,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn payment_the_node_still_cannot_be_asked_about_once_too_old_to_be_in_flight_can_be_released() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for arrived in [false, true] {
             let (mut mgr, ldk, push) = top_up_in_flight().await;
             ldk.payment_lookup_failures.store(usize::MAX, Ordering::SeqCst);
@@ -9131,7 +9135,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn release_ends_the_wait_for_a_top_up_booked_before_the_upgrade() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for arrived in [false, true] {
             let (mut mgr, ldk) = old_style_top_up_the_node_has_no_record_of().await;
             if arrived {
@@ -9179,7 +9183,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn top_up_booked_before_the_upgrade_that_the_node_cannot_be_asked_about_needs_release_only_once_too_old_to_be_in_flight() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk) = old_style_top_up_the_node_has_no_record_of().await;
         ldk.payment_lookup_failures.store(usize::MAX, Ordering::SeqCst);
         // Two hours old, the node may still hold it: it only waits.
@@ -9201,6 +9205,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn release_waits_for_a_correction_that_cannot_be_saved_yet() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, _push) = top_up_too_old_to_be_in_flight().await;
         let uid = mgr.stable_channels[0].user_channel_id;
         let mut proposed = mgr.stable_channels[0].clone();
@@ -9270,7 +9275,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn offline_peer_with_a_top_up_on_the_way_is_still_woken() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, ldk, push) = top_up_in_flight().await;
         node_reports(&ldk, "fake-payment-id", PaymentStatus::Pending);
         // The phone slept before claiming.
@@ -9423,6 +9428,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn backstop_save_failure_preserves_books_and_retries() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         seed_persisted_save_test_channel(&mut mgr, 10.0);
         let conn = save_test_connection(&mgr);
@@ -9475,6 +9481,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn splice_save_failure_preserves_books_and_tick_retries() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for failure in [
             "CREATE TRIGGER reject_book_save BEFORE UPDATE ON channels
              BEGIN SELECT RAISE(ABORT, 'forced channel failure'); END;",
@@ -9797,11 +9804,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn failed_splice_is_committed_before_a_later_forward() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         failed_correction_before_forward(true, false).await;
     }
 
     #[tokio::test]
     async fn splice_retry_preserves_the_correction_when_live_balance_grows() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         seed_persisted_save_test_channel(&mut mgr, 10.0);
         let conn = save_test_connection(&mgr);
@@ -9850,11 +9859,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn failed_backstop_is_committed_before_a_later_forward() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         failed_correction_before_forward(false, false).await;
     }
 
     #[tokio::test]
     async fn failed_correction_holds_the_event_until_database_recovery() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         failed_correction_before_forward(true, true).await;
         failed_correction_before_forward(false, true).await;
     }
@@ -10331,6 +10342,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn held_payment_is_not_deducted_while_the_node_cannot_report_balances() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         channel_reports(&fake, 30_000_000, &[20_000_000], &[]);
         fake.balances_fail.store(true, Ordering::SeqCst);
@@ -10347,6 +10359,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn held_payment_listed_once_is_not_deducted_when_later_balance_reads_fail() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         channel_reports(&fake, 30_000_000, &[20_000_000], &[]);
         regular_ticks(&mut mgr, &fake, 1).await;
@@ -10358,6 +10371,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn held_payment_is_not_deducted_when_the_report_leaves_out_its_channel() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         channel_reports(&fake, 30_000_000, &[20_000_000], &[]);
         // The read works but says nothing about this channel.
@@ -10370,6 +10384,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn settled_spend_waits_while_the_report_leaves_out_its_channel_then_is_deducted_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         // 10,000 sats were spent with no forward reported, and the report covers only another channel.
         channel_reports(&fake, 40_000_000, &[], &[]);
@@ -10391,7 +10406,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn channel_left_waiting_for_the_balance_report_raises_a_daily_alarm() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         let waiting = |events: &[(String, serde_json::Value)]| -> Vec<serde_json::Value> {
             events.iter().filter(|(event, data)| event == "LDK_CALL_FAILED" && data["op"] == "get_balances").map(|(_, data)| data.clone()).collect()
@@ -10430,6 +10445,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn settled_spend_waits_while_the_node_cannot_report_balances_then_is_deducted_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         channel_reports(&fake, 30_000_000, &[], &[]);
         fake.balances_fail.store(true, Ordering::SeqCst);
@@ -10451,6 +10467,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn failed_balance_read_neither_counts_nor_clears_a_sighting_of_a_spend() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         channel_reports(&fake, 30_000_000, &[], &[]);
         regular_ticks(&mut mgr, &fake, 1).await;
@@ -10466,6 +10483,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn channel_at_its_backing_is_still_topped_up_when_the_node_cannot_report_balances() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         fake.balances_fail.store(true, Ordering::SeqCst);
         // At $80k the $50 target needs 62,500 sats against 50,000 of backing.
@@ -10479,6 +10497,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unsigned_pay_back_is_matched_after_ticks_that_could_not_read_balances() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         regular_ticks(&mut mgr, &fake, 1).await;
         // 10,000 sats are spent with no event while the node cannot report balances.
@@ -10503,6 +10522,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unsigned_pay_back_beside_a_held_payment_is_matched_after_ticks_that_could_not_read_balances() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         regular_ticks(&mut mgr, &fake, 1).await;
         fake.balances_fail.store(true, Ordering::SeqCst);
@@ -10530,6 +10550,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn queued_sync_is_held_back_while_a_gap_sits_behind_unreadable_balances() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         // A retried SYNC is rebuilt from the saved books.
         mgr.db.save_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 50.0, 50_000, 0, None).unwrap();
@@ -10624,6 +10645,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn receive_while_balance_reads_fail_does_not_cover_a_spend_already_seen() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         channel_reports(&fake, 40_000_000, &[], &[]);
         regular_ticks(&mut mgr, &fake, 1).await;
@@ -10639,6 +10661,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn native_spend_left_unbooked_during_a_check_uses_the_received_sats() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         // A 10,000-sat payment the node does not list yet is seen once.
         channel_reports(&fake, 40_000_000, &[], &[]);
@@ -10658,6 +10681,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn spend_of_received_sats_with_no_gap_seen_stays_native() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         mgr.db.save_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 50.0, 50_000, 0, None).unwrap();
         mgr.reconcile_from_grpc(&fake as &dyn LdkServerCalls, 100_000.0).await;
@@ -10733,6 +10757,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn gap_beyond_the_first_sighting_stays_checked_across_a_failed_save() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
         mgr.db.save_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 50.0, 50_000, 0, None).unwrap();
         let conn = save_test_connection(&mgr);
@@ -10837,6 +10862,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unsigned_pay_back_during_a_check_leaves_the_spend_it_saw() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut mgr, fake) = check_open_with_a_receive().await;
         // A tick that cannot read the balance report notes the balance the received sats raised.
         fake.balances_fail.store(true, Ordering::SeqCst);
@@ -11094,6 +11120,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sync_delivery_db_failure_keeps_outcome_retryable() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (dir, mut mgr, fake) = sync_delivery_fixture().await;
         let conn = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
         conn.execute_batch("CREATE TRIGGER fail_sync_outcome BEFORE UPDATE OF outcome ON settlement_payments
@@ -11185,7 +11212,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_peer_refusing_1_msat_htlcs_is_audited_once_and_syncs_resume_when_it_relents() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (_dir, mut mgr, fake) = sync_delivery_fixture().await;
         dispatch_sync_outcome(&mut mgr, &fake, "fake-payment-id", false).await;
         fake.channels.lock().unwrap()[0].next_outbound_htlc_minimum_msat = 1_000;
@@ -11208,7 +11235,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_channel_without_outbound_liquidity_is_audited_once_as_blocked() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (_dir, mut mgr, fake) = sync_delivery_fixture().await;
         dispatch_sync_outcome(&mut mgr, &fake, "fake-payment-id", false).await;
         fake.channels.lock().unwrap()[0].next_outbound_htlc_limit_msat = 0;
@@ -11248,7 +11275,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sync_retry_stops_at_the_attempt_cap_until_a_sync_is_delivered() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         stable_channels::audit::enable_test_capture();
         let (dir, mut mgr, fake) = sync_delivery_fixture().await;
         let mut newest = "fake-payment-id".to_string();
@@ -11325,7 +11352,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn refused_sync_sends_back_off_and_stop_at_the_cap() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         stable_channels::audit::enable_test_capture();
         let (dir, mut mgr) = sync_manager(&[(CHANNEL_ID_HEX, "7", 25.0)]);
         let fake = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, "7", COUNTERPARTY_HEX, 100_000, 50_000_000, true)])
@@ -11351,7 +11378,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sync_pending_attempt_is_abandoned_after_the_timeout() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         stable_channels::audit::enable_test_capture();
         let (dir, mut mgr, fake) = sync_delivery_fixture().await;
         fake.payments.lock().unwrap().push(GrpcPayment {
@@ -11459,7 +11486,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn run_tick_cooldown_emits_audit_with_uid() {
-        let _g = AUDIT_TEST_GUARD.lock().unwrap();
+        let _g = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         stable_channels::audit::enable_test_capture();
         let mut mgr = make_manager();
         // Seed channel with backing_sats=0 so stable_usd_value = stable_receiver_usd (live balance).
@@ -11669,7 +11696,7 @@ pub(crate) mod tests {
 
     #[test]
     fn stabilization_cap_uses_post_fee_user_capacity_and_audits_both_modes() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         stable_channels::audit::enable_test_capture();
         let mut channel = make_channel(
             CHANNEL_ID_HEX,
@@ -12916,7 +12943,7 @@ pub(crate) mod tests {
     async fn edit_stable_channel_emits_audit_event() {
         // Editing a USD target must leave a STABLE_EDITED entry in the audit log.
         use stable_channels::audit::{get_audit_log_path, set_audit_log_path};
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempdir().unwrap();
         let audit_path = dir.path().join("audit_log.txt");
         // OnceLock: this wins if unset, otherwise we read whichever path is live.
@@ -12993,7 +13020,7 @@ pub(crate) mod tests {
         };
         use stable_channels::ledger::{LedgerQuery, LedgerCompleteness};
 
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempdir().unwrap();
         let db = stable_channels::db::Database::open(dir.path()).unwrap();
         stable_channels::audit::set_audit_ledger(db.clone());
@@ -13067,7 +13094,7 @@ pub(crate) mod tests {
     async fn reconnect_persists_missed_successful_settlement_before_live_dispatch() {
         use stable_channels::ledger::LedgerQuery;
 
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempdir().unwrap();
         let db = stable_channels::db::Database::open(dir.path()).unwrap();
         stable_channels::audit::set_audit_ledger(db.clone());
@@ -13122,7 +13149,7 @@ pub(crate) mod tests {
             BroadcastAwaitingConfirmation, PendingBroadcast,
         };
 
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempdir().unwrap();
         let db = stable_channels::db::Database::open(dir.path()).unwrap();
         stable_channels::audit::set_audit_ledger(db.clone());
@@ -13202,7 +13229,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn run_tick_throttles_repeated_check_only() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let fake0 = FakeLdkServer::new(vec![make_channel(
             CHANNEL_ID_HEX, USER_CHANNEL_ID_HEX, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
@@ -13292,7 +13319,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn signed_stability_payment_is_bound_to_amount_and_applied_once() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = manager_at_par_for_signed_stability().await;
         let settlement_id = "11".repeat(32);
         let record = signed_stability_record(
@@ -13429,7 +13456,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn signed_stability_uses_local_state_when_peer_expected_usd_differs() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = manager_at_par_for_signed_stability().await;
         let settlement_id = "66".repeat(32);
         let record = signed_stability_record(
@@ -13470,7 +13497,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn signed_stability_recovers_once_from_durable_backing_cas_conflict() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = manager_at_par_for_signed_stability().await;
         mgr.db
             .save_channel(
@@ -13521,7 +13548,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn signed_stability_migrates_a_legacy_noncanonical_channel_row() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = manager_at_par_for_signed_stability().await;
         let legacy_user_channel_id = format!(
             "{:032x}",
@@ -13582,7 +13609,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn signed_stability_invalidates_an_untracked_channel_instead_of_retrying_forever() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let settlement_id = "88".repeat(32);
         let record = signed_stability_record(
@@ -13627,7 +13654,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn signed_stability_payment_rejects_amount_mismatch() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = manager_at_par_for_signed_stability().await;
         let settlement_id = "22".repeat(32);
         let record = signed_stability_record(
@@ -13666,7 +13693,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn signed_stability_payment_is_bound_to_the_claimed_channel() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = manager_at_par_for_signed_stability().await;
         let settlement_id = "55".repeat(32);
         let record = signed_stability_record(
@@ -13706,7 +13733,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn signed_stability_payment_retries_from_durable_inbox() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = manager_at_par_for_signed_stability().await;
         let settlement_id = "44".repeat(32);
         let record = signed_stability_record(
@@ -13760,7 +13787,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn signed_stability_payment_rejects_invalid_signature_without_legacy_fallback() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = manager_at_par_for_signed_stability().await;
         let settlement_id = "33".repeat(32);
         let record = signed_stability_record(
@@ -13800,7 +13827,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn incoming_stability_payment_resets_backing_and_preserves_native() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         // $10 target at $100k: equilibrium backing = 10_000 sats; user side 50_000 -> native 40_000.
         let fake0 = FakeLdkServer::new(vec![make_channel(
@@ -13844,7 +13871,7 @@ pub(crate) mod tests {
         // Exploit guard: a 1-sat payment against a large above-par surplus must settle
         // exactly 1 sat, NOT reset backing to equilibrium (which would hand the entire
         // surplus to the sender as free native BTC for a fraction of a cent).
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let fake0 = FakeLdkServer::new(vec![make_channel(
             CHANNEL_ID_HEX, USER_CHANNEL_ID_HEX, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
@@ -13882,7 +13909,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn incoming_stability_payment_prevents_backstop_misfire() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let fake0 = FakeLdkServer::new(vec![make_channel(
             CHANNEL_ID_HEX, USER_CHANNEL_ID_HEX, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
@@ -13923,7 +13950,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn ambiguous_incoming_stability_payment_mutates_nothing() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         const CHAN2_ID: &str = "aa634c603646c60b0df9f07c3011708652125915c80300a9bb8fb37c9c0de05b";
         const UID2_HEX: &str = "00000000000000000000000000000002";
@@ -13978,7 +14005,7 @@ pub(crate) mod tests {
         use ldk_server_client::ldk_server_grpc::events::{
             event_envelope::Event, SpliceNegotiated, SpliceNegotiationFailed,
         };
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let db = mgr.db.clone();
         stable_channels::audit::set_audit_ledger((*db).clone());
@@ -14016,7 +14043,7 @@ pub(crate) mod tests {
         use ldk_server_client::ldk_server_grpc::events::{
             event_envelope::Event, PaymentFailed, PaymentFailureReason,
         };
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let db = mgr.db.clone();
         stable_channels::audit::set_audit_ledger((*db).clone());
@@ -14045,7 +14072,7 @@ pub(crate) mod tests {
         use ldk_server_client::ldk_server_grpc::events::{
             event_envelope::Event, ChannelState, ChannelStateChanged,
         };
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let db = mgr.db.clone();
         stable_channels::audit::set_audit_ledger((*db).clone());
@@ -14083,7 +14110,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn ready_tracked_row_records_channel_snapshot_fields() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let db = mgr.db.clone();
         stable_channels::audit::set_audit_ledger((*db).clone());
@@ -14110,7 +14137,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn reconstructed_channel_row_records_channel_snapshot_fields() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempdir().unwrap();
         let db = stable_channels::db::Database::open(dir.path()).unwrap();
         stable_channels::audit::set_audit_ledger(db.clone());
@@ -14134,7 +14161,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn shutdown_stage_rows_reach_the_ledger_once_across_restarts() {
         use ldk_server_client::ldk_server_grpc::types::ChannelShutdownState;
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempdir().unwrap();
         let db = stable_channels::db::Database::open(dir.path()).unwrap();
         stable_channels::audit::set_audit_ledger(db.clone());
@@ -14169,7 +14196,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn forwarded_rows_record_the_jit_skimmed_fee() {
         use ldk_server_client::ldk_server_grpc::events::{event_envelope::Event, PaymentForwarded};
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut mgr = make_manager();
         let db = mgr.db.clone();
         stable_channels::audit::set_audit_ledger((*db).clone());
@@ -14362,7 +14389,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn onchain_funding_rows_follow_the_transaction_until_it_confirms() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempdir().unwrap();
         let db = stable_channels::db::Database::open(dir.path()).unwrap();
         stable_channels::audit::set_audit_ledger(db.clone());
@@ -14398,7 +14425,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn reconnect_onchain_work_is_atomic_and_failed_confirmation_remains_retryable() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempdir().unwrap();
         let db = stable_channels::db::Database::open(dir.path()).unwrap();
         stable_channels::audit::set_audit_ledger(db.clone());
@@ -14437,7 +14464,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn reconnect_reconstruction_links_a_close_transaction_to_its_closed_channel() {
         use ldk_server_client::ldk_server_grpc::types::{transaction_type, CooperativeClose};
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempdir().unwrap();
         let db = stable_channels::db::Database::open(dir.path()).unwrap();
         stable_channels::audit::set_audit_ledger(db.clone());
@@ -14480,7 +14507,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn reconnect_counts_retention_loss_without_blocking_the_gap_from_closing() {
         use ldk_server_client::ldk_server_grpc::types::ForwardedPaymentTrackingMode;
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempdir().unwrap();
         let db = stable_channels::db::Database::open(dir.path()).unwrap();
         stable_channels::audit::set_audit_ledger(db.clone());
@@ -14514,7 +14541,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_restart_keeps_following_transactions_that_were_unconfirmed() {
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempdir().unwrap();
         let db = stable_channels::db::Database::open(dir.path()).unwrap();
         stable_channels::audit::set_audit_ledger(db.clone());
@@ -14658,6 +14685,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn an_existing_channel_is_anchored_once_its_reading_repeats() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             ticks(&mut mgr, &fake, 1).await;
             assert!(booked(&mgr).is_none(), "one reading is not enough");
@@ -14714,6 +14742,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_forward_counted_between_the_reads_waits_for_the_next_tick_to_anchor() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // $10 on 10,000 sats, so the forward leaves the backing whole and the existing check sends nothing.
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             let fake: &'static FakeLdkServer = Box::leak(Box::new(fake));
@@ -14733,6 +14762,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn an_anchor_waits_for_a_second_matching_reading() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // $10 on 10,000 sats, so the drop leaves the backing whole and the existing check sends nothing.
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             ticks(&mut mgr, &fake, 1).await;
@@ -14746,6 +14776,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_forward_counted_after_the_first_reading_restarts_the_anchor_wait() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // $10 on 10,000 sats, so the forward leaves the backing whole and the existing check sends nothing.
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             // The forward has left the balance but LDK has not counted it yet.
@@ -14764,6 +14795,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_pending_stability_settlement_holds_the_anchor() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             // A pay-back registered but not yet applied: its sats have left the balance and a retry books it.
             let (settlement_id, payment_id) = ("5e".repeat(32), "9c".repeat(32));
@@ -14777,6 +14809,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_catch_up_that_cannot_be_saved_is_not_read_as_a_gap() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             // Book changes cannot be written while the forward has already left the balance.
@@ -14799,7 +14832,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_channel_below_the_reserve_waits_to_be_anchored() {
-            let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             // The user holds less than the reserve, so LDK lists no spendable balance to read the books from.
             user_holds(&fake, 600_000);
@@ -14820,6 +14853,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_channel_with_a_top_up_on_the_way_is_not_anchored() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut mgr = make_manager();
             let ldk = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true)])
                 .with_forwarding_stats(totals_so_far());
@@ -14842,7 +14876,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn stats_unavailable_skips_the_books_pass_quietly() {
-            let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             stable_channels::audit::set_audit_ledger((*mgr.db).clone());
             fake.stats_fail.store(true, Ordering::SeqCst);
@@ -14916,6 +14950,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_forward_out_of_a_user_is_booked_from_its_own_amounts() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             *fake.forwarding_stats.lock().unwrap() = totals_after_a_forward_out();
@@ -14932,6 +14967,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_forward_into_a_user_is_booked() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             *fake.forwarding_stats.lock().unwrap() =
@@ -15016,6 +15052,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_forward_event_handled_twice_is_booked_once() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             *fake.forwarding_stats.lock().unwrap() = totals_after_a_forward_out();
@@ -15029,6 +15066,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_missed_forward_is_caught_up_once() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // $10 on 10,000 sats of backing, so the backing is below the balance the forward leaves.
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             anchor(&mut mgr, &fake).await;
@@ -15054,6 +15092,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn catch_up_leaves_forwards_still_in_the_inbox_to_their_events() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             // LDK counts a forward before it emits the event, which is saved but not handled yet.
@@ -15076,6 +15115,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_catch_up_that_moves_only_amounts_is_booked_once() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             *fake.forwarding_stats.lock().unwrap() = totals_after_a_forward_out();
@@ -15098,7 +15138,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_forward_waiting_in_the_inbox_is_counted_in_the_check() {
-            let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // $10 on 10,000 sats of backing, so the drop leaves the user above backing.
             let (mut mgr, fake, inbox) = fixture(10.0).await;
             anchor(&mut mgr, &fake).await;
@@ -15144,7 +15184,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_disagreement_is_logged_once_until_it_changes() {
-            let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // $10 on 10,000 sats of backing, so a 20,000-sat gap leaves the user above backing.
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             assert_eq!((mgr.stable_channels[0].backing_sats, mgr.stable_channels[0].native_sats), (10_000, 40_000));
@@ -15214,6 +15254,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_sync_and_a_fee_refund_that_arrive_are_booked() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             assert!(mgr.send_sync_message(&fake, UID, CHANNEL_ID_HEX, 50.0, 50_000, COUNTERPARTY_HEX).await);
@@ -15238,6 +15279,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_refund_whose_outcome_arrives_before_it_is_recorded_is_booked_once() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             let trade_payment_id = "3f9a6c1e8b2d7f4a0c5e9b3d1f6a8c2e4b7d0f9a3c6e1b8d5f2a7c4e0b9d6f13";
@@ -15258,6 +15300,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_payment_the_lsp_did_not_send_to_a_user_books_nothing() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             // The operator's own payment, and a pay-back the user sent, recorded with the user's channel.
@@ -15270,6 +15313,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_claimed_top_up_is_booked_by_its_claim_alone() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             let (expected_usd, backing_sats, native_sats) = (mgr.stable_channels[0].expected_usd.0, mgr.stable_channels[0].backing_sats, mgr.stable_channels[0].native_sats);
@@ -15283,7 +15327,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_payment_of_unknown_amount_is_recorded_as_skipped_and_not_booked() {
-            let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             assert!(mgr.send_sync_message(&fake, UID, CHANNEL_ID_HEX, 50.0, 50_000, COUNTERPARTY_HEX).await);
@@ -15301,7 +15345,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_failed_refund_is_still_logged_without_a_channel() {
-            let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             let refund_id = refund_a_rejected_trade_fee(&mgr, &fake, 2_150_000).await;
@@ -15544,6 +15588,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_user_splice_out_is_booked_from_the_channel_value() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             // The user takes 20,000 sats of their 50,000 out of the 100,000-sat channel on chain.
@@ -15772,6 +15817,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_small_splice_out_on_books_started_mid_confirmation_books_nothing() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // $50 backed by all of the user's 50,000 sats; the books were started at 48,500 while a 1,500-sat splice-out too small to look like one confirmed.
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             assert!(mgr.db.anchor_booked_balance(UID, CHANNEL_ID_HEX, 48_500_000, 100_000, cursor_so_far(), serde_json::json!({})).unwrap());
@@ -15807,6 +15853,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn an_lsp_splice_in_leaves_the_user_books() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             // A queued 50,000-sat splice-in the node has negotiated; its Ready event can arrive before the job sees the lock.
@@ -15851,6 +15898,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn an_lsp_splice_in_whose_negotiation_was_missed_is_not_booked_as_the_users_at_its_lock() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             queued_splice_in_unheard(&mgr);
@@ -15867,6 +15915,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn an_lsp_splice_in_whose_negotiation_was_missed_is_not_booked_as_the_users_by_a_tick() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             queued_splice_in_unheard(&mgr);
@@ -15881,6 +15930,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_user_splice_in_while_an_lsp_splice_in_is_out_is_booked_as_the_users() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             queued_splice_in_unheard(&mgr);
@@ -15895,6 +15945,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_receipt_the_books_do_not_hold_yet_does_not_pass_an_lsp_splice_in_off_as_the_users() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             queued_splice_in_unheard(&mgr);
@@ -15913,6 +15964,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn anchoring_waits_while_a_splice_out_confirms() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             splice_out_confirming(&fake, 20_000);
             ticks(&mut mgr, &fake, 3).await;
@@ -15987,6 +16039,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_splice_whose_event_names_no_funding_is_keyed_by_the_listed_funding() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             anchor(&mut mgr, &fake).await;
             spliced(&fake, 80_000, 30_000_000, SPLICE_OUT_TXID);
@@ -16146,6 +16199,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_forward_is_booked_when_the_spend_check_cannot_list_the_channels() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             *fake.forwarding_stats.lock().unwrap() = totals_after_a_forward_out();
@@ -16160,6 +16214,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_check_that_changes_nothing_is_not_written_again() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             anchor(&mut mgr, &fake).await;
             ticks(&mut mgr, &fake, 1).await;
@@ -16190,6 +16245,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_splice_lock_the_daemon_missed_is_booked_by_the_tick() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, inbox) = fixture(10.0).await;
             anchor(&mut mgr, &fake).await;
             // The user's splice-out locked while the daemon was down: the listing is on the new funding and no Ready event is coming.
@@ -16314,6 +16370,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_tick_reads_the_totals_once_after_its_channel_reads() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             for anchored in [false, true] {
                 fake.stats_calls.store(0, Ordering::SeqCst);
@@ -16327,6 +16384,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_payment_to_the_user_still_pending_holds_the_anchor() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             assert!(mgr.send_sync_message(&fake, UID, CHANNEL_ID_HEX, 50.0, 50_000, COUNTERPARTY_HEX).await);
             let sync_id = latest_send_id(&fake);
@@ -16337,7 +16395,7 @@ pub(crate) mod tests {
             assert!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").is_empty());
         }
 
-        /// Ticks at `btc_price` with the cooldown cleared, so only the books and the stability rules decide a top-up.
+        /// Ticks at `btc_price` with the cooldown cleared, so only the stability rules decide a top-up; the books only log.
         async fn ticks_at(mgr: &mut StableChannelManager, fake: &FakeLdkServer, btc_price: f64, count: usize) {
             for _ in 0..count {
                 mgr.stable_channels[0].last_stability_payment = 0;
@@ -16348,6 +16406,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_lasting_surplus_is_booked_to_the_books_alone_and_never_pauses() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // $10 on 10,000 sats of backing, with 40,000 spare; 20,000 sats reach the user with nothing the LSP can attribute them to.
             let surplus = |stats_fail: bool| async move {
                 let (mut mgr, fake, inbox) = fixture(10.0).await;
@@ -16390,6 +16449,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_surplus_a_waiting_event_could_explain_is_not_booked() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, inbox) = fixture(10.0).await;
             anchor(&mut mgr, &fake).await;
             user_holds(&fake, 70_000_000);
@@ -16452,6 +16512,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_top_up_sent_before_the_upgrade_is_watched_until_the_existing_check_corrects_the_backing() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             // An older daemon sent a 1,500-sat top-up the old way, raising backing before the claim, and the LSP's side no longer holds it.
@@ -16477,6 +16538,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_backing_gap_the_existing_check_corrects_is_never_logged() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = books_below_an_old_backing().await;
             ticks(&mut mgr, &fake, 1).await;
             assert_eq!(booked(&mgr).unwrap().check.state, CheckState::Watching);
@@ -16577,6 +16639,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_splice_still_to_be_booked_is_not_taken_for_a_surplus() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             anchor(&mut mgr, &fake).await;
             // The user's 50,000-sat splice-in locked while the daemon was away, and a 5,000-sat payment to them the node does not report is still in flight, so the listing looks short.
@@ -16617,7 +16680,7 @@ pub(crate) mod tests {
             for blocking in ["stats_unavailable", "inbox_unreadable"] {
                 let (mut mgr, fake, inbox) = fixture(50.0).await;
                 stable_channels::audit::set_audit_ledger((*mgr.db).clone());
-                // LDK's forwarding totals, or the event inbox, can never be read, so the books can never start and top-ups stay held.
+                // LDK's forwarding totals, or the event inbox, can never be read, so the books can never start.
                 if blocking == "stats_unavailable" {
                     fake.stats_fail.store(true, Ordering::SeqCst);
                 } else {
@@ -16635,22 +16698,28 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn the_existing_deduction_is_unchanged_by_booking() {
-            let (mut mgr, fake) = seed_forwarded_fixture().await;
-            *fake.channels.lock().unwrap() = vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 95_000_000, true)];
-            mgr.db.anchor_booked_balance(UID, CHANNEL_ID_HEX, 50_000_000, 100_000, ForwardCursor::default(), serde_json::json!({})).unwrap();
-            *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 45_000_000, 1, 0, 0)];
-            mgr.handle_payment_forwarded(
-                USER_CHANNEL_ID_DECIMAL.to_string(), Some("next-ucid-1".to_string()), "prev-chan-1".to_string(), "next-chan-1".to_string(),
-                "prev-node-1".to_string(), "next-node-1".to_string(), 45_000_000, Some(0), None, true, &fake as &dyn LdkServerCalls, 100_000.0,
-            ).await;
-            assert!((mgr.stable_channels[0].expected_usd.0 - 5.0).abs() < 0.01);
-            assert_eq!(mgr.stable_channels[0].backing_sats, 5_000);
-            assert_eq!(mgr.stable_channels[0].native_sats, 0);
-            assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000 - 45_000_000);
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A forward LDK leaves out of its totals is deducted exactly like a counted one; only the booking differs.
+            for counted_by_ldk in [true, false] {
+                let (mut mgr, fake) = seed_forwarded_fixture().await;
+                *fake.channels.lock().unwrap() = vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 95_000_000, true)];
+                mgr.db.anchor_booked_balance(UID, CHANNEL_ID_HEX, 50_000_000, 100_000, ForwardCursor::default(), serde_json::json!({})).unwrap();
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 45_000_000, 1, 0, 0)];
+                mgr.handle_payment_forwarded(
+                    USER_CHANNEL_ID_DECIMAL.to_string(), Some("next-ucid-1".to_string()), "prev-chan-1".to_string(), "next-chan-1".to_string(),
+                    "prev-node-1".to_string(), "next-node-1".to_string(), 45_000_000, Some(0), None, counted_by_ldk, &fake as &dyn LdkServerCalls, 100_000.0,
+                ).await;
+                assert!((mgr.stable_channels[0].expected_usd.0 - 5.0).abs() < 0.01, "counted {counted_by_ldk}");
+                assert_eq!(mgr.stable_channels[0].backing_sats, 5_000, "counted {counted_by_ldk}");
+                assert_eq!(mgr.stable_channels[0].native_sats, 0, "counted {counted_by_ldk}");
+                let booked_user_msat = if counted_by_ldk { 50_000_000 - 45_000_000 } else { 50_000_000 };
+                assert_eq!(booked(&mgr).unwrap().booked_user_msat, booked_user_msat, "counted {counted_by_ldk}");
+            }
         }
 
         #[tokio::test]
         async fn a_lasting_gap_is_logged_as_a_pause_that_did_not_happen() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (with_books, figures) = lasting_gap(false).await;
             let mismatches = ledger_rows(&with_books, "BOOKED_BALANCE_MISMATCH");
             assert_eq!(mismatches.len(), 1);
@@ -16693,6 +16762,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_forward_lists_the_channels_for_the_spend_check_before_the_books_read_totals() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             *fake.forwarding_stats.lock().unwrap() = totals_after_a_forward_out();
@@ -16709,6 +16779,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_user_splice_out_inside_a_hand_made_notes_window_is_the_users() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             anchor(&mut mgr, &fake).await;
             // The operator noted a splice-in by hand on the current funding, and the user's own splice-out locks first.
@@ -16851,6 +16922,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_splice_lock_reads_for_the_books_after_its_reconcile_and_only_for_open_books() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             for anchored in [false, true] {
                 let (mut mgr, fake, _inbox) = fixture(50.0).await;
                 if anchored {
@@ -16887,6 +16959,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_forward_reads_totals_only_for_open_books_and_within_the_budget() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             tokio::time::pause();
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             forwarded(&mut mgr, &fake, USER_CHANNEL_ID_DECIMAL, CHANNEL_ID_HEX, None, ROUTING_CHANNEL_HEX, 10_000, 500).await;
@@ -16908,6 +16981,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_hanging_books_read_costs_one_budget_and_forwards_read_again_after_a_good_tick_read() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             tokio::time::pause();
             // $10 on 10,000 sats, so the forwards leave the backing whole.
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
@@ -16974,6 +17048,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn after_a_books_read_runs_out_a_splice_lock_asks_nothing_and_the_tick_books_it() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             tokio::time::pause();
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
@@ -16991,6 +17066,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_splice_lock_is_not_weighed_on_part_of_the_pay_backs_still_to_be_applied() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             for pending in [crate::books::PAY_BACKS_TO_APPLY_LIMIT, crate::books::PAY_BACKS_TO_APPLY_LIMIT + 1] {
                 let (mut mgr, fake, _inbox) = fixture(50.0).await;
                 anchor(&mut mgr, &fake).await;
@@ -17212,6 +17288,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn the_books_read_the_inbox_off_the_runtime_worker() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             for at_lock in [true, false] {
                 let (mut mgr, fake, inbox) = fixture(50.0).await;
                 anchor(&mut mgr, &fake).await;
@@ -17248,6 +17325,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_ticks_wakes_go_out_before_its_books_read_ends() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             tokio::time::pause();
             // $10 on 10,000 sats with the peer offline, so a fall to $80k wakes it for a top-up.
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
@@ -17272,6 +17350,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_tick_whose_plan_stops_early_reads_nothing_for_the_books() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             anchor(&mut mgr, &fake).await;
             // Not hydrated, so the plan stops before its first read, as it does on any early return.
@@ -17283,6 +17362,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_daemon_with_no_channel_tracked_reads_nothing_for_the_books() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let fake = FakeLdkServer::new(vec![]).with_forwarding_stats(totals_so_far());
             let mut mgr = make_manager();
             mgr.attach_event_inbox(std::sync::Arc::new(Inbox::in_memory()));
@@ -17292,6 +17372,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn forwards_counted_after_two_ticks_balance_reads_are_caught_up_without_a_pause() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // $10 on 10,000 sats, so the receipts move no money.
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             anchor(&mut mgr, &fake).await;
@@ -17324,6 +17405,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_sync_and_a_refund_the_reconnect_backfill_settles_are_booked_once() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             // Both go out and the daemon restarts before either outcome event.
@@ -17345,6 +17427,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_sync_and_an_old_top_up_settled_without_their_events_are_booked_once() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             assert!(mgr.send_sync_message(&fake, UID, CHANNEL_ID_HEX, 50.0, 50_000, COUNTERPARTY_HEX).await);
@@ -17365,6 +17448,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_trade_response_settled_without_its_event_is_booked_once() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
             let trade_payment_id = "7d0a3c6f9b2e5d8a1c4f7b0e3d6a9c2f5b8e1d4a7c0f3b6e9d2a5c8f1b4e7a0d";
@@ -17394,6 +17478,7 @@ pub(crate) mod tests {
 
             #[tokio::test]
             async fn the_lsps_own_payments_to_the_user_are_booked_as_receipts() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 // $10 at $100k on 10,000 sats of backing, with 40,000 spare.
                 let (mut mgr, fake, _inbox) = fixture(10.0).await;
                 anchor(&mut mgr, &fake).await;
