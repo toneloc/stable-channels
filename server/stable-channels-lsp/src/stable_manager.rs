@@ -11763,21 +11763,19 @@ pub(crate) mod tests {
             CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX,
             100_000, 50_000_000, true,
         )]);
+        // A target no other test edits to, so another test's STABLE_EDITED line on the shared log cannot stand in for this one.
         mgr.edit_stable_channel(
-            CHANNEL_ID_HEX, Some(7.5), None,
+            CHANNEL_ID_HEX, Some(7.31), None,
             &fake as &dyn LdkServerCalls, 100_000.0,
         ).await;
 
         let contents = std::fs::read_to_string(&path).unwrap_or_default();
-        assert!(
-            contents.contains("STABLE_EDITED"),
-            "audit log should record STABLE_EDITED, got: {}",
-            contents
-        );
-        assert!(
-            contents.contains(USER_CHANNEL_ID_DECIMAL),
-            "STABLE_EDITED audit entry should include the user_channel_id"
-        );
+        let edited = contents
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|line| line["event"] == "STABLE_EDITED" && line["data"]["target_usd"] == 7.31);
+        let edited = edited.unwrap_or_else(|| panic!("audit log should record this STABLE_EDITED, got: {contents}"));
+        assert_eq!(edited["data"]["user_channel_id"], USER_CHANNEL_ID_DECIMAL, "STABLE_EDITED audit entry should include the user_channel_id");
     }
 
     fn fwd(prev: &str, next: &str, amt: u64) -> GrpcForwardedPayment {
