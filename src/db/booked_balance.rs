@@ -206,7 +206,7 @@ fn create_table(conn: &Connection) -> SqliteResult<()> {
     )
 }
 
-fn table_exists(conn: &Connection) -> SqliteResult<bool> {
+pub(super) fn table_exists(conn: &Connection) -> SqliteResult<bool> {
     conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'booked_balances'",
         [],
@@ -258,7 +258,7 @@ fn read_row(row: &Row) -> SqliteResult<BookedBalance> {
     })
 }
 
-fn draft(
+pub(super) fn draft(
     event_type: &str,
     severity: &str,
     now_ms: i64,
@@ -308,7 +308,7 @@ fn merge_detail(base: &mut serde_json::Value, extra: &serde_json::Value) {
     }
 }
 
-fn open_row(conn: &Connection, uid: &str) -> SqliteResult<Option<(String, u64)>> {
+pub(super) fn open_row(conn: &Connection, uid: &str) -> SqliteResult<Option<(String, u64)>> {
     if !table_exists(conn)? {
         return Ok(None);
     }
@@ -324,7 +324,7 @@ fn open_row(conn: &Connection, uid: &str) -> SqliteResult<Option<(String, u64)>>
 }
 
 /// The start of every ledger key a change of `reason` to these books is written under.
-fn key_prefix(uid: &str, reason: BookReason) -> String {
+pub(super) fn key_prefix(uid: &str, reason: BookReason) -> String {
     format!("booked:{uid}:{}:", reason.as_str())
 }
 

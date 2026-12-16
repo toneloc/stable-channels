@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::actions;
-use crate::format::{format_sats, format_usd, local_datetime};
+use crate::format::{format_msat, format_sats, format_usd, local_datetime};
 use crate::health::{stable_drift, Drift};
 use sc_rest_client::sc_protos::stable::{EDIT_STABLE_CHANNEL_PATH, LIST_STABLE_CHANNELS_PATH};
 
@@ -19,7 +19,7 @@ const HELP_STABLE_USD: &str = "The USD value this channel is kept at.";
 const HELP_BACKING: &str = "Bitcoin that backs the USD target.";
 const HELP_ROLE: &str = "Whether this side is acting as the stable-value receiver or provider.";
 const HELP_NOTE: &str = "Your note for this channel. Don't put secrets here.";
-const HELP_BOOKS: &str = "How the LSP's books of the user's balance compare with the channel: Books OK when they agree, Checking while the user holds less than the books or the stable part is above them, Disagrees once a gap lasts, including money the books cannot name. The books only log; they change no payment.";
+const HELP_BOOKS: &str = "How the LSP's books of the user's balance compare with the channel: Books OK when they agree, Checking while the user holds less than the books or the stable part is above them, Disagrees once a gap lasts, including money the books cannot name. Settling while forwards caught up without their events may still see them come, Order question once they did not. The books only log; they change no payment.";
 
 #[derive(Clone, PartialEq)]
 struct StableRow {
@@ -41,6 +41,8 @@ struct StableRow {
 	gap_sats: Option<u64>,
 	gap_since_ms: Option<i64>,
 	gap_kind: Option<String>,
+	/// The channel's live order question, if any.
+	order_question: Option<sc_rest_client::sc_protos::stable::BooksOrderQuestion>,
 }
 
 /// The Books column's badge and its tone; None until the books start.
@@ -62,6 +64,28 @@ fn paused_line(gap_kind: Option<&str>, since_ms: Option<i64>, gap_sats: u64) -> 
 		Some("surplus") => format!("Disagrees{since}: the user holds {gap} sats more than the books"),
 		_ => format!("Disagrees{since}: the user holds {gap} sats less than the books"),
 	}
+}
+
+/// An order question's badge and its tone.
+fn order_badge(state: &str) -> Option<(&'static str, &'static str)> {
+	match state {
+		"open" => Some(("Order question", "warning")),
+		"waiting" => Some(("Settling", "info")),
+		_ => None,
+	}
+}
+
+/// What an order question still asks about and the ledger row its forwards came after.
+fn order_line(q: &sc_rest_client::sc_protos::stable::BooksOrderQuestion) -> String {
+	let when = |ms: i64| u64::try_from(ms / 1000).map(local_datetime).unwrap_or_default();
+	let after = q.window_from_event_id.map(|id| format!("after ledger row #{id}")).unwrap_or_else(|| "since the books' start".to_owned());
+	let asked = q.opened_ms.map(|ms| format!(", asked {}", when(ms))).unwrap_or_default();
+	format!(
+		"Caught up without their events: {} spent, {} received; {after}; noted {}{asked}",
+		format_msat(q.outstanding_spent_msat),
+		format_msat(q.outstanding_received_msat),
+		when(q.created_ms),
+	)
 }
 
 /// Rows to list, positions only unless `show_all`, and how many channels without a target are hidden.
@@ -112,6 +136,7 @@ pub fn StableChannels() -> Element {
 				gap_sats: ch.books_gap_sats,
 				gap_since_ms: ch.books_gap_since_ms,
 				gap_kind: ch.books_gap_kind.clone(),
+				order_question: ch.books_order_questions.first().cloned(),
 			})
 			.collect()
 	});
@@ -217,6 +242,7 @@ fn StableRowView(row: StableRow) -> Element {
 	let drawer_id = row.user_channel_id.clone();
 	let edit_row = row.clone();
 	let paused_text = (row.books_state.as_deref() == Some("paused")).then(|| paused_line(row.gap_kind.as_deref(), row.gap_since_ms, row.gap_sats.unwrap_or(0)));
+	let order = row.order_question.as_ref().and_then(|q| order_badge(&q.state).map(|(text, tone)| (text, tone, order_line(q))));
 	rsx! {
 		tr { onclick: move |_| open_drawer(ctx, Drawer::Channel(drawer_id.clone())),
 			td { Peer { node_id: row.counterparty.clone() } }
@@ -257,6 +283,10 @@ fn StableRowView(row: StableRow) -> Element {
 						span { class: "amount", style: "align-items: flex-start;", title: row.booked_sats.map(|sats| format!("Books: {} sats", format_sats(sats))).unwrap_or_default(),
 							Pill { tone, "{text}" }
 							if let Some(line) = paused_text {
+								span { class: "amount-sub", style: "white-space: normal; max-width: 240px;", "{line}" }
+							}
+							if let Some((text, tone, line)) = order {
+								Pill { tone, "{text}" }
 								span { class: "amount-sub", style: "white-space: normal; max-width: 240px;", "{line}" }
 							}
 						}
@@ -343,7 +373,30 @@ mod tests {
 			gap_sats: None,
 			gap_since_ms: None,
 			gap_kind: None,
+			order_question: None,
 		}
+	}
+
+	#[test]
+	fn order_questions_read_as_their_own_badges() {
+		assert_eq!(order_badge("open"), Some(("Order question", "warning")));
+		assert_eq!(order_badge("waiting"), Some(("Settling", "info")));
+		assert_eq!(order_badge("closed"), None);
+		let q = sc_rest_client::sc_protos::stable::BooksOrderQuestion {
+			state: "open".into(),
+			outstanding_spent_msat: 2_500_000,
+			outstanding_received_msat: 10_000_000,
+			window_from_event_id: Some(1_207),
+			..Default::default()
+		};
+		let line = order_line(&q);
+		assert!(line.contains("2,500 sats spent") && line.contains("10,000 sats received"), "{line}");
+		assert!(line.contains("after ledger row #1207;"), "{line}");
+		let from_start = order_line(&sc_rest_client::sc_protos::stable::BooksOrderQuestion { window_from_event_id: None, ..q.clone() });
+		assert!(from_start.contains("since the books' start"), "{from_start}");
+		// A forward's fee alone can be under a sat, so it is not shown as nothing.
+		let sub_sat = order_line(&sc_rest_client::sc_protos::stable::BooksOrderQuestion { outstanding_spent_msat: 500, outstanding_received_msat: 10_000_250, ..q });
+		assert!(sub_sat.contains("0.500 sats spent") && sub_sat.contains("10,000.250 sats received"), "{sub_sat}");
 	}
 
 	#[test]

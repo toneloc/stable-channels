@@ -8,10 +8,10 @@ use axum::response::Response;
 use sc_protos::stable::{
     EditStableChannelRequest, EditStableChannelResponse, ListSettlementPaymentsRequest,
     ListSettlementPaymentsResponse, ListStableChannelsRequest, ListStableChannelsResponse,
-    ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse, SettlementPayment,
+    BooksOrderQuestion, ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse, SettlementPayment,
     StableChannelInfo,
 };
-use stable_channels::db::BookedBalance;
+use stable_channels::db::{BookedBalance, OrderQuestion};
 use stable_channels::price_feeds::get_fresh_cached_price_no_fetch;
 
 use crate::access::sessions::Caller;
@@ -50,6 +50,23 @@ fn add_books(info: &mut StableChannelInfo, books: Option<&BookedBalance>) {
     info.books_gap_kind = check.gap_kind.map(|kind| kind.as_str().to_owned());
 }
 
+fn to_proto_question(q: &OrderQuestion) -> BooksOrderQuestion {
+    BooksOrderQuestion {
+        id: q.id,
+        kind: q.kind.clone(),
+        state: q.state.clone(),
+        version: q.version,
+        missed_spent_msat: q.missed.spent_msat,
+        missed_received_msat: q.missed.received_msat,
+        outstanding_spent_msat: q.outstanding.spent_msat,
+        outstanding_received_msat: q.outstanding.received_msat,
+        window_from_event_id: q.from_event_id,
+        created_ms: q.created_ms,
+        opened_ms: q.opened_ms,
+        settled: q.detail["settled"].as_bool().unwrap_or(false),
+    }
+}
+
 pub async fn list_stable_channels(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -65,6 +82,11 @@ pub async fn list_stable_channels(
     // One read for every row's books; books that cannot be read are left out, and the tick reports the failure.
     let books: std::collections::HashMap<u128, BookedBalance> =
         state.db.booked_balances().unwrap_or_default().into_iter().map(|books| (books.user_channel_id, books)).collect();
+    // One read of the live order questions, grouped by channel; a failed read shows none.
+    let mut questions: std::collections::HashMap<u128, Vec<BooksOrderQuestion>> = std::collections::HashMap::new();
+    for q in state.db.books_order_questions(None, true).unwrap_or_default() {
+        questions.entry(q.user_channel_id).or_default().push(to_proto_question(&q));
+    }
 
     // Where a user connects from is peer data: it needs peers:read.
     let may_see_locations = sc_protos::access::allows(&caller.permissions, "peers:read");
@@ -87,6 +109,7 @@ pub async fn list_stable_channels(
                 ..Default::default()
             };
             add_books(&mut info, books.get(&sc.user_channel_id));
+            info.books_order_questions = questions.remove(&sc.user_channel_id).unwrap_or_default();
             info
         })
         .collect::<Vec<_>>();
@@ -202,6 +225,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_list_shows_only_live_questions_each_under_its_channel() {
+        use stable_channels::db::{BookChange, BookReason, ForwardCursor, ForwardSeen, OrderSide, OrderSides, Seen};
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let fake = crate::access::testing::FakeLdk::new();
+        let state = crate::access::testing::offline_state(dir.path(), &fake);
+        let (first, second) = (123_456_789_012_345_678_901_234_567_890u128, 98_765_432_109_876_543_210_987_654_321u128);
+        let catch_up = |uid: u128, spent_msat: u64, cursor: ForwardCursor| {
+            let change = BookChange {
+                user_channel_id: uid,
+                delta_msat: -(spent_msat as i64),
+                reason: BookReason::ForwardCatchUp,
+                evidence: format!("{}:{}", cursor.spent_count, cursor.spent_msat),
+                cursor: Some(cursor),
+                channel_value_sats: None,
+                detail: serde_json::json!({}),
+            };
+            state.db.book_catch_up(&change, OrderSides { spent_msat, received_msat: 0 }).unwrap();
+        };
+        for uid in [first, second] {
+            assert!(state.db.anchor_booked_balance(uid, &format!("chan{}", uid % 1000), 50_000_000, 100_000, 1, ForwardCursor::default(), serde_json::json!({})).unwrap());
+        }
+        catch_up(first, 1_000, ForwardCursor { spent_msat: 1_000, spent_count: 1, ..Default::default() });
+        // Its event comes, so the first question closes and the next catch-up opens another.
+        state.db.book_forward(&[], &[ForwardSeen { user_channel_id: first, side: OrderSide::Spent, seen: Seen::Covered(1_000), received_ms: 1 }]).unwrap();
+        catch_up(first, 2_000, ForwardCursor { spent_msat: 3_000, spent_count: 2, ..Default::default() });
+        catch_up(second, 4_000, ForwardCursor { spent_msat: 4_000, spent_count: 1, ..Default::default() });
+        assert_eq!(state.db.books_order_questions(None, false).unwrap().len(), 3);
+        {
+            let mut mgr = state.stable_manager.lock().await;
+            for uid in [first, second] {
+                mgr.stable_channels.push(stable_channels::types::StableChannel { user_channel_id: uid, ..Default::default() });
+            }
+        }
+        let caller = Caller { session_id: String::new(), token_id: String::new(), token: String::new(), permissions: Vec::new(), ldk: state.ldk_server.clone() };
+        let response = list_stable_channels(State(state), Extension(caller), Bytes::new()).await;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let listed: Vec<(String, Vec<(String, u64)>)> = ListStableChannelsResponse::decode(bytes)
+            .unwrap()
+            .channels
+            .into_iter()
+            .map(|c| (c.user_channel_id, c.books_order_questions.into_iter().map(|q| (q.state, q.missed_spent_msat)).collect()))
+            .collect();
+        assert_eq!(listed, vec![(first.to_string(), vec![("waiting".to_owned(), 2_000)]), (second.to_string(), vec![("waiting".to_owned(), 4_000)])]);
+    }
+
     #[test]
     fn the_list_reports_each_channels_books() {
         use stable_channels::db::{BooksCheck, CheckState, ForwardCursor, GapDirection, GapKind};
@@ -245,6 +315,34 @@ mod tests {
         balance.check.gap_kind = None;
         add_books(&mut info, Some(&balance));
         assert_eq!(info.books_gap_kind, None);
+    }
+
+    #[test]
+    fn the_list_reports_each_channels_order_questions() {
+        let q = OrderQuestion {
+            id: 41,
+            user_channel_id: 42,
+            channel_id: "c".into(),
+            kind: "forward".into(),
+            state: "open".into(),
+            version: 3,
+            missed: stable_channels::db::OrderSides { spent_msat: 2_500_000, received_msat: 10_000_000 },
+            outstanding: stable_channels::db::OrderSides { spent_msat: 1_000_000, received_msat: 10_000_000 },
+            from_event_id: Some(1_207),
+            clean_passes: 2,
+            ticks_waiting: 2,
+            closed_reason: None,
+            detail: serde_json::json!({ "settled": true }),
+            created_ms: 1_765_800_000_000,
+            opened_ms: Some(1_765_800_120_000),
+            closed_ms: None,
+        };
+        let proto = to_proto_question(&q);
+        assert_eq!((proto.id, proto.state.as_str(), proto.version, proto.settled), (41, "open", 3, true));
+        assert_eq!((proto.outstanding_spent_msat, proto.outstanding_received_msat, proto.missed_spent_msat), (1_000_000, 10_000_000, 2_500_000));
+        assert_eq!((proto.window_from_event_id, proto.opened_ms), (Some(1_207), Some(1_765_800_120_000)));
+        let waiting = OrderQuestion { state: "waiting".into(), opened_ms: None, detail: serde_json::json!({}), ..q };
+        assert_eq!((to_proto_question(&waiting).settled, to_proto_question(&waiting).opened_ms), (false, None));
     }
 
     #[test]

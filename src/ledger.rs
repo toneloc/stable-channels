@@ -1133,6 +1133,9 @@ const DIRECT_STATE_EVENTS: &[&str] = &[
     "BOOKED_BALANCE_CLOSED",
     "BOOKED_BALANCE_MISMATCH",
     "BOOKED_BALANCE_MISMATCH_CLEARED",
+    "BOOKED_BALANCE_ORDER_QUESTION",
+    "BOOKED_BALANCE_ORDER_QUESTION_CLOSED",
+    "BOOKED_BALANCE_ORDER_CLAIM_UNMATCHED",
 ];
 
 /// Events that are deliberately JSONL-only: high-volume or transport noise whose durable signal

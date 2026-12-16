@@ -17,11 +17,13 @@ use crate::ledger::{
 };
 
 mod booked_balance;
+mod books_order;
 mod forward_history;
 mod onchain_audit;
 mod stream_checkpoint;
 
 pub use booked_balance::{BookChange, BookOutcome, BookReason, BookedBalance, BooksCheck, CheckState, ForwardCursor, GapDirection, GapKind};
+pub use books_order::{ForwardSeen, OrderPass, OrderQuestion, OrderSettled, OrderSide, OrderSides, Seen, ORDER_CAP_PASSES, ORDER_QUIET_PASSES};
 pub use forward_history::fingerprint as forward_detail_fingerprint;
 
 /// Outcome of `record_payment_and_maybe_update_backing`.

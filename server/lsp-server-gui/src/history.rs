@@ -435,6 +435,15 @@ fn describe(events: &[ChannelLedgerEvent], channel: &str, amount: Option<u64>, t
 		"BOOKED_BALANCE_MISMATCH_CLEARED" => (EntryKind::Other, "Books and the channel agree again".to_owned()),
 		"BOOKED_BALANCE_NOT_STARTED" => (EntryKind::Other, "Books not started".to_owned()),
 		"BOOKED_BALANCE_SKIPPED" => (EntryKind::Other, "Books change skipped".to_owned()),
+		"BOOKED_BALANCE_ORDER_QUESTION" => (EntryKind::Other, "Order question: forwards caught up without their events (logged only)".to_owned()),
+		"BOOKED_BALANCE_ORDER_QUESTION_CLOSED" => {
+			let text = match detail(only)["reason"].as_str() {
+				Some("arrived_late") => "Order question closed: the late events came",
+				_ => "Order question closed with the books",
+			};
+			(EntryKind::Other, text.to_owned())
+		},
+		"BOOKED_BALANCE_ORDER_CLAIM_UNMATCHED" => (EntryKind::Other, "Late forward event with no order question to claim".to_owned()),
 		"CHANNEL_ACCOUNTING_STATE_COMMITTED"
 		| "STABLE_EDITED"
 		| "BACKSTOP_STABLE_DEDUCTED"
@@ -555,6 +564,19 @@ mod tests {
 		assert_eq!(summary("BOOKED_BALANCE_MISMATCH_CLEARED", serde_json::json!({})), "Books and the channel agree again");
 		assert_eq!(summary("BOOKED_BALANCE_NOT_STARTED", serde_json::json!({})), "Books not started");
 		assert_eq!(summary("BOOKED_BALANCE_SKIPPED", serde_json::json!({})), "Books change skipped");
+	}
+
+	#[test]
+	fn order_question_rows_read_as_their_own_labels_and_stay_visible() {
+		let entry = |event: &str, detail: serde_json::Value| build_entries(&[ev(1, event, detail, &[("user_channel_id", "7")])], "7").remove(0);
+		let summary = |event: &str, detail: serde_json::Value| entry(event, detail).summary;
+		assert_eq!(summary("BOOKED_BALANCE_ORDER_QUESTION", serde_json::json!({})), "Order question: forwards caught up without their events (logged only)");
+		assert_eq!(summary("BOOKED_BALANCE_ORDER_QUESTION_CLOSED", serde_json::json!({"reason": "arrived_late"})), "Order question closed: the late events came");
+		assert_eq!(summary("BOOKED_BALANCE_ORDER_QUESTION_CLOSED", serde_json::json!({"reason": "books_closed"})), "Order question closed with the books");
+		assert_eq!(summary("BOOKED_BALANCE_ORDER_CLAIM_UNMATCHED", serde_json::json!({})), "Late forward event with no order question to claim");
+		for event in ["BOOKED_BALANCE_ORDER_QUESTION", "BOOKED_BALANCE_ORDER_QUESTION_CLOSED", "BOOKED_BALANCE_ORDER_CLAIM_UNMATCHED"] {
+			assert!(!is_routine(&entry(event, serde_json::json!({}))), "{event}");
+		}
 	}
 
 	#[test]

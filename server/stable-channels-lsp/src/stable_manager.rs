@@ -22,7 +22,8 @@ use stable_channels::constants::{
     STABILITY_PAYMENT_AUTH_TTL_SECS,
 };
 use stable_channels::db::{
-    BookChange, BookOutcome, BookReason, CheckState, Database, ForwardCursor, GapDirection, InboundStabilityRegistration, PendingTradeResponse,
+    BookChange, BookOutcome, BookReason, CheckState, Database, ForwardCursor, ForwardSeen, GapDirection, InboundStabilityRegistration, OrderPass, OrderSide,
+    OrderSides, PendingTradeResponse, Seen,
 };
 use stable_channels::stable::StabilityPaymentDirection;
 use stable_channels::trade::TradeRejectionReason;
@@ -166,6 +167,14 @@ fn books_db_failed(read: bool, op: &str, uid: u128, channel_id: &str, error: &ru
     } else {
         stable_channels::audit::audit_event("DB_WRITE_FAILED", detail);
     }
+}
+
+/// An order-question read or write that failed beside the books, which went ahead without it; the key changes once a day, so a lasting failure keeps one record a day.
+fn books_order_failed(read: bool, op: &str, error: &rusqlite::Error) {
+    tracing::warn!("[stable] books: {} failed: {}", op, error);
+    let day = StableChannelManager::unix_time_secs() / STABILITY_TOP_UP_ALARM_REPEAT_SECS;
+    let detail = serde_json::json!({ "op": op, "context": "books", "error": error.to_string(), "dedup_key": format!("lsp:books-db:{op}:node:{day}") });
+    stable_channels::audit::audit_event(if read { "DB_READ_FAILED" } else { "DB_WRITE_FAILED" }, detail);
 }
 
 /// A node-wide read the books need that failed; the key changes once a day, so each read keeps one record a day, and the books skip what needed it.
@@ -3733,6 +3742,18 @@ impl StableChannelManager {
         if !std::mem::take(&mut self.books_due) {
             return;
         }
+        // The ledger's last row, read before anything else, bounds where the forwards of a later catch-up can be.
+        let tick_event_id = self.db.ledger_last_event_id().map_err(|e| books_order_failed(true, "order_position", &e)).ok();
+        let mut pass = OrderPass { tick_event_id, ..Default::default() };
+        self.books_tick_reads(ldk, &mut pass).await;
+        // Order questions settle on every regular tick, whatever the pass could read.
+        if let Err(e) = self.db.settle_order_questions(&pass) {
+            books_order_failed(false, "order_settle", &e);
+        }
+    }
+
+    /// The reads `run_books_tick` makes before its pass, which notes in `pass` what it read.
+    async fn books_tick_reads(&mut self, ldk: &dyn LdkServerCalls, pass: &mut OrderPass) {
         // With no channel tracked there are no books to anchor, catch up or check, so the inbox and LDK are not read.
         if self.stable_channels.is_empty() {
             self.books_anchor_candidates.clear();
@@ -3769,7 +3790,7 @@ impl StableChannelManager {
             }
         };
         let held_msat = in_flight.as_ref().map(|(held, paying)| (held, paying));
-        self.run_books_pass(ldk, deadline, &channels, held_msat, top_ups_in_flight.as_ref()).await;
+        self.run_books_pass(ldk, deadline, &channels, held_msat, top_ups_in_flight.as_ref(), pass).await;
     }
 
     /// Anchors, catches up and checks each stable channel's books against the channel reads just made and logs where they disagree; it writes books rows and log lines only and moves no money. LDK's totals are read after those reads, by `deadline`.
@@ -3780,6 +3801,7 @@ impl StableChannelManager {
         channels: &std::collections::HashMap<u128, Channel>,
         held_msat: Option<InFlightMsat<'_>>,
         top_ups_in_flight: Option<&std::collections::HashSet<u128>>,
+        pass: &mut OrderPass,
     ) {
         // A candidate only counts on the next pass, so one this pass does not record again is dropped.
         let candidates = std::mem::take(&mut self.books_anchor_candidates);
@@ -3806,6 +3828,8 @@ impl StableChannelManager {
                 return self.note_books_blocked(channels, "stats_unavailable");
             }
         };
+        pass.full = true;
+        pass.clean = inbox_empty;
         // Pay-backs still to be applied: paid, and booked only once their signature is checked.
         let settling = self.pay_backs_to_apply_msat();
         // A payment to the user whose outcome is still to come books money the anchor may already hold; after the hour a SYNC is given up in, a row no longer counts.
@@ -3891,12 +3915,19 @@ impl StableChannelManager {
                     self.note_books_waiting(uid, &c.channel_id, &["anchor_write_failed"]);
                 } else {
                     self.books_waiting_ticks.remove(&uid);
+                    // Books anchored from this pass's totals hold every forward counted before it.
+                    pass.finished.insert(uid);
                 }
                 continue;
             };
             self.books_waiting_ticks.remove(&uid);
             // Forwards LDK counts that wait in the inbox have already left or reached the live balance, and their events book them.
             let queued = queued_forwards.get(&c.channel_id).copied().unwrap_or_default();
+            if queued != ForwardCursor::default() {
+                pass.queued.insert(uid, OrderSides { spent_msat: queued.spent_msat, received_msat: queued.received_msat });
+            }
+            // LDK lists a channel only once it counts a forward on it, so a missing entry reads as zero totals: caught up only for books that start from zero, like any totals behind the cursor.
+            let mut finished = !crate::books::totals_behind_cursor(books.cursor, totals);
             let mut booked_msat = books.booked_user_msat;
             let mut caught_up = false;
             // Forwards LDK counted beyond the cursor whose events never came are booked as their sum; their order moves no money while the books only log.
@@ -3911,18 +3942,30 @@ impl StableChannelManager {
                     channel_value_sats: None,
                     detail: serde_json::json!({ "spent_msat": caught.spent_msat, "received_msat": caught.received_msat }),
                 };
-                match self.db.book(&change) {
-                    Ok(BookOutcome::Applied { after_msat, .. }) => {
-                        booked_msat = after_msat;
-                        caught_up = true;
+                let caught_sides = OrderSides { spent_msat: caught.spent_msat, received_msat: caught.received_msat };
+                match self.db.book_catch_up(&change, caught_sides) {
+                    Ok((outcome, order_error)) => {
+                        if let BookOutcome::Applied { after_msat, .. } = outcome {
+                            booked_msat = after_msat;
+                            caught_up = true;
+                            pass.caught_up.insert(uid);
+                        }
+                        // The catch-up is booked either way; only its order question is missing, so its loss stays after the channel's pass mark.
+                        if let Some(e) = order_error {
+                            finished = false;
+                            books_db_failed(false, "order_record", uid, &c.channel_id, &e);
+                        }
                     }
-                    Ok(_) => {}
                     Err(e) => {
                         // Books behind the live balance by a write that failed are no evidence of a gap.
                         books_db_failed(false, "book", uid, &c.channel_id, &e);
                         continue;
                     }
                 }
+            }
+            // Only a channel that finished here moves its pass mark; one the pass skipped or did not list keeps it.
+            if finished {
+                pass.finished.insert(uid);
             }
             // A balance read that failed is no evidence, so the books are not checked against it.
             let Some((held_msat, paying_user_msat)) = held_msat else { continue };
@@ -4223,7 +4266,7 @@ impl StableChannelManager {
         }
     }
 
-    /// One side of a forward LDK counts, booked from its own amounts and capped by LDK's totals so a handled event books nothing new; None when there is nothing to book, and when the books or the totals cannot be read, which is logged and left to the catch-up.
+    /// One side of a forward LDK counts, booked from its own amounts and capped by LDK's totals so a handled event books nothing new; no change when there is nothing to book, and when the books or the totals cannot be read, which is logged and left to the catch-up. Beside it, what the event showed for the order questions.
     async fn forward_booking(
         &self,
         ldk: &dyn LdkServerCalls,
@@ -4232,19 +4275,20 @@ impl StableChannelManager {
         channel_id: &str,
         side: crate::books::ForwardSide,
         amount_msat: u64,
-    ) -> Option<BookChange> {
-        let uid = parse_user_channel_id(user_channel_id)?;
+    ) -> (Option<BookChange>, Option<(u128, Seen)>) {
+        let Some(uid) = parse_user_channel_id(user_channel_id) else { return (None, None) };
+        let skipped = (None, Some((uid, Seen::Skipped(amount_msat))));
         let books = match self.db.booked_balance(uid) {
             Ok(Some(books)) if books.closed_at.is_none() => books,
-            Ok(_) => return None,
+            Ok(_) => return (None, None),
             Err(e) => {
                 books_db_failed(true, "booked_balance", uid, channel_id, &e);
-                return None;
+                return skipped;
             }
         };
         // After a books read ran out, the tick's catch-up books this forward from the totals once its read succeeds.
         if self.books_reads.stalled() {
-            return None;
+            return skipped;
         }
         let totals = match self.books_reads.within(deadline, ldk.get_channel_forwarding_stats(GetChannelForwardingStatsRequest { channel_id: books.channel_id.clone() })).await {
             Ok(r) => r.stats.as_ref().map(crate::books::cursor_from_stats),
@@ -4257,19 +4301,26 @@ impl StableChannelManager {
                         "dedup_key": format!("lsp:books-forward-read:{uid}:{}", Self::unix_time_secs() / STABILITY_TOP_UP_ALARM_REPEAT_SECS),
                     }),
                 );
-                return None;
+                return skipped;
             }
         };
         let cursor = books.cursor;
         let (booked_msat, after) = crate::books::book_forward_event(cursor, totals, side, amount_msat);
+        // What the totals counted past the cursor before this event was booked by a catch-up; totals missing or behind the cursor on this side show nothing.
+        let ahead = totals.is_some_and(|t| match side {
+            crate::books::ForwardSide::OutOfUser => t.spent_msat >= cursor.spent_msat && t.spent_count >= cursor.spent_count,
+            crate::books::ForwardSide::IntoUser => t.received_msat >= cursor.received_msat && t.received_count >= cursor.received_count,
+        });
+        let covered = amount_msat.saturating_sub(booked_msat);
+        let seen = (ahead && covered > 0).then_some((uid, Seen::Covered(covered)));
         if booked_msat == 0 && after == cursor {
-            return None;
+            return (None, seen);
         }
         let (reason, delta_msat) = match side {
             crate::books::ForwardSide::OutOfUser => (BookReason::ForwardOut, -(booked_msat.min(i64::MAX as u64) as i64)),
             crate::books::ForwardSide::IntoUser => (BookReason::ForwardIn, booked_msat.min(i64::MAX as u64) as i64),
         };
-        Some(BookChange {
+        let change = BookChange {
             user_channel_id: uid,
             delta_msat,
             reason,
@@ -4277,7 +4328,8 @@ impl StableChannelManager {
             cursor: Some(after),
             channel_value_sats: None,
             detail: serde_json::json!({ "amount_msat": amount_msat }),
-        })
+        };
+        (Some(change), seen)
     }
 
     /// Books a payment the LSP sent to a stable user once it succeeded, wherever its success is learned, on the channel the LSP's own record of the send names; the payment id makes it once, and a read or write that fails is logged and skipped.
@@ -4633,10 +4685,10 @@ impl StableChannelManager {
         }
         let total_msat = outbound_amount_forwarded_msat.saturating_add(fee_msat.unwrap_or(0));
         let deadline = self.books_reads.deadline();
-        let out = self.forward_booking(ldk, deadline, &prev_user_channel_id, &prev_channel_id, crate::books::ForwardSide::OutOfUser, total_msat).await;
-        let mut into = match next_user_channel_id.as_deref() {
+        let (out, out_seen) = self.forward_booking(ldk, deadline, &prev_user_channel_id, &prev_channel_id, crate::books::ForwardSide::OutOfUser, total_msat).await;
+        let (mut into, into_seen) = match next_user_channel_id.as_deref() {
             Some(next) => self.forward_booking(ldk, deadline, next, &next_channel_id, crate::books::ForwardSide::IntoUser, outbound_amount_forwarded_msat).await,
-            None => None,
+            None => (None, None),
         };
         // Both sides were read from the same books, so a forward back over the user's own channel gives its receiving side the spending side's cursor.
         if let (Some(spent), Some(received)) = (&out, &mut into) {
@@ -4647,14 +4699,39 @@ impl StableChannelManager {
         }
         let sides = [(&out, prev_channel_id.as_str()), (&into, next_channel_id.as_str())];
         let changes: Vec<&BookChange> = sides.iter().filter_map(|(side, _)| side.as_ref()).collect();
-        if changes.is_empty() {
+        let received_ms = received_ms.unwrap_or_else(|| Self::unix_time_secs().saturating_mul(1000));
+        let seen_of = |seen: Option<(u128, Seen)>, side: OrderSide| seen.map(|(user_channel_id, seen)| ForwardSeen { user_channel_id, side, seen, received_ms });
+        let seen: Vec<ForwardSeen> = [seen_of(out_seen, OrderSide::Spent), seen_of(into_seen, OrderSide::Received)].into_iter().flatten().collect();
+        if changes.is_empty() && seen.is_empty() {
             return;
         }
-        if let Err(e) = self.db.book_all(&changes) {
-            for (side, channel_id) in sides {
-                if let Some(change) = side {
-                    books_db_failed(false, "book", change.user_channel_id, channel_id, &e);
+        let order_error = match self.db.book_forward(&changes, &seen) {
+            Ok(order_error) => order_error,
+            Err(e) => {
+                for (side, channel_id) in sides {
+                    if let Some(change) = side {
+                        books_db_failed(false, "book", change.user_channel_id, channel_id, &e);
+                    }
                 }
+                // What the event showed is still written, and what the failed write meant to book is noted as skipped, so the catch-up that books it asks nothing.
+                let mut redo = seen.clone();
+                redo.extend([(&out, OrderSide::Spent), (&into, OrderSide::Received)].into_iter().filter_map(|(change, side)| {
+                    change.as_ref().map(|c| ForwardSeen { user_channel_id: c.user_channel_id, side, seen: Seen::Skipped(c.delta_msat.unsigned_abs()), received_ms })
+                }));
+                if redo.is_empty() {
+                    return;
+                }
+                match self.db.book_forward(&[], &redo) {
+                    Ok(order_error) => order_error,
+                    Err(e) => Some(e),
+                }
+            }
+        };
+        if let Some(e) = order_error {
+            // The order part writes for every channel the event showed or booked; each is logged once a day.
+            let uids: std::collections::BTreeSet<u128> = seen.iter().map(|s| s.user_channel_id).chain(changes.iter().map(|c| c.user_channel_id)).collect();
+            for uid in uids {
+                books_db_failed(false, "order_claim", uid, "", &e);
             }
         }
     }
@@ -17709,6 +17786,730 @@ pub(crate) mod tests {
                 assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH").len(), 1);
             }
 
+        }
+
+        mod order_questions {
+            use super::*;
+            use stable_channels::db::{OrderQuestion, OrderSides, ORDER_CAP_PASSES};
+
+            fn questions(mgr: &StableChannelManager) -> Vec<OrderQuestion> {
+                mgr.db.books_order_questions(Some(UID), false).unwrap()
+            }
+
+            fn live(mgr: &StableChannelManager) -> Option<OrderQuestion> {
+                mgr.db.books_order_questions(Some(UID), true).unwrap().into_iter().next()
+            }
+
+            fn spent(msat: u64) -> OrderSides {
+                OrderSides { spent_msat: msat, received_msat: 0 }
+            }
+
+            /// What each skip mark waiting for a catch-up holds.
+            fn skip_marks(mgr: &StableChannelManager) -> Vec<OrderSides> {
+                let conn = save_test_connection(mgr);
+                if !conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'books_order_marks')", [], |row| row.get::<_, bool>(0)).unwrap() {
+                    return Vec::new();
+                }
+                let mut stmt = conn.prepare("SELECT spent_msat, received_msat FROM books_order_marks WHERE scope NOT LIKE 'pass%' ORDER BY scope").unwrap();
+                let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))).unwrap();
+                rows.map(|row| row.unwrap()).map(|(spent, received)| OrderSides { spent_msat: u64::try_from(spent).unwrap(), received_msat: u64::try_from(received).unwrap() }).collect()
+            }
+
+            /// The ledger row a channel's next catch-up starts its window from.
+            fn pass_mark(mgr: &StableChannelManager, uid: u128) -> Option<i64> {
+                let conn = save_test_connection(mgr);
+                if !conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'books_order_marks')", [], |row| row.get::<_, bool>(0)).unwrap() {
+                    return None;
+                }
+                conn.query_row("SELECT MAX(event_id) FROM books_order_marks WHERE scope = ?1", [format!("pass:{uid}")], |row| row.get(0)).unwrap()
+            }
+
+            /// A forward out of the user of 10,000 msat with a 500 msat fee that LDK counted and whose event has not come.
+            fn a_spend_is_counted(fake: &FakeLdkServer) {
+                *fake.forwarding_stats.lock().unwrap() = totals_after_a_forward_out();
+                user_holds(fake, 50_000_000 - 10_500);
+            }
+
+            /// Its event, as the event loop hands it over.
+            async fn its_event_comes(mgr: &mut StableChannelManager, fake: &FakeLdkServer) {
+                forwarded(mgr, fake, USER_CHANNEL_ID_DECIMAL, CHANNEL_ID_HEX, None, ROUTING_CHANNEL_HEX, 10_000, 500).await;
+            }
+
+            fn not_a_forward() -> Entry {
+                use ldk_server_client::ldk_server_grpc::events::{event_envelope::Event, EventEnvelope};
+                Entry::Event(EventEnvelope { event: Some(Event::PaymentReceived(Default::default())) })
+            }
+
+            #[tokio::test]
+            async fn a_lost_receipt_opens_its_question_after_two_clean_ticks() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(50.0).await;
+                anchor(&mut mgr, &fake).await;
+                let mark = pass_mark(&mgr, UID);
+                assert!(mark.is_some(), "the anchoring ticks mark the pass");
+                // LDK counted 10,000 sats into the user whose event never came.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_350_000, 3, 14_125_500, 3), totals(ROUTING_CHANNEL_HEX, 14_127_100, 3, 7_342_650, 3)];
+                user_holds(&fake, 60_000_000);
+                ticks(&mut mgr, &fake, 1).await;
+                let q = live(&mgr).expect("the catch-up records it");
+                assert_eq!((q.state.as_str(), q.missed, q.from_event_id), ("waiting", OrderSides { spent_msat: 0, received_msat: 10_000_000 }, mark));
+                // A forward its own event books in full claims nothing.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_350_000, 3, 14_132_500, 4), totals(ROUTING_CHANNEL_HEX, 14_134_100, 4, 7_342_650, 3)];
+                forwarded(&mut mgr, &fake, OTHER_USER_CHANNEL_ID_DECIMAL, ROUTING_CHANNEL_HEX, Some(USER_CHANNEL_ID_DECIMAL), CHANNEL_ID_HEX, 7_000, 0).await;
+                user_holds(&fake, 60_007_000);
+                assert_eq!(live(&mgr).unwrap().outstanding, q.missed);
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(live(&mgr).unwrap().state, "waiting", "the tick that caught it up does not count, so one clean tick is not enough");
+                ticks(&mut mgr, &fake, 1).await;
+                let q = live(&mgr).unwrap();
+                assert_eq!((q.state.as_str(), q.detail["settled"].as_bool()), ("open", Some(true)));
+                ticks(&mut mgr, &fake, 3).await;
+                let asked = ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_QUESTION");
+                assert_eq!(asked.len(), 1, "asked once");
+                assert_eq!((&asked[0]["outstanding_received_msat"], &asked[0]["window_from_event_id"]), (&serde_json::json!(10_000_000), &serde_json::json!(mark)));
+                assert_eq!(live(&mgr).unwrap().state, "open", "an open question stays open");
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.check.state), (60_007_000, CheckState::Ok), "the books are as without the question");
+            }
+
+            #[tokio::test]
+            async fn a_second_loss_folds_in_and_keeps_the_questions_from() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(50.0).await;
+                anchor(&mut mgr, &fake).await;
+                let mark = pass_mark(&mgr, UID);
+                // LDK counted 10,000 sats into the user whose event never came; the question opens and the channel's pass mark moves on.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_350_000, 3, 14_125_500, 3), totals(ROUTING_CHANNEL_HEX, 14_127_100, 3, 7_342_650, 3)];
+                user_holds(&fake, 60_000_000);
+                ticks(&mut mgr, &fake, 3).await;
+                assert_eq!(live(&mgr).unwrap().state, "open");
+                assert!(pass_mark(&mgr, UID) > mark);
+                // A second lost receipt of 5,000 sats folds into it.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_350_000, 3, 19_125_500, 4), totals(ROUTING_CHANNEL_HEX, 19_127_100, 4, 7_342_650, 3)];
+                user_holds(&fake, 65_000_000);
+                ticks(&mut mgr, &fake, 1).await;
+                let q = live(&mgr).unwrap();
+                assert_eq!((q.outstanding.received_msat, q.from_event_id), (15_000_000, mark));
+                let asked = ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_QUESTION");
+                assert_eq!(asked.len(), 2, "written again with the fold");
+                assert_eq!((&asked[1]["outstanding_received_msat"], &asked[1]["window_from_event_id"]), (&serde_json::json!(15_000_000), &serde_json::json!(mark)));
+            }
+
+            #[tokio::test]
+            async fn an_event_in_transit_closes_its_question_unasked() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(live(&mgr).unwrap().outstanding, spent(10_500));
+                its_event_comes(&mut mgr, &fake).await;
+                assert!(live(&mgr).is_none(), "the event claims what the catch-up booked");
+                assert_eq!(questions(&mgr)[0].closed_reason.as_deref(), Some("arrived_late"));
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_QUESTION").is_empty());
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_QUESTION_CLOSED").is_empty(), "never asked, so no closing row");
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_CLAIM_UNMATCHED").is_empty(), "the question held all of it");
+                assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").len(), 1, "booked once, by the catch-up");
+                assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000 - 10_500);
+            }
+
+            #[tokio::test]
+            async fn a_late_event_closes_an_open_question() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 3).await;
+                assert_eq!(live(&mgr).unwrap().state, "open");
+                its_event_comes(&mut mgr, &fake).await;
+                assert!(live(&mgr).is_none());
+                let closed = ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_QUESTION_CLOSED");
+                assert_eq!(closed.len(), 1);
+                assert_eq!(closed[0]["reason"], "arrived_late");
+                assert!(closed[0]["opened_ms"].is_i64());
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_CLAIM_UNMATCHED").is_empty());
+            }
+
+            #[tokio::test]
+            async fn no_claim_without_totals_or_with_totals_behind_the_cursor() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 1).await;
+                // LDK has no totals for the channel: the event shows nothing.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(ROUTING_CHANNEL_HEX, 4_127_100, 2, 7_352_650, 4)];
+                its_event_comes(&mut mgr, &fake).await;
+                assert_eq!(live(&mgr).unwrap().outstanding, spent(10_500));
+                // Totals behind the cursor, as after LDK's store was restored: nothing either.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_000_000, 2, 4_125_500, 2)];
+                its_event_comes(&mut mgr, &fake).await;
+                assert_eq!(live(&mgr).unwrap().outstanding, spent(10_500));
+                // Totals behind the cursor in only the sum or only the count: nothing either.
+                for (spent_msat, spent_count) in [(7_360_000, 4), (7_360_500, 3)] {
+                    *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, spent_msat, spent_count, 4_125_500, 2)];
+                    its_event_comes(&mut mgr, &fake).await;
+                    assert_eq!(live(&mgr).unwrap().outstanding, spent(10_500), "{spent_msat}/{spent_count}");
+                }
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_CLAIM_UNMATCHED").is_empty());
+            }
+
+            #[tokio::test]
+            async fn no_receipt_claim_with_totals_behind_the_cursor_in_sum_or_count() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(50.0).await;
+                anchor(&mut mgr, &fake).await;
+                // LDK counted 10,000 sats into the user whose event has not come.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_350_000, 3, 14_125_500, 3), totals(ROUTING_CHANNEL_HEX, 14_127_100, 3, 7_342_650, 3)];
+                user_holds(&fake, 60_000_000);
+                ticks(&mut mgr, &fake, 1).await;
+                let missed = OrderSides { spent_msat: 0, received_msat: 10_000_000 };
+                assert_eq!(live(&mgr).unwrap().outstanding, missed);
+                async fn receipt(mgr: &mut StableChannelManager, fake: &FakeLdkServer, received_msat: u64, received_count: u64) {
+                    *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_350_000, 3, received_msat, received_count), totals(ROUTING_CHANNEL_HEX, 14_127_100, 3, 7_342_650, 3)];
+                    forwarded(mgr, fake, OTHER_USER_CHANNEL_ID_DECIMAL, ROUTING_CHANNEL_HEX, Some(USER_CHANNEL_ID_DECIMAL), CHANNEL_ID_HEX, 10_000_000, 0).await;
+                }
+                // Its event comes while the totals are behind the cursor in only the sum or only the count: nothing is claimed.
+                for (received_msat, received_count) in [(14_125_000, 3), (14_125_500, 2)] {
+                    receipt(&mut mgr, &fake, received_msat, received_count).await;
+                    assert_eq!(live(&mgr).unwrap().outstanding, missed, "{received_msat}/{received_count}");
+                }
+                receipt(&mut mgr, &fake, 14_125_500, 3).await;
+                assert!(live(&mgr).is_none(), "with the totals at the cursor it claims all of it");
+            }
+
+            #[tokio::test]
+            async fn a_skipped_forward_raises_no_question() {
+                tokio::time::pause();
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                // A books read ran out, so the event is skipped and its place noted.
+                a_books_read_runs_out(&mgr).await;
+                its_event_comes(&mut mgr, &fake).await;
+                let marks = skip_marks(&mgr);
+                assert_eq!((marks.len(), marks[0]), (1, spent(10_500)));
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(questions(&mgr).is_empty(), "the catch-up booked what the mark explains");
+                assert!(skip_marks(&mgr).is_empty());
+                assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000 - 10_500);
+            }
+
+            #[tokio::test]
+            async fn an_event_skipped_while_its_question_settles_closes_it_unasked() {
+                tokio::time::pause();
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 2).await;
+                let q = live(&mgr).unwrap();
+                assert_eq!((q.state.as_str(), q.clean_passes), ("waiting", 1), "one clean tick from opening");
+                // Its event comes while a books read has run out, so it leaves a mark the next tick uses.
+                a_books_read_runs_out(&mgr).await;
+                its_event_comes(&mut mgr, &fake).await;
+                assert_eq!(skip_marks(&mgr), vec![spent(10_500)]);
+                ticks(&mut mgr, &fake, 1).await;
+                let q = &questions(&mgr)[0];
+                assert_eq!((q.closed_reason.as_deref(), q.opened_ms), (Some("arrived_late"), None));
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_QUESTION").is_empty(), "never asked");
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_QUESTION_CLOSED").is_empty());
+            }
+
+            #[tokio::test]
+            async fn a_mark_that_waits_holds_its_question_unasked() {
+                tokio::time::pause();
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 1).await;
+                // Its event comes while a books read has run out, so it leaves a mark.
+                a_books_read_runs_out(&mgr).await;
+                its_event_comes(&mut mgr, &fake).await;
+                assert_eq!(skip_marks(&mgr), vec![spent(10_500)]);
+                // Totals behind the cursor, as after an LDK store restore, keep the channel from finishing a pass, so the mark waits.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_000_000, 2, 4_125_500, 2)];
+                ticks(&mut mgr, &fake, 3).await;
+                let q = live(&mgr).unwrap();
+                assert_eq!((q.state.as_str(), q.clean_passes, skip_marks(&mgr).len()), ("waiting", 0, 1), "the mark may claim it, so it does not count toward opening");
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 1).await;
+                let q = &questions(&mgr)[0];
+                assert_eq!((q.closed_reason.as_deref(), q.opened_ms), (Some("arrived_late"), None));
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_QUESTION").is_empty(), "never asked");
+            }
+
+            #[tokio::test]
+            async fn an_event_whose_totals_cannot_be_read_leaves_a_mark_and_no_question() {
+                tokio::time::pause();
+                // LDK refuses the totals read, or it never answers within the budget.
+                for hangs in [false, true] {
+                    let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                    anchor(&mut mgr, &fake).await;
+                    a_spend_is_counted(&fake);
+                    if hangs {
+                        *fake.stats_delay.lock().unwrap() = Some(std::time::Duration::from_secs(3_600));
+                    } else {
+                        fake.stats_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    its_event_comes(&mut mgr, &fake).await;
+                    *fake.stats_delay.lock().unwrap() = None;
+                    fake.stats_fail.store(false, std::sync::atomic::Ordering::SeqCst);
+                    let marks = skip_marks(&mgr);
+                    assert_eq!((marks.len(), marks[0]), (1, spent(10_500)), "hangs: {hangs}");
+                    ticks(&mut mgr, &fake, 1).await;
+                    assert!(questions(&mgr).is_empty() && skip_marks(&mgr).is_empty(), "hangs: {hangs}");
+                }
+            }
+
+            #[tokio::test]
+            async fn an_event_whose_books_cannot_be_read_leaves_a_mark_and_no_question() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                let conn = save_test_connection(&mgr);
+                conn.execute("UPDATE booked_balances SET fwd_spent_msat = 'unreadable'", []).unwrap();
+                its_event_comes(&mut mgr, &fake).await;
+                conn.execute("UPDATE booked_balances SET fwd_spent_msat = 7350000", []).unwrap();
+                let marks = skip_marks(&mgr);
+                assert_eq!((marks.len(), marks[0]), (1, spent(10_500)));
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(questions(&mgr).is_empty() && skip_marks(&mgr).is_empty());
+            }
+
+            #[tokio::test]
+            async fn a_channel_the_pass_skips_keeps_its_own_pass_mark() {
+                // Untracked, as reconcile leaves a channel LDK's listing left out with its books open, or tracked but missing from the pass's own listing.
+                for untracked in [true, false] {
+                    let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                    // A second stable channel, so the pass that skips the user's channel still runs in full.
+                    fake.channels.lock().unwrap().push(make_channel(ROUTING_CHANNEL_HEX, OTHER_USER_CHANNEL_ID_DECIMAL, ROUTING_PEER_HEX, 100_000, 50_000_000, true));
+                    *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_350_000, 3, 4_125_500, 2)];
+                    assert!(mgr.edit_stable_channel(ROUTING_CHANNEL_HEX, Some(10.0), None, &fake as &dyn LdkServerCalls, 100_000.0).await.ok);
+                    anchor(&mut mgr, &fake).await;
+                    ticks(&mut mgr, &fake, 1).await;
+                    let other: u128 = OTHER_USER_CHANNEL_ID_DECIMAL.parse().unwrap();
+                    let mark = pass_mark(&mgr, UID);
+                    assert!(mark.is_some());
+                    // A spend of 10,500 msat LDK counts whose event is lost, then a receipt of 7,000 msat booked by its own event.
+                    *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_360_500, 4, 4_132_500, 3)];
+                    user_holds(&fake, 50_000_000 - 10_500 + 7_000);
+                    forwarded(&mut mgr, &fake, "77", &"11".repeat(32), Some(USER_CHANNEL_ID_DECIMAL), CHANNEL_ID_HEX, 7_000, 0).await;
+                    assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").last().unwrap()["reason"], "forward_in");
+                    let receipt = mgr.db.ledger_last_event_id().unwrap();
+                    let position = mgr.stable_channels.iter().position(|sc| sc.user_channel_id == UID).unwrap();
+                    let (untracked_channel, unlisted_channel) =
+                        if untracked { (Some(mgr.stable_channels.remove(position)), None) } else { (None, Some(fake.channels.lock().unwrap().remove(0))) };
+                    mgr.books_due = true;
+                    mgr.run_books_tick(&fake as &dyn LdkServerCalls).await;
+                    assert!(pass_mark(&mgr, other) >= Some(receipt), "the other channel finished, so its mark moved past the receipt");
+                    assert_eq!(pass_mark(&mgr, UID), mark, "untracked: {untracked}");
+                    if let Some(channel) = untracked_channel {
+                        mgr.stable_channels.insert(position, channel);
+                    }
+                    if let Some(channel) = unlisted_channel {
+                        fake.channels.lock().unwrap().insert(0, channel);
+                    }
+                    ticks(&mut mgr, &fake, 1).await;
+                    let q = live(&mgr).expect("the catch-up records the lost spend");
+                    assert_eq!((q.missed, q.from_event_id), (spent(10_500), mark), "untracked: {untracked}");
+                    assert!(q.from_event_id.unwrap() < receipt, "`from` lies before the spend, which came before the receipt");
+                }
+            }
+
+            #[tokio::test]
+            async fn a_skipped_event_of_a_forward_already_caught_up_closes_its_question() {
+                tokio::time::pause();
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(live(&mgr).unwrap().outstanding, spent(10_500));
+                a_books_read_runs_out(&mgr).await;
+                its_event_comes(&mut mgr, &fake).await;
+                assert_eq!(live(&mgr).unwrap().outstanding, spent(10_500), "a skipped event claims nothing yet");
+                // The next tick catches nothing up, so the event was the one on its way.
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(live(&mgr).is_none());
+                assert_eq!(questions(&mgr)[0].closed_reason.as_deref(), Some("arrived_late"));
+                assert!(skip_marks(&mgr).is_empty());
+            }
+
+            #[tokio::test]
+            async fn a_forward_write_that_fails_leaves_a_skip_mark() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                let conn = save_test_connection(&mgr);
+                conn.execute_batch("CREATE TRIGGER refuse_books BEFORE UPDATE ON booked_balances BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+                its_event_comes(&mut mgr, &fake).await;
+                conn.execute_batch("DROP TRIGGER refuse_books;").unwrap();
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").is_empty(), "the books' write failed");
+                assert_eq!(skip_marks(&mgr)[0], spent(10_500));
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(questions(&mgr).is_empty(), "its event came, so the catch-up asks nothing");
+                assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000 - 10_500);
+            }
+
+            #[tokio::test]
+            async fn questions_settle_on_ticks_whose_pass_returns_early() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 1).await;
+                fake.stats_fail.store(true, Ordering::SeqCst);
+                ticks(&mut mgr, &fake, 3).await;
+                let q = live(&mgr).unwrap();
+                assert_eq!((q.state.as_str(), q.ticks_waiting, q.clean_passes), ("waiting", 1, 0), "a pass without its reads counts nothing");
+                mgr.db.mark_channel_closed(USER_CHANNEL_ID_DECIMAL).unwrap();
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(live(&mgr).is_none());
+                assert_eq!(questions(&mgr)[0].closed_reason.as_deref(), Some("books_closed"));
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_ORDER_QUESTION_CLOSED").is_empty());
+            }
+
+            #[tokio::test]
+            async fn quiet_waits_for_an_empty_inbox_and_the_cap_opens_a_busy_node() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                inbox.save(&[(not_a_forward(), 0)]).unwrap();
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 1).await;
+                // A counted forward waiting on the channel that could be the one on its way stops the count.
+                inbox.save(&[(forward_out_of_the_user(10_000, 500), 0)]).unwrap();
+                ticks(&mut mgr, &fake, 20).await;
+                let q = live(&mgr).unwrap();
+                assert_eq!((q.state.as_str(), q.ticks_waiting, q.clean_passes), ("waiting", 1, 0));
+                // The forward is dropped unhandled; the other event stays.
+                let first = inbox.oldest().unwrap().unwrap().id;
+                inbox.finish(first + 1).unwrap();
+                ticks(&mut mgr, &fake, 13).await;
+                let q = live(&mgr).unwrap();
+                assert_eq!((q.state.as_str(), q.ticks_waiting, q.clean_passes), ("waiting", ORDER_CAP_PASSES - 1, 0), "events in the inbox keep every pass from being clean");
+                ticks(&mut mgr, &fake, 1).await;
+                let q = live(&mgr).unwrap();
+                assert_eq!((q.state.as_str(), q.detail["settled"].as_bool()), ("open", Some(false)), "the cap opens it");
+            }
+
+            #[tokio::test]
+            async fn the_pass_mark_waits_for_forwards_in_the_inbox() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                let mark = pass_mark(&mgr, UID);
+                // The forward is counted with its event saved, so this pass cannot mark.
+                a_spend_is_counted(&fake);
+                inbox.save(&[(forward_out_of_the_user(10_000, 500), 0)]).unwrap();
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(mgr.db.ledger_last_event_id().unwrap() > mark.unwrap());
+                assert_eq!(pass_mark(&mgr, UID), mark);
+                // The event is lost unhandled, as at a restart; the catch-up's window starts before it was counted.
+                let id = inbox.oldest().unwrap().unwrap().id;
+                inbox.finish(id).unwrap();
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(live(&mgr).unwrap().from_event_id, mark);
+            }
+
+            #[tokio::test]
+            async fn the_pass_mark_waits_for_a_receipt_in_the_inbox() {
+                use ldk_server_client::ldk_server_grpc::events::{event_envelope::Event, EventEnvelope, PaymentForwarded};
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, inbox) = fixture(50.0).await;
+                anchor(&mut mgr, &fake).await;
+                let mark = pass_mark(&mgr, UID);
+                // A receipt of 10,000 sats is counted with its event saved, so this pass cannot mark.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_350_000, 3, 14_125_500, 3), totals(ROUTING_CHANNEL_HEX, 14_127_100, 3, 7_342_650, 3)];
+                user_holds(&fake, 60_000_000);
+                let locator = |channel_id: &str| vec![HtlcLocator { channel_id: channel_id.to_owned(), ..Default::default() }];
+                let receipt = PaymentForwarded { prev_htlcs: locator(ROUTING_CHANNEL_HEX), next_htlcs: locator(CHANNEL_ID_HEX), outbound_amount_forwarded_msat: 10_000_000, total_fee_earned_msat: Some(0), ..Default::default() };
+                inbox.save(&[(Entry::Event(EventEnvelope { event: Some(Event::PaymentForwarded(receipt)) }), 0)]).unwrap();
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(mgr.db.ledger_last_event_id().unwrap() > mark.unwrap());
+                assert_eq!(pass_mark(&mgr, UID), mark);
+                // The event is lost unhandled, as at a restart; the catch-up's window starts before it was counted.
+                let id = inbox.oldest().unwrap().unwrap().id;
+                inbox.finish(id).unwrap();
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(live(&mgr).unwrap().from_event_id, mark);
+            }
+
+            #[tokio::test]
+            async fn a_pass_without_the_channels_totals_does_not_move_the_mark() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                let mark = pass_mark(&mgr, UID);
+                // LDK lists no totals for the channel, so the catch-up cannot say it is caught up.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(ROUTING_CHANNEL_HEX, 4_127_100, 2, 7_342_650, 3)];
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(mgr.db.ledger_last_event_id().unwrap() > mark.unwrap());
+                assert_eq!(pass_mark(&mgr, UID), mark);
+                *fake.forwarding_stats.lock().unwrap() = totals_so_far();
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(pass_mark(&mgr, UID) > mark, "with its totals back the pass marks again");
+            }
+
+            #[tokio::test]
+            async fn a_channel_that_never_forwarded_does_not_hold_the_mark() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                // A second stable channel LDK has never counted a forward on, so it lists no totals for it.
+                fake.channels.lock().unwrap().push(make_channel(ROUTING_CHANNEL_HEX, OTHER_USER_CHANNEL_ID_DECIMAL, ROUTING_PEER_HEX, 100_000, 50_000_000, true));
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_350_000, 3, 4_125_500, 2)];
+                assert!(mgr.edit_stable_channel(ROUTING_CHANNEL_HEX, Some(10.0), None, &fake as &dyn LdkServerCalls, 100_000.0).await.ok);
+                anchor(&mut mgr, &fake).await;
+                let other: u128 = OTHER_USER_CHANNEL_ID_DECIMAL.parse().unwrap();
+                assert_eq!(mgr.db.booked_balance(other).unwrap().map(|books| books.cursor), Some(ForwardCursor::default()));
+                let mark = pass_mark(&mgr, UID);
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(pass_mark(&mgr, UID) > mark, "books from zero with no totals are caught up");
+            }
+
+            #[tokio::test]
+            async fn a_mark_waits_for_a_pass_that_read_the_channels_totals() {
+                tokio::time::pause();
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 1).await;
+                a_books_read_runs_out(&mgr).await;
+                its_event_comes(&mut mgr, &fake).await;
+                // LDK lists no totals for the channel this pass, so it cannot show the catch-up already booked the event.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(ROUTING_CHANNEL_HEX, 4_127_100, 2, 7_352_650, 4)];
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(skip_marks(&mgr).len(), 1);
+                assert_eq!(live(&mgr).unwrap().outstanding, spent(10_500));
+                *fake.forwarding_stats.lock().unwrap() = totals_after_a_forward_out();
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(live(&mgr).is_none() && skip_marks(&mgr).is_empty());
+            }
+
+            #[tokio::test]
+            async fn a_mark_waits_while_the_channels_totals_are_behind_the_cursor() {
+                tokio::time::pause();
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 1).await;
+                a_books_read_runs_out(&mgr).await;
+                its_event_comes(&mut mgr, &fake).await;
+                let mark = pass_mark(&mgr, UID);
+                // As after LDK's store was restored: its totals for the channel are back where they were before the spend.
+                *fake.forwarding_stats.lock().unwrap() = totals_so_far();
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(skip_marks(&mgr).len(), 1);
+                assert_eq!(live(&mgr).unwrap().outstanding, spent(10_500));
+                assert_eq!(pass_mark(&mgr, UID), mark, "totals behind the cursor cannot show every counted forward was booked");
+                *fake.forwarding_stats.lock().unwrap() = totals_after_a_forward_out();
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(live(&mgr).is_none() && skip_marks(&mgr).is_empty());
+            }
+
+            #[tokio::test]
+            async fn a_failed_partial_booking_marks_only_what_it_meant_to_book() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 1).await;
+                // A spend of 4,200 LDK counts whose event is lost, so the first spend's late event can book only 4,200 of its 10,500.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_364_700, 5, 4_125_500, 2), totals(ROUTING_CHANNEL_HEX, 4_127_100, 2, 7_352_650, 4)];
+                user_holds(&fake, 50_000_000 - 14_700);
+                let conn = save_test_connection(&mgr);
+                conn.execute_batch("CREATE TRIGGER refuse_books BEFORE UPDATE ON booked_balances BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+                its_event_comes(&mut mgr, &fake).await;
+                conn.execute_batch("DROP TRIGGER refuse_books;").unwrap();
+                assert_eq!(live(&mgr).unwrap().outstanding, spent(4_200), "the event still claims the 6,300 the catch-up booked");
+                assert_eq!(skip_marks(&mgr)[0], spent(4_200), "only the 4,200 the failed write meant to book is skipped");
+            }
+
+            #[tokio::test]
+            async fn a_forward_that_books_and_claims_books_the_same_with_the_order_tables_refused() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                async fn run(refuse: bool) -> (Vec<serde_json::Value>, BookedBalance, Vec<String>) {
+                    let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                    stable_channels::audit::set_audit_ledger((*mgr.db).clone());
+                    if refuse {
+                        save_test_connection(&mgr).execute_batch("CREATE TABLE books_order_questions (refused INTEGER); CREATE TABLE books_order_marks (refused INTEGER);").unwrap();
+                    }
+                    anchor(&mut mgr, &fake).await;
+                    a_spend_is_counted(&fake);
+                    ticks(&mut mgr, &fake, 1).await;
+                    // A lost spend of 4,200 is counted, so the late event books 4,200 and claims the 6,300 the catch-up booked, in one write.
+                    *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_364_700, 5, 4_125_500, 2), totals(ROUTING_CHANNEL_HEX, 4_127_100, 2, 7_352_650, 4)];
+                    user_holds(&fake, 50_000_000 - 14_700);
+                    its_event_comes(&mut mgr, &fake).await;
+                    let forward_out = ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").into_iter().filter(|row| row["reason"] == "forward_out").map(|row| serde_json::json!([row["delta_msat"], row["evidence"]])).collect();
+                    let failed = ledger_rows(&mgr, "DB_WRITE_FAILED").into_iter().filter_map(|row| row["op"].as_str().filter(|op| op.starts_with("order_")).map(str::to_owned)).collect();
+                    (forward_out, booked(&mgr).unwrap(), failed)
+                }
+                let (rows, books, failed) = run(false).await;
+                assert!(failed.is_empty());
+                assert_eq!((rows.len(), &rows[0][0]), (1, &serde_json::json!(-4_200)));
+                let (refused_rows, refused_books, refused_failed) = run(true).await;
+                assert!(refused_failed.iter().any(|op| op == "order_claim"), "the claim failed beside the booking");
+                assert_eq!((rows, books.cursor, books.booked_user_msat), (refused_rows, refused_books.cursor, refused_books.booked_user_msat));
+            }
+
+            #[tokio::test]
+            async fn a_failed_catch_up_or_books_read_keeps_the_mark() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                let mark = pass_mark(&mgr, UID);
+                a_spend_is_counted(&fake);
+                let conn = save_test_connection(&mgr);
+                conn.execute_batch("CREATE TRIGGER refuse_books BEFORE UPDATE ON booked_balances BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+                ticks(&mut mgr, &fake, 1).await;
+                conn.execute_batch("DROP TRIGGER refuse_books;").unwrap();
+                assert!(mgr.db.ledger_last_event_id().unwrap() > mark.unwrap());
+                assert_eq!(pass_mark(&mgr, UID), mark, "a catch-up that could not be written leaves the channel behind");
+                conn.execute("UPDATE booked_balances SET fwd_spent_msat = 'unreadable'", []).unwrap();
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(pass_mark(&mgr, UID), mark, "books that cannot be read leave it unknown");
+                conn.execute("UPDATE booked_balances SET fwd_spent_msat = 7350000", []).unwrap();
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(pass_mark(&mgr, UID) > mark);
+            }
+
+            #[tokio::test]
+            async fn a_catch_up_whose_question_was_not_recorded_keeps_the_mark() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                stable_channels::audit::set_audit_ledger((*mgr.db).clone());
+                anchor(&mut mgr, &fake).await;
+                let mark = pass_mark(&mgr, UID);
+                a_spend_is_counted(&fake);
+                let conn = save_test_connection(&mgr);
+                conn.execute_batch("CREATE TRIGGER refuse_questions BEFORE INSERT ON books_order_questions BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+                ticks(&mut mgr, &fake, 1).await;
+                conn.execute_batch("DROP TRIGGER refuse_questions;").unwrap();
+                assert!(questions(&mgr).is_empty());
+                assert!(ledger_rows(&mgr, "DB_WRITE_FAILED").iter().any(|row| row["op"] == "order_record"));
+                assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000 - 10_500, "the catch-up is booked");
+                assert_eq!(pass_mark(&mgr, UID), mark, "the unrecorded loss stays after the mark");
+                ticks(&mut mgr, &fake, 1).await;
+                assert!(pass_mark(&mgr, UID) > mark);
+            }
+
+            #[tokio::test]
+            async fn a_failed_forward_write_still_writes_what_its_event_showed() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                a_spend_is_counted(&fake);
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(live(&mgr).unwrap().outstanding, spent(10_500));
+                // The forward came back into the user over the same channel, and LDK counted that side too.
+                *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_360_500, 4, 4_135_500, 3), totals(ROUTING_CHANNEL_HEX, 4_127_100, 2, 7_342_650, 3)];
+                user_holds(&fake, 50_000_000 - 500);
+                let conn = save_test_connection(&mgr);
+                conn.execute_batch("CREATE TRIGGER refuse_books BEFORE UPDATE ON booked_balances BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+                forwarded(&mut mgr, &fake, USER_CHANNEL_ID_DECIMAL, CHANNEL_ID_HEX, Some(USER_CHANNEL_ID_DECIMAL), CHANNEL_ID_HEX, 10_000, 500).await;
+                conn.execute_batch("DROP TRIGGER refuse_books;").unwrap();
+                assert!(live(&mgr).is_none(), "the spend's event still claims what the catch-up booked");
+                assert_eq!(skip_marks(&mgr)[0], OrderSides { spent_msat: 0, received_msat: 10_000 });
+                ticks(&mut mgr, &fake, 1).await;
+                assert_eq!(questions(&mgr).len(), 1, "the receipt's catch-up asks nothing");
+            }
+
+            /// The same forwards with the order tables refused: the books, their rows and LDK's calls stay the same, and each failure is recorded once a day.
+            #[tokio::test]
+            async fn refused_order_tables_change_no_books_and_no_ldk_calls() {
+                let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                /// What #640 showed after one step: its check, its own ledger rows so far and the lines it logged, with times left out.
+                fn step(mgr: &StableChannelManager) -> serde_json::Value {
+                    fn untimed(value: serde_json::Value) -> serde_json::Value {
+                        match value {
+                            serde_json::Value::Object(map) => map.into_iter().filter(|(key, _)| !key.ends_with("_ms") && !key.ends_with("_at")).map(|(key, value)| (key, untimed(value))).collect(),
+                            serde_json::Value::Array(list) => list.into_iter().map(untimed).collect(),
+                            other => other,
+                        }
+                    }
+                    let check = booked(mgr).map(|books| format!("{:?}", (books.check.state, books.check.direction, books.check.gap_msat, books.check.sightings, books.check.gap_kind)));
+                    let conn = save_test_connection(mgr);
+                    let mut stmt = conn
+                        .prepare("SELECT event_type, detail_json FROM ledger_events WHERE event_type LIKE 'BOOKED_BALANCE_%' AND event_type NOT LIKE 'BOOKED_BALANCE_ORDER_%' ORDER BY id")
+                        .unwrap();
+                    let rows: Vec<serde_json::Value> = stmt
+                        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                        .unwrap()
+                        .map(|row| row.unwrap())
+                        .map(|(event, detail)| serde_json::json!([event, untimed(serde_json::from_str(&detail).unwrap())]))
+                        .collect();
+                    let logged: Vec<serde_json::Value> = stable_channels::audit::drain_test_capture()
+                        .into_iter()
+                        .filter(|(name, _)| name == "BOOKED_BALANCE_DISAGREES" || name == "BOOKED_BALANCE_NATIVE_DIFFERS")
+                        .map(|(name, data)| serde_json::json!([name, untimed(data)]))
+                        .collect();
+                    serde_json::json!({ "check": check, "rows": rows, "logged": logged })
+                }
+                async fn run(refuse: bool) -> (Vec<(serde_json::Value, serde_json::Value, serde_json::Value)>, BookedBalance, Vec<&'static str>, Vec<serde_json::Value>, Vec<serde_json::Value>) {
+                    let (mut mgr, fake, _inbox) = fixture(10.0).await;
+                    stable_channels::audit::set_audit_ledger((*mgr.db).clone());
+                    if refuse {
+                        save_test_connection(&mgr).execute_batch("CREATE TABLE books_order_questions (refused INTEGER); CREATE TABLE books_order_marks (refused INTEGER);").unwrap();
+                    }
+                    stable_channels::audit::enable_test_capture();
+                    let mut steps = Vec::new();
+                    anchor(&mut mgr, &fake).await;
+                    steps.push(step(&mgr));
+                    a_spend_is_counted(&fake);
+                    ticks(&mut mgr, &fake, 1).await;
+                    steps.push(step(&mgr));
+                    its_event_comes(&mut mgr, &fake).await;
+                    steps.push(step(&mgr));
+                    *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_371_000, 5, 4_125_500, 2), totals(ROUTING_CHANNEL_HEX, 4_127_100, 2, 7_362_650, 5)];
+                    user_holds(&fake, 50_000_000 - 21_000);
+                    its_event_comes(&mut mgr, &fake).await;
+                    steps.push(step(&mgr));
+                    for _ in 0..3 {
+                        ticks(&mut mgr, &fake, 1).await;
+                        steps.push(step(&mgr));
+                    }
+                    stable_channels::audit::disable_test_capture();
+                    let rows = ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").into_iter().map(|row| (row["reason"].clone(), row["delta_msat"].clone(), row["evidence"].clone())).collect();
+                    let failed = ledger_rows(&mgr, "DB_WRITE_FAILED").into_iter().filter(|row| row["op"].as_str().is_some_and(|op| op.starts_with("order_"))).collect();
+                    let calls = fake.calls.lock().unwrap().clone();
+                    (rows, booked(&mgr).unwrap(), calls, failed, steps)
+                }
+                let (rows, books, calls, failed, steps) = run(false).await;
+                assert!(failed.is_empty());
+                let day = || StableChannelManager::unix_time_secs() / STABILITY_TOP_UP_ALARM_REPEAT_SECS;
+                let first_day = day();
+                let (refused_rows, refused_books, refused_calls, refused_failed, refused_steps) = run(true).await;
+                let days = first_day..=day();
+                for (n, (step, refused)) in steps.iter().zip(&refused_steps).enumerate() {
+                    assert_eq!(step, refused, "step {n}: #640's check, rows and lines are the same with the order tables refused");
+                }
+                assert_eq!(rows, refused_rows);
+                assert_eq!(rows.len(), 2, "the catch-up and the second forward");
+                assert_eq!((books.booked_user_msat, books.cursor), (refused_books.booked_user_msat, refused_books.cursor));
+                assert_eq!((books.check.state, books.check.gap_msat), (refused_books.check.state, refused_books.check.gap_msat));
+                assert_eq!(calls, refused_calls);
+                // A run across 00:00 UTC writes each op once under each day's key.
+                let mut per_scope = std::collections::BTreeMap::<(String, String), usize>::new();
+                for row in &refused_failed {
+                    let (op, key) = (row["op"].as_str().unwrap(), row["dedup_key"].as_str().unwrap());
+                    let (scope, day) = key.rsplit_once(':').unwrap();
+                    assert!(scope.starts_with(&format!("lsp:books-db:{op}:")) && days.contains(&day.parse().unwrap()), "{op} is keyed by the day: {key}");
+                    *per_scope.entry((op.to_owned(), scope.to_owned())).or_default() += 1;
+                }
+                let ops: Vec<_> = per_scope.keys().map(|(op, _)| op.as_str()).collect();
+                assert_eq!(ops, ["order_claim", "order_record", "order_settle"], "written after the books let go of the connection");
+                assert!(per_scope.values().all(|&n| n <= days.clone().count()), "each once a day: {per_scope:?}");
+            }
         }
     }
 }
