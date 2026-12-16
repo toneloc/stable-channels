@@ -2855,71 +2855,38 @@ class DatabaseService(context: Context) :
         btcPrice: Double?,
         address: String,
         sinceSecs: Long,
-    ): Long {
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            if (hasPendingSpliceWithoutTxid(db)) return -1L
-            val rowId =
-                insertMissedReceiveIfNew(
-                    db = db,
-                    txid = txid,
-                    amountSats = amountSats,
-                    amountUSD = amountUSD,
-                    btcPrice = btcPrice,
-                    address = address,
-                    sinceSecs = sinceSecs,
-                )
-            db.setTransactionSuccessful()
-            return rowId
-        } finally {
-            db.endTransaction()
-        }
+    ): Long = writableDatabase.transaction {
+        if (hasPendingSpliceWithoutTxid(this)) return@transaction -1L
+        insertMissedReceiveIfNew(this, txid, amountSats, amountUSD, btcPrice, address, sinceSecs)
     }
 
     /**
-     * Records a batch of recovered missed receives in a single transaction while checking pending
-     * txid-less splices once for the whole batch.
+     * Records recovered missed receives in one transaction; see [MissedReceiveRecovery.recordEach].
      */
     fun recordMissedReceives(
         receives: List<MissedReceiveRecovery.Receive>,
         btcPrice: Double,
         address: String,
         sinceSecs: Long,
-    ): List<MissedReceiveRecovery.Receive> {
-        if (receives.isEmpty()) return emptyList()
-        val priceOrNull = btcPrice.takeIf { it > 0 }
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            if (hasPendingSpliceWithoutTxid(db)) return emptyList()
-            val recorded = mutableListOf<MissedReceiveRecovery.Receive>()
-            for (receive in receives) {
-                val amountUsd = priceOrNull?.let {
-                    receive.sats.toDouble() / Constants.SATS_IN_BTC * it
-                }
-                val rowId =
-                    insertMissedReceiveIfNew(
-                        db = db,
-                        txid = receive.txid,
-                        amountSats = receive.sats,
-                        amountUSD = amountUsd,
-                        btcPrice = priceOrNull,
-                        address = address,
-                        sinceSecs = sinceSecs,
-                    )
-                if (rowId != -1L) recorded.add(receive)
-            }
-            db.setTransactionSuccessful()
-            return recorded
-        } finally {
-            db.endTransaction()
+    ): List<MissedReceiveRecovery.Receive> = writableDatabase.transaction {
+        MissedReceiveRecovery.recordEach(
+            receives,
+            btcPrice,
+            spliceWithoutTxid = { hasPendingSpliceWithoutTxid(this) },
+        ) { receive, amountUsd, price ->
+            insertMissedReceiveIfNew(
+                this,
+                receive.txid,
+                receive.sats,
+                amountUsd,
+                price,
+                address,
+                sinceSecs,
+            )
         }
     }
 
     private fun hasPendingSpliceWithoutTxid(db: SQLiteDatabase): Boolean =
-        // Until a splice has its txid, a payment to our address could be that splice (a
-        // self-send), not a deposit. Retried on a later check.
         db.rawQuery(
                 "SELECT 1 FROM payments WHERE status = 'pending' AND payment_type IN ('splice_in','splice_out') AND (txid IS NULL OR txid = '') LIMIT 1",
                 null,

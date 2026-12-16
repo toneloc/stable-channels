@@ -76,38 +76,56 @@ class PaymentConfirmationPass(
         var failedLookups = 0
         var finished = false
 
+        // Absences seen in the concurrent lookups, rechecked one at a time before failing a row.
+        val absent = mutableListOf<PaymentRecord>()
+
+        fun apply(
+            payment: PaymentRecord,
+            resolved: ResolvedPaymentLookup,
+            recheckAbsence: Boolean,
+        ) {
+            when (resolved) {
+                ResolvedPaymentLookup.NoTxid -> Unit
+                ResolvedPaymentLookup.NotFound ->
+                    when {
+                        recheckAbsence -> absent += payment
+                        db.failStaleOnchainRow(payment.id) -> anyUpdated = true
+                        else -> failedLookups++
+                    }
+                ResolvedPaymentLookup.Unavailable -> failedLookups++
+                is ResolvedPaymentLookup.AddressMismatch -> {
+                    val cleared = db.clearPaymentTxidForRow(payment.id)
+                    anyUpdated = anyUpdated || cleared
+                    onReceiveTxidMismatch(resolved.txid)
+                    AuditService.log(
+                        "ONCHAIN_TXID_ADDRESS_MISMATCH",
+                        mapOf(
+                            "payment_id" to payment.id,
+                            "txid" to resolved.txid,
+                            "address" to resolved.expectedAddress,
+                        ),
+                    )
+                }
+                is ResolvedPaymentLookup.Status -> {
+                    if (applyConfirmedStatus(payment, resolved.txStatus, tipHeight, db)) {
+                        anyUpdated = true
+                    }
+                }
+            }
+        }
+
         try {
             // Lookups finished before a deadline are still applied; cancelled ones never are.
             pending.boundedConcurrentForEach(
                 maxConcurrentLookups,
                 { payment -> lookupPaymentConfirmation(payment) },
             ) { payment, resolved ->
-                when (resolved) {
-                    ResolvedPaymentLookup.NoTxid -> Unit
-                    ResolvedPaymentLookup.NotFound -> {
-                        if (db.failStaleOnchainRow(payment.id)) anyUpdated = true
-                        else failedLookups++
-                    }
-                    ResolvedPaymentLookup.Unavailable -> failedLookups++
-                    is ResolvedPaymentLookup.AddressMismatch -> {
-                        val cleared = db.clearPaymentTxidForRow(payment.id)
-                        anyUpdated = anyUpdated || cleared
-                        onReceiveTxidMismatch(resolved.txid)
-                        AuditService.log(
-                            "ONCHAIN_TXID_ADDRESS_MISMATCH",
-                            mapOf(
-                                "payment_id" to payment.id,
-                                "txid" to resolved.txid,
-                                "address" to resolved.expectedAddress,
-                            ),
-                        )
-                    }
-                    is ResolvedPaymentLookup.Status -> {
-                        if (applyConfirmedStatus(payment, resolved.txStatus, tipHeight, db)) {
-                            anyUpdated = true
-                        }
-                    }
-                }
+                apply(payment, resolved, recheckAbsence = true)
+            }
+            // An absence may have waited on an earlier, slower lookup while the transaction came
+            // back, so failing a row takes a fresh lookup, applied before the next one starts.
+            for (payment in absent) {
+                apply(payment, lookupPaymentConfirmation(payment), recheckAbsence = false)
             }
             finished = true
         } finally {

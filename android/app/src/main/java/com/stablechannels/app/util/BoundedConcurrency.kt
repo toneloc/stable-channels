@@ -27,7 +27,7 @@ suspend fun <T, R> List<T>.boundedConcurrentMap(
  * cancellation is rethrown; a transform that was cancelled or failed never is.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-suspend fun <T, R> List<T>.boundedConcurrentForEach(
+internal suspend fun <T, R> List<T>.boundedConcurrentForEach(
     maxConcurrent: Int = Constants.ESPLORA_MAX_CONCURRENT_LOOKUPS,
     transform: suspend (T) -> R,
     onResult: (T, R) -> Unit,

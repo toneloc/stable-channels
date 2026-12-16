@@ -366,6 +366,40 @@ class PaymentConfirmationPassTest {
     }
 
     @Test
+    fun `absence seen while an earlier lookup ran is rechecked before failing the row`() =
+        runBlocking {
+            val slowRow = recordSent("p1", "tx1")
+            // Older, so it comes after the slow row in the pass order (newest first).
+            val reappearedRow = recordSent("p2", "tx2").also { age(it, 20) }
+            val tx2Asked = java.util.concurrent.CountDownLatch(1)
+            val tx2Requests = AtomicInteger(0)
+            routes["/blocks/tip/height"] = ok("105")
+            routes["/tx/tx1/status"] = {
+                // Answers only after tx2 was reported absent, as a slow explorer would.
+                tx2Asked.await(5, TimeUnit.SECONDS)
+                MockResponse().setResponseCode(200).setBody("""{"confirmed":false}""")
+            }
+            routes["/tx/tx2/status"] = {
+                if (tx2Requests.getAndIncrement() == 0) {
+                    tx2Asked.countDown()
+                    MockResponse().setResponseCode(404)
+                } else {
+                    // Back in the mempool by the time the slow lookup returned.
+                    MockResponse().setResponseCode(200).setBody("""{"confirmed":false}""")
+                }
+            }
+
+            assertEquals(
+                ConfirmationPollResult.Completed(failedLookups = 0),
+                pass(maxConcurrentLookups = 2).run(),
+            )
+
+            assertEquals("pending", payment(reappearedRow).status)
+            assertEquals("pending", payment(slowRow).status)
+            assertTrue(rowsUpdatedCalls.isEmpty())
+        }
+
+    @Test
     fun `deadline cancels a response whose body stalls`() = runBlocking {
         recordSent("p1", "tx1")
         routes["/blocks/tip/height"] = ok("105")

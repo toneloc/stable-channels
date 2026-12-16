@@ -378,11 +378,13 @@ class ToRemoteRecovery(
                 isSpentAndConfirmed(spends.optJSONObject(index))
         }
         if (candidates.isEmpty()) return emptySet()
-        val txids = candidates.map { it.txid }.distinct()
-        val confirmations = txids.boundedConcurrentMap { isConfirmed(it) }
-        val confirmedByTxid = txids.zip(confirmations).toMap()
+        val confirmedByTxid = lookupEach(candidates.map { it.txid }) { isConfirmed(it) }
         return candidates.filter { confirmedByTxid[it.txid] == false }.map { it.outpoint }.toSet()
     }
+
+    /** Fetches each distinct txid once, concurrently within the explorer limit, keyed by txid. */
+    private suspend fun <T> lookupEach(txids: List<String>, fetch: suspend (String) -> T) =
+        txids.distinct().let { it.zip(it.boundedConcurrentMap(transform = fetch)).toMap() }
 
     private class FundingSpend(
         val found: List<Output>,
@@ -440,16 +442,10 @@ class ToRemoteRecovery(
                 getObject("/tx/${output.txid}/outspend/${output.vout}")
             }
         val unspentTxids =
-            state.found
-                .zip(spends)
-                .mapNotNull { (output, spend) ->
-                    if (spend != null && !spend.optBoolean("spent")) output.txid else null
-                }
-                .distinct()
-        val statusesByTxid =
-            unspentTxids
-                .zip(unspentTxids.boundedConcurrentMap { getObject("/tx/$it/status") })
-                .toMap()
+            state.found.zip(spends).mapNotNull { (output, spend) ->
+                if (spend != null && !spend.optBoolean("spent")) output.txid else null
+            }
+        val statusesByTxid = lookupEach(unspentTxids) { getObject("/tx/$it/status") }
 
         for ((output, spend) in state.found.zip(spends)) {
             if (spend == null) continue

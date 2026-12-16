@@ -59,4 +59,44 @@ class MissedReceiveRecoveryTest {
 
         assertTrue(MissedReceiveRecovery.recentReceives(json, address, now).isEmpty())
     }
+
+    @Test
+    fun recordEachReturnsOnlyWrittenRowsWithTheirUsdAmount() {
+        val a = MissedReceiveRecovery.Receive("a", 10_000, now)
+        val b = MissedReceiveRecovery.Receive("b", 20_000, now)
+        val inserted = mutableListOf<Triple<String, Double?, Double?>>()
+
+        val recorded =
+            MissedReceiveRecovery.recordEach(listOf(a, b), 100_000.0, { false }) { r, usd, price ->
+                inserted += Triple(r.txid, usd, price)
+                if (r == a) -1L else 7L
+            }
+
+        assertEquals(listOf(b), recorded)
+        assertEquals(
+            listOf(Triple("a", 10.0, 100_000.0), Triple("b", 20.0, 100_000.0)),
+            inserted,
+        )
+    }
+
+    @Test
+    fun recordEachRecordsNothingWhileASpliceHasNoTxid() {
+        val receive = MissedReceiveRecovery.Receive("a", 10_000, now)
+        val recorded =
+            MissedReceiveRecovery.recordEach(listOf(receive), 100_000.0, { true }) { _, _, _ ->
+                throw AssertionError("must not insert")
+            }
+        assertTrue(recorded.isEmpty())
+    }
+
+    @Test
+    fun recordEachLeavesUsdUnsetWithoutAPrice() {
+        val receive = MissedReceiveRecovery.Receive("a", 10_000, now)
+        var seen: Pair<Double?, Double?>? = null
+        MissedReceiveRecovery.recordEach(listOf(receive), 0.0, { false }) { _, usd, price ->
+            seen = usd to price
+            1L
+        }
+        assertEquals(null to null, seen)
+    }
 }
