@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build-linux:
     name: Linux AppImages
-    if: startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, 'build')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, 'build')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -53,6 +53,8 @@ jobs:
           OPENSSL_STATIC: "1"
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: "aarch64-linux-gnu-gcc"
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_AR: "aarch64-linux-gnu-ar"
+          CC_aarch64_unknown_linux_gnu: "aarch64-linux-gnu-gcc"
+          AR_aarch64_unknown_linux_gnu: "aarch64-linux-gnu-ar"
         run: |
           #!/usr/bin/env bash
           set -euo pipefail
@@ -79,7 +81,7 @@ jobs:
 
           echo "▶ Building release binaries…"
           for arch in "${ARCHS[@]}"; do
-            cargo build --release --bin "$BIN_NAME" --target "${arch}-unknown-linux-gnu"
+            cargo build --locked --release --bin "$BIN_NAME" --target "${arch}-unknown-linux-gnu"
           done
 
           echo "▶ Packaging AppImages…"

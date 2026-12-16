@@ -487,7 +487,7 @@ async fn test_jit_onboarding() {
     );
     let invoice = user_node
         .bolt11_payment()
-        .receive_variable_amount_via_jit_channel(&description, 3600, Some(10_000_000))
+        .receive_variable_amount_via_jit_channel(&description, 3600)
         .expect("Failed to create JIT invoice");
 
     println!("[jit] User created JIT invoice");
@@ -782,7 +782,7 @@ async fn test_outgoing_payment_deducts_from_stable() {
                 total_fee_earned_msat,
                 ..
             }) => {
-                forwarded_msat = outbound_amount_forwarded_msat.unwrap_or(0);
+                forwarded_msat = outbound_amount_forwarded_msat;
                 let fee_msat = total_fee_earned_msat.unwrap_or(0);
                 println!(
                     "[event] LSP: PaymentForwarded {} msats (fee {} msats) prev={:?} next={:?}",

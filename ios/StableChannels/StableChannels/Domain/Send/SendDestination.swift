@@ -74,6 +74,10 @@ enum PaymentDestinationClassifier {
             return .empty
         }
 
+        guard network != .testnet4 else {
+            return .invalid(reason: "This wallet does not support the testnet4 network.")
+        }
+
         var normalized = trimmed
         let lowerTrimmed = normalized.lowercased()
         if lowerTrimmed.hasPrefix("lightning://") {
@@ -120,10 +124,12 @@ enum PaymentDestinationClassifier {
                 return .invalid(reason: "Invalid Lightning invoice checksum or format.")
             } else if lower.hasPrefix("lno") {
                 if let offer = try? Offer.fromStr(offerStr: normalized) {
+                    let networks = offer.networks()
+                    guard !networks.isEmpty else {
+                        return .invalid(reason: "Offer uses an unsupported network.")
+                    }
                     if let network {
-                        let chains = offer.chains()
-                        let matches = chains.isEmpty ? (network == .bitcoin) : chains.contains(network)
-                        guard matches else {
+                        guard networks.contains(network) else {
                             return .invalid(reason: "Offer network does not match active network.")
                         }
                     }

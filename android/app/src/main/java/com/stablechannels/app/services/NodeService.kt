@@ -112,32 +112,7 @@ class NodeService(private val context: Context) {
             val dataDir = Constants.userDataDir(context)
             val lspPubkey = LspPreferencesManager.getLspPubkey(context)
             val lspAddress = LspPreferencesManager.getLspAddress(context)
-            val anchorConfig =
-                AnchorChannelsConfig(
-                    trustedPeersNoReserve = listOf(lspPubkey),
-                    perChannelReserveSats = 25_000UL,
-                )
-
-            val config =
-                Config(
-                    storageDirPath = dataDir.absolutePath,
-                    network = network,
-                    listeningAddresses = null,
-                    announcementAddresses = null,
-                    nodeAlias = null,
-                    trustedPeers0conf = listOf(lspPubkey),
-                    probingLiquidityLimitMultiplier = 3UL,
-                    anchorChannelsConfig = anchorConfig,
-                    routeParameters = null,
-                    torConfig = null,
-                    hrnConfig =
-                        HumanReadableNamesConfig(
-                            HrnResolverConfig.Dns(
-                                dnsServerAddress = "8.8.8.8:53",
-                                enableHrnResolutionService = false,
-                            )
-                        ),
-                )
+            val config = walletNodeConfig(dataDir.absolutePath, network, lspPubkey)
 
             val builder = Builder.fromConfig(config)
             builder.setChainSourceEsplora(esploraURL, null)
@@ -151,10 +126,11 @@ class NodeService(private val context: Context) {
                 }
             builder.setGossipSourceRgs(rgsUrl)
 
-            builder.setLiquiditySourceLsps2(
+            builder.addLiquiditySource(
                 lspPubkey,
                 lspAddress,
                 null,
+                true, // The selected LSP is trusted for zero-conf channels and splices.
             )
 
             val seedPhrasePath = File(Constants.userDataDir(context), "seed_phrase")
@@ -166,7 +142,7 @@ class NodeService(private val context: Context) {
                 when {
                     mnemonic != null -> mnemonic.trim()
                     seedPhrasePath.exists() -> seedPhrasePath.readText().trim()
-                    !keySeedPath.exists() -> generateEntropyMnemonic(null)
+                    !keySeedPath.exists() -> Mnemonic.generate(WordCount.WORDS24).toString()
                     // Pre-upgrade wallet with only keys_seed, no mnemonic available
                     else -> ""
                 }
@@ -174,7 +150,7 @@ class NodeService(private val context: Context) {
             // Entropy comes before any wipe or write, so a phrase LDK rejects changes nothing.
             val nodeEntropy =
                 if (words.isNotEmpty()) {
-                    NodeEntropy.fromBip39Mnemonic(words, null)
+                    NodeEntropy.fromBip39Mnemonic(Mnemonic.fromStr(words), null)
                 } else {
                     // Pre-upgrade wallet with only keys_seed: derive entropy from that seed file.
                     NodeEntropy.fromSeedPath(keySeedPath.absolutePath)
@@ -285,7 +261,7 @@ class NodeService(private val context: Context) {
      */
     fun openChannelWithAllFunds(lspPubkey: String, lspAddress: String): String {
         val n = node ?: throw NodeServiceError()
-        return n.open0reserveChannelWithAll(lspPubkey, lspAddress, null, null)
+        return n.open0reserveChannelWithAll(lspPubkey, lspAddress, null, null, null)
     }
 
     fun closeChannel(userChannelId: String, counterpartyNodeId: String) {
@@ -305,13 +281,13 @@ class NodeService(private val context: Context) {
     fun spliceIn(userChannelId: String, counterpartyNodeId: String, amountSats: Long) {
         val n = node ?: throw NodeServiceError()
         requireOnchainSpendAllowed()
-        n.spliceIn(userChannelId, counterpartyNodeId, amountSats.toULong())
+        n.spliceIn(userChannelId, counterpartyNodeId, amountSats.toULong(), null)
     }
 
     fun spliceInWithAll(userChannelId: String, counterpartyNodeId: String) {
         val n = node ?: throw NodeServiceError()
         requireOnchainSpendAllowed()
-        n.spliceInWithAll(userChannelId, counterpartyNodeId)
+        n.spliceInWithAll(userChannelId, counterpartyNodeId, null)
     }
 
     fun spliceOut(
@@ -326,6 +302,7 @@ class NodeService(private val context: Context) {
             counterpartyNodeId,
             QRCodeUtils.normalizeAddress(address),
             amountSats.toULong(),
+            null,
         )
     }
 
@@ -424,7 +401,6 @@ class NodeService(private val context: Context) {
                 amountMsat.toULong(),
                 Bolt11InvoiceDescription.Direct(description),
                 Constants.INVOICE_EXPIRY_SECS.toUInt(),
-                null,
             )
     }
 
@@ -533,30 +509,14 @@ class NodeService(private val context: Context) {
             val tmp = File(context.cacheDir, "nodeid-probe-${java.util.UUID.randomUUID()}")
             return try {
                 tmp.mkdirs()
-                val config =
-                    Config(
-                        storageDirPath = tmp.absolutePath,
-                        network = Network.BITCOIN,
-                        listeningAddresses = null,
-                        announcementAddresses = null,
-                        nodeAlias = null,
-                        trustedPeers0conf = emptyList(),
-                        probingLiquidityLimitMultiplier = 3UL,
-                        anchorChannelsConfig = null,
-                        routeParameters = null,
-                        torConfig = null,
-                        hrnConfig =
-                            HumanReadableNamesConfig(
-                                HrnResolverConfig.Dns(
-                                    dnsServerAddress = "8.8.8.8:53",
-                                    enableHrnResolutionService = false,
-                                )
-                            ),
-                    )
+                val config = walletNodeConfig(tmp.absolutePath, Network.BITCOIN)
                 val builder = Builder.fromConfig(config)
                 // A chain source is required to build; nothing syncs without start().
                 builder.setChainSourceEsplora(Constants.PRIMARY_CHAIN_URL, null)
-                val probe = builder.build(NodeEntropy.fromBip39Mnemonic(mnemonic.trim(), null))
+                val probe =
+                    builder.build(
+                        NodeEntropy.fromBip39Mnemonic(Mnemonic.fromStr(mnemonic.trim()), null)
+                    )
                 probe.nodeId() // available without start(); node is discarded
             } catch (e: Exception) {
                 Log.w("NodeService", "deriveNodeId failed: ${e.message}")

@@ -2583,17 +2583,18 @@ class DatabaseService(context: Context) :
         confirmations: Int,
         status: String,
     ): Boolean {
-        val cv =
-            ContentValues().apply {
-                put("confirmations", confirmations)
-                put("status", status)
+        // Even a caller outside the normal poller cannot finish a splice with chain depth alone.
+        return writableDatabase
+            .compileStatement(
+                "UPDATE payments SET confirmations = ?, status = " +
+                    "CASE WHEN payment_type IN ('splice_in','splice_out') THEN status ELSE ? END WHERE id = ?"
+            )
+            .use {
+                it.bindLong(1, confirmations.toLong())
+                it.bindString(2, status)
+                it.bindLong(3, paymentRowId)
+                it.executeUpdateDelete() > 0
             }
-        return writableDatabase.update(
-            "payments",
-            cv,
-            "id = ?",
-            arrayOf(paymentRowId.toString()),
-        ) > 0
     }
 
     fun clearPaymentTxidForRow(paymentRowId: Long): Boolean {
@@ -3154,6 +3155,7 @@ class DatabaseService(context: Context) :
         txid: String,
         paymentRowId: Long? = null,
         nowEpochSecs: Long = System.currentTimeMillis() / 1000L,
+        expectedCurrentTxid: String? = null,
     ): Long? {
         val normalizedTxid = txid.trim()
         if (normalizedTxid.isEmpty()) return null
@@ -3176,7 +3178,14 @@ class DatabaseService(context: Context) :
                 // may mutate the DB — a conflicting row found below must survive intact.
                 val cutoff = nowEpochSecs - PENDING_SPLICE_WITHOUT_TXID_TIMEOUT_SECS
                 val candidateId =
-                    recentPendingSpliceIds(paymentRowId, cutoff).singleOrNull()
+                    (if (expectedCurrentTxid != null && paymentRowId != null)
+                        queryIds(
+                                "SELECT id FROM payments WHERE id = ? AND status = 'pending' " +
+                                    "AND payment_type IN ('splice_in','splice_out') AND txid = ?",
+                                arrayOf(paymentRowId.toString(), expectedCurrentTxid),
+                            )
+                            .singleOrNull()
+                    else recentPendingSpliceIds(paymentRowId, cutoff).singleOrNull())
                         ?: return@transaction null
 
                 val txidInUse =
@@ -3203,17 +3212,29 @@ class DatabaseService(context: Context) :
                     delete("payments", "id = ?", arrayOf(conflictingId.toString()))
                 }
 
-                val values = ContentValues().apply { put("txid", normalizedTxid) }
+                val values =
+                    ContentValues().apply {
+                        put("txid", normalizedTxid)
+                        if (expectedCurrentTxid != null) put("confirmations", 0)
+                    }
+                val currentClause = if (expectedCurrentTxid == null) "txid IS NULL" else "txid = ?"
+                val args = buildList {
+                    add(candidateId.toString())
+                    expectedCurrentTxid?.let { add(it) }
+                    add(normalizedTxid)
+                    add(candidateId.toString())
+                }
+                    .toTypedArray()
                 val updated =
                     update(
                         "payments",
                         values,
                         """
-                        id = ? AND status = 'pending' AND txid IS NULL
+                        id = ? AND status = 'pending' AND $currentClause
                           AND NOT EXISTS (SELECT 1 FROM payments WHERE txid = ? AND id != ?)
                         """
                             .trimIndent(),
-                        arrayOf(candidateId.toString(), normalizedTxid, candidateId.toString()),
+                        args,
                     )
                 // If the update didn't land, roll back so a just-deleted conflicting row isn't
                 // lost for an assignment that ultimately failed.
@@ -3384,7 +3405,7 @@ class DatabaseService(context: Context) :
         // If the app died before SpliceNegotiated delivered a txid, there is no
         // durable in-flight splice to wait for. Let that pre-negotiation lock heal.
         // Keep with-txid rows pending: confirmation can outlive the app process,
-        // and the splice confirmation monitor completes them after 1 conf.
+        // and the splice monitor completes them after confirmation and channel lock.
         SpliceEventRecorder.recoverAssignments(this)
         val noTxidCutoff =
             System.currentTimeMillis() / 1000 - PENDING_SPLICE_WITHOUT_TXID_TIMEOUT_SECS

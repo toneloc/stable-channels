@@ -241,7 +241,7 @@ struct ChannelSettingsView: View {
                 let request = { (force: Bool) in
                     try await appState.requestChannelClose(
                         userChannelId: channel.userChannelId,
-                        counterpartyNodeId: channel.counterpartyNodeId,
+                        counterpartyNodeId: channel.counterparty.nodeId,
                         fundingOutpointTxid: "\(outpoint.txid)",
                         fundingOutpointVout: outpoint.vout,
                         force: force
@@ -252,7 +252,7 @@ struct ChannelSettingsView: View {
                     // way also after a restart, or when the LSP started it.
                     let node = appState.nodeService.node
                     let lspOnline = node?.listPeers().contains {
-                        $0.nodeId == channel.counterpartyNodeId && $0.isConnected
+                        $0.nodeId == channel.counterparty.nodeId && $0.isConnected
                     } ?? false
                     let shutdownState = node?.listChannels()
                         .first { $0.userChannelId == channel.userChannelId }?.channelShutdownState

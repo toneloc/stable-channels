@@ -36,6 +36,14 @@ class OnchainAddressTest {
     }
 
     @Test
+    fun `testnet4 shares testnet addresses without accepting mainnet`() {
+        testShared.forEach { assertTrue(it, OnchainAddress.isValid(it, BitcoinNetwork.TESTNET4)) }
+        (mainnet + regtestSegwit).forEach {
+            assertFalse(it, OnchainAddress.isValid(it, BitcoinNetwork.TESTNET4))
+        }
+    }
+
+    @Test
     fun `signet shares testnet prefixes`() {
         testShared.forEach { assertTrue(it, OnchainAddress.isValid(it, BitcoinNetwork.SIGNET)) }
         (mainnet + regtestSegwit).forEach {

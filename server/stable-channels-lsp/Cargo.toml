@@ -10,8 +10,8 @@ sc-protos         = { path = "../sc-protos" }
 ldk-server-client = { git = "https://github.com/lightningdevkit/ldk-server", rev = "e5a539676f7a7203a0df377c945cc506bbbbb8aa", features = ["serde"], default-features = false }
 # ldk-node is pulled transitively by stable-channels but we need it as a direct
 # dep so we can name `ldk_node::lightning::ln::types::ChannelId` etc. in our
-# module path. The rev must match the root Cargo.toml.
-ldk-node          = { git = "https://github.com/lightningdevkit/ldk-node", rev = "47dad6d909af0fbb53e76d07740c04df5abdde3b" }
+# module path. The version must match the root Cargo.toml.
+ldk-node          = "=0.8.0-rc.1"
 hex               = "0.4"
 
 # Async trait support for &dyn LdkServerCalls (stable Rust async-fn-in-trait

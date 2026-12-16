@@ -5,17 +5,20 @@ import LDKNode
 final class LDKPaymentStatusAdapter: PaymentStatusProviding {
     private let nodeService: any NodeServiceProtocol
     private let databaseService: DatabaseService
-    private let hasPendingNodePaymentCheck: () -> Bool
+    private let hasPendingNodePaymentCheck: () throws -> Bool
 
     init(
         nodeService: any NodeServiceProtocol,
         databaseService: DatabaseService,
-        hasPendingNodePaymentCheck: (() -> Bool)? = nil
+        hasPendingNodePaymentCheck: (() throws -> Bool)? = nil
     ) {
         self.nodeService = nodeService
         self.databaseService = databaseService
         self.hasPendingNodePaymentCheck = hasPendingNodePaymentCheck ?? {
-            nodeService.node.map { Self.hasOutgoingInFlight($0.listPayments()) } ?? false
+            guard let node = nodeService.node else { return false }
+            return try LdkPaymentHistory.contains(node: node) {
+                $0.status == .pending && $0.direction == .outbound
+            }
         }
     }
 
@@ -26,7 +29,8 @@ final class LDKPaymentStatusAdapter: PaymentStatusProviding {
     }
 
     func hasPendingOutgoingPayments() -> Bool {
-        if hasPendingNodePaymentCheck() {
+        // Unknown history cannot authorize a balance repair or another payment.
+        if (try? hasPendingNodePaymentCheck()) ?? true {
             return true
         }
         return (try? databaseService.paymentRepo.hasPendingOutgoingPayment()) ?? true

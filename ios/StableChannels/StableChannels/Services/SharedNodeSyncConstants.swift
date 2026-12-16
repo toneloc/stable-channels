@@ -1,8 +1,12 @@
 import Foundation
 import LDKNode
 
-// Compiled into both the app and the notification extension, so both nodes sync with the same limits.
+// Compiled into both the app and the notification extension, so both nodes use the same limits.
 extension Constants {
+    /// Maximum total LSPS2 opening fee (20,000 sats), also used by desktop and Android.
+    /// Receiving after an app/NSE handoff must enforce the same ceiling as invoice creation.
+    static let maxLspFeeMsat: UInt64 = 20_000_000
+
     static let onchainWalletSyncTimeoutSecs: UInt64 = 60
     static let lightningWalletSyncTimeoutSecs: UInt64 = 60
     static let txBroadcastTimeoutSecs: UInt64 = 30
@@ -22,7 +26,9 @@ extension Constants {
                 feeRateCacheUpdateTimeoutSecs: feeRateCacheUpdateTimeoutSecs,
                 txBroadcastTimeoutSecs: txBroadcastTimeoutSecs,
                 perRequestTimeoutSecs: esploraRequestTimeoutSecs
-            )
+            ),
+            fullScanStopGap: 20,
+            forceWalletFullScan: false
         )
     }
 }

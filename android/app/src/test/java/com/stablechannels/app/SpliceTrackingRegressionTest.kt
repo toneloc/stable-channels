@@ -85,7 +85,26 @@ class SpliceTrackingRegressionTest {
     @Test
     fun failedHistoryWriteKeepsCompletionRetryable() {
         val rowId =
-            db.recordPayment(null, "splice_out", "sent", 1_000_000, status = "pending", txid = txid)
+            db.recordPendingSplice(
+                "splice_out",
+                1_000_000,
+                1.0,
+                100_000.0,
+                "7",
+                channelId,
+                previousFundingTxid = "old",
+            )
+        com.stablechannels.app.services.SpliceEventRecorder.record(
+            db,
+            org.lightningdevkit.ldknode.Event.ChannelReady(
+                channelId,
+                "7",
+                "peer",
+                org.lightningdevkit.ldknode.OutPoint(txid, 0u),
+            ),
+        ) {
+            null
+        }
         val state = state()
         db.writableDatabase.execSQL(
             "CREATE TRIGGER reject_completion BEFORE UPDATE OF status ON payments BEGIN SELECT RAISE(ABORT, 'test'); END"

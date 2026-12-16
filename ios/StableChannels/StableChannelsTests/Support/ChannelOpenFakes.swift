@@ -57,15 +57,18 @@ final class FakeOpener: ChannelOpening {
     var listedTxids: Set<String> = []
     var syncEndedAt: Date?
     var deposits: [UInt64] = []
+    var depositHistoryError: Error?
     var closeCalls: [String] = []
     var closeError: Error?
     var depositConfirmations: Int?
     var depositScans = 0
 
     var listsOnchainTxCalls = 0
+    var listsOnchainTxError: Error?
 
-    func listsOnchainTx(_ txid: String) -> Bool {
+    func listsOnchainTx(_ txid: String) throws -> Bool {
         listsOnchainTxCalls += 1
+        if let listsOnchainTxError { throw listsOnchainTxError }
         return listedTxids.contains(txid)
     }
 
@@ -73,8 +76,9 @@ final class FakeOpener: ChannelOpening {
         syncEndedAt
     }
 
-    func depositSatsNewestFirst() -> [UInt64] {
-        deposits
+    func depositSatsNewestFirst() throws -> [UInt64] {
+        if let depositHistoryError { throw depositHistoryError }
+        return deposits
     }
 
     func newestDepositConfirmations() -> Int? {

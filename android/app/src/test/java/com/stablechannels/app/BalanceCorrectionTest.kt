@@ -323,15 +323,30 @@ class BalanceCorrectionTest {
         assertBooks(9.0, 9_000L, 0)
     }
 
-    private fun pendingSplice(): Long =
-        db.recordPayment(
-            "splice-payment",
-            "splice_out",
-            "sent",
-            1_000_000L,
-            status = "pending",
-            txid = txid,
-        )
+    private fun pendingSplice(): Long {
+        val id =
+            db.recordPendingSplice(
+                "splice_out",
+                1_000_000L,
+                1.0,
+                price,
+                "7",
+                channelId,
+                previousFundingTxid = "previous-funding",
+            )
+        com.stablechannels.app.services.SpliceEventRecorder.record(
+            db,
+            org.lightningdevkit.ldknode.Event.ChannelReady(
+                channelId,
+                "7",
+                "peer",
+                org.lightningdevkit.ldknode.OutPoint(txid, 0u),
+            ),
+        ) {
+            null
+        }
+        return id
+    }
 
     @Suppress("UNCHECKED_CAST")
     private fun stateWithBooks(expected: Double, backing: Long, receiver: Long): AppState =

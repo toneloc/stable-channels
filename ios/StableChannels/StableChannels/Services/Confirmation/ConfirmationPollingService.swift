@@ -390,7 +390,8 @@ final class ConfirmationPollingService {
                                 paymentId: payment.id,
                                 paymentType: payment.paymentType,
                                 txBlockHeight: blockHeight,
-                                currentBlockHeight: currentHeight
+                                currentBlockHeight: currentHeight,
+                                expectedTxid: payment.txid
                             )
                             anyUpdated = true
                         } catch {
@@ -470,7 +471,8 @@ final class ConfirmationPollingService {
                     paymentId: payment.id,
                     paymentType: payment.paymentType,
                     txBlockHeight: blockHeight,
-                    currentBlockHeight: currentHeight
+                    currentBlockHeight: currentHeight,
+                    expectedTxid: payment.txid
                 )
                 AuditService.log("CONFIRMATION_UPDATE", data: [
                     "payment_id": "\(payment.id)",

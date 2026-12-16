@@ -27,7 +27,9 @@ import com.stablechannels.app.services.TradeControlMessage
 import com.stablechannels.app.services.TradeProtocol
 import com.stablechannels.app.services.UnconfirmedStabilitySend
 import com.stablechannels.app.services.channelValue
+import com.stablechannels.app.services.listAllPayments
 import com.stablechannels.app.services.lspFunding
+import com.stablechannels.app.services.walletNodeConfig
 import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.LspPreferencesManager
 import com.stablechannels.app.util.NamedPrice
@@ -68,7 +70,7 @@ class StabilityProcessingService : Service() {
 
     /** Persist failed fee sends before acknowledging the LDK event. */
     private fun persistPaymentFailure(node: Node, event: Event.PaymentFailed) {
-        val paymentId = event.paymentId ?: return
+        val paymentId = event.paymentId
         val db = DatabaseService(this)
         try {
             PaymentFailureRecorder.record(db, paymentId, event.reason?.name) {
@@ -96,6 +98,15 @@ class StabilityProcessingService : Service() {
         }
     }
 
+    private fun persistChannelClosure(event: Event.ChannelClosed) {
+        val db = DatabaseService(this)
+        try {
+            SpliceEventRecorder.recordClosure(db, event)
+        } finally {
+            db.close()
+        }
+    }
+
     /** Persist successful outbound payments before acknowledging the LDK event. */
     private fun persistPaymentSuccess(event: Event.PaymentSuccessful) {
         val db = DatabaseService(this)
@@ -106,11 +117,10 @@ class StabilityProcessingService : Service() {
             if (
                 pending != null &&
                     pending.paymentId.isEmpty() &&
-                    event.paymentId != null &&
                     pending.plannedPaymentId == event.paymentId
             ) {
                 // Only the marker read above: a newer send may have claimed a new one since.
-                db.setPendingSendPaymentIdIfSame(pending, event.paymentId!!)
+                db.setPendingSendPaymentIdIfSame(pending, event.paymentId)
             }
             LightningPaymentRecovery.recordSuccess(db, event.paymentId, event.feePaidMsat?.toLong())
             AuditService.log(
@@ -158,8 +168,8 @@ class StabilityProcessingService : Service() {
     }
 
     /**
-     * A splice failure needs the foreground's esplora-verified bookkeeping; only ack it when
-     * nothing is pending.
+     * A splice failure needs the foreground's operation-aware bookkeeping; only ack it when nothing
+     * is pending.
      */
     internal fun deferSpliceFailure(acknowledge: () -> Unit) {
         val pending =
@@ -419,32 +429,7 @@ class StabilityProcessingService : Service() {
             val lspAddress = LspPreferencesManager.getLspAddress(this)
 
             // Build lightweight LDK node (no RGS, no LSPS2)
-            val anchorConfig =
-                AnchorChannelsConfig(
-                    trustedPeersNoReserve = listOf(lspPubkey),
-                    perChannelReserveSats = 25_000UL,
-                )
-
-            val config =
-                Config(
-                    storageDirPath = dataDir.absolutePath,
-                    network = Network.BITCOIN,
-                    listeningAddresses = null,
-                    announcementAddresses = null,
-                    nodeAlias = null,
-                    trustedPeers0conf = listOf(lspPubkey),
-                    probingLiquidityLimitMultiplier = 3UL,
-                    anchorChannelsConfig = anchorConfig,
-                    routeParameters = null,
-                    torConfig = null,
-                    hrnConfig =
-                        HumanReadableNamesConfig(
-                            HrnResolverConfig.Dns(
-                                dnsServerAddress = "8.8.8.8:53",
-                                enableHrnResolutionService = false,
-                            )
-                        ),
-                )
+            val config = walletNodeConfig(dataDir.absolutePath, Network.BITCOIN, lspPubkey)
 
             val builder = Builder.fromConfig(config)
             builder.setChainSourceEsplora(Constants.PRIMARY_CHAIN_URL, null)
@@ -455,7 +440,7 @@ class StabilityProcessingService : Service() {
             val nodeEntropy =
                 if (seedWords.isNotEmpty()) {
                     Log.d(TAG, "Using seed_phrase mnemonic")
-                    NodeEntropy.fromBip39Mnemonic(seedWords, null)
+                    NodeEntropy.fromBip39Mnemonic(Mnemonic.fromStr(seedWords), null)
                 } else {
                     NodeEntropy.fromSeedPath(keySeedFile.absolutePath)
                 }
@@ -522,6 +507,10 @@ class StabilityProcessingService : Service() {
                     }
                     is Event.PaymentSuccessful -> {
                         persistPaymentSuccess(event)
+                        node.eventHandled()
+                    }
+                    is Event.ChannelClosed -> {
+                        persistChannelClosure(event)
                         node.eventHandled()
                     }
                     is Event.SpliceNegotiated,
@@ -721,7 +710,8 @@ class StabilityProcessingService : Service() {
      * for before it sends splice_init. True once it is; false when the attempts run out.
      */
     private fun connectToLspWithRetry(node: Node, lspPubkey: String, lspAddress: String): Boolean {
-        fun usable() = node.listChannels().any { it.counterpartyNodeId == lspPubkey && it.isUsable }
+        fun usable() =
+            node.listChannels().any { it.counterparty.nodeId == lspPubkey && it.isUsable }
         repeat(LSP_CONNECT_ATTEMPTS) { attempt ->
             if (usable()) return true
             try {
@@ -806,6 +796,10 @@ class StabilityProcessingService : Service() {
                     }
                     is Event.PaymentSuccessful -> {
                         persistPaymentSuccess(event)
+                        node.eventHandled()
+                    }
+                    is Event.ChannelClosed -> {
+                        persistChannelClosure(event)
                         node.eventHandled()
                     }
                     is Event.SpliceNegotiated -> {
@@ -1202,6 +1196,10 @@ class StabilityProcessingService : Service() {
                         persistPaymentSuccess(event)
                         node.eventHandled()
                     }
+                    is Event.ChannelClosed -> {
+                        persistChannelClosure(event)
+                        node.eventHandled()
+                    }
                     is Event.SpliceNegotiated,
                     is Event.ChannelReady -> {
                         persistSpliceEventFrom(
@@ -1536,7 +1534,7 @@ class StabilityProcessingService : Service() {
                         pending,
                         now = System.currentTimeMillis() / 1000,
                         payment = node::payment,
-                        payments = node::listPayments,
+                        payments = node::listAllPayments,
                         isRecorded = { id -> isBookedInDB(dbPath, id) },
                     )
                 } catch (e: Exception) {

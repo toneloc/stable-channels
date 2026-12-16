@@ -14,17 +14,23 @@ object ConfirmationLabels {
     /**
      * Whether a payment is shown as confirmed. An onchain payment also has to be completed: a
      * version that counted to 6 left rows pending at 3 to 5, and Home shows those as confirming
-     * until the poller completes them. The other kinds go by the count alone; a channel close is
-     * marked completed before its count is full.
+     * until the poller completes them. A splice must also finish its channel lock/accounting; chain
+     * depth alone does not prove usable liquidity. A close goes by its count.
      */
     fun isConfirmed(paymentType: String, status: String, confirmations: Int): Boolean =
         confirmations >= AppState.requiredConfirmationsForType(paymentType) &&
-            (paymentType != "onchain" || status == "completed")
+            (paymentType !in setOf("onchain", "splice_in", "splice_out") || status == "completed")
 
     /** The status of a payment that shows its confirmations, in History and the details. */
     fun status(paymentType: String, status: String, confirmations: Int): String {
         if (isConfirmed(paymentType, status, confirmations)) return "Confirmed"
         val required = AppState.requiredConfirmationsForType(paymentType)
+        if (
+            paymentType in setOf("splice_in", "splice_out") &&
+                status == "pending" &&
+                confirmations >= required
+        )
+            return "Waiting for channel lock"
         return "${minOf(confirmations, required)} of $required confirmations"
     }
 

@@ -136,14 +136,16 @@ fn is_pending_outbound_lightning(
         && !is_onchain
 }
 
-fn has_pending_outbound_lightning_payment(node: &Node) -> bool {
-    node.list_payments().iter().any(|payment| {
-        is_pending_outbound_lightning(
-            payment.direction,
-            payment.status,
-            matches!(payment.kind, ldk_node::payment::PaymentKind::Onchain { .. }),
-        )
-    })
+fn has_pending_outbound_lightning_payment(node: &Node) -> Result<bool, String> {
+    Ok(crate::payment_history::list_all_payments(node)?
+        .iter()
+        .any(|payment| {
+            is_pending_outbound_lightning(
+                payment.direction,
+                payment.status,
+                matches!(payment.kind, ldk_node::payment::PaymentKind::Onchain { .. }),
+            )
+        }))
 }
 
 /// Repair an over-backed allocation only when the observed capacity cannot be explained by an
@@ -153,19 +155,28 @@ pub fn repair_overbacked_allocation_if_safe(
     sc: &mut StableChannel,
     price: f64,
 ) -> Option<OverbackedRepair> {
-    if sc.backing_sats > sc.stable_receiver_btc.sats
-        && has_pending_outbound_lightning_payment(node)
-    {
-        audit_event(
-            "OVERBACKED_REPAIR_SKIPPED_PENDING_HTLC",
-            json!({
-                "user_channel_id": format!("{}", sc.user_channel_id),
-                "live_receiver_sats": sc.stable_receiver_btc.sats,
-                "backing_sats": sc.backing_sats,
-                "reason": "outbound Lightning payment is still pending",
-            }),
-        );
-        return None;
+    if sc.backing_sats > sc.stable_receiver_btc.sats {
+        let pending = match has_pending_outbound_lightning_payment(node) {
+            Ok(pending) => pending,
+            Err(error) => {
+                audit_event("OVERBACKED_REPAIR_SKIPPED_HISTORY_UNAVAILABLE", json!({
+                    "user_channel_id": format!("{}", sc.user_channel_id), "error": error,
+                }));
+                return None;
+            }
+        };
+        if pending {
+            audit_event(
+                "OVERBACKED_REPAIR_SKIPPED_PENDING_HTLC",
+                json!({
+                    "user_channel_id": format!("{}", sc.user_channel_id),
+                    "live_receiver_sats": sc.stable_receiver_btc.sats,
+                    "backing_sats": sc.backing_sats,
+                    "reason": "outbound Lightning payment is still pending",
+                }),
+            );
+            return None;
+        }
     }
 
     repair_overbacked_allocation(sc, price)
@@ -916,15 +927,10 @@ pub fn check_stability(
         current_price,
         sc.stable_receiver_btc.sats,
     );
-    if sc.backing_sats > sc.stable_receiver_btc.sats
-        && has_pending_outbound_lightning_payment(node)
-    {
-        // Emit the common safety audit and stop the whole stability decision. Continuing with the
-        // temporarily reduced capacity could initiate another payment from a false drift signal.
+    if sc.backing_sats > sc.stable_receiver_btc.sats {
+        // Stop this decision whether repair succeeds, a pending HTLC blocks it, or history
+        // cannot be read. Incomplete history cannot establish that reduced capacity is settled.
         let _ = repair_overbacked_allocation_if_safe(node, sc, current_price);
-        return None;
-    }
-    if repair_overbacked_allocation_if_safe(node, sc, current_price).is_some() {
         return None;
     }
     sc.native_sats = sc
@@ -1089,7 +1095,16 @@ pub fn check_stability(
             return None;
         }
     };
-    let signature = node.sign_message(payload.as_bytes());
+    let signature = match node.sign_message(payload.as_bytes()) {
+        Ok(signature) => signature,
+        Err(error) => {
+            audit_event("STABILITY_PAYMENT_SIGN_FAILED", json!({
+                "user_channel_id": format!("{}", sc.user_channel_id),
+                "settlement_id": settlement_id, "error": error.to_string(),
+            }));
+            return None;
+        }
+    };
     let signed_envelope = match build_stability_signed_envelope(payload, signature) {
         Ok(envelope) => envelope,
         Err(error) => {

@@ -10,9 +10,8 @@ name = "sc_force_close"
 crate-type = ["lib", "cdylib"]
 
 [dependencies]
-# The LDK revision of ldk-node 0.7.5 (toneloc/ldk-node), which the mobile apps use. It must match
-# the apps' ldk-node: the channel data is read with this LDK.
-lightning = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "090e09f3992694040d3a55c1c798b3a92fb77182", features = ["std"] }
+# Must match the resolved LDK in the mobile LDK Node release: this library reads its monitors.
+lightning = { version = "=0.3.0-rc5", features = ["std"] }
 uniffi = "0.29.5"
 
 [features]

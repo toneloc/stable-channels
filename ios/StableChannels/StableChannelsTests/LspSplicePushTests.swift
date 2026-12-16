@@ -31,7 +31,7 @@ final class LspSplicePushTests: XCTestCase {
     }
 
     private func failed(channel: String? = nil) -> Event {
-        .spliceNegotiationFailed(channelId: "chan", userChannelId: channel ?? ucid, counterpartyNodeId: "lsp")
+        .spliceNegotiationFailed(channelId: "chan", userChannelId: channel ?? ucid, counterpartyNodeId: "lsp", reason: nil, parameters: nil)
     }
 
     private func at(_ secs: TimeInterval) -> Date {
@@ -43,7 +43,18 @@ final class LspSplicePushTests: XCTestCase {
     private func channel(userChannelId: String) -> ChannelDetails {
         ChannelDetails(
             channelId: "chan-\(userChannelId)",
-            counterpartyNodeId: "lsp",
+            counterparty: ChannelCounterparty(
+                nodeId: "lsp",
+                features: InitFeatures.fromBytes(bytes: Data()),
+                unspendablePunishmentReserve: 1_000,
+                forwardingInfo: CounterpartyForwardingInfo(
+                    feeBaseMsat: 1_000,
+                    feeProportionalMillionths: 0,
+                    cltvExpiryDelta: 144
+                ),
+                outboundHtlcMinimumMsat: 1_000,
+                outboundHtlcMaximumMsat: 200_000_000
+            ),
             fundingTxo: OutPoint(txid: "funding-\(userChannelId)", vout: 0),
             fundingRedeemScript: nil,
             shortChannelId: nil,
@@ -62,14 +73,9 @@ final class LspSplicePushTests: XCTestCase {
             isUsable: true,
             isAnnounced: false,
             cltvExpiryDelta: 144,
-            counterpartyUnspendablePunishmentReserve: 1_000,
-            counterpartyOutboundHtlcMinimumMsat: 1_000,
-            counterpartyOutboundHtlcMaximumMsat: 200_000_000,
-            counterpartyForwardingInfoFeeBaseMsat: 1_000,
-            counterpartyForwardingInfoFeeProportionalMillionths: 0,
-            counterpartyForwardingInfoCltvExpiryDelta: 144,
             nextOutboundHtlcLimitMsat: 50_000_000,
             nextOutboundHtlcMinimumMsat: 1_000,
+            nextSpliceOutMaximumSat: 0,
             forceCloseSpendDelay: 144,
             inboundHtlcMinimumMsat: 1_000,
             inboundHtlcMaximumMsat: 200_000_000,
@@ -81,7 +87,12 @@ final class LspSplicePushTests: XCTestCase {
                 forceCloseAvoidanceMaxFeeSatoshis: 10_000,
                 acceptUnderpayingHtlcs: false
             ),
-            channelShutdownState: nil
+            channelShutdownState: nil,
+            reserveType: nil,
+            channelType: nil,
+            pendingInboundHtlcs: [],
+            pendingOutboundHtlcs: [],
+            currentDustExposureMsat: nil
         )
     }
 

@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build-macos:
     name: macOS Universal App
-    if: startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, 'build')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, 'build')
     runs-on: macos-15   # Apple‑silicon runner
     timeout-minutes: 45
 
@@ -53,8 +53,8 @@ jobs:
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
           echo "▶ Building release binaries…"
-          cargo build --release --bin "$BIN_NAME" --target aarch64-apple-darwin
-          cargo build --release --bin "$BIN_NAME" --target x86_64-apple-darwin
+          cargo build --locked --release --bin "$BIN_NAME" --target aarch64-apple-darwin
+          cargo build --locked --release --bin "$BIN_NAME" --target x86_64-apple-darwin
 
           echo "▶ Creating universal binary…"
           mkdir -p target/universal/release

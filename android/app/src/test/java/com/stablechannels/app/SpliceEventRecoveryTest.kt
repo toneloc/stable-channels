@@ -33,8 +33,11 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.lightningdevkit.ldknode.ChannelDetails
 import org.lightningdevkit.ldknode.Event
+import org.lightningdevkit.ldknode.Node
 import org.lightningdevkit.ldknode.OutPoint
+import org.mockito.Mockito
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -96,6 +99,151 @@ class SpliceEventRecoveryTest {
     private fun reopen() {
         db.close()
         db = DatabaseService(context)
+    }
+
+    @Test
+    fun genericConfirmationUpdatesCannotFinishASplice() {
+        for (type in listOf("splice_in", "splice_out")) {
+            val id = pending(type)
+            val own = negotiated.copy(newFundingTxo = OutPoint("$type-txid", 2u))
+            record(own)
+            assertTrue(db.updatePaymentConfirmationState(id, 1, "completed"))
+            assertEquals("pending", payment(id).status)
+            assertTrue(db.updatePaymentConfirmationState(id, 6, "completed"))
+            reopen()
+            assertEquals("pending", payment(id).status)
+            assertEquals(6, payment(id).confirmations)
+            assertFalse(db.getPaymentsNeedingConfirmation().any { it.id == id })
+            // End this fixture before creating the next operation on the channel.
+            db.writableDatabase.execSQL(
+                "UPDATE payments SET status = 'failed' WHERE id = ?",
+                arrayOf(id),
+            )
+        }
+    }
+
+    @Test
+    fun replacementKeepsTheOperationAndBooksAcrossRestartAndOldReplay() {
+        val id = pending()
+        record(negotiated)
+        val replacement = OutPoint("12".repeat(32), 3u)
+        val event = negotiated.copy(newFundingTxo = replacement)
+        SpliceEventRecorder.record(
+            db,
+            event,
+            channelValue = { _, _ ->
+                com.stablechannels.app.services.ChannelValue(oldTxid, 10_000)
+            },
+        ) {
+            null
+        }
+        assertEquals(replacement.txid, payment(id).txid)
+        assertEquals(1_000_000L, payment(id).amountMsat)
+        assertEquals(1, db.getRecentPayments(100).size)
+        assertEquals(10_000L, db.loadChannel("7")!!.backingSats)
+        reopen()
+        record(negotiated)
+        SpliceEventRecorder.recoverAssignments(db)
+        assertEquals(replacement.txid, payment(id).txid)
+        assertNull(db.getLspSplice(replacement.txid))
+        assertEquals(
+            2,
+            db.readableDatabase
+                .rawQuery(
+                    "SELECT COUNT(*) FROM splice_events WHERE payment_row_id = ? AND event_type = 'negotiated'",
+                    arrayOf(id.toString()),
+                )
+                .use {
+                    it.moveToFirst()
+                    it.getInt(0)
+                },
+        )
+        // If the original transaction wins, ChannelReady is authoritative for that exact alias.
+        record(ready)
+        assertEquals(txid, payment(id).txid)
+        record(event)
+        assertEquals(txid, payment(id).txid)
+        assertEquals(10_000L, db.loadChannel("7")!!.backingSats)
+    }
+
+    @Test
+    fun replacementNeedsTheExactChannelAndBaseFunding() {
+        val id = pending()
+        record(negotiated)
+        val replacement = negotiated.copy(newFundingTxo = OutPoint("12".repeat(32), 3u))
+        SpliceEventRecorder.record(
+            db,
+            replacement,
+            channelValue = { _, _ ->
+                com.stablechannels.app.services.ChannelValue("unrelated", 10_000)
+            },
+        ) {
+            null
+        }
+        assertEquals(txid, payment(id).txid)
+        val other =
+            negotiated.copy(channelId = "other", newFundingTxo = OutPoint("34".repeat(32), 0u))
+        SpliceEventRecorder.record(
+            db,
+            other,
+            channelValue = { _, _ ->
+                com.stablechannels.app.services.ChannelValue(oldTxid, 10_000)
+            },
+        ) {
+            null
+        }
+        assertEquals(txid, payment(id).txid)
+    }
+
+    @Test
+    fun liveFundingRecoversAnOlderWinningCandidateAfterRestart() {
+        val id = pending()
+        record(negotiated)
+        val replacement = negotiated.copy(newFundingTxo = OutPoint("12".repeat(32), 3u))
+        SpliceEventRecorder.record(
+            db,
+            replacement,
+            channelValue = { _, _ ->
+                com.stablechannels.app.services.ChannelValue(oldTxid, 10_000)
+            },
+        ) {
+            null
+        }
+        reopen()
+        SpliceEventRecorder.recoverReadyEvents(db) { _, _ -> OutPoint(txid, 99u) }
+        assertEquals(replacement.newFundingTxo.txid, payment(id).txid)
+        SpliceEventRecorder.recoverReadyEvents(db) { u, c ->
+            assertEquals("7", u)
+            assertEquals(channel, c)
+            funding
+        }
+        assertEquals(txid, payment(id).txid)
+        record(replacement)
+        assertEquals(txid, payment(id).txid)
+    }
+
+    @Test
+    fun feeBumpFailurePreservesACandidateWhoseHistoryAssignmentIsBlocked() {
+        val id = pending()
+        db.recordPayment(null, "onchain", "sent", 1_000_000, status = "pending", txid = txid)
+        record(negotiated)
+        assertNull(payment(id).txid)
+        val state = appState()
+        set(state, "pendingSplice", PendingSplice("out", 1_000, "addr", id))
+        handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer", null, null))
+        assertEquals("pending", payment(id).status)
+        assertNotNull(read(state, "pendingSplice"))
+    }
+
+    @Test
+    fun startupWithAnEmptyNodeSnapshotKeepsANegotiatedSplicePending() {
+        val id = pending()
+        record(negotiated)
+        val state = appState()
+        setRunning(state)
+        resume(state)
+        assertEquals("pending", payment(id).status)
+        assertTrue(state.isSpliceInFlight)
     }
 
     private fun appState(): AppState = AppState(context).also { set(it, "databaseService", db) }
@@ -199,6 +347,52 @@ class SpliceEventRecoveryTest {
     }
 
     private fun generation(state: AppState) = (read(state, "spliceGeneration") as AtomicLong).get()
+
+    private fun completeSplice(state: AppState, rowId: Long): String =
+        AppState::class
+            .java
+            .getDeclaredMethod(
+                "completeConfirmedSplice",
+                String::class.java,
+                Long::class.javaPrimitiveType,
+                Long::class.javaObjectType,
+            )
+            .apply { isAccessible = true }
+            .invoke(state, txid, generation(state), rowId)!!
+            .toString()
+
+    @Test
+    fun anExplicitClosureFinishesAConfirmedMoveWithoutInventingUsableLiquidity() {
+        val id = pending()
+        record(negotiated)
+        val state = appState()
+        setBooks(state)
+        // Without a running node or a ready receipt, a confirmed tx stays pending.
+        assertEquals("DEFERRED", completeSplice(state, id))
+        assertEquals("pending", payment(id).status)
+        SpliceEventRecorder.recordClosure(db, Event.ChannelClosed(channel, "7", "peer", null))
+        // A different channel is now active, with books that would be reduced if completion
+        // incorrectly reconciled this old splice against the new channel's receiver balance.
+        db.saveChannel("new-channel", "8", 15.0, 15_000, null, 5_000, 100_000.0)
+        @Suppress("UNCHECKED_CAST")
+        val books = read(state, "_stableChannel") as MutableStateFlow<StableChannel>
+        books.value =
+            StableChannel(
+                channelId = "new-channel",
+                userChannelId = "8",
+                expectedUSD = USD(15.0),
+                backingSats = 15_000,
+                stableReceiverBTC = Bitcoin(5_000),
+                latestPrice = 100_000.0,
+            )
+        assertEquals("COMPLETED", completeSplice(state, id))
+        assertEquals("completed", payment(id).status)
+        // Closing-channel accounting owns these books; splice completion must not clamp them
+        // against a stale or empty channel snapshot.
+        assertEquals(10.0, db.loadChannel("7")!!.expectedUSD, 0.0)
+        assertEquals(15.0, db.loadChannel("8")!!.expectedUSD, 0.0)
+        assertEquals(15_000L, db.loadChannel("8")!!.backingSats)
+    }
 
     @Suppress("UNCHECKED_CAST")
     @Test
@@ -562,7 +756,7 @@ class SpliceEventRecoveryTest {
         assertTrue("the leftover still blocks a new Move", state.isSpliceInFlight)
         // The LSP's splice failed; the app is negotiating nothing of its own.
         LspSpliceExpectation.note(context)
-        handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer"))
+        handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer", null, null))
         assertEquals("pending", payment(id).status)
         assertTrue(db.hasPendingSplice())
         // The leftover expires on its own, as before.
@@ -577,7 +771,7 @@ class SpliceEventRecoveryTest {
         setChannel(state, "7")
         resume(state)
         assertTrue(state.isSpliceInFlight)
-        handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer"))
+        handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer", null, null))
         assertEquals("failed", payment(id).status)
         assertFalse(state.isSpliceInFlight)
     }
@@ -595,7 +789,7 @@ class SpliceEventRecoveryTest {
         setChannel(state, "7")
         resume(state)
         assertTrue(state.isSpliceInFlight)
-        handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer"))
+        handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer", null, null))
         assertEquals("pending", payment(id).status)
         assertTrue("the Move still waits on the LSP's splice", state.isSpliceInFlight)
         // A day after the LSP splice named it, the Move is no longer held.
@@ -603,7 +797,7 @@ class SpliceEventRecoveryTest {
             "UPDATE lsp_splices SET created_at = created_at - ?",
             arrayOf(SpliceEventRecorder.LSP_SPLICE_PENDING_MAX_AGE_SECS + 60),
         )
-        handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer"))
+        handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer", null, null))
         assertEquals("failed", payment(id).status)
         assertFalse(state.isSpliceInFlight)
     }
@@ -630,7 +824,7 @@ class SpliceEventRecoveryTest {
         val state = appState()
         setChannel(state, "7")
         set(state, "pendingSplice", PendingSplice("out", 1_000, "addr", id))
-        handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer"))
+        handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer", null, null))
         assertEquals("failed", payment(id).status)
         assertNull(read(state, "pendingSplice"))
         assertFalse(state.isSpliceInFlight)
@@ -672,7 +866,7 @@ class SpliceEventRecoveryTest {
     }
 
     @Test
-    fun aFailureDeliveredAfterRestartFailsTheNegotiatedOperationEsploraNeverSaw() {
+    fun aFailedFeeBumpAfterRestartPreservesTheOriginalEvenIfEsploraHasNotSeenIt() {
         val id = pending()
         record(negotiated)
         reopen()
@@ -680,10 +874,11 @@ class SpliceEventRecoveryTest {
         val server = MockWebServer().also { it.start() }
         try {
             routeEsploraTo(state, server) { MockResponse().setResponseCode(404) }
-            handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer"))
-            assertEquals("failed", payment(id).status)
+            handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer", null, null))
+            assertEquals("pending", payment(id).status)
             assertFalse(state.isSpliceInFlight)
-            assertFalse(db.hasPendingSplice())
+            assertTrue(db.hasPendingSplice())
+            assertEquals(0, server.requestCount)
         } finally {
             server.shutdown()
         }
@@ -698,7 +893,7 @@ class SpliceEventRecoveryTest {
         val server = MockWebServer().also { it.start() }
         try {
             routeEsploraTo(state, server) { MockResponse().setBody("{\"confirmed\":false}") }
-            handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer"))
+            handle(state, Event.SpliceNegotiationFailed(channel, "7", "peer", null, null))
             assertEquals("pending", payment(id).status)
             assertTrue(db.hasPendingSplice())
         } finally {
@@ -744,9 +939,10 @@ class SpliceEventRecoveryTest {
     }
 
     @Test
-    fun aMovePendingAtStartupWithNoChannelLeftIsFailedWhenEsploraNeverSawIt() {
+    fun aMovePendingAtStartupWithAnExplicitClosureIsFailedWhenEsploraNeverSawIt() {
         val id = pending()
         record(negotiated)
+        SpliceEventRecorder.recordClosure(db, Event.ChannelClosed(channel, "7", "peer", null))
         val state = appState()
         setRunning(state)
         val server = MockWebServer().also { it.start() }
@@ -880,7 +1076,7 @@ class SpliceEventRecoveryTest {
             // The monitor cannot sync a wallet here, so confirm through the same completion step it
             // runs.
             runBlocking { job.cancelAndJoin() }
-            val completion =
+            val complete =
                 AppState::class
                     .java
                     .getDeclaredMethod(
@@ -890,8 +1086,32 @@ class SpliceEventRecoveryTest {
                         Long::class.javaObjectType,
                     )
                     .apply { isAccessible = true }
-                    .invoke(state, txid, generation(state), rowId)!!
-                    .toString()
+            // A confirmed transaction can still be waiting for the counterparty's splice_locked.
+            val live = Mockito.mock(ChannelDetails::class.java)
+            Mockito.`when`(live.userChannelId).thenReturn("7")
+            Mockito.`when`(live.channelId).thenReturn(channel)
+            Mockito.`when`(live.fundingTxo).thenReturn(OutPoint(oldTxid, 0u))
+            Mockito.`when`(live.isChannelReady).thenReturn(true)
+            Mockito.`when`(live.outboundCapacityMsat).thenReturn(9_000_000UL)
+            Mockito.`when`(live.channelValueSats).thenReturn(10_000UL)
+            val node = Mockito.mock(Node::class.java)
+            Mockito.`when`(node.listChannels()).thenReturn(listOf(live))
+            set(state.nodeService, "node", node)
+            assertEquals(
+                "DEFERRED",
+                complete.invoke(state, txid, generation(state), rowId)!!.toString(),
+            )
+            assertEquals("pending", payment(rowId).status)
+            assertTrue(state.isSpliceInFlight)
+            // Neither a missing node nor an empty live channel list is a closure receipt.
+            Mockito.`when`(node.listChannels()).thenReturn(emptyList())
+            assertEquals(
+                "DEFERRED",
+                complete.invoke(state, txid, generation(state), rowId)!!.toString(),
+            )
+            Mockito.`when`(node.listChannels()).thenReturn(listOf(live))
+            Mockito.`when`(live.fundingTxo).thenReturn(funding)
+            val completion = complete.invoke(state, txid, generation(state), rowId)!!.toString()
             assertEquals("COMPLETED", completion)
             assertEquals("completed", payment(rowId).status)
             assertEquals(txid, payment(rowId).txid)

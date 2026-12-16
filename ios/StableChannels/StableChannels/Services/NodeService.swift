@@ -203,7 +203,7 @@ protocol AppNodeService: NodeServiceProtocol, EmailRequestSigning, ChannelOpenin
         address: String,
         amountSats: UInt64
     ) throws
-    func outboundPaymentStatus(paymentHash: PaymentHash) -> PaymentStatus?
+    func outboundPaymentStatus(paymentHash: PaymentHash) throws -> PaymentStatus?
     func sendPayment(invoice: Bolt11Invoice) throws -> PaymentId
     func sendPaymentUsingAmount(invoice: Bolt11Invoice, amountMsat: UInt64) throws -> PaymentId
     func sendBolt12UsingAmount(offer: Offer, amountMsat: UInt64) throws -> PaymentId
@@ -265,6 +265,7 @@ class NodeService: AppNodeService {
     // MARK: - Lifecycle
 
     func start(network: Network, esploraURL: String, mnemonic: String, lspConfig: LSPConfig = .default) async throws {
+        guard network != .testnet4 else { throw NodeServiceError.unsupportedNetwork }
         guard !isRunning, !isStarting else { throw NodeServiceError.alreadyRunning }
         isStarting = true
         defer { isStarting = false }
@@ -310,20 +311,22 @@ class NodeService: AppNodeService {
         config.storageDirPath = dataDir.path
         config.network = network
         config.trustedPeers0conf = [lspConfig.pubkey]
+        config.lsps2MaxTotalLspFeeLimitMsat = Constants.maxLspFeeMsat
 
         // Anchor channels: trust LSP so no reserve held for their channel
         config.anchorChannelsConfig = AnchorChannelsConfig(
             trustedPeersNoReserve: [lspConfig.pubkey],
-            perChannelReserveSats: 25_000
+            perChannelReserveSats: 25_000,
+            enableZeroFeeCommitments: false
         )
 
         let builder = Builder.fromConfig(config: config)
 
         // After the node dir lock and before LDK opens the log, so nothing else is writing it.
         let logPath = Constants.preparedLdkLogPath(in: dataDir)
-        builder.setFilesystemLogger(logFilePath: logPath, maxLogLevel: .debug)
+        builder.setFilesystemLogger(logFilePath: logPath, logLevel: .debug)
 
-        builder.setChainSourceEsplora(serverUrl: esploraURL, config: Constants.esploraSyncConfig)
+        builder.setChainSourceEsplora(serverUrl: esploraURL, syncConfig: Constants.esploraSyncConfig)
 
         switch network {
         case .bitcoin:
@@ -337,10 +340,11 @@ class NodeService: AppNodeService {
         }
 
         // LSPS2 liquidity source — enables JIT channel opening on first receive
-        builder.setLiquiditySourceLsps2(
+        builder.addLiquiditySource(
             nodeId: lspConfig.pubkey,
             address: lspConfig.address,
-            token: lspConfig.token
+            token: lspConfig.token,
+            trustPeer0conf: true
         )
 
         let seedPhrasePath = dataDir.appendingPathComponent("seed_phrase")
@@ -359,12 +363,12 @@ class NodeService: AppNodeService {
         } else if !FileManager.default.fileExists(atPath: keySeedPath.path) {
             // Truly new wallet — no seed_phrase, no keys_seed
             wipeWalletData()
-            words = generateEntropyMnemonic(wordCount: nil)
+            words = try Mnemonic.generate(wordCount: .words24).words().joined(separator: " ")
         } else {
             // Pre-upgrade wallet with only keys_seed, no mnemonic available
             words = ""
         }
-        // LDKNode aborts the app on a phrase it rejects; fail start so the error screen shows instead.
+        // Reject invalid recovery phrases before writing them or opening the node.
         guard words.isEmpty || MnemonicUtils.isValidBIP39(words) else { throw NodeServiceError.invalidSeedPhrase }
 
         // Save mnemonic to file and derive node entropy (now passed to build()).
@@ -372,7 +376,7 @@ class NodeService: AppNodeService {
         if !words.isEmpty {
             try saveSeedPhrase(words)
             self.savedMnemonic = words
-            nodeEntropy = NodeEntropy.fromBip39Mnemonic(mnemonic: words, passphrase: nil)
+            nodeEntropy = NodeEntropy.fromBip39Mnemonic(mnemonic: try Mnemonic.fromStr(mnemonicStr: words), passphrase: nil)
         } else {
             // Pre-upgrade wallet with only keys_seed: derive entropy from that seed file.
             nodeEntropy = try NodeEntropy.fromSeedPath(seedPath: keySeedPath.path)
@@ -467,7 +471,8 @@ class NodeService: AppNodeService {
 
     /// The wallet's inbound on-chain payments, read live; nil while the node is not running.
     func inboundOnchain() -> WalletInboundOnchain? {
-        node.map { WalletInboundOnchain($0.listPayments()) }
+        guard let node, let payments = try? LdkPaymentHistory.onchain(node: node) else { return nil }
+        return WalletInboundOnchain(payments)
     }
 
     func connect(pubkey: String, address: String) async throws {
@@ -486,6 +491,7 @@ class NodeService: AppNodeService {
                     nodeId: pubkey,
                     address: address,
                     pushToCounterpartyMsat: nil,
+                    feeRate: nil,
                     channelConfig: nil
                 )
             }
@@ -512,11 +518,12 @@ class NodeService: AppNodeService {
         return channels.map(ChannelSnapshot.init)
     }
 
-    func listsOnchainTx(_ txid: String) -> Bool {
-        node?.listPayments().contains { payment in
-            if case let .onchain(paymentTxid, _) = payment.kind { return paymentTxid == txid }
+    func listsOnchainTx(_ txid: String) throws -> Bool {
+        guard let node else { throw NodeServiceError.notRunning }
+        return try LdkPaymentHistory.contains(node: node) { payment in
+            if case let .onchain(paymentTxid, _, _) = payment.kind { return paymentTxid == txid }
             return false
-        } ?? false
+        }
     }
 
     func lastOnchainSyncEndedAt() -> Date? {
@@ -525,9 +532,11 @@ class NodeService: AppNodeService {
 
     func newestDepositConfirmations() -> Int? {
         guard let node else { return nil }
-        let heights: [UInt32] = node.listPayments().compactMap { payment in
+        // An unreadable history must not waive the minimum deposit confirmations.
+        guard let payments = try? LdkPaymentHistory.onchain(node: node) else { return 0 }
+        let heights: [UInt32] = payments.compactMap { payment in
             guard payment.direction == .inbound, payment.status != .failed,
-                  case let .onchain(_, status) = payment.kind,
+                  case let .onchain(_, status, _) = payment.kind,
                   case let .confirmed(_, height, _) = status else { return nil }
             return height
         }
@@ -537,8 +546,9 @@ class NodeService: AppNodeService {
         )
     }
 
-    func depositSatsNewestFirst() -> [UInt64] {
-        (node?.listPayments() ?? [])
+    func depositSatsNewestFirst() throws -> [UInt64] {
+        guard let node else { throw NodeServiceError.notRunning }
+        return try LdkPaymentHistory.onchain(node: node)
             .filter { payment in
                 guard case .onchain = payment.kind, payment.direction == .inbound else { return false }
                 if case .failed = payment.status { return false }
@@ -621,7 +631,8 @@ class NodeService: AppNodeService {
         try node.spliceIn(
             userChannelId: userChannelId,
             counterpartyNodeId: counterpartyNodeId,
-            spliceAmountSats: amountSats
+            spliceAmountSats: amountSats,
+            minFeeRate: nil
         )
     }
 
@@ -629,7 +640,8 @@ class NodeService: AppNodeService {
         guard let node else { throw NodeServiceError.notRunning }
         try node.spliceInWithAll(
             userChannelId: userChannelId,
-            counterpartyNodeId: counterpartyNodeId
+            counterpartyNodeId: counterpartyNodeId,
+            minFeeRate: nil
         )
     }
 
@@ -649,18 +661,20 @@ class NodeService: AppNodeService {
             userChannelId: userChannelId,
             counterpartyNodeId: counterpartyNodeId,
             address: address,
-            spliceAmountSats: amountSats
+            spliceAmountSats: amountSats,
+            minFeeRate: nil
         )
     }
 
     // MARK: - Payments
 
     /// Status of an outbound BOLT11 payment for this payment hash, if the node has one.
-    func outboundPaymentStatus(paymentHash: PaymentHash) -> PaymentStatus? {
-        node?.listPayments().first { payment in
+    func outboundPaymentStatus(paymentHash: PaymentHash) throws -> PaymentStatus? {
+        guard let node else { throw NodeServiceError.notRunning }
+        return try LdkPaymentHistory.collect(node: node, matching: { payment in
             guard payment.direction == .outbound, case let .bolt11(hash, _, _, _) = payment.kind else { return false }
             return hash == paymentHash
-        }?.status
+        }).first?.status
     }
 
     // User-facing Lightning sends pass an explicit fee cap so the ceiling the send screen
@@ -821,8 +835,7 @@ class NodeService: AppNodeService {
         return try node.bolt11Payment().receiveViaJitChannel(
             amountMsat: amountMsat,
             description: .direct(description: description),
-            expirySecs: Constants.invoiceExpirySecs,
-            maxTotalLspFeeLimitMsat: nil
+            expirySecs: Constants.invoiceExpirySecs
         )
     }
 
@@ -921,6 +934,7 @@ enum NodeServiceError: LocalizedError {
     case staleLightningSync
     case invalidFeeRate
     case invalidSeedPhrase
+    case unsupportedNetwork
 
     var errorDescription: String? {
         switch self {
@@ -928,6 +942,7 @@ enum NodeServiceError: LocalizedError {
         case .alreadyRunning: return "Node is already running"
         case .dataDirLocked: return "Wallet is busy in another process. Please try again."
         case .staleLightningSync: return "Lightning wallet chain sync is too old to safely pay"
+        case .unsupportedNetwork: return "This wallet does not support the testnet4 network."
         case .invalidSeedPhrase:
             return "The saved seed phrase is not valid. Restore your wallet from your seed phrase."
         case .invalidFeeRate:
@@ -968,7 +983,7 @@ extension WalletInboundOnchain {
         var txids: Set<String> = []
         var sats: [String: Int64] = [:]
         for payment in payments where payment.direction == .inbound {
-            guard case let .onchain(txid, _) = payment.kind else { continue }
+            guard case let .onchain(txid, _, _) = payment.kind else { continue }
             if case .failed = payment.status { continue }
             txids.insert(txid)
             if let msat = payment.amountMsat, let amount = Int64(exactly: msat / 1000),
@@ -1016,7 +1031,7 @@ extension ChannelSnapshot {
         self.init(
             userChannelId: details.userChannelId,
             channelId: details.channelId,
-            counterpartyNodeId: details.counterpartyNodeId,
+            counterpartyNodeId: details.counterparty.nodeId,
             isChannelReady: details.isChannelReady,
             outboundCapacityMsat: details.outboundCapacityMsat,
             unspendablePunishmentReserve: details.unspendablePunishmentReserve,

@@ -1071,8 +1071,9 @@ class AppState {
         config.network = .bitcoin
         let builder = Builder.fromConfig(config: config)
         // A chain source is required to build; nothing syncs without start().
-        builder.setChainSourceEsplora(serverUrl: Constants.primaryChainURL, config: Constants.esploraSyncConfig)
-        let entropy = NodeEntropy.fromBip39Mnemonic(mnemonic: mnemonic, passphrase: nil)
+        builder.setChainSourceEsplora(serverUrl: Constants.primaryChainURL, syncConfig: Constants.esploraSyncConfig)
+        guard let parsed = try? Mnemonic.fromStr(mnemonicStr: mnemonic) else { return nil }
+        let entropy = NodeEntropy.fromBip39Mnemonic(mnemonic: parsed, passphrase: nil)
         guard let node = try? builder.build(nodeEntropy: entropy) else { return nil }
         return node.nodeId()
     }
@@ -2027,11 +2028,13 @@ class AppState {
             handlePaymentSuccessful(
                 paymentId: paymentId,
                 paymentHash: paymentHash,
-                feePaidMsat: feePaidMsat
+                feePaidMsat: feePaidMsat,
+                ackToken: ackToken
             )
 
         case .paymentFailed(let paymentId, let paymentHash, let reason):
-            let pid = paymentId.map { "\($0)" }
+            let pid: String? = paymentId
+            var paymentLookupFailed = false
             let channelRepo = databaseService?.channelRepo
             // The row this failure resolves, by the rule the notification extension and Android share.
             let target = pid.map { pid in
@@ -2042,11 +2045,20 @@ class AppState {
                         || (try? channelRepo?.tradePaymentExists(paymentId: pid)) == true,
                     hasUnattachedPreparedTrade: (try? channelRepo?.hasUnattachedPreparedTrade()) == true,
                     lookupAmountMsat: { [nodeService] in
-                        guard let paymentId, let payment = nodeService.node?.payment(paymentId: paymentId),
-                              payment.direction == .outbound else { return nil }
-                        return payment.amountMsat
+                        do {
+                            guard let payment = try nodeService.node?.payment(paymentId: paymentId),
+                                  payment.direction == .outbound else { return nil }
+                            return payment.amountMsat
+                        } catch {
+                            paymentLookupFailed = true
+                            return nil
+                        }
                     }
                 )
+            }
+            guard !paymentLookupFailed else {
+                ackToken?.shouldAck = false
+                return
             }
             handlePaymentFailed(
                 paymentId: pid,
@@ -2063,7 +2075,7 @@ class AppState {
                 ackToken: ackToken
             )
 
-        case .spliceNegotiationFailed(let channelId, let userChannelId, _):
+        case .spliceNegotiationFailed(let channelId, let userChannelId, _, _, _):
             handleSpliceNegotiationFailed(
                 channelId: channelId,
                 userChannelId: userChannelId,
@@ -2071,6 +2083,11 @@ class AppState {
             )
 
         case .channelClosed(let channelId, let userChannelId, let counterparty, let reason):
+            guard persistSpliceEvent(
+                SpliceEventReceipt(kind: .closed, userChannelId: userChannelId, channelId: channelId,
+                                   identityTxid: nil, funding: nil),
+                ackToken: ackToken
+            ) else { return }
             // An open that ended with nothing moved: no close to record or recover, only its channel to forget.
             if let message = routeToChannelOpen(.closed, userChannelId, counterparty, reason).endedWithNothingMoved {
                 rememberCooperativeClose(channelId, reason)
@@ -2510,7 +2527,8 @@ class AppState {
     func handlePaymentSuccessful(
         paymentId: PaymentId?,
         paymentHash: PaymentHash,
-        feePaidMsat: UInt64?
+        feePaidMsat: UInt64?,
+        ackToken: EventAckToken? = nil
     ) {
         let paymentHashStr = "\(paymentHash)"
 
@@ -2534,7 +2552,13 @@ class AppState {
                 }
                 recognizedTrade = recognizedTrade || marked
 
-                let paymentDetails = recognizedTrade ? nil : nodeService.node?.payment(paymentId: pid)
+                let paymentDetails: PaymentDetails?
+                do {
+                    paymentDetails = recognizedTrade ? nil : try nodeService.node?.payment(paymentId: pid)
+                } catch {
+                    ackToken?.shouldAck = false
+                    return
+                }
                 let eventAmountMsat = paymentDetails?.direction == .outbound
                     ? paymentDetails?.amountMsat
                     : nil
@@ -2903,7 +2927,9 @@ class AppState {
     @ObservationIgnored var lspSpliceDefaults = UserDefaults(suiteName: Constants.appGroupIdentifier)
 
     private var expectsLspSplice: Bool {
-        SpliceOwnership.expectsLspSplice(lspSpliceDefaults, moveInFlight: pendingSplice != nil)
+        SpliceOwnership.expectsLspSplice(
+            lspSpliceDefaults, moveInFlight: pendingSplice != nil || spliceTxid != nil || isSweeping
+        )
     }
 
     /// Commits a splice event before NodeService acknowledges it; on failure the event stays in
@@ -2986,14 +3012,13 @@ class AppState {
             guard let databaseService else {
                 throw DatabaseError.executeFailed("Database unavailable for splice recovery")
             }
-            let capturedTxid = try spliceTxid ?? databaseService.spliceRepo.getPendingSpliceTxid()
+            let capturedTxid = try databaseService.spliceRepo.getPendingSpliceTxid(
+                userChannelId: userChannelId, channelId: channelId
+            )
             if let capturedTxid, !capturedTxid.isEmpty {
-                // Persist before returning to NodeService: the network check can outlive
-                // this event, lose connectivity, or be interrupted by a process restart.
-                try databaseService.spliceRepo.deferFailureCheck(
-                    txid: capturedTxid, channelId: "\(channelId)", userChannelId: "\(userChannelId)"
-                )
-                Task { [weak self] in await self?.retryPendingSpliceFailureChecks() }
+                // In 0.8 this may reject only an RBF attempt: the already-negotiated original
+                // remains valid even before explorers see it. Only explicit closure can abandon it.
+                AuditService.log("SPLICE_FEE_BUMP_FAILED", data: ["splice_txid": capturedTxid])
             } else if expectsLspSplice {
                 // No Move of the app's own is in flight and the LSP's splice is expected, so the
                 // negotiation that failed is taken to be the LSP's. A Move left without its
@@ -3028,6 +3053,9 @@ class AppState {
     /// tx never reached the network, so it stops blocking Move and on-chain sends (#467).
     func checkSpliceOfClosedChannel(txid: String, channelId: String, userChannelId: String) {
         do {
+            try databaseService?.spliceRepo.recordEvent(SpliceEventReceipt(
+                kind: .closed, userChannelId: userChannelId, channelId: channelId, identityTxid: nil, funding: nil
+            ))
             try databaseService?.spliceRepo.deferFailureCheck(
                 txid: txid, channelId: channelId, userChannelId: userChannelId
             )
@@ -3059,6 +3087,12 @@ class AppState {
                 case .inconclusive:
                     AuditService.log("SPLICE_FAILED_CHECK_INCONCLUSIVE", data: ["splice_txid": check.txid])
                 case .notFound:
+                    // Upgrade recovery may contain a pre-0.8 failure check for a rejected fee bump.
+                    // Absence from explorers alone cannot terminate its original candidate.
+                    guard try databaseService.spliceRepo.channelExplicitlyClosed(forSplice: check.txid) else {
+                        try databaseService.spliceRepo.clearFailureCheck(txid: check.txid)
+                        continue
+                    }
                     let failed = try databaseService.spliceRepo.failUnbroadcastSplice(txid: check.txid)
                     if failed && spliceTxid == check.txid {
                         teardownSpliceState(
@@ -3332,8 +3366,20 @@ class AppState {
     ) -> Bool {
         let completion = databaseService.map { SpliceCompletionService(databaseService: $0) }
         completion?.recoverAssignments()
+        let channels = nodeService.channels
+        guard let databaseService,
+              (try? databaseService.spliceRepo.canCompleteConfirmedSplice(txid: txid, liveFunding: { userId, channelId in
+                  SpliceEventReceipt.liveFunding(in: channels, userChannelId: userId, channelId: channelId)
+                      .map { ($0.txid, $0.vout) }
+              })) == true else {
+            AuditService.log("SPLICE_COMPLETE_DEFERRED", data: ["txid": txid, "reason": "funding_not_locked"])
+            return false
+        }
+        guard let channelClosed = try? databaseService.spliceRepo.channelExplicitlyClosed(forSplice: txid) else {
+            return false
+        }
         let price = accountingBTCPrice
-        guard price > 0.0 else {
+        guard channelClosed || price > 0.0 else {
             // Defer: without a trusted price, don't finalize or clear state. Retry on next tick.
             AuditService.log("SPLICE_RECONCILE_DEFERRED", data: ["txid": txid, "reason": "no_trusted_price"])
             return false
@@ -3346,7 +3392,9 @@ class AppState {
         guard let completion else { return false }
         let repair: StabilityService.RepairResult?
         do {
-            repair = try completion.reconcileBooks(&stableChannel, price: price)
+            // Closing already retired these books. Never reconcile a later channel against an
+            // older closed channel's splice, nor recreate the closed channel just to finish history.
+            repair = channelClosed ? nil : try completion.reconcileBooks(&stableChannel, price: price)
         } catch {
             if case DatabaseError.missingChannelRow = error {
                 // Recreate the row from in-memory state; the next tick reconciles against it.
@@ -3367,7 +3415,7 @@ class AppState {
                 "btc_price": "\(price)"
             ])
         }
-        saveChannelToDB(preserveBacking: true)
+        if !channelClosed { saveChannelToDB(preserveBacking: true) }
 
         // A self-send splice-out raises the on-chain balance by its own amount; advance the frozen
         // deposit-detector baseline (persisted) before the row completes and the lock clears, so
@@ -3538,7 +3586,7 @@ class AppState {
         // User sends only; trade fees and stability sends never use these row types.
         let repaired = LightningPaymentRecovery.reconcilePending(
             paymentIds: pendingIds,
-            lookup: { node.payment(paymentId: $0).flatMap(LightningPaymentResolution.init) },
+            lookup: { try node.payment(paymentId: $0).flatMap(LightningPaymentResolution.init) },
             apply: { paymentId, resolution in
                 (try? databaseService.paymentRepo.updatePaymentStatus(
                     paymentId: paymentId, status: resolution.rowStatus, feeMsat: resolution.rowFeeMsat
@@ -3833,7 +3881,7 @@ class AppState {
             try startLockedSplice {
                 try nodeService.spliceInWithAll(
                     userChannelId: channel.userChannelId,
-                    counterpartyNodeId: channel.counterpartyNodeId
+                    counterpartyNodeId: channel.counterparty.nodeId
                 )
             }
             sweepOnchainStart = balances.totalOnchainBalanceSats
@@ -4051,6 +4099,12 @@ class AppState {
     }
 
     func refreshBalances() {
+        refreshBalances(readOnchainPayments: {
+            try nodeService.node.map { try LdkPaymentHistory.onchain(node: $0) }
+        })
+    }
+
+    func refreshBalances(readOnchainPayments: () throws -> [PaymentDetails]?) {
         nodeService.refreshChannels()
         // Before the balances: a wallet sync landing between the two then shows the opening rule, never a double count.
         reconcileChannelOpen()
@@ -4058,7 +4112,15 @@ class AppState {
         // Read right after the balance so deposit detection compares the two. They are separate
         // reads: a wallet sync landing between them can put a txid in the baseline without its
         // sats, and that one deposit may then be recorded twice. Balances are unaffected.
-        let payments = nodeService.node?.listPayments()
+        let payments: [PaymentDetails]?
+        do {
+            payments = try readOnchainPayments()
+        } catch {
+            // Keep the previous balance/history pair. Deposit detection must not combine
+            // a new balance with stale txids or advance its baseline after a failed scan.
+            AuditService.log("PAYMENT_HISTORY_READ_FAILED", data: ["error": error.localizedDescription])
+            return
+        }
         if let payments {
             walletInbound = WalletInboundOnchain(payments)
         }
@@ -4089,16 +4151,17 @@ class AppState {
         // the wallet's raw balance already reflects the spend. Any positive balance delta
         // is a genuine incoming deposit, not a masked deduction. This fixes the relaunch+deposit
         // scenario where the old "succeeded-only" check left funds stuck until 6 confirmations.
-        // Invariant note: ldk-node creates Onchain payment rows strictly from wallet events
-        // (TxUnconfirmed/TxConfirmed) diffing the wallet's tx graph, ensuring raw balances
-        // already incorporate the spend when .pending is reached.
+        // Ordinary sends update the wallet before their payment row is persisted, so their
+        // raw balance already includes the spend when its row becomes pending. Interactive
+        // channel funding and splice rows appear after wallet observation; this deduction
+        // tracks ordinary sends only.
         var paymentStatusMap: [String: PaymentStatus]?
         let getPaymentStatus: (String) -> PaymentStatus? = { tid in
             if paymentStatusMap == nil {
                 guard let payments else { return nil }
                 var map: [String: PaymentStatus] = [:]
                 for p in payments {
-                    if case let .onchain(paymentTxid, _) = p.kind {
+                    if case let .onchain(paymentTxid, _, _) = p.kind {
                         map[paymentTxid] = p.status
                     }
                 }
@@ -4337,7 +4400,7 @@ class AppState {
                 if let matchingChannel = nodeService.channels.first(where: {
                     $0.userChannelId == record.userChannelId
                 }) {
-                    stableChannel.counterparty = matchingChannel.counterpartyNodeId
+                    stableChannel.counterparty = matchingChannel.counterparty.nodeId
                 }
 
                 // Restore cached balances so UI shows immediately

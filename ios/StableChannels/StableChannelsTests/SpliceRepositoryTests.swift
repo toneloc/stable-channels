@@ -471,6 +471,9 @@ final class SpliceFailureRecoveryTests: XCTestCase {
     }
 
     private func queueFailure() throws {
+        try db.spliceRepo.recordEvent(SpliceEventReceipt(
+            kind: .closed, userChannelId: "7", channelId: "channel", identityTxid: nil, funding: nil
+        ))
         try db.spliceRepo.deferFailureCheck(txid: txid, channelId: "channel", userChannelId: "7")
     }
 
@@ -605,20 +608,25 @@ final class SpliceFailureRecoveryTests: XCTestCase {
         XCTAssertEqual(app.statusMessage, "Splice failed")
     }
 
-    func testFailureEventIsDurableBeforeAcknowledgement() throws {
+    func testFailedFeeBumpPreservesTheDurableOriginalWithoutAbandonmentChecks() async throws {
         try beginNegotiatedSplice()
         let ack = EventAckToken()
         app.handleSpliceNegotiationFailed(channelId: "channel", userChannelId: "7", ackToken: ack)
         XCTAssertTrue(ack.shouldAck)
-        XCTAssertEqual(try db.spliceRepo.pendingFailureChecks().map(\.txid), [txid])
+        XCTAssertTrue(try db.spliceRepo.pendingFailureChecks().isEmpty)
+        XCTAssertEqual(try status(txid), "pending")
+        XCTAssertTrue(app.isSweeping)
+        // A failure check saved by an older app also must not fail the original on 404.
+        try db.spliceRepo.deferFailureCheck(txid: txid, channelId: "channel", userChannelId: "7")
+        app = makeApp(.notFound)
+        await app.retryPendingSpliceFailureChecks()
+        XCTAssertEqual(try status(txid), "pending")
+        XCTAssertTrue(try db.spliceRepo.pendingFailureChecks().isEmpty)
     }
 
-    func testQueueFailureKeepsLdkEventUnacknowledged() throws {
+    func testUnreadableNegotiationKeepsLdkFailureEventUnacknowledged() throws {
         try beginNegotiatedSplice()
-        try db.rawSQL.execute("""
-            CREATE TRIGGER fail_splice_inbox BEFORE INSERT ON pending_splice_failure_checks
-            BEGIN SELECT RAISE(ABORT, 'injected disk failure'); END
-        """)
+        try db.rawSQL.execute("DROP TABLE splice_operations")
         let ack = EventAckToken()
         app.handleSpliceNegotiationFailed(channelId: "channel", userChannelId: "7", ackToken: ack)
         XCTAssertFalse(ack.shouldAck)

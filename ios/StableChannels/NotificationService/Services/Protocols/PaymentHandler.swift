@@ -20,26 +20,28 @@ extension PaymentHandler {
     /// here is never lost to history. False means leave the event for the foreground.
     func recordOutgoingOutcome(_ event: Event, node: LDKNode.Node, db: PaymentDatabase) -> Bool {
         // A trade fee is an outbound keysend; its amount matches a trade whose id was never attached.
-        func keysendAmountMsat(_ paymentId: PaymentId) -> UInt64? {
-            guard let payment = node.payment(paymentId: paymentId),
+        func keysendAmountMsat(_ paymentId: PaymentId) throws -> UInt64? {
+            guard let payment = try node.payment(paymentId: paymentId),
                   payment.direction == .outbound,
                   case .spontaneous = payment.kind else { return nil }
             return payment.amountMsat
         }
         switch event {
         case .paymentSuccessful(let paymentId, _, _, let feePaidMsat, _):
-            guard let paymentId else { return true }
+            let amount: UInt64?
+            do { amount = try keysendAmountMsat(paymentId) } catch { return false }
             return db.recordOutgoingPaymentSuccess(
                 paymentId: "\(paymentId)",
                 feeMsat: feePaidMsat,
-                lookupAmountMsat: { keysendAmountMsat(paymentId) }
+                lookupAmountMsat: { amount }
             )
         case .paymentFailed(let paymentId, _, let reason):
-            guard let paymentId else { return true }
+            let amount: UInt64?
+            do { amount = try keysendAmountMsat(paymentId) } catch { return false }
             return db.recordOutgoingPaymentFailure(
                 paymentId: "\(paymentId)",
                 reasonCode: LightningPaymentRecovery.reasonCode(caseName: reason.map { "\($0)" }),
-                lookupAmountMsat: { keysendAmountMsat(paymentId) }
+                lookupAmountMsat: { amount }
             )
         default:
             return true

@@ -207,7 +207,7 @@ mod tests {
         let payload = payload(email, node_id, ts);
         envelope(
             &payload,
-            &message_signing::sign(payload.as_bytes(), &key_of(node_id)),
+            &message_signing::sign(payload.as_bytes(), &key_of(node_id)).expect("test signature"),
         )
     }
 
@@ -215,7 +215,7 @@ mod tests {
     fn forged(email: &str, node_id: &str, ts: u64) -> Vec<u8> {
         let payload = payload(email, node_id, ts);
         let other = SecretKey::from_slice(&[3; 32]).unwrap();
-        envelope(&payload, &message_signing::sign(payload.as_bytes(), &other))
+        envelope(&payload, &message_signing::sign(payload.as_bytes(), &other).expect("test signature"))
     }
 
     async fn send(emails: &Emails, body: &[u8]) -> Reply {
@@ -503,7 +503,7 @@ mod tests {
     #[tokio::test]
     async fn the_payload_the_apps_send_is_verified_over_its_exact_bytes() {
         let emails = Emails::in_memory(10);
-        let signature = message_signing::sign(APP_PAYLOAD.as_bytes(), &key_of(NODE));
+        let signature = message_signing::sign(APP_PAYLOAD.as_bytes(), &key_of(NODE)).expect("test signature");
         let reply = send(&emails, &envelope(APP_PAYLOAD, &signature)).await;
         assert_eq!(
             (reply.status, reply.body),
@@ -549,7 +549,7 @@ mod tests {
             assert_eq!(payload.len(), len);
             envelope(
                 &payload,
-                &message_signing::sign(payload.as_bytes(), &key_of(NODE)),
+                &message_signing::sign(payload.as_bytes(), &key_of(NODE)).expect("test signature"),
             )
         };
         // Signed correctly, so a 400 shows the size, not the signature, refused it.

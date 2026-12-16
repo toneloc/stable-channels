@@ -79,7 +79,8 @@ class ChannelOpenDepositConfirmationsTest {
             `when`(it.status).thenReturn(status)
         }
 
-    private fun onchain(status: ConfirmationStatus) = PaymentKind.Onchain("ab".repeat(32), status)
+    private fun onchain(status: ConfirmationStatus) =
+        PaymentKind.Onchain("ab".repeat(32), status, null)
 
     /** What the app reads from a node whose chain tip is at 100 and that lists [payments]. */
     private fun read(payments: List<PaymentDetails>?): Int? {
@@ -90,7 +91,8 @@ class ChannelOpenDepositConfirmationsTest {
             `when`(status.currentBestBlock).thenReturn(BestBlock("00".repeat(32), 100u))
             val node = mock(Node::class.java)
             `when`(node.status()).thenReturn(status)
-            `when`(node.listPayments()).thenReturn(payments)
+            `when`(node.listPayments(null))
+                .thenReturn(org.lightningdevkit.ldknode.PaymentDetailsPage(payments, null))
             setNode(appState, node)
         }
         return AppState::class
@@ -128,7 +130,7 @@ class ChannelOpenDepositConfirmationsTest {
 
         val appState = AppState(RuntimeEnvironment.getApplication()).also { state = it }
         val node = mock(Node::class.java)
-        `when`(node.listPayments()).thenThrow(IllegalStateException("node stopped"))
+        `when`(node.listPayments(null)).thenThrow(IllegalStateException("node stopped"))
         setNode(appState, node)
         val confirmations =
             AppState::class

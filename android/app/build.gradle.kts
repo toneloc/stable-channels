@@ -76,10 +76,10 @@ android {
 }
 
 dependencies {
-    // LDK Node — toneloc/ldk-node fork (splice + close fixes, LDK 0.3), version 0.7.5.
+    // LDK Node 0.8.0-rc.1, packaged by toneloc/ldk-node for Android and SwiftPM.
     // Pulled from the fork's GitHub release via the Ivy repo in settings.gradle.kts,
     // mirroring how iOS pulls the xcframework through SwiftPM.
-    implementation("org.lightningdevkit:ldk-node-android:0.7.5@aar")
+    implementation("org.lightningdevkit:ldk-node-android:0.8.0-rc.1-sc.1@aar")
     // The @aar dependency carries no POM, so its transitive deps are declared explicitly:
     implementation(
         "net.java.dev.jna:jna:5.17.0@aar"

@@ -61,14 +61,18 @@ struct ConfirmationProgress: Equatable {
     let raw: Int
     let display: Int
     let required: Int
+    let awaitingChannelActivation: Bool
 
-    init(raw: Int, display: Int, required: Int = ConfirmationPolicy.defaultRequiredConfirmations) {
+    init(raw: Int, display: Int, required: Int = ConfirmationPolicy.defaultRequiredConfirmations,
+         awaitingChannelActivation: Bool = false) {
         self.raw = raw
         self.display = display
         self.required = required
+        self.awaitingChannelActivation = awaitingChannelActivation
     }
 
     var label: String {
+        if awaitingChannelActivation { return "Waiting for channel" }
         if isComplete {
             return String(localized: "status_confirmed", defaultValue: "Confirmed")
         } else if raw <= 0 {
@@ -78,7 +82,7 @@ struct ConfirmationProgress: Equatable {
         }
     }
 
-    var isComplete: Bool { display >= required }
+    var isComplete: Bool { display >= required && !awaitingChannelActivation }
 }
 
 protocol ConfirmationCalculating: Sendable {
@@ -127,7 +131,9 @@ extension PaymentRecord {
         let required = ConfirmationPolicy.requiredConfirmations(for: paymentType)
         let raw = Int(confirmations)
         let display = min(max(raw, 0), required)
-        return ConfirmationProgress(raw: raw, display: display, required: required)
+        let pendingSplice = SplicePaymentType(rawValue: paymentType) != nil && status == "pending" && raw > 0
+        return ConfirmationProgress(raw: raw, display: display, required: required,
+                                    awaitingChannelActivation: pendingSplice)
     }
 }
 

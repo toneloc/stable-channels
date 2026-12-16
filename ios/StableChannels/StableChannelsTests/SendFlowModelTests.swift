@@ -499,7 +499,18 @@ final class SendFlowModelTests: XCTestCase {
     private func readyChannel(outboundSats: UInt64, id: String = "send-flow-test-chan") -> ChannelDetails {
         ChannelDetails(
             channelId: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-            counterpartyNodeId: "020202020202020202020202020202020202020202020202020202020202020202",
+            counterparty: ChannelCounterparty(
+                nodeId: "020202020202020202020202020202020202020202020202020202020202020202",
+                features: InitFeatures.fromBytes(bytes: Data()),
+                unspendablePunishmentReserve: 1_000,
+                forwardingInfo: CounterpartyForwardingInfo(
+                    feeBaseMsat: 1_000,
+                    feeProportionalMillionths: 0,
+                    cltvExpiryDelta: 144
+                ),
+                outboundHtlcMinimumMsat: 1_000,
+                outboundHtlcMaximumMsat: 200_000_000
+            ),
             fundingTxo: nil,
             fundingRedeemScript: nil,
             shortChannelId: nil,
@@ -518,14 +529,9 @@ final class SendFlowModelTests: XCTestCase {
             isUsable: true,
             isAnnounced: false,
             cltvExpiryDelta: 144,
-            counterpartyUnspendablePunishmentReserve: 1_000,
-            counterpartyOutboundHtlcMinimumMsat: 1_000,
-            counterpartyOutboundHtlcMaximumMsat: 200_000_000,
-            counterpartyForwardingInfoFeeBaseMsat: 1_000,
-            counterpartyForwardingInfoFeeProportionalMillionths: 0,
-            counterpartyForwardingInfoCltvExpiryDelta: 144,
             nextOutboundHtlcLimitMsat: outboundSats * 1_000,
             nextOutboundHtlcMinimumMsat: 1_000,
+            nextSpliceOutMaximumSat: 0,
             forceCloseSpendDelay: 144,
             inboundHtlcMinimumMsat: 1_000,
             inboundHtlcMaximumMsat: 200_000_000,
@@ -537,7 +543,12 @@ final class SendFlowModelTests: XCTestCase {
                 forceCloseAvoidanceMaxFeeSatoshis: 10_000,
                 acceptUnderpayingHtlcs: false
             ),
-            channelShutdownState: nil
+            channelShutdownState: nil,
+            reserveType: nil,
+            channelType: nil,
+            pendingInboundHtlcs: [],
+            pendingOutboundHtlcs: [],
+            currentDustExposureMsat: nil
         )
     }
 

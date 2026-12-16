@@ -267,10 +267,10 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
         else null
     val forwardingChannel = appState.nodeService.channels.firstOrNull { it.isChannelReady }
     val forwardingFeeBaseMsat =
-        forwardingChannel?.counterpartyForwardingInfoFeeBaseMsat?.toLong()
+        forwardingChannel?.counterparty?.forwardingInfo?.feeBaseMsat?.toLong()
             ?: Constants.LIGHTNING_DEFAULT_FORWARDING_FEE_BASE_MSAT
     val forwardingFeeProportionalMillionths =
-        forwardingChannel?.counterpartyForwardingInfoFeeProportionalMillionths?.toLong()
+        forwardingChannel?.counterparty?.forwardingInfo?.feeProportionalMillionths?.toLong()
             ?: Constants.LIGHTNING_DEFAULT_FORWARDING_FEE_PROPORTIONAL_MILLIONTHS
     val lightningFeeSats =
         if (displaySats > 0) {

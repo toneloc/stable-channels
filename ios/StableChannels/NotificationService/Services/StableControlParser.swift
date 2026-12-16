@@ -83,7 +83,7 @@ enum StableControlParser {
                   userChannelId: state.userChannelId,
                   channels: node.listChannels().map {
                       (channelId: $0.channelId, userChannelId: $0.userChannelId,
-                       counterparty: $0.counterpartyNodeId)
+                       counterparty: $0.counterparty.nodeId)
                   }
               ) else {
             return .stateUnavailable

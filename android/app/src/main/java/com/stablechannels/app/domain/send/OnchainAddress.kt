@@ -2,7 +2,8 @@ package com.stablechannels.app.domain.send
 
 /** Validation and normalisation of on-chain Bitcoin addresses. */
 object OnchainAddress {
-    private val TEST_NETWORKS = setOf(BitcoinNetwork.TESTNET, BitcoinNetwork.SIGNET)
+    private val TEST_NETWORKS =
+        setOf(BitcoinNetwork.TESTNET, BitcoinNetwork.TESTNET4, BitcoinNetwork.SIGNET)
     private val BASE58_TEST_NETWORKS = TEST_NETWORKS + BitcoinNetwork.REGTEST
 
     /** True when [lower] starts like an address, so a failed check means "invalid address". */

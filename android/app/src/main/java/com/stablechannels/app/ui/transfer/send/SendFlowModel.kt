@@ -174,12 +174,21 @@ class SendFlowModel(
         }
     }
 
-    private fun checkBolt11(destination: SendDestination.Bolt11) {
+    private suspend fun checkBolt11(destination: SendDestination.Bolt11) {
         val decoded = decoder.decodeBolt11(destination.raw)
+        val existingPayment =
+            try {
+                withContext(io) { decoded?.paymentHash?.let(wallet::outboundPaymentStatus) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // A failed store read does not establish that this invoice has never been paid.
+                return fail(e.toSendError())
+            }
         val payability =
             InvoicePayability.evaluate(
                 isExpired = decoded?.isExpired(nowEpochSecs()) == true,
-                existingPayment = decoded?.paymentHash?.let(wallet::outboundPaymentStatus),
+                existingPayment = existingPayment,
             )
         if (payability != InvoicePayability.PAYABLE) {
             return fail(SendError.InvoiceNotPayable(payability))
