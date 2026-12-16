@@ -78,6 +78,20 @@ class ChannelAllocationTest {
     }
 
     @Test
+    fun `estimated backing is capped at the balance while channel data loads`() {
+        val allocation =
+            ChannelAllocation.forChannel(
+                stableUSD = 50.0,
+                lightningBalanceSats = 40_000L,
+                btcPrice = 100_000.0,
+                backingSats = 0L,
+            )
+
+        assertEquals(40_000L, allocation.stableSats)
+        assertEquals(0L, allocation.nativeSats)
+    }
+
+    @Test
     fun `pathological prices do not overflow or produce negative sats`() {
         val tinyPrice =
             ChannelAllocation(
@@ -85,7 +99,7 @@ class ChannelAllocationTest {
                 lightningBalanceSats = 100_000L,
                 btcPrice = 1e-12,
             )
-        assertEquals(Long.MAX_VALUE, tinyPrice.stableSats)
+        assertEquals(100_000L, tinyPrice.stableSats)
         assertEquals(0L, tinyPrice.nativeSats)
 
         val nanPrice =

@@ -54,7 +54,7 @@ fun StablePositionView(appState: AppState) {
             // Backing Sats
             SettingsDetailRow(
                 label = "Backing BTC",
-                value = "${sc.backingSats.btcSpacedFormatted()} BTC",
+                value = "${allocation.stableSats.btcSpacedFormatted()} BTC",
             )
             Spacer(Modifier.height(16.dp))
 

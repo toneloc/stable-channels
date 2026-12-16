@@ -27,8 +27,8 @@ data class ChannelAllocation(
             }
             val calculated = (stableUSD / btcPrice) * Constants.SATS_IN_BTC
             if (!calculated.isFinite() || calculated <= 0.0) return 0L
-            return if (calculated >= Long.MAX_VALUE.toDouble()) Long.MAX_VALUE
-            else calculated.toLong()
+            // While backing is loading, the estimate also cannot exceed the claimable balance.
+            return calculated.toLong().coerceAtMost(lightning)
         }
 
     /** Remaining claimable satoshis in the channel belonging to native BTC. */

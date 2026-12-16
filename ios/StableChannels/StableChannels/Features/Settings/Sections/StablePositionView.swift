@@ -26,7 +26,7 @@ struct StablePositionView: View {
                 HStack {
                     Text(String(localized: "label_backing_sats", defaultValue: "Backing BTC"))
                     Spacer()
-                    Text("\(appState.stableChannel.backingSats.btcSpacedFormatted) BTC")
+                    Text("\(allocation.stableSats.btcSpacedFormatted) BTC")
                 }
                 HStack {
                     Text(String(localized: "label_native_btc", defaultValue: "Native BTC"))
