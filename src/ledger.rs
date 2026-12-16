@@ -555,7 +555,10 @@ static LIST_EVENTS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The cross-channel feed: no identifier, state rows only, walked straight down the timeline index.
+/// Routine books rows, one per booking: each channel's history keeps them, the cross-channel feed leaves them out so they cannot push failures off its page.
+pub const FEED_ROUTINE_EVENTS: &[&str] = &["BOOKED_BALANCE_ANCHORED", "BOOKED_BALANCE_CHANGED", "BOOKED_BALANCE_CLOSED"];
+
+// The cross-channel feed: no identifier, state rows only bar routine books rows, walked straight down the timeline index.
 static RECENT_STATE_EVENTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id, event_type, category, severity, status, source, completeness,
@@ -569,7 +572,13 @@ static RECENT_STATE_EVENTS_SQL: LazyLock<String> = LazyLock::new(|| {
       AND e.event_type IN ({})
     ORDER BY e.occurred_at_ms DESC, e.id DESC
     LIMIT ?6",
-        state_types_sql(),
+        CHANNEL_STATE_EVENTS
+            .iter()
+            .chain(DIRECT_STATE_EVENTS)
+            .filter(|event| !FEED_ROUTINE_EVENTS.contains(event))
+            .map(|event| format!("'{event}'"))
+            .collect::<Vec<_>>()
+            .join(", "),
     )
 });
 
@@ -1587,6 +1596,30 @@ mod tests {
         let second = list_recent_state_events(&conn, &query(Some(cursor), 2)).unwrap();
         assert_eq!(second.events.iter().map(|e| e.event_type.as_str()).collect::<Vec<_>>(), ["CHANNEL_PENDING"]);
         assert_eq!(second.next_cursor, None);
+    }
+
+    #[test]
+    fn routine_books_rows_cannot_push_a_failure_off_the_feed() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE channels (channel_id TEXT, user_channel_id TEXT, expected_usd REAL,
+                stable_sats INTEGER, native_sats INTEGER, updated_at INTEGER);",
+        )
+        .unwrap();
+        append_on_connection(&conn, &LedgerEventDraft::from_audit_event("PAYMENT_FAILED", serde_json::json!({"user_channel_id": "uid-1", "payment_id": "p-1"}))).unwrap();
+        append_on_connection(&conn, &LedgerEventDraft::from_audit_event("BOOKED_BALANCE_ANCHORED", serde_json::json!({"user_channel_id": "uid-2"}))).unwrap();
+        for i in 0..150 {
+            append_on_connection(&conn, &LedgerEventDraft::from_audit_event("BOOKED_BALANCE_CHANGED", serde_json::json!({"user_channel_id": "uid-2", "n": i}))).unwrap();
+        }
+        append_on_connection(&conn, &LedgerEventDraft::from_audit_event("BOOKED_BALANCE_MISMATCH", serde_json::json!({"user_channel_id": "uid-2", "effect": "log_only"}))).unwrap();
+        append_on_connection(&conn, &LedgerEventDraft::from_audit_event("BOOKED_BALANCE_CLOSED", serde_json::json!({"user_channel_id": "uid-2"}))).unwrap();
+        let feed = list_recent_state_events(&conn, &LedgerQuery::default()).unwrap();
+        let types: Vec<&str> = feed.events.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(types, ["PAYMENT_FAILED", "BOOKED_BALANCE_MISMATCH"], "the failure and the books' mismatch are on the first page");
+        let history = list_on_connection(&conn, &LedgerQuery { identifier: Some("uid-2".to_owned()), state_changes_only: true, limit: 200, ..Default::default() }).unwrap();
+        assert_eq!(history.events.iter().filter(|e| e.event_type == "BOOKED_BALANCE_CHANGED").count(), 150, "the channel's own history keeps every booking");
+        assert!(["BOOKED_BALANCE_ANCHORED", "BOOKED_BALANCE_CLOSED"].iter().all(|kind| history.events.iter().any(|e| e.event_type == *kind)));
     }
 
     #[test]

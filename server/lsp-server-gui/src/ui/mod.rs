@@ -1220,11 +1220,13 @@ mod tests {
 			books_channel("41", Some("paused"), 20_000, Some("balance")),
 			books_channel("42", Some("paused"), 12_000, Some("backing")),
 			books_channel("43", Some("paused"), 7_000, None),
+			books_channel("44", Some("paused"), 3_000, Some("surplus")),
 		]);
 		assert!(html.contains(">Disagrees</span>"));
 		assert!(html.contains(&format!("Disagrees since {since}: the user holds 20,000 sats less than the books")));
 		assert!(html.contains(&format!("Disagrees since {since}: the stable part is 12,000 sats above the books")));
 		assert!(html.contains(&format!("Disagrees since {since}: the user holds 7,000 sats less than the books")), "a gap of unknown kind reads as the balance's");
+		assert!(html.contains(&format!("Disagrees since {since}: the user holds 3,000 sats more than the books")), "money the books cannot name reads as a surplus");
 		assert!(!html.contains("Resolve"), "the books only log, so there is nothing to resolve");
 		assert!(!html.contains("Paused") && !html.contains("paused"));
 	}

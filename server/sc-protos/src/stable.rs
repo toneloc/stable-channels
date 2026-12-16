@@ -65,7 +65,7 @@ pub struct StableChannelInfo {
 	#[prost(int64, optional, tag = "14")]
 	pub books_gap_since_ms: ::core::option::Option<i64>,
 	// Tag 15 is reserved: an unmerged draft used it, so never reuse it.
-	/// Which figure the gap is: balance (the user holds less than the books) or backing (the stable part stands above them); None without one, or when the check did not record it.
+	/// Which figure the gap is: balance (the user holds less than the books), backing (the stable part stands above them) or surplus (the user holds more than the books); None without one, or when the check did not record it.
 	#[prost(string, optional, tag = "16")]
 	pub books_gap_kind: ::core::option::Option<::prost::alloc::string::String>,
 }

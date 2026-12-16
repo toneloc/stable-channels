@@ -19,7 +19,7 @@ const HELP_STABLE_USD: &str = "The USD value this channel is kept at.";
 const HELP_BACKING: &str = "Bitcoin that backs the USD target.";
 const HELP_ROLE: &str = "Whether this side is acting as the stable-value receiver or provider.";
 const HELP_NOTE: &str = "Your note for this channel. Don't put secrets here.";
-const HELP_BOOKS: &str = "How the LSP's books of the user's balance compare with the channel: Books OK when they agree or the user holds more, Checking while the user holds less than the books or the stable part is above them, Disagrees once that gap lasts. The books only log; they change no payment.";
+const HELP_BOOKS: &str = "How the LSP's books of the user's balance compare with the channel: Books OK when they agree, Checking while the user holds less than the books or the stable part is above them, Disagrees once a gap lasts, including money the books cannot name. The books only log; they change no payment.";
 
 #[derive(Clone, PartialEq)]
 struct StableRow {
@@ -59,6 +59,7 @@ fn paused_line(gap_kind: Option<&str>, since_ms: Option<i64>, gap_sats: u64) -> 
 	let gap = format_sats(gap_sats);
 	match gap_kind {
 		Some("backing") => format!("Disagrees{since}: the stable part is {gap} sats above the books"),
+		Some("surplus") => format!("Disagrees{since}: the user holds {gap} sats more than the books"),
 		_ => format!("Disagrees{since}: the user holds {gap} sats less than the books"),
 	}
 }

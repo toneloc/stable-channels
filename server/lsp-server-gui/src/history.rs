@@ -65,6 +65,9 @@ const SUCCESS_EVENTS: [&str; 6] = [
 ];
 
 /// Routine housekeeping the owner does not need in a cross-channel feed (the Audit log still shows it).
+/// Books rows written for every booking, matching the daemon's `FEED_ROUTINE_EVENTS`; an older daemon still sends them, so they are filtered here too.
+const ROUTINE_BOOKS_EVENTS: &[&str] = &["BOOKED_BALANCE_ANCHORED", "BOOKED_BALANCE_CHANGED", "BOOKED_BALANCE_CLOSED"];
+
 pub fn is_routine(entry: &HistoryEntry) -> bool {
 	// Healthy event-stream bookkeeping with no channel ref; a lossy or partial reconciliation stays visible.
 	let channel_less_infrastructure = |e: &ChannelLedgerEvent| {
@@ -78,11 +81,11 @@ pub fn is_routine(entry: &HistoryEntry) -> bool {
 	match entry.kind {
 		EntryKind::Peer => true,
 		EntryKind::Sync => !entry.failed,
-		// Each booking is routine bookkeeping; a gap the books log stays visible.
+		// Starting, changing and closing the books is routine bookkeeping, as the daemon's feed treats it; a gap the books log stays visible.
 		EntryKind::Other => {
 			entry.summary.starts_with("Wallet above peg")
 				|| entry.events.iter().all(channel_less_infrastructure)
-				|| entry.events.iter().all(|e| e.event_type == "BOOKED_BALANCE_CHANGED")
+				|| entry.events.iter().all(|e| ROUTINE_BOOKS_EVENTS.contains(&e.event_type.as_str()))
 		},
 		_ => false,
 	}
@@ -422,8 +425,8 @@ fn describe(events: &[ChannelLedgerEvent], channel: &str, amount: Option<u64>, t
 		"BOOKED_BALANCE_CLOSED" => (EntryKind::Other, "Books closed".to_owned()),
 		"BOOKED_BALANCE_MISMATCH" => {
 			let d = detail(only);
-			let text = match (d["effect"].as_str(), d["gap_kind"].as_str()) {
-				(Some("booked"), _) => "Balance above the books booked",
+			let text = match (d["direction"].as_str(), d["gap_kind"].as_str()) {
+				(Some("above"), _) => "Balance above the books (logged only)",
 				(_, Some("backing")) => "Stable part above the books (logged only)",
 				_ => "Balance below the books (logged only)",
 			};
@@ -548,7 +551,7 @@ mod tests {
 		assert_eq!(summary("BOOKED_BALANCE_MISMATCH", serde_json::json!({"effect": "log_only"})), "Balance below the books (logged only)");
 		assert_eq!(summary("BOOKED_BALANCE_MISMATCH", serde_json::json!({"effect": "log_only", "gap_kind": "balance"})), "Balance below the books (logged only)");
 		assert_eq!(summary("BOOKED_BALANCE_MISMATCH", serde_json::json!({"effect": "log_only", "gap_kind": "backing"})), "Stable part above the books (logged only)");
-		assert_eq!(summary("BOOKED_BALANCE_MISMATCH", serde_json::json!({"effect": "booked"})), "Balance above the books booked");
+		assert_eq!(summary("BOOKED_BALANCE_MISMATCH", serde_json::json!({"direction": "above", "gap_kind": "surplus", "effect": "log_only"})), "Balance above the books (logged only)");
 		assert_eq!(summary("BOOKED_BALANCE_MISMATCH_CLEARED", serde_json::json!({})), "Books and the channel agree again");
 		assert_eq!(summary("BOOKED_BALANCE_NOT_STARTED", serde_json::json!({})), "Books not started");
 		assert_eq!(summary("BOOKED_BALANCE_SKIPPED", serde_json::json!({})), "Books change skipped");
@@ -557,8 +560,10 @@ mod tests {
 	#[test]
 	fn a_booking_is_routine_and_what_the_books_log_is_not() {
 		let entry = |event: &str| build_entries(&[ev(1, event, serde_json::json!({"effect": "log_only"}), &[("user_channel_id", "7")])], "7").remove(0);
-		assert!(is_routine(&entry("BOOKED_BALANCE_CHANGED")), "every forward and SYNC books a change");
-		for event in ["BOOKED_BALANCE_ANCHORED", "BOOKED_BALANCE_MISMATCH", "BOOKED_BALANCE_MISMATCH_CLEARED", "BOOKED_BALANCE_NOT_STARTED", "BOOKED_BALANCE_SKIPPED", "BOOKED_BALANCE_CLOSED"] {
+		for event in ["BOOKED_BALANCE_ANCHORED", "BOOKED_BALANCE_CHANGED", "BOOKED_BALANCE_CLOSED"] {
+			assert!(is_routine(&entry(event)), "{event}: every forward and SYNC books a change");
+		}
+		for event in ["BOOKED_BALANCE_MISMATCH", "BOOKED_BALANCE_MISMATCH_CLEARED", "BOOKED_BALANCE_NOT_STARTED", "BOOKED_BALANCE_SKIPPED"] {
 			assert!(!is_routine(&entry(event)), "{event}");
 		}
 	}

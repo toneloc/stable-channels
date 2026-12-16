@@ -176,7 +176,6 @@ pub(crate) fn live_user_balance(channel: &Channel, held_msat: u64) -> LiveUserBa
 pub(crate) enum Transition {
     Watching,
     Paused,
-    LastingAbove { excess_msat: u64 },
     Cleared,
 }
 
@@ -237,40 +236,37 @@ pub(crate) fn check_books(
     let accepted_gap_msat = if live.high_msat.saturating_add(tol) >= booked_msat { 0 } else { prev.accepted_gap_msat };
     // A backing the books or balance hold, zero included, leaves nothing to keep.
     let accepted_backing_gap_msat = if booked_msat.max(live.high_msat).saturating_add(tol) >= backing_msat { 0 } else { prev.accepted_backing_gap_msat };
-    // Only a state that wrote a row is cleared with one: a pause, or a surplus that lasted.
-    let reported = prev.state == CheckState::Paused
-        || prev.direction == Some(GapDirection::Above) && prev.sightings >= BOOKS_SIGHTINGS_TO_PAUSE;
+    // A pause lasts while its gap keeps its direction, or one that cannot be read, whether or not a sighting counts.
+    let still_paused = prev.state == CheckState::Paused && direction.is_some() && prev.direction.is_none_or(|prev| Some(prev) == direction);
 
     let balance_gap_msat = booked_msat.saturating_sub(live.high_msat);
     let backing_gap_msat = backing_msat.saturating_sub(booked_msat.max(live.high_msat));
-    // A gap below names the side its figure comes from.
-    let gap_kind = (direction == Some(GapDirection::Below))
-        .then_some(if backing_gap_msat > balance_gap_msat { GapKind::Backing } else { GapKind::Balance });
+    // A gap names the side its figure comes from.
+    let gap_kind = direction.map(|direction| match direction {
+        GapDirection::Below if backing_gap_msat > balance_gap_msat => GapKind::Backing,
+        GapDirection::Below => GapKind::Balance,
+        GapDirection::Above => GapKind::Surplus,
+    });
     let (state, gap_msat, transition) = match direction {
-        Some(GapDirection::Below) => {
-            let paused = prev.state == CheckState::Paused || counts && sightings >= BOOKS_SIGHTINGS_TO_PAUSE;
-            let gap = balance_gap_msat.max(backing_gap_msat);
-            if paused {
-                let t = (prev.state != CheckState::Paused).then_some(Transition::Paused);
-                (CheckState::Paused, gap, t)
+        Some(direction) => {
+            let gap = match direction {
+                GapDirection::Below => balance_gap_msat.max(backing_gap_msat),
+                GapDirection::Above => live.low_msat.saturating_sub(booked_msat),
+            };
+            if still_paused || counts && sightings >= BOOKS_SIGHTINGS_TO_PAUSE {
+                // Money above the books that lasts is paused on like a gap below, since nothing proves what it is.
+                (CheckState::Paused, gap, (!still_paused).then_some(Transition::Paused))
+            } else if prev.state == CheckState::Paused {
+                // A pause whose gap turned the other way is cleared, and the new gap watched.
+                (if direction == GapDirection::Below { CheckState::Watching } else { CheckState::Ok }, gap, Some(Transition::Cleared))
+            } else if direction == GapDirection::Below {
+                // Watching alone writes nothing.
+                (CheckState::Watching, gap, (prev.state == CheckState::Ok).then_some(Transition::Watching))
             } else {
-                // A gap below replacing a surplus that lasted clears that report; watching alone writes nothing.
-                let t = (prev.state == CheckState::Ok).then_some(if reported { Transition::Cleared } else { Transition::Watching });
-                (CheckState::Watching, gap, t)
+                (CheckState::Ok, gap, None)
             }
         }
-        Some(GapDirection::Above) => {
-            let gap = live.low_msat.saturating_sub(booked_msat);
-            let t = if prev.state == CheckState::Paused {
-                Some(Transition::Cleared)
-            } else if counts && sightings == BOOKS_SIGHTINGS_TO_PAUSE {
-                Some(Transition::LastingAbove { excess_msat: gap })
-            } else {
-                None
-            };
-            (CheckState::Ok, gap, t)
-        }
-        None => (CheckState::Ok, 0, reported.then_some(Transition::Cleared)),
+        None => (CheckState::Ok, 0, (prev.state == CheckState::Paused).then_some(Transition::Cleared)),
     };
     let check = BooksCheck {
         state,
@@ -302,7 +298,7 @@ pub(crate) fn with_figures(mut detail: serde_json::Value, figures: &serde_json::
     detail
 }
 
-/// The ledger row a check's transition writes, with the tick's figures; watching writes none, a pause is logged only, and a lasting surplus is booked to the books.
+/// The ledger row a check's transition writes, with the tick's figures; watching writes none, and a pause is logged only.
 pub(crate) fn transition_row(
     transition: Option<Transition>,
     check: &BooksCheck,
@@ -319,10 +315,6 @@ pub(crate) fn transition_row(
                 "gap_msat": check.gap_msat,
                 "effect": "log_only",
             })),
-        )),
-        Transition::LastingAbove { excess_msat } => Some((
-            "BOOKED_BALANCE_MISMATCH",
-            row(serde_json::json!({ "direction": "above", "excess_msat": excess_msat, "effect": "booked" })),
         )),
         Transition::Cleared => Some(("BOOKED_BALANCE_MISMATCH_CLEARED", row(serde_json::json!({})))),
     }
@@ -578,14 +570,14 @@ mod tests {
     }
 
     #[test]
-    fn a_lasting_surplus_is_reported_once() {
+    fn a_lasting_surplus_pauses_once() {
         let l = live(70_000_000, 70_000_000);
         let (c1, t1) = check_books(50_000_000, l, 0, Explained::default(), &BooksCheck::default(), 1);
         assert_eq!((c1.state, c1.direction, t1), (CheckState::Ok, Some(GapDirection::Above), None));
         let (c2, t2) = check_books(50_000_000, l, 0, Explained::default(), &c1, 2);
-        assert_eq!(t2, Some(Transition::LastingAbove { excess_msat: 20_000_000 }));
-        let (_, t3) = check_books(50_000_000, l, 0, Explained::default(), &c2, 3);
-        assert_eq!(t3, None);
+        assert_eq!((c2.state, c2.gap_kind, c2.gap_msat, t2), (CheckState::Paused, Some(GapKind::Surplus), 20_000_000, Some(Transition::Paused)));
+        let (c3, t3) = check_books(50_000_000, l, 0, Explained::default(), &c2, 3);
+        assert_eq!((c3.state, t3), (CheckState::Paused, None));
     }
 
     #[test]
@@ -660,7 +652,7 @@ mod tests {
         let l = live(70_000_000, 70_000_000);
         let (c1, _) = check_books(50_000_000, l, 0, Explained::default(), &BooksCheck::default(), 1);
         let (c2, t2) = check_books(50_000_000, l, 0, Explained::default(), &c1, 2);
-        assert_eq!(t2, Some(Transition::LastingAbove { excess_msat: 20_000_000 }));
+        assert_eq!(t2, Some(Transition::Paused));
         let (_, t3) = check_books(50_000_000, live(50_000_000, 50_000_000), 0, Explained::default(), &c2, 3);
         assert_eq!(t3, Some(Transition::Cleared));
         // A gap below in its place clears the report and is only watched.
@@ -689,9 +681,9 @@ mod tests {
         assert_eq!((c.gap_kind, c.gap_msat), (Some(GapKind::Backing), 20_000_000));
         let (c, _) = check_books(50_000_000, live(20_000_000, 20_000_000), 60_000_000, Explained::default(), &fresh, 1);
         assert_eq!((c.gap_kind, c.gap_msat), (Some(GapKind::Balance), 30_000_000));
-        // A surplus or books that agree name no side.
+        // A surplus names the balance above the books, and books that agree name no side.
         let (c, _) = check_books(50_000_000, live(70_000_000, 70_000_000), 0, Explained::default(), &fresh, 1);
-        assert_eq!((c.direction, c.gap_kind), (Some(GapDirection::Above), None));
+        assert_eq!((c.direction, c.gap_kind), (Some(GapDirection::Above), Some(GapKind::Surplus)));
         let (c, _) = check_books(50_000_000, live(50_000_000, 50_000_000), 0, Explained::default(), &fresh, 1);
         assert_eq!(c.gap_kind, None);
     }
@@ -851,7 +843,7 @@ mod tests {
         assert_eq!((c2.state, c2.direction, c2.sightings, t2), (CheckState::Ok, Some(GapDirection::Above), 0, None));
         let (c3, _) = check_books(50_000_000, l, 0, Explained::default(), &c2, 3);
         let (_, t4) = check_books(50_000_000, l, 0, Explained::default(), &c3, 4);
-        assert_eq!(t4, Some(Transition::LastingAbove { excess_msat: 20_000_000 }));
+        assert_eq!(t4, Some(Transition::Paused));
     }
 
     #[test]
@@ -863,7 +855,7 @@ mod tests {
         let (c2, t2) = check_books(30_000_000, l, 50_000_000, Explained::default(), &c1, 2);
         assert_eq!((c2.state, t2), (CheckState::Paused, Some(Transition::Paused)));
         assert_eq!(gaps_below(30_000_000, l, 0, 0, 50_000_000), (false, true));
-        // A balance that holds the backing covers it: what the books lack is a surplus to book.
+        // A balance that holds the backing covers it: what the books lack is a surplus.
         let (c, _) = check_books(30_000_000, live(50_000_000, 50_000_000), 50_000_000, Explained::default(), &BooksCheck::default(), 1);
         assert_eq!(c.direction, Some(GapDirection::Above));
         // One that holds only part of it leaves the rest a gap below.
@@ -920,9 +912,10 @@ mod tests {
         let check = BooksCheck { state: CheckState::Paused, direction: Some(GapDirection::Below), gap_msat: 20_000_000, ..Default::default() };
         let (name, detail) = transition_row(Some(Transition::Paused), &check, &figures).unwrap();
         assert_eq!((name, &detail["direction"], &detail["gap_msat"], &detail["effect"]), ("BOOKED_BALANCE_MISMATCH", &"below".into(), &20_000_000.into(), &"log_only".into()));
-        let (name, detail) = transition_row(Some(Transition::LastingAbove { excess_msat: 7_000_000 }), &check, &figures).unwrap();
-        assert_eq!((name, &detail["direction"], &detail["excess_msat"], &detail["booked_msat"]), ("BOOKED_BALANCE_MISMATCH", &"above".into(), &7_000_000.into(), &23_000_000.into()));
-        assert_eq!((&detail["live_low_msat"], &detail["effect"]), (&30_000_000.into(), &"booked".into()));
+        let above = BooksCheck { state: CheckState::Paused, direction: Some(GapDirection::Above), gap_msat: 7_000_000, gap_kind: Some(GapKind::Surplus), ..Default::default() };
+        let (name, detail) = transition_row(Some(Transition::Paused), &above, &figures).unwrap();
+        assert_eq!((name, &detail["direction"], &detail["gap_kind"], &detail["gap_msat"], &detail["booked_msat"]), ("BOOKED_BALANCE_MISMATCH", &"above".into(), &"surplus".into(), &7_000_000.into(), &23_000_000.into()));
+        assert_eq!((&detail["live_low_msat"], &detail["effect"]), (&30_000_000.into(), &"log_only".into()));
         assert_eq!(transition_row(Some(Transition::Cleared), &check, &figures).unwrap().0, "BOOKED_BALANCE_MISMATCH_CLEARED");
         assert!(transition_row(Some(Transition::Watching), &check, &figures).is_none());
         assert!(transition_row(None, &check, &figures).is_none());

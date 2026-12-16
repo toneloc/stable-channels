@@ -227,6 +227,7 @@ mod tests {
                 gap_kind: Some(GapKind::Backing),
             },
             closed_at: None,
+            peer_channels: Some(1),
         };
         add_books(&mut info, Some(&books));
         assert_eq!((info.booked_sats, info.books_state.as_deref(), info.books_gap_sats), (Some(50_000), Some("paused"), Some(20_000)));
@@ -236,6 +237,10 @@ mod tests {
         balance.check.gap_kind = Some(GapKind::Balance);
         add_books(&mut info, Some(&balance));
         assert_eq!(info.books_gap_kind.as_deref(), Some("balance"));
+        let mut surplus = balance.clone();
+        surplus.check.gap_kind = Some(GapKind::Surplus);
+        add_books(&mut info, Some(&surplus));
+        assert_eq!(info.books_gap_kind.as_deref(), Some("surplus"));
         // A check written before the side was recorded names none.
         balance.check.gap_kind = None;
         add_books(&mut info, Some(&balance));

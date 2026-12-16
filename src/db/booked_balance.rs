@@ -63,11 +63,12 @@ impl GapDirection {
     }
 }
 
-/// Which figure a gap below is: the user's balance under the books, or the backing above them.
+/// Which figure a gap is: the user's balance under the books, the backing above them, or the user's balance above them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GapKind {
     Balance,
     Backing,
+    Surplus,
 }
 
 impl GapKind {
@@ -75,6 +76,7 @@ impl GapKind {
         match self {
             Self::Balance => "balance",
             Self::Backing => "backing",
+            Self::Surplus => "surplus",
         }
     }
 
@@ -82,6 +84,7 @@ impl GapKind {
         match text {
             "balance" => Some(Self::Balance),
             "backing" => Some(Self::Backing),
+            "surplus" => Some(Self::Surplus),
             _ => None,
         }
     }
@@ -98,7 +101,7 @@ pub struct BooksCheck {
     /// Backing above the books and the live balance that the operator kept, so only growth beyond it counts.
     pub accepted_backing_gap_msat: u64,
     pub checked_at_ms: Option<i64>,
-    /// Which figure a gap below is; None without one, or on a check saved before it was recorded.
+    /// Which figure a gap is; None without one, or on a check saved before it was recorded.
     pub gap_kind: Option<GapKind>,
 }
 
@@ -111,6 +114,8 @@ pub struct BookedBalance {
     pub cursor: ForwardCursor,
     pub check: BooksCheck,
     pub closed_at: Option<i64>,
+    /// Open channels the user's node had with the LSP at the last check; None before one was recorded.
+    pub peer_channels: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +129,6 @@ pub enum BookReason {
     InferredPayBack,
     TradeFee,
     Splice,
-    UnattributedReceipt,
 }
 
 impl BookReason {
@@ -139,8 +143,12 @@ impl BookReason {
             Self::InferredPayBack => "inferred_pay_back",
             Self::TradeFee => "trade_fee",
             Self::Splice => "splice",
-            Self::UnattributedReceipt => "unattributed_receipt",
         }
+    }
+
+    /// Whether the channel comes from a record or a signed payload, not from the HTLC or listing that moved the money; such a payment can have used any of the peer's channels.
+    pub fn channel_from_record(self) -> bool {
+        matches!(self, Self::TopUpClaimed | Self::LspPayment | Self::SignedPayBack | Self::InferredPayBack | Self::TradeFee)
     }
 }
 
@@ -160,6 +168,8 @@ pub enum BookOutcome {
     Applied { before_msat: u64, after_msat: u64 },
     AlreadyBooked,
     NotAnchored,
+    /// The peer has other channels with the LSP, so a payment whose channel comes from a record may have used another; nothing is booked.
+    ChannelAmbiguous,
 }
 /// A ledger row appended in a transaction, to be mirrored to the audit log after the commit.
 type Committed = Option<(LedgerEventDraft, i64)>;
@@ -167,7 +177,7 @@ type Committed = Option<(LedgerEventDraft, i64)>;
 const COLUMNS: &str = "user_channel_id, channel_id, booked_user_msat, channel_value_sats,
     fwd_spent_msat, fwd_received_msat, fwd_spent_count, fwd_received_count,
     check_state, gap_direction, gap_msat, gap_first_seen_ms, gap_sightings, accepted_gap_msat,
-    checked_at_ms, closed_at, accepted_backing_gap_msat, gap_kind";
+    checked_at_ms, closed_at, accepted_backing_gap_msat, gap_kind, peer_channels";
 fn create_table(conn: &Connection) -> SqliteResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS booked_balances (
@@ -190,7 +200,8 @@ fn create_table(conn: &Connection) -> SqliteResult<()> {
             updated_at_ms INTEGER NOT NULL,
             closed_at INTEGER,
             accepted_backing_gap_msat INTEGER NOT NULL DEFAULT 0,
-            gap_kind TEXT
+            gap_kind TEXT,
+            peer_channels INTEGER
         );",
     )
 }
@@ -243,6 +254,7 @@ fn read_row(row: &Row) -> SqliteResult<BookedBalance> {
             gap_kind: row.get::<_, Option<String>>(17)?.as_deref().and_then(GapKind::parse),
         },
         closed_at: row.get(15)?,
+        peer_channels: row.get::<_, Option<i64>>(18)?.map(to_u64),
     })
 }
 
@@ -352,6 +364,19 @@ pub(crate) fn book_and_capture(
     let Some((channel_id, before)) = open_row(conn, &uid)? else {
         return Ok((BookOutcome::NotAnchored, None));
     };
+    let key = format!("{}{}", key_prefix(&uid, change.reason), change.evidence);
+    if change.reason.channel_from_record() {
+        // A payment already booked stays booked, whatever channels its peer has since.
+        let booked: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM ledger_events WHERE dedup_key = ?1)", params![key], |row| row.get(0))?;
+        if booked {
+            return Ok((BookOutcome::AlreadyBooked, None));
+        }
+        // A count not recorded is no proof of one channel either.
+        let peer_channels: Option<i64> = conn.query_row("SELECT peer_channels FROM booked_balances WHERE user_channel_id = ?1", params![uid], |row| row.get(0))?;
+        if peer_channels != Some(1) {
+            return Ok((BookOutcome::ChannelAmbiguous, None));
+        }
+    }
     let wanted = i128::from(before) + i128::from(change.delta_msat);
     let after = u64::try_from(wanted.max(0)).unwrap_or(u64::MAX);
     let clamped = u64::try_from((-wanted).max(0)).unwrap_or(u64::MAX);
@@ -366,7 +391,6 @@ pub(crate) fn book_and_capture(
         "channel_value_sats": change.channel_value_sats,
     });
     merge_detail(&mut detail, &change.detail);
-    let key = format!("{}{}", key_prefix(&uid, change.reason), change.evidence);
     let row = draft("BOOKED_BALANCE_CHANGED", "info", now_ms, Some(key), &uid, &channel_id, detail);
     let appended = ledger::append_on_connection(conn, &row)?;
     if !appended.inserted {
@@ -440,6 +464,18 @@ pub(super) fn log_skipped_books(op: &str, user_channel_id: &str, error: &rusqlit
     );
 }
 
+/// Logs a booking left unmade because the user's node has other channels with the LSP, in the daemon's skipped-booking form: one record a day for each context and channel.
+pub(super) fn log_channel_ambiguous(context: &str, user_channel_id: &str, channel_id: &str) {
+    let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() / 86_400;
+    crate::audit::audit_event(
+        "BOOKED_BALANCE_SKIPPED",
+        serde_json::json!({
+            "context": context, "reason": "channel_ambiguous", "user_channel_id": user_channel_id, "channel_id": channel_id,
+            "dedup_key": format!("lsp:books-skipped:{context}:channel_ambiguous:{channel_id}:{day}"),
+        }),
+    );
+}
+
 pub(super) fn mirror(entry: Committed) {
     if let Some((draft, event_id)) = entry {
         crate::audit::mirror_committed_ledger_event(&draft, event_id);
@@ -447,13 +483,15 @@ pub(super) fn mirror(entry: Committed) {
 }
 
 impl Database {
-    /// Creates the books for a channel; false when an open row already exists.
+    /// Creates the books for a channel, whose peer has `peer_channels` open channels with the LSP; false when an open row already exists.
+    #[allow(clippy::too_many_arguments)]
     pub fn anchor_booked_balance(
         &self,
         uid: u128,
         channel_id: &str,
         user_msat: u64,
         channel_value_sats: u64,
+        peer_channels: u64,
         cursor: ForwardCursor,
         detail: serde_json::Value,
     ) -> SqliteResult<bool> {
@@ -469,8 +507,8 @@ impl Database {
             "INSERT OR REPLACE INTO booked_balances
                 (user_channel_id, channel_id, booked_user_msat, channel_value_sats,
                  fwd_spent_msat, fwd_received_msat, fwd_spent_count, fwd_received_count,
-                 anchored_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                 anchored_at_ms, updated_at_ms, peer_channels)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
             params![
                 uid,
                 channel_id,
@@ -480,12 +518,14 @@ impl Database {
                 to_i64(cursor.received_msat),
                 to_i64(cursor.spent_count),
                 to_i64(cursor.received_count),
-                now_ms
+                now_ms,
+                to_i64(peer_channels)
             ],
         )?;
         let mut body = serde_json::json!({
             "booked_user_msat": user_msat,
             "channel_value_sats": channel_value_sats,
+            "peer_channels": peer_channels,
             "cursor": cursor_json(&cursor),
         });
         merge_detail(&mut body, &detail);
@@ -541,6 +581,19 @@ impl Database {
         tx.commit()?;
         entries.into_iter().for_each(mirror);
         Ok(outcomes)
+    }
+
+    /// Keeps how many open channels the user's node has with the LSP; books that are not open are left alone.
+    pub fn save_books_peer_channels(&self, uid: u128, peer_channels: u64) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        if !table_exists(&conn)? {
+            return Ok(());
+        }
+        conn.execute(
+            "UPDATE booked_balances SET peer_channels = ?2 WHERE user_channel_id = ?1 AND closed_at IS NULL AND peer_channels IS NOT ?2",
+            params![uid.to_string(), to_i64(peer_channels)],
+        )?;
+        Ok(())
     }
 
     /// Writes the check columns; a transition, when given, is appended to the ledger in the same transaction.
@@ -606,7 +659,7 @@ mod tests {
     }
 
     fn anchor(db: &Database, msat: u64) -> bool {
-        db.anchor_booked_balance(UID, "abcd", msat, 100_000, cursor(), serde_json::json!({})).unwrap()
+        db.anchor_booked_balance(UID, "abcd", msat, 100_000, 1, cursor(), serde_json::json!({})).unwrap()
     }
 
     fn change(delta: i64, evidence: &str) -> BookChange {
@@ -782,6 +835,38 @@ mod tests {
         assert_eq!(events(&db, "BOOKED_BALANCE_CHANGED").len(), 2);
         // Alone, the first books now, so it was not booked before.
         assert_eq!(db.book(&change(-10_000, "out-2")).unwrap(), BookOutcome::Applied { before_msat: 49_994_000, after_msat: 49_984_000 });
+    }
+
+    #[test]
+    fn a_payment_named_by_a_record_is_not_booked_while_its_peer_has_other_channels() {
+        let (_dir, db) = open();
+        anchor(&db, 50_000_000);
+        let with = |reason: BookReason, evidence: &str| BookChange { reason, ..change(-10_000, evidence) };
+        let record_keyed = [BookReason::TopUpClaimed, BookReason::LspPayment, BookReason::SignedPayBack, BookReason::InferredPayBack, BookReason::TradeFee];
+        let from_the_htlc = [BookReason::ForwardOut, BookReason::ForwardIn, BookReason::ForwardCatchUp, BookReason::Splice];
+        db.save_books_peer_channels(UID, 2).unwrap();
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().peer_channels, Some(2));
+        for reason in record_keyed {
+            assert_eq!(db.book(&with(reason, reason.as_str())).unwrap(), BookOutcome::ChannelAmbiguous, "{reason:?}");
+        }
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().booked_user_msat, 50_000_000);
+        for reason in from_the_htlc {
+            assert!(matches!(db.book(&with(reason, reason.as_str())).unwrap(), BookOutcome::Applied { .. }), "{reason:?} names its own channel");
+        }
+        // A count not recorded proves nothing either.
+        db.conn.lock().unwrap().execute("UPDATE booked_balances SET peer_channels = NULL", []).unwrap();
+        assert_eq!(db.book(&with(BookReason::TradeFee, "unknown-count")).unwrap(), BookOutcome::ChannelAmbiguous);
+        // One channel books as before; a skipped payment was never marked booked.
+        db.save_books_peer_channels(UID, 1).unwrap();
+        for reason in record_keyed {
+            assert!(matches!(db.book(&with(reason, reason.as_str())).unwrap(), BookOutcome::Applied { .. }), "{reason:?}");
+        }
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().booked_user_msat, 50_000_000 - 9 * 10_000);
+        // Replayed after a second channel opened, a booked payment reads as booked, not as ambiguous.
+        db.save_books_peer_channels(UID, 2).unwrap();
+        for reason in record_keyed {
+            assert_eq!(db.book(&with(reason, reason.as_str())).unwrap(), BookOutcome::AlreadyBooked, "{reason:?}");
+        }
     }
 
     #[test]

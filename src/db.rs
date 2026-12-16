@@ -5316,17 +5316,20 @@ impl Database {
         if ledger_outcome.inserted {
             crate::audit::mirror_committed_ledger_event(&draft, ledger_outcome.event_id);
         }
-        let books_failed = match books {
-            Ok((_, entry)) => {
+        let (books_failed, ambiguous) = match books {
+            Ok((outcome, entry)) => {
                 booked_balance::mirror(entry);
-                None
+                (None, outcome == BookOutcome::ChannelAmbiguous)
             }
-            Err(error) => Some(error),
+            Err(error) => (Some(error), false),
         };
         // The books' own record of a skipped booking is logged without the lock, as it may write to this database.
         drop(conn);
         if let Some(error) = books_failed {
             booked_balance::log_skipped_books("book_claimed_top_up", &user_channel_id, &error);
+        }
+        if ambiguous {
+            booked_balance::log_channel_ambiguous("top_up_claimed", &user_channel_id, after.as_ref().map_or("", |row| row.1.as_str()));
         }
         Ok(Some(StabilityTopUpClaim {
             user_channel_id,
@@ -8952,7 +8955,7 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let uid = BOOKED_UID.to_string();
         db.save_channel("physical", &uid, 10.0, 10_000, 5_000, None).unwrap();
-        assert!(db.anchor_booked_balance(BOOKED_UID, "physical", 15_000_000, 100_000, ForwardCursor::default(), serde_json::json!({})).unwrap());
+        assert!(db.anchor_booked_balance(BOOKED_UID, "physical", 15_000_000, 100_000, 1, ForwardCursor::default(), serde_json::json!({})).unwrap());
         top_up_in_flight(&db, &uid);
         // The wallet paid 500 sats back while it was on the way: backing takes the rest, the user's side still gets all of it.
         assert_eq!(db.offset_stability_top_up_on_the_way(&uid, 500).unwrap(), 500);
@@ -8982,11 +8985,56 @@ mod tests {
     }
 
     #[test]
+    fn a_claimed_top_up_books_its_whole_amount_when_a_pay_back_offset_part_of_it() {
+        let db = Database::open_in_memory().unwrap();
+        let uid = BOOKED_UID.to_string();
+        db.save_channel("physical", &uid, 10.0, 10_000, 5_000, None).unwrap();
+        assert!(db.anchor_booked_balance(BOOKED_UID, "physical", 15_000_000, 100_000, 1, ForwardCursor::default(), serde_json::json!({})).unwrap());
+        top_up_in_flight(&db, &uid);
+        // 1,000 of the 2,500 sats came back before the claim: backing takes 1,500, the user's side still gets all 2,500.
+        assert_eq!(db.offset_stability_top_up_on_the_way(&uid, 1_000).unwrap(), 1_000);
+        assert_eq!(db.claim_stability_top_up("top-up", Some(2_500_000), None).unwrap().unwrap().booked_sats, 1_500);
+        let changes = booked_changes(&db);
+        assert_eq!(changes.len(), 1);
+        assert_eq!((&changes[0]["reason"], &changes[0]["delta_msat"]), (&serde_json::json!("top_up_claimed"), &serde_json::json!(2_500_000)));
+        assert_eq!(db.booked_balance(BOOKED_UID).unwrap().unwrap().booked_user_msat, 15_000_000 + 2_500_000);
+        assert_eq!(db.load_channel(&uid).unwrap().unwrap().backing_sats, 11_500);
+    }
+
+    #[test]
+    fn a_top_up_to_a_peer_with_two_channels_is_claimed_but_not_booked() {
+        let db = Database::open_in_memory().unwrap();
+        let uid = BOOKED_UID.to_string();
+        db.save_channel("physical", &uid, 10.0, 10_000, 5_000, None).unwrap();
+        assert!(db.anchor_booked_balance(BOOKED_UID, "physical", 15_000_000, 100_000, 2, ForwardCursor::default(), serde_json::json!({})).unwrap());
+        assert_eq!(db.booked_balance(BOOKED_UID).unwrap().unwrap().peer_channels, Some(2));
+        top_up_in_flight(&db, &uid);
+        let _capture = crate::audit::capture_test_guard();
+        crate::audit::enable_test_capture();
+        // The send names no channel, so the top-up may have reached the peer's other one: the claim lands, the books do not move.
+        assert_eq!(db.claim_stability_top_up("top-up", Some(2_500_000), None).unwrap().unwrap().booked_sats, 2_500);
+        let events = crate::audit::drain_test_capture();
+        crate::audit::disable_test_capture();
+        assert!(booked_changes(&db).is_empty());
+        assert_eq!(db.booked_balance(BOOKED_UID).unwrap().unwrap().booked_user_msat, 15_000_000);
+        assert_eq!(db.load_channel(&uid).unwrap().unwrap().backing_sats, 12_500);
+        let skipped: Vec<_> = events.iter().filter(|(name, _)| name == "BOOKED_BALANCE_SKIPPED").map(|(_, data)| (data["context"].clone(), data["reason"].clone(), data["channel_id"].clone())).collect();
+        assert_eq!(skipped, [(serde_json::json!("top_up_claimed"), serde_json::json!("channel_ambiguous"), serde_json::json!("physical"))]);
+        // Back to one channel, a payment named by its record is booked again.
+        db.save_books_peer_channels(BOOKED_UID, 1).unwrap();
+        assert!(db
+            .record_stability_top_up_in_flight("top-up-2", &uid, "physical", 2_500, 10.0, 12_500, 5_000, 2_500_000, "lsp_to_user", "counterparty")
+            .unwrap());
+        db.claim_stability_top_up("top-up-2", Some(2_500_000), None).unwrap().unwrap();
+        assert_eq!(db.booked_balance(BOOKED_UID).unwrap().unwrap().booked_user_msat, 15_000_000 + 2_500_000);
+    }
+
+    #[test]
     fn a_books_write_that_ends_the_claims_transaction_fails_the_claim_and_changes_nothing() {
         let db = Database::open_in_memory().unwrap();
         let uid = BOOKED_UID.to_string();
         db.save_channel("physical", &uid, 10.0, 10_000, 5_000, None).unwrap();
-        assert!(db.anchor_booked_balance(BOOKED_UID, "physical", 15_000_000, 100_000, ForwardCursor::default(), serde_json::json!({})).unwrap());
+        assert!(db.anchor_booked_balance(BOOKED_UID, "physical", 15_000_000, 100_000, 1, ForwardCursor::default(), serde_json::json!({})).unwrap());
         top_up_in_flight(&db, &uid);
         db.conn.lock().unwrap().execute_batch(
             "CREATE TRIGGER end_the_transaction BEFORE INSERT ON ledger_events WHEN NEW.event_type = 'BOOKED_BALANCE_CHANGED'
@@ -9923,7 +9971,7 @@ mod tests {
 
         // A splice-in by hand counts only while the value grows onto new funding and its note is newer than the books and every splice booked on them.
         let now = chrono::Utc::now().timestamp();
-        db.anchor_booked_balance(uid, channel_id, 50_000_000, 150_000, ForwardCursor::default(), serde_json::json!({})).unwrap();
+        db.anchor_booked_balance(uid, channel_id, 50_000_000, 150_000, 1, ForwardCursor::default(), serde_json::json!({})).unwrap();
         db.conn.lock().unwrap().execute("UPDATE booked_balances SET anchored_at_ms = ?1", params![(now - 7_200) * 1000]).unwrap();
         db.note_manual_splice_unless(&key, before, now - 10_800, |_| false).unwrap();
         assert!(!db.lsp_made_splice(uid, users, 150_000, 200_000).unwrap(), "a note older than the books is spent");
