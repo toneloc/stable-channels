@@ -370,10 +370,16 @@ mod tests {
         rusqlite::Connection::open(directory.join(crate::db::DB_FILENAME)).unwrap().execute_batch(
             "CREATE TRIGGER refuse BEFORE INSERT ON ledger_events BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
         ).unwrap();
-        assert!(record_event("DB_WRITE_FAILED", serde_json::json!({"error": "disk full"})).is_err());
+        // Other tests append to the same process-wide log, so the line is found by its own marker, not by position.
+        let marker = format!("disk full {:?}", std::time::SystemTime::now());
+        assert!(record_event("DB_WRITE_FAILED", serde_json::json!({"error": marker})).is_err());
         let log = std::fs::read_to_string(get_audit_log_path().unwrap()).unwrap();
-        let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
-        assert_eq!((last["event"].as_str(), last.get("ledger_id")), (Some("DB_WRITE_FAILED"), None), "mirrored without a ledger id");
+        let line: Value = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|line| line["data"]["error"] == marker.as_str())
+            .expect("the failed write is mirrored");
+        assert_eq!((line["event"].as_str(), line.get("ledger_id")), (Some("DB_WRITE_FAILED"), None), "mirrored without a ledger id");
         *AUDIT_LEDGER.lock().unwrap() = None;
     }
 

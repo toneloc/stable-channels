@@ -50,7 +50,8 @@ private object SpliceTxidAssignmentAbortedException : Exception()
 /**
  * Durable marker for an in-flight outgoing stability payment (single row, id = 1). An empty
  * paymentId means the keysend outcome is not yet known. plannedPaymentId is the id the keysend
- * gets, saved before it is sent; it is null on a marker saved by an older build.
+ * gets, saved before it is sent; userChannelId is the channel whose books it settles. Both are null
+ * on a marker saved by an older build.
  */
 data class PendingStabilitySend(
     val paymentId: String,
@@ -58,6 +59,7 @@ data class PendingStabilitySend(
     val price: Double,
     val createdAt: Long,
     val plannedPaymentId: String? = null,
+    val userChannelId: String? = null,
 )
 
 /** A verified SYNC_V1 the app kept because it arrived without a trusted price. */
@@ -140,16 +142,19 @@ class DatabaseService(context: Context) :
                     amount_msat INTEGER NOT NULL,
                     price REAL NOT NULL,
                     created_at INTEGER NOT NULL,
-                    planned_payment_id TEXT
+                    planned_payment_id TEXT,
+                    user_channel_id TEXT
                 )
             """
             )
-            if (pendingSendHasPlannedIdColumn(db)) return
-            try {
-                db.execSQL("ALTER TABLE pending_stability_send ADD COLUMN planned_payment_id TEXT")
-            } catch (e: SQLiteException) {
-                // Another open of this database added it first.
-                if (!pendingSendHasPlannedIdColumn(db)) throw e
+            for (column in listOf("planned_payment_id", "user_channel_id")) {
+                if (pendingSendHasColumn(db, column)) continue
+                try {
+                    db.execSQL("ALTER TABLE pending_stability_send ADD COLUMN $column TEXT")
+                } catch (e: SQLiteException) {
+                    // Another open of this database added it first.
+                    if (!pendingSendHasColumn(db, column)) throw e
+                }
             }
         }
 
@@ -199,10 +204,10 @@ class DatabaseService(context: Context) :
             }
         }
 
-        private fun pendingSendHasPlannedIdColumn(db: SQLiteDatabase): Boolean =
+        private fun pendingSendHasColumn(db: SQLiteDatabase, column: String): Boolean =
             db.rawQuery("PRAGMA table_info(pending_stability_send)", null).use { c ->
                 var found = false
-                while (!found && c.moveToNext()) found = c.getString(1) == "planned_payment_id"
+                while (!found && c.moveToNext()) found = c.getString(1) == column
                 found
             }
     }
@@ -2022,6 +2027,7 @@ class DatabaseService(context: Context) :
         userChannelId: String? = null,
         backingDeltaSats: Long? = null,
         settlementId: String? = null,
+        touchChannelTimestamp: Boolean = true,
     ): PaymentPersistenceResult {
         val db = writableDatabase
         // BEGIN IMMEDIATE acquires the write lock before the dedup SELECT, preventing
@@ -2134,10 +2140,16 @@ class DatabaseService(context: Context) :
                         ),
                     )
                 }
-                val stmt =
-                    db.compileStatement(
+                // Only the current channel's writes refresh updated_at; a recovered debit on an
+                // older channel must not move the background service's recency selection back to
+                // it.
+                val updateSql =
+                    if (touchChannelTimestamp) {
                         "UPDATE channels SET stable_sats = ?, updated_at = strftime('%s','now') WHERE user_channel_id = ?"
-                    )
+                    } else {
+                        "UPDATE channels SET stable_sats = ? WHERE user_channel_id = ?"
+                    }
+                val stmt = db.compileStatement(updateSql)
                 stmt.bindLong(1, newBacking)
                 stmt.bindString(2, ucid)
                 val rows = stmt.executeUpdateDelete()
@@ -2236,7 +2248,7 @@ class DatabaseService(context: Context) :
                     before != null &&
                     after != null &&
                     db.compileStatement(
-                            "UPDATE channels SET stable_sats = ?, updated_at = strftime('%s','now') WHERE user_channel_id = ? AND stable_sats = ?"
+                            "UPDATE channels SET stable_sats = ? WHERE user_channel_id = ? AND stable_sats = ?"
                         )
                         .use {
                             it.bindLong(1, before)
@@ -2271,7 +2283,12 @@ class DatabaseService(context: Context) :
      * single atomic step across processes. [plannedPaymentId] is the id the keysend will get, so a
      * sender that stops before saving the outcome leaves an exact id to recover by.
      */
-    fun claimPendingSend(amountMsat: Long, price: Double, plannedPaymentId: String): Boolean {
+    fun claimPendingSend(
+        amountMsat: Long,
+        price: Double,
+        plannedPaymentId: String,
+        userChannelId: String? = null,
+    ): Boolean {
         val db = writableDatabase
         db.execSQL("BEGIN IMMEDIATE")
         try {
@@ -2282,12 +2299,13 @@ class DatabaseService(context: Context) :
                 return false
             }
             db.execSQL(
-                "INSERT INTO pending_stability_send (id, payment_id, amount_msat, price, created_at, planned_payment_id) VALUES (1, '', ?, ?, ?, ?)",
+                "INSERT INTO pending_stability_send (id, payment_id, amount_msat, price, created_at, planned_payment_id, user_channel_id) VALUES (1, '', ?, ?, ?, ?, ?)",
                 arrayOf<Any?>(
                     amountMsat,
                     price,
                     System.currentTimeMillis() / 1000,
                     plannedPaymentId,
+                    userChannelId,
                 ),
             )
             db.execSQL("COMMIT")
@@ -2323,7 +2341,7 @@ class DatabaseService(context: Context) :
     fun loadPendingSend(): PendingStabilitySend? {
         val cursor =
             readableDatabase.rawQuery(
-                "SELECT payment_id, amount_msat, price, created_at, planned_payment_id FROM pending_stability_send WHERE id = 1",
+                "SELECT payment_id, amount_msat, price, created_at, planned_payment_id, user_channel_id FROM pending_stability_send WHERE id = 1",
                 null,
             )
         return cursor.use {
@@ -2334,6 +2352,7 @@ class DatabaseService(context: Context) :
                     price = it.getDouble(2),
                     createdAt = it.getLong(3),
                     plannedPaymentId = it.getStringOrNull(4),
+                    userChannelId = it.getStringOrNull(5),
                 )
             } else null
         }
