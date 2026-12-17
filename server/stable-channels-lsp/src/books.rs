@@ -278,6 +278,8 @@ pub(crate) fn check_books(
         accepted_backing_gap_msat,
         checked_at_ms: Some(now_ms),
         gap_kind,
+        // The caller records the books' own figure, which `booked_msat` here may include queued forwards in.
+        booked_msat: None,
     };
     (check, transition)
 }
@@ -348,14 +350,32 @@ pub(crate) fn splice_suspected(channel: &Channel, held_msat: u64, paying_msat: u
     shortfall_msat > SPLICE_ALLOWANCE_MSAT
 }
 
-/// Whether the user's listed side fell from the books by a splice-out of `delta_msat`, within the splice allowance; a splice-out the allowance covers is no evidence either way.
-pub(crate) fn user_side_fell_by(booked_before_msat: u64, live_user_msat: u64, delta_msat: u64) -> bool {
-    delta_msat > SPLICE_ALLOWANCE_MSAT && booked_before_msat.saturating_sub(live_user_msat) >= delta_msat - SPLICE_ALLOWANCE_MSAT
+/// Whether a side that moved by `moved_msat` moved by a splice part of `delta_msat`: no less than the part less the splice allowance, and no more than the part plus the allowance and the money on its way (`on_the_way_msat`); a part the allowance covers is no evidence either way.
+fn moved_by(moved_msat: u64, delta_msat: u64, on_the_way_msat: u64) -> bool {
+    delta_msat > SPLICE_ALLOWANCE_MSAT
+        && moved_msat >= delta_msat - SPLICE_ALLOWANCE_MSAT
+        && moved_msat <= delta_msat.saturating_add(SPLICE_ALLOWANCE_MSAT).saturating_add(on_the_way_msat)
 }
 
-/// Whether the user's listed side rose from the books by a splice-in of `delta_msat`, within the splice allowance; a splice-in the allowance covers is no evidence either way.
-pub(crate) fn user_side_rose_by(booked_before_msat: u64, live_user_msat: u64, delta_msat: u64) -> bool {
-    delta_msat > SPLICE_ALLOWANCE_MSAT && live_user_msat.saturating_sub(booked_before_msat) >= delta_msat - SPLICE_ALLOWANCE_MSAT
+/// Whether the user's listed side fell from the books by about a splice-out of `delta_msat`, as `moved_by` weighs it.
+pub(crate) fn user_side_fell_by(booked_before_msat: u64, live_user_msat: u64, delta_msat: u64, on_the_way_msat: u64) -> bool {
+    moved_by(booked_before_msat.saturating_sub(live_user_msat), delta_msat, on_the_way_msat)
+}
+
+/// Whether the user's listed side rose from the books by about a splice-in of `delta_msat`, as `moved_by` weighs it.
+pub(crate) fn user_side_rose_by(booked_before_msat: u64, live_user_msat: u64, delta_msat: u64, on_the_way_msat: u64) -> bool {
+    moved_by(live_user_msat.saturating_sub(booked_before_msat), delta_msat, on_the_way_msat)
+}
+
+/// Whether a change in channel value of `change_sats` is the LSP's queued splice-in of `queued_sats` alone. In both pins LDK adds that amount plus a drift: BDK's fee less LDK's own estimate (+2 sats in ldk-node's test), and change under its 294-sat P2WPKH dust limit plus that change's fee, which the splice allowance holds up to about 40 sat/vB.
+pub(crate) fn lsp_splice_in_alone(change_sats: i64, queued_sats: u64) -> bool {
+    let drift_sats = i128::from(change_sats) - i128::from(queued_sats);
+    (0..=i128::from(SPLICE_ALLOWANCE_MSAT / 1000)).contains(&drift_sats)
+}
+
+/// Whether the user's listed side neither fell from the books at its highest (`live_high_msat`) nor rose from them at its lowest (`live_low_msat`) by more than the splice allowance.
+pub(crate) fn user_side_held_still(booked_before_msat: u64, live_low_msat: u64, live_high_msat: u64) -> bool {
+    booked_before_msat.saturating_sub(live_high_msat) <= SPLICE_ALLOWANCE_MSAT && live_low_msat.saturating_sub(booked_before_msat) <= SPLICE_ALLOWANCE_MSAT
 }
 
 /// Whether LDK's totals for a channel are behind the cursor on either side, as after its store was restored; a channel with no record counts from zero.
@@ -792,19 +812,42 @@ mod tests {
     #[test]
     fn a_splice_out_is_the_users_only_when_their_side_fell_by_about_as_much() {
         // A 20,000-sat splice-out from books of 50,000 sats.
-        assert!(user_side_fell_by(50_000_000, 30_000_000, 20_000_000));
-        assert!(user_side_fell_by(50_000_000, 31_660_000, 20_000_000), "the allowance itself is allowed");
-        assert!(!user_side_fell_by(50_000_000, 31_660_001, 20_000_000));
-        assert!(!user_side_fell_by(50_000_000, 50_000_000, 20_000_000), "the user's side did not move");
-        assert!(!user_side_fell_by(50_000_000, 55_000_000, 20_000_000), "nor when it rose");
+        assert!(user_side_fell_by(50_000_000, 30_000_000, 20_000_000, 0));
+        assert!(user_side_fell_by(50_000_000, 31_660_000, 20_000_000, 0), "the allowance itself is allowed");
+        assert!(!user_side_fell_by(50_000_000, 31_660_001, 20_000_000, 0));
+        assert!(!user_side_fell_by(50_000_000, 50_000_000, 20_000_000, 0), "the user's side did not move");
+        assert!(!user_side_fell_by(50_000_000, 55_000_000, 20_000_000, 0), "nor when it rose");
     }
 
     #[test]
     fn a_splice_out_within_the_allowance_is_no_evidence_of_the_user() {
         // A drop the allowance covers says nothing, even when the user's side fell by all of it.
-        assert!(!user_side_fell_by(50_000_000, 48_340_000, 1_660_000), "the allowance itself");
-        assert!(!user_side_fell_by(50_000_000, 50_000_000, 1_000_000), "a smaller drop with no fall at all");
-        assert!(user_side_fell_by(50_000_000, 48_339_999, 1_660_001), "one msat above it is weighed as before");
+        assert!(!user_side_fell_by(50_000_000, 48_340_000, 1_660_000, 0), "the allowance itself");
+        assert!(!user_side_fell_by(50_000_000, 50_000_000, 1_000_000, 0), "a smaller drop with no fall at all");
+        assert!(user_side_fell_by(50_000_000, 48_339_999, 1_660_001, 0), "one msat above it is weighed as before");
+    }
+
+    #[test]
+    fn a_side_that_moved_by_much_more_than_the_part_does_not_pass_for_it() {
+        // A 20,000-sat part, with 2,000 sats on their way.
+        assert!(user_side_fell_by(50_000_000, 26_340_000, 20_000_000, 2_000_000), "the part, the allowance and the money on its way");
+        assert!(!user_side_fell_by(50_000_000, 26_339_999, 20_000_000, 2_000_000), "one msat more");
+        assert!(!user_side_fell_by(50_000_000, 0, 20_000_000, 2_000_000), "a fall of all of it");
+        assert!(user_side_rose_by(50_000_000, 73_660_000, 20_000_000, 2_000_000), "the same bound for a rise");
+        assert!(!user_side_rose_by(50_000_000, 73_660_001, 20_000_000, 2_000_000));
+        assert!(user_side_rose_by(50_000_000, 68_340_000, 20_000_000, 0), "and the lower bound as before");
+        assert!(!user_side_rose_by(50_000_000, 68_339_999, 20_000_000, 0));
+    }
+
+    #[test]
+    fn only_a_change_within_ldks_drift_over_the_queued_amount_is_the_lsps_splice_in_alone() {
+        assert!(lsp_splice_in_alone(50_000, 50_000), "the amount itself");
+        assert!(lsp_splice_in_alone(50_002, 50_000), "ldk-node's own +2");
+        assert!(lsp_splice_in_alone(51_660, 50_000), "the allowance itself");
+        assert!(!lsp_splice_in_alone(51_661, 50_000), "one sat more holds a part of the user's");
+        assert!(!lsp_splice_in_alone(49_999, 50_000), "less than the queued amount is not the LSP's alone");
+        assert!(!lsp_splice_in_alone(-20_000, 50_000), "a splice-out merged into it");
+        assert!(!lsp_splice_in_alone(80_300, 50_000), "a splice-in merged into it");
     }
 
     #[test]

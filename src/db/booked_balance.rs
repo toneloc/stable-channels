@@ -103,6 +103,8 @@ pub struct BooksCheck {
     pub checked_at_ms: Option<i64>,
     /// Which figure a gap is; None without one, or on a check saved before it was recorded.
     pub gap_kind: Option<GapKind>,
+    /// The booked figure this check was made against, so a reader can tell when a booking has moved the books since; None before the first check.
+    pub booked_msat: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,23 +163,44 @@ pub struct BookChange {
     pub cursor: Option<ForwardCursor>,
     pub channel_value_sats: Option<u64>,
     pub detail: serde_json::Value,
+    /// Open channels the user's node has with the LSP, from a listing made for this change; a change whose channel comes from a record books only at Some(1).
+    pub peer_channels: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BookOutcome {
     Applied { before_msat: u64, after_msat: u64 },
+    /// The evidence was booked before, or refused as `ChannelAmbiguous`.
     AlreadyBooked,
     NotAnchored,
-    /// The peer has other channels with the LSP, so a payment whose channel comes from a record may have used another; nothing is booked.
+    /// The peer has other channels with the LSP, so a payment whose channel comes from a record may have used another; nothing is booked, and its evidence is refused for good.
     ChannelAmbiguous,
+    /// The peer's channels could not be counted for a payment whose channel comes from a record; nothing is booked, and its evidence stays free for a later try.
+    PeerCountUnknown,
+}
+
+impl BookOutcome {
+    /// The reason a skipped booking is logged under, for an outcome that books nothing because of the peer's channels.
+    pub fn peer_skip_reason(self) -> Option<&'static str> {
+        match self {
+            Self::ChannelAmbiguous => Some("channel_ambiguous"),
+            Self::PeerCountUnknown => Some("peer_count_unknown"),
+            _ => None,
+        }
+    }
 }
 /// A ledger row appended in a transaction, to be mirrored to the audit log after the commit.
 type Committed = Option<(LedgerEventDraft, i64)>;
 
+/// The row of a change the books took; only these count as booked.
+const BOOKED_EVENT: &str = "BOOKED_BALANCE_CHANGED";
+/// The row that refuses a payment for good under its evidence key, written when the peer had a second channel at its booking.
+const REFUSED_EVENT: &str = "BOOKED_BALANCE_REFUSED";
+
 const COLUMNS: &str = "user_channel_id, channel_id, booked_user_msat, channel_value_sats,
     fwd_spent_msat, fwd_received_msat, fwd_spent_count, fwd_received_count,
     check_state, gap_direction, gap_msat, gap_first_seen_ms, gap_sightings, accepted_gap_msat,
-    checked_at_ms, closed_at, accepted_backing_gap_msat, gap_kind, peer_channels";
+    checked_at_ms, closed_at, accepted_backing_gap_msat, gap_kind, peer_channels, checked_booked_msat";
 fn create_table(conn: &Connection) -> SqliteResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS booked_balances (
@@ -201,7 +224,8 @@ fn create_table(conn: &Connection) -> SqliteResult<()> {
             closed_at INTEGER,
             accepted_backing_gap_msat INTEGER NOT NULL DEFAULT 0,
             gap_kind TEXT,
-            peer_channels INTEGER
+            peer_channels INTEGER,
+            checked_booked_msat INTEGER
         );",
     )
 }
@@ -252,6 +276,7 @@ fn read_row(row: &Row) -> SqliteResult<BookedBalance> {
             accepted_backing_gap_msat: to_u64(row.get(16)?),
             checked_at_ms: row.get(14)?,
             gap_kind: row.get::<_, Option<String>>(17)?.as_deref().and_then(GapKind::parse),
+            booked_msat: row.get::<_, Option<i64>>(19)?.map(to_u64),
         },
         closed_at: row.get(15)?,
         peer_channels: row.get::<_, Option<i64>>(18)?.map(to_u64),
@@ -323,6 +348,15 @@ fn open_row(conn: &Connection, uid: &str) -> SqliteResult<Option<(String, u64)>>
     Ok(row.map(|(channel_id, booked)| (channel_id, to_u64(booked))))
 }
 
+/// The open books of `uid` read with every column, so a table an earlier build created fails here and books nothing; None without the table or an open row.
+fn open_books(conn: &Connection, uid: &str) -> SqliteResult<Option<BookedBalance>> {
+    if !table_exists(conn)? {
+        return Ok(None);
+    }
+    conn.query_row(&format!("SELECT {COLUMNS} FROM booked_balances WHERE user_channel_id = ?1 AND closed_at IS NULL"), params![uid], read_row)
+        .optional()
+}
+
 /// The start of every ledger key a change of `reason` to these books is written under.
 fn key_prefix(uid: &str, reason: BookReason) -> String {
     format!("booked:{uid}:{}:", reason.as_str())
@@ -347,8 +381,8 @@ pub(crate) fn noted_since_books(conn: &Connection, uid: &str, made_at: i64) -> S
     let from = key_prefix(uid, BookReason::Splice);
     let to = format!("{};", from.trim_end_matches(':'));
     let last_splice_ms: Option<i64> = conn.query_row(
-        "SELECT MAX(occurred_at_ms) FROM ledger_events WHERE dedup_key >= ?1 AND dedup_key < ?2",
-        params![from, to],
+        "SELECT MAX(occurred_at_ms) FROM ledger_events WHERE dedup_key >= ?1 AND dedup_key < ?2 AND event_type = ?3",
+        params![from, to, BOOKED_EVENT],
         |row| row.get(0),
     )?;
     Ok(made_at >= anchored_at_ms / 1000 && last_splice_ms.is_none_or(|ms| made_at >= ms / 1000))
@@ -361,20 +395,39 @@ pub(crate) fn book_and_capture(
     now_ms: i64,
 ) -> SqliteResult<(BookOutcome, Committed)> {
     let uid = change.user_channel_id.to_string();
-    let Some((channel_id, before)) = open_row(conn, &uid)? else {
+    let Some(books) = open_books(conn, &uid)? else {
         return Ok((BookOutcome::NotAnchored, None));
     };
+    let (channel_id, before) = (books.channel_id, books.booked_user_msat);
     let key = format!("{}{}", key_prefix(&uid, change.reason), change.evidence);
     if change.reason.channel_from_record() {
-        // A payment already booked stays booked, whatever channels its peer has since.
+        // A payment already booked, or refused for a second channel, stays so whatever channels its peer has since.
         let booked: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM ledger_events WHERE dedup_key = ?1)", params![key], |row| row.get(0))?;
         if booked {
             return Ok((BookOutcome::AlreadyBooked, None));
         }
-        // A count not recorded is no proof of one channel either.
-        let peer_channels: Option<i64> = conn.query_row("SELECT peer_channels FROM booked_balances WHERE user_channel_id = ?1", params![uid], |row| row.get(0))?;
-        if peer_channels != Some(1) {
-            return Ok((BookOutcome::ChannelAmbiguous, None));
+        if let Some(count) = change.peer_channels.filter(|count| books.peer_channels != Some(*count)) {
+            conn.execute("UPDATE booked_balances SET peer_channels = ?2 WHERE user_channel_id = ?1", params![uid, to_i64(count)])?;
+        }
+        // Only a count listed for this change proves one channel, one stored by an earlier listing does not.
+        match change.peer_channels {
+            Some(1) => {}
+            // A later count may come after the other channel closed, so the refusal takes the evidence key and no later try books the payment.
+            Some(count) => {
+                let mut detail = serde_json::json!({
+                    "reason": change.reason.as_str(),
+                    "evidence": change.evidence,
+                    "delta_msat": change.delta_msat,
+                    "refused": "channel_ambiguous",
+                    "peer_channels": count,
+                });
+                merge_detail(&mut detail, &change.detail);
+                let row = draft(REFUSED_EVENT, "info", now_ms, Some(key), &uid, &channel_id, detail);
+                let appended = ledger::append_on_connection(conn, &row)?;
+                return Ok((BookOutcome::ChannelAmbiguous, appended.inserted.then_some((row, appended.event_id))));
+            }
+            // The count could not be made, so the evidence stays free for a later try.
+            None => return Ok((BookOutcome::PeerCountUnknown, None)),
         }
     }
     let wanted = i128::from(before) + i128::from(change.delta_msat);
@@ -391,14 +444,17 @@ pub(crate) fn book_and_capture(
         "channel_value_sats": change.channel_value_sats,
     });
     merge_detail(&mut detail, &change.detail);
-    let row = draft("BOOKED_BALANCE_CHANGED", "info", now_ms, Some(key), &uid, &channel_id, detail);
+    let row = draft(BOOKED_EVENT, "info", now_ms, Some(key), &uid, &channel_id, detail);
     let appended = ledger::append_on_connection(conn, &row)?;
     if !appended.inserted {
         return Ok((BookOutcome::AlreadyBooked, None));
     }
+    // A booking that moves the books leaves the last check made against other books, even when a later one moves them back.
     conn.execute(
-        "UPDATE booked_balances SET booked_user_msat = ?2, updated_at_ms = ?3 WHERE user_channel_id = ?1",
-        params![uid, to_i64(after), now_ms],
+        "UPDATE booked_balances SET booked_user_msat = ?2, updated_at_ms = ?3,
+             checked_booked_msat = CASE WHEN ?4 THEN NULL ELSE checked_booked_msat END
+         WHERE user_channel_id = ?1",
+        params![uid, to_i64(after), now_ms, change.delta_msat != 0],
     )?;
     if let Some(cursor) = &change.cursor {
         conn.execute(
@@ -464,14 +520,14 @@ pub(super) fn log_skipped_books(op: &str, user_channel_id: &str, error: &rusqlit
     );
 }
 
-/// Logs a booking left unmade because the user's node has other channels with the LSP, in the daemon's skipped-booking form: one record a day for each context and channel.
-pub(super) fn log_channel_ambiguous(context: &str, user_channel_id: &str, channel_id: &str) {
+/// Logs a booking left unmade for `reason`, because the user's node has other channels with the LSP or they could not be counted, in the daemon's skipped-booking form: one record a day for each context, reason and channel.
+pub(super) fn log_peer_skip(context: &str, reason: &str, user_channel_id: &str, channel_id: &str) {
     let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() / 86_400;
     crate::audit::audit_event(
         "BOOKED_BALANCE_SKIPPED",
         serde_json::json!({
-            "context": context, "reason": "channel_ambiguous", "user_channel_id": user_channel_id, "channel_id": channel_id,
-            "dedup_key": format!("lsp:books-skipped:{context}:channel_ambiguous:{channel_id}:{day}"),
+            "context": context, "reason": reason, "user_channel_id": user_channel_id, "channel_id": channel_id,
+            "dedup_key": format!("lsp:books-skipped:{context}:{reason}:{channel_id}:{day}"),
         }),
     );
 }
@@ -566,6 +622,22 @@ impl Database {
         self.book_all(&[change]).map(|outcomes| outcomes[0])
     }
 
+    /// Whether the books of `user_channel_id` already took the pay-back `payment_id`, signed or inferred.
+    pub fn pay_back_booked(&self, user_channel_id: u128, payment_id: &str) -> SqliteResult<bool> {
+        let uid = user_channel_id.to_string();
+        let conn = self.conn.lock().unwrap();
+        // A refusal holds the key as well, but the books never took its pay-back.
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ledger_events WHERE dedup_key IN (?1, ?2) AND event_type = ?3)",
+            params![
+                format!("{}{payment_id}", key_prefix(&uid, BookReason::SignedPayBack)),
+                format!("{}{payment_id}", key_prefix(&uid, BookReason::InferredPayBack)),
+                BOOKED_EVENT
+            ],
+            |row| row.get(0),
+        )
+    }
+
     /// Books every change in one transaction, so either all of them land or none does; their outcomes in order.
     pub fn book_all(&self, changes: &[&BookChange]) -> SqliteResult<Vec<BookOutcome>> {
         let mut conn = self.conn.lock().unwrap();
@@ -613,7 +685,7 @@ impl Database {
         tx.execute(
             "UPDATE booked_balances SET check_state = ?2, gap_direction = ?3, gap_msat = ?4,
                  gap_first_seen_ms = ?5, gap_sightings = ?6, accepted_gap_msat = ?7,
-                 checked_at_ms = ?8, updated_at_ms = ?9, accepted_backing_gap_msat = ?10, gap_kind = ?11
+                 checked_at_ms = ?8, updated_at_ms = ?9, accepted_backing_gap_msat = ?10, gap_kind = ?11, checked_booked_msat = ?12
              WHERE user_channel_id = ?1",
             params![
                 uid,
@@ -626,7 +698,8 @@ impl Database {
                 check.checked_at_ms,
                 now_ms,
                 to_i64(check.accepted_backing_gap_msat),
-                check.gap_kind.map(GapKind::as_str)
+                check.gap_kind.map(GapKind::as_str),
+                check.booked_msat.map(to_i64)
             ],
         )?;
         let mut entry = None;
@@ -671,6 +744,7 @@ mod tests {
             cursor: None,
             channel_value_sats: None,
             detail: serde_json::json!({}),
+            peer_channels: Some(1),
         }
     }
 
@@ -710,6 +784,40 @@ mod tests {
     }
 
     #[test]
+    fn a_change_no_record_names_is_booked_once_by_its_ledger_key_alone() {
+        let (_dir, db) = open();
+        anchor(&db, 50_000_000);
+        // Nothing looks a splice or a forward up by its key before writing it, so the ledger's own key is all that stops a second booking.
+        let splice = BookChange { reason: BookReason::Splice, channel_value_sats: Some(80_000), peer_channels: None, ..change(-20_000_000, "funding:1") };
+        let moved = ForwardCursor { spent_msat: 7_010_500, spent_count: 3, ..cursor() };
+        let forward = BookChange { reason: BookReason::ForwardOut, cursor: Some(moved), peer_channels: None, ..change(-10_500, "forward:1") };
+        for booking in [&splice, &forward] {
+            assert!(matches!(db.book(booking).unwrap(), BookOutcome::Applied { .. }), "{booking:?}");
+        }
+        let books = db.booked_balance(UID).unwrap().unwrap();
+        assert_eq!((books.booked_user_msat, books.channel_value_sats, books.cursor), (29_989_500, 80_000, moved));
+        for booking in [&splice, &forward] {
+            assert_eq!(db.book(booking).unwrap(), BookOutcome::AlreadyBooked, "{booking:?}");
+        }
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap(), books, "the second bookings moved nothing");
+        assert_eq!(events(&db, "BOOKED_BALANCE_CHANGED").len(), 2);
+    }
+
+    #[test]
+    fn a_pay_back_is_found_booked_by_its_payment_id_on_its_own_books() {
+        let (_dir, db) = open();
+        anchor(&db, 50_000_000);
+        assert!(!db.pay_back_booked(UID, "p1").unwrap());
+        db.book(&BookChange { reason: BookReason::SignedPayBack, ..change(-2_000_000, "p1") }).unwrap();
+        db.book(&BookChange { reason: BookReason::InferredPayBack, ..change(-1_000_000, "p2") }).unwrap();
+        db.book(&change(1_000_000, "p3")).unwrap();
+        assert!(db.pay_back_booked(UID, "p1").unwrap());
+        assert!(db.pay_back_booked(UID, "p2").unwrap());
+        assert!(!db.pay_back_booked(UID, "p3").unwrap(), "a payment to the user is no pay-back");
+        assert!(!db.pay_back_booked(UID + 1, "p1").unwrap(), "another channel's books");
+    }
+
+    #[test]
     fn booking_without_books_creates_no_table() {
         let (_dir, db) = open();
         assert_eq!(db.book(&change(-10_000, "p1")).unwrap(), BookOutcome::NotAnchored);
@@ -744,6 +852,7 @@ mod tests {
             accepted_backing_gap_msat: 0,
             checked_at_ms: Some(2_000),
             gap_kind: Some(GapKind::Balance),
+            booked_msat: Some(50_000_000),
         };
         db.save_books_check(UID, &watching, None).unwrap();
         assert_eq!(db.booked_balance(UID).unwrap().unwrap().check, watching);
@@ -753,6 +862,29 @@ mod tests {
             .unwrap();
         assert_eq!(db.booked_balance(UID).unwrap().unwrap().check, paused);
         assert_eq!(events(&db, "BOOKED_BALANCE_MISMATCH").len(), 1);
+    }
+
+    #[test]
+    fn a_booking_that_moves_the_books_leaves_the_last_check_made_against_other_books() {
+        let (_dir, db) = open();
+        anchor(&db, 50_000_000);
+        let checked = |db: &Database| db.booked_balance(UID).unwrap().unwrap().check.booked_msat;
+        let check = BooksCheck { direction: Some(GapDirection::Above), gap_msat: 3_000_000, checked_at_ms: Some(1_000), booked_msat: Some(50_000_000), ..Default::default() };
+        db.save_books_check(UID, &check, None).unwrap();
+        assert_eq!(checked(&db), Some(50_000_000));
+        // A change of nothing, a replay and a refusal leave the books where the check found them.
+        let splice = BookChange { reason: BookReason::Splice, channel_value_sats: Some(120_000), peer_channels: None, ..change(0, "funding:1") };
+        assert!(matches!(db.book(&splice).unwrap(), BookOutcome::Applied { .. }));
+        assert_eq!(db.book(&splice).unwrap(), BookOutcome::AlreadyBooked);
+        assert_eq!(db.book(&BookChange { peer_channels: Some(2), ..change(3_000_000, "refused") }).unwrap(), BookOutcome::ChannelAmbiguous);
+        assert_eq!(checked(&db), Some(50_000_000));
+        // Two bookings that cancel out bring the books back to the check's figure, but not its gap.
+        assert!(matches!(db.book(&change(3_000_000, "in")).unwrap(), BookOutcome::Applied { .. }));
+        assert_eq!(checked(&db), None);
+        db.save_books_check(UID, &BooksCheck { booked_msat: Some(53_000_000), ..check.clone() }, None).unwrap();
+        db.book_all(&[&change(3_000_000, "in-2"), &BookChange { reason: BookReason::ForwardOut, peer_channels: None, ..change(-3_000_000, "out-2") }]).unwrap();
+        let books = db.booked_balance(UID).unwrap().unwrap();
+        assert_eq!((books.booked_user_msat, books.check.booked_msat, books.check.gap_msat), (53_000_000, None, 3_000_000));
     }
 
     #[test]
@@ -838,35 +970,65 @@ mod tests {
     }
 
     #[test]
-    fn a_payment_named_by_a_record_is_not_booked_while_its_peer_has_other_channels() {
+    fn a_payment_named_by_a_record_is_booked_only_on_a_count_of_one_listed_for_it() {
         let (_dir, db) = open();
         anchor(&db, 50_000_000);
-        let with = |reason: BookReason, evidence: &str| BookChange { reason, ..change(-10_000, evidence) };
+        let with = |reason: BookReason, evidence: &str, peer_channels: Option<u64>| BookChange { reason, peer_channels, ..change(-10_000, evidence) };
         let record_keyed = [BookReason::TopUpClaimed, BookReason::LspPayment, BookReason::SignedPayBack, BookReason::InferredPayBack, BookReason::TradeFee];
         let from_the_htlc = [BookReason::ForwardOut, BookReason::ForwardIn, BookReason::ForwardCatchUp, BookReason::Splice];
-        db.save_books_peer_channels(UID, 2).unwrap();
-        assert_eq!(db.booked_balance(UID).unwrap().unwrap().peer_channels, Some(2));
+        // The stored count still says one channel, as it does until the next tick after a second one opens.
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().peer_channels, Some(1));
         for reason in record_keyed {
-            assert_eq!(db.book(&with(reason, reason.as_str())).unwrap(), BookOutcome::ChannelAmbiguous, "{reason:?}");
+            assert_eq!(db.book(&with(reason, reason.as_str(), Some(2))).unwrap(), BookOutcome::ChannelAmbiguous, "{reason:?}");
         }
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().peer_channels, Some(2), "the listed count is kept");
         assert_eq!(db.booked_balance(UID).unwrap().unwrap().booked_user_msat, 50_000_000);
         for reason in from_the_htlc {
-            assert!(matches!(db.book(&with(reason, reason.as_str())).unwrap(), BookOutcome::Applied { .. }), "{reason:?} names its own channel");
+            assert!(matches!(db.book(&with(reason, reason.as_str(), None)).unwrap(), BookOutcome::Applied { .. }), "{reason:?} names its own channel");
         }
-        // A count not recorded proves nothing either.
-        db.conn.lock().unwrap().execute("UPDATE booked_balances SET peer_channels = NULL", []).unwrap();
-        assert_eq!(db.book(&with(BookReason::TradeFee, "unknown-count")).unwrap(), BookOutcome::ChannelAmbiguous);
-        // One channel books as before; a skipped payment was never marked booked.
+        // A count that could not be listed proves nothing, whatever is stored, and is told apart from a second channel.
         db.save_books_peer_channels(UID, 1).unwrap();
         for reason in record_keyed {
-            assert!(matches!(db.book(&with(reason, reason.as_str())).unwrap(), BookOutcome::Applied { .. }), "{reason:?}");
+            assert_eq!(db.book(&with(reason, "unlisted", None)).unwrap(), BookOutcome::PeerCountUnknown, "{reason:?}");
         }
-        assert_eq!(db.booked_balance(UID).unwrap().unwrap().booked_user_msat, 50_000_000 - 9 * 10_000);
-        // Replayed after a second channel opened, a booked payment reads as booked, not as ambiguous.
+        db.conn.lock().unwrap().execute("UPDATE booked_balances SET peer_channels = NULL", []).unwrap();
+        assert_eq!(db.book(&with(BookReason::TradeFee, "unlisted", None)).unwrap(), BookOutcome::PeerCountUnknown, "nor does no count stored");
+        assert_eq!(events(&db, "BOOKED_BALANCE_CHANGED").len(), from_the_htlc.len(), "no refusal booked anything");
+        // Only a refusal for a second channel took its evidence, under its own row.
+        let refused: Vec<serde_json::Value> = events(&db, "BOOKED_BALANCE_REFUSED").iter().map(|row| serde_json::from_str(row).unwrap()).collect();
+        assert_eq!(refused.iter().map(|row| row["reason"].as_str().unwrap()).collect::<Vec<_>>(), record_keyed.map(BookReason::as_str));
+        assert!(refused.iter().all(|row| row["refused"] == "channel_ambiguous" && row["peer_channels"] == 2 && row["delta_msat"] == -10_000));
+        // One channel listed later books a payment whose count could not be made, never one refused for a second channel, which may have used it.
         db.save_books_peer_channels(UID, 2).unwrap();
         for reason in record_keyed {
-            assert_eq!(db.book(&with(reason, reason.as_str())).unwrap(), BookOutcome::AlreadyBooked, "{reason:?}");
+            assert_eq!(db.book(&with(reason, reason.as_str(), Some(1))).unwrap(), BookOutcome::AlreadyBooked, "{reason:?} was refused for good");
+            assert!(matches!(db.book(&with(reason, "unlisted", Some(1))).unwrap(), BookOutcome::Applied { .. }), "{reason:?}");
         }
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().booked_user_msat, 50_000_000 - 9 * 10_000);
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().peer_channels, Some(1));
+        // A refused pay-back is not in the books, so it does not read as booked.
+        assert!(!db.pay_back_booked(UID, BookReason::SignedPayBack.as_str()).unwrap());
+        assert!(!db.pay_back_booked(UID, BookReason::InferredPayBack.as_str()).unwrap());
+        assert!(db.pay_back_booked(UID, "unlisted").unwrap());
+        // Replayed after a second channel opened, or with no count, a booked payment reads as booked, not as ambiguous.
+        for (reason, peer_channels) in record_keyed.into_iter().flat_map(|reason| [(reason, Some(2)), (reason, None)]) {
+            assert_eq!(db.book(&with(reason, "unlisted", peer_channels)).unwrap(), BookOutcome::AlreadyBooked, "{reason:?} {peer_channels:?}");
+        }
+        assert_eq!(events(&db, "BOOKED_BALANCE_REFUSED").len(), record_keyed.len(), "a booked payment is never refused after");
+    }
+
+    #[test]
+    fn a_books_table_an_earlier_build_created_books_and_checks_nothing() {
+        let (_dir, db) = open();
+        anchor(&db, 50_000_000);
+        // The table as the build before the check kept its booked figure created it.
+        db.conn.lock().unwrap().execute_batch("ALTER TABLE booked_balances DROP COLUMN checked_booked_msat;").unwrap();
+        assert!(db.booked_balance(UID).is_err());
+        assert!(db.booked_balances().is_err());
+        for reason in [BookReason::LspPayment, BookReason::ForwardOut, BookReason::Splice] {
+            assert!(db.book(&BookChange { reason, ..change(-10_000, reason.as_str()) }).is_err(), "{reason:?}");
+        }
+        assert!(events(&db, "BOOKED_BALANCE_CHANGED").is_empty());
     }
 
     #[test]

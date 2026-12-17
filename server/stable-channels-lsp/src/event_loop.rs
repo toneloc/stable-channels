@@ -1311,7 +1311,7 @@ pub(crate) async fn dispatch_event(
                     }
                 }
                 // Safe to book directly: dispatch runs under lock_for_event, which has already saved any correction that would replace these books.
-                match mgr.settle_stability_top_up(payment_id, amount_msat, fee_paid_msat) {
+                match mgr.settle_stability_top_up(ldk, payment_id, amount_msat, fee_paid_msat).await {
                     Ok(crate::stable_manager::TopUpSettlement::NotOnTheWay) => {}
                     Ok(_) => settlement_handled = true,
                     Err(error) => {
@@ -1352,7 +1352,7 @@ pub(crate) async fn dispatch_event(
                     },
                 }
                 // Raises the user's books by what arrived; a top-up was already booked by its claim above.
-                crate::stable_manager::StableChannelManager::book_lsp_payment(db, payment_id, amount_msat);
+                crate::stable_manager::StableChannelManager::book_lsp_payment(db, ldk, &mgr.books_reads, payment_id, amount_msat).await;
             }
             if !settlement_handled {
                 stable_channels::audit::audit_event(

@@ -225,6 +225,7 @@ mod tests {
                 accepted_backing_gap_msat: 0,
                 checked_at_ms: Some(1_764_200_060_000),
                 gap_kind: Some(GapKind::Backing),
+                booked_msat: Some(50_000_700),
             },
             closed_at: None,
             peer_channels: Some(1),
