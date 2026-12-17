@@ -31,6 +31,7 @@ class StablePositionViewTest {
         val state = mock(AppState::class.java)
         `when`(state.priceService).thenReturn(prices)
         `when`(state.stableChannel).thenReturn(MutableStateFlow(channel))
+        `when`(state.hasAuthoritativeBacking).thenReturn(MutableStateFlow(true))
         `when`(state.lightningBalanceSats).thenReturn(lightning)
 
         compose.setContent { MaterialTheme { StablePositionView(state) } }

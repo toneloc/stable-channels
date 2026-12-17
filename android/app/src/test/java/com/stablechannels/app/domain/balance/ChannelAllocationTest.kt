@@ -50,6 +50,21 @@ class ChannelAllocationTest {
     }
 
     @Test
+    fun `over-stabilized outbound anchor channel sums to claimable lightning balance`() {
+        val allocation =
+            ChannelAllocation.forChannel(
+                stableUSD = 150.0,
+                lightningBalanceSats = 149_056L,
+                btcPrice = 100_000.0,
+                backingSats = 150_000L,
+            )
+
+        assertEquals(149_056L, allocation.stableSats)
+        assertEquals(0L, allocation.nativeSats)
+        assertEquals(149_056L, allocation.stableSats + allocation.nativeSats)
+    }
+
+    @Test
     fun `backing sats override preserved when expected usd is zero`() {
         val allocation =
             ChannelAllocation.forChannel(
@@ -64,13 +79,29 @@ class ChannelAllocationTest {
     }
 
     @Test
-    fun `falls back to mark to market when usd target is positive and backing not loaded yet`() {
+    fun `recorded zero backing stays zero even when expected usd is positive`() {
         val allocation =
             ChannelAllocation.forChannel(
                 stableUSD = 50.0,
                 lightningBalanceSats = 150_000L,
                 btcPrice = 100_000.0,
                 backingSats = 0L,
+                hasBackingSats = true,
+            )
+
+        assertEquals(0L, allocation.stableSats)
+        assertEquals(150_000L, allocation.nativeSats)
+    }
+
+    @Test
+    fun `falls back to mark to market when backing sats is missing from launch cache`() {
+        val allocation =
+            ChannelAllocation.forChannel(
+                stableUSD = 50.0,
+                lightningBalanceSats = 150_000L,
+                btcPrice = 100_000.0,
+                backingSats = 0L,
+                hasBackingSats = false,
             )
 
         assertEquals(50_000L, allocation.stableSats)
@@ -85,6 +116,7 @@ class ChannelAllocationTest {
                 lightningBalanceSats = 40_000L,
                 btcPrice = 100_000.0,
                 backingSats = 0L,
+                hasBackingSats = false,
             )
 
         assertEquals(40_000L, allocation.stableSats)

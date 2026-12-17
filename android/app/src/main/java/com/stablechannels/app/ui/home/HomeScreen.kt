@@ -73,6 +73,7 @@ fun HomeScreen(
     val lightningSats by appState.lightningBalanceSats.collectAsState()
     val btcPrice by appState.priceService.currentPrice.collectAsState()
     val sc by appState.stableChannel.collectAsState()
+    val hasAuthoritativeBacking by appState.hasAuthoritativeBacking.collectAsState()
     val lastRxTxid by appState.lastReceiveTxid.collectAsState()
     val lastCloseTxid by appState.lastCloseTxid.collectAsState()
     val statusMessage by appState.statusMessage.collectAsState()
@@ -274,6 +275,7 @@ fun HomeScreen(
                     lightningBalanceSats = lightningSats,
                     btcPrice = btcPrice,
                     backingSats = sc.backingSats,
+                    hasBackingSats = hasAuthoritativeBacking,
                 )
             BalanceBar(
                 stableUSD = sc.expectedUSD.amount,

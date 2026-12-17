@@ -138,6 +138,18 @@ final class ChannelAllocationTests: XCTestCase {
         }
     }
 
+    func testZeroBackingOverrideStaysZeroWhenStableUSDPositive() {
+        let allocation = ChannelAllocation(
+            stableUSD: 50.0,
+            lightningBalanceSats: 150_000,
+            btcPrice: 100_000.0,
+            backingSatsOverride: 0
+        )
+
+        XCTAssertEqual(allocation.stableSats, 0)
+        XCTAssertEqual(allocation.nativeSats, 150_000)
+    }
+
     func testSplitBrainPreventionWithBackingSatsOverride() {
         // $100 target, 100,000 channel sats, 100,000 backing sats, $110,000/BTC.
         let withOverride = ChannelAllocation(
