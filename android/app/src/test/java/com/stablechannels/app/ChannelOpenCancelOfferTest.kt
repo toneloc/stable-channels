@@ -54,7 +54,9 @@ class ChannelOpenCancelOfferTest {
         // Built first: a mock cannot be stubbed inside another mock's stubbing.
         val channel = mock(ChannelDetails::class.java)
         `when`(channel.userChannelId).thenReturn("42")
-        `when`(channel.counterpartyNodeId).thenReturn("02" + "11".repeat(32))
+        val counterparty = mock(org.lightningdevkit.ldknode.ChannelCounterparty::class.java)
+        `when`(counterparty.nodeId).thenReturn("02" + "11".repeat(32))
+        `when`(channel.counterparty).thenReturn(counterparty)
         val status = mock(NodeStatus::class.java)
         `when`(status.latestOnchainWalletSyncTimestamp).thenReturn(1_000uL)
         val node = mock(Node::class.java)

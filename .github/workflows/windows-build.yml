@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build:
     name: Windows Executable
-    if: startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, 'build')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, 'build')
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -36,7 +36,7 @@ jobs:
 
       # ---- Build ------------------------------------------------------------
       - name: Cargo build (release)
-        run: cargo build --release --bin stable-channels --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --bin stable-channels --target x86_64-pc-windows-msvc
 
       # ---- Optional stripping to shrink binary ------------------------------
       - name: Strip symbols

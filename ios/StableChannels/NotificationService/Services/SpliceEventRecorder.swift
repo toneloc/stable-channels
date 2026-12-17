@@ -79,24 +79,37 @@ enum SpliceEventRecorder {
     /// exactly one row: an ambiguous match captures nothing rather than guess.
     /// - exact: a row already carrying this txid (also recognizes terminal replays without
     ///   reviving them).
-    /// - tracked: a NULL-txid operation on the same channel. LDK keeps the channel id across a
-    ///   splice, so a ready event must also prove funding moved off the saved outpoint, or an
-    ///   initial channel-ready replay would look like a splice. A `pending` operation is preferred
-    ///   over `expired` ones, so an overdue attempt left behind by a retry cannot make the retry
+    /// - alias: a ready event selects funding already negotiated for this operation.
+    /// - tracked: a negotiation for a NULL-txid operation on the same channel. A `pending`
+    ///   operation is preferred over `expired` ones, so an overdue attempt cannot make a retry
     ///   ambiguous.
     /// - legacy: rows created before operation identity was persisted, scoped to the saved channel.
     ///
-    /// Only the exact tier runs for the LSP's splice: when the caller knows it is the LSP's (?7), or
-    /// its funding is an LSP splice already recorded. A Move still waiting for its transaction is
-    /// then not given the LSP's, while a replay of the user's own negotiation is still recognised.
-    static let insertEventSQL = """
-    WITH
+    /// LDK also sends ChannelReady when only the peer contributed. Ready events can select known
+    /// funding. A Move still waiting for its txid requires a negotiation that it can claim.
+    private static let knownFundingCTEs = """
     exact AS (
         SELECT p.id FROM payments p LEFT JOIN splice_operations s ON s.payment_row_id = p.id
         WHERE p.txid = ?5 AND p.payment_type IN \(spliceTypesSQL)
-          AND (s.user_channel_id IS NULL OR s.user_channel_id = ?3)
+          AND (s.payment_row_id IS NULL OR (s.user_channel_id = ?3 AND s.channel_id = ?4))
         LIMIT 2
     ),
+    alias AS (
+        SELECT DISTINCT e.payment_row_id AS id FROM splice_events e
+        WHERE ?2 = 'ready' AND e.event_type = 'negotiated' AND e.txid = ?5
+          AND e.user_channel_id = ?3 AND e.channel_id = ?4 AND e.payment_row_id IS NOT NULL
+        LIMIT 2
+    )
+    """
+
+    private static let knownFundingCases = """
+        WHEN EXISTS (SELECT 1 FROM exact) THEN (SELECT CASE WHEN COUNT(*) = 1 THEN MAX(id) END FROM exact)
+        WHEN EXISTS (SELECT 1 FROM alias) THEN (SELECT CASE WHEN COUNT(*) = 1 THEN MAX(id) END FROM alias)
+    """
+
+    static let insertEventSQL = """
+    WITH
+    \(knownFundingCTEs),
     \(trackedCTE),
     legacy AS (
         SELECT p.id FROM payments p
@@ -108,11 +121,53 @@ enum SpliceEventRecorder {
     )
     INSERT OR IGNORE INTO splice_events (event_key, event_type, user_channel_id, channel_id, txid, vout, payment_row_id)
     SELECT ?1, ?2, ?3, ?4, ?5, ?6, CASE
-        WHEN EXISTS (SELECT 1 FROM exact) THEN (SELECT CASE WHEN COUNT(*) = 1 THEN MAX(id) END FROM exact)
-        WHEN ?7 = 1 OR EXISTS (SELECT 1 FROM lsp_splices l WHERE l.txid = ?5) THEN NULL
+        \(knownFundingCases)
+        WHEN ?2 != 'negotiated' OR ?7 = 1 OR EXISTS (SELECT 1 FROM lsp_splices l WHERE l.txid = ?5) THEN NULL
         WHEN EXISTS (SELECT 1 FROM tracked) THEN (SELECT CASE WHEN COUNT(*) = 1 THEN MAX(id) END FROM preferred)
         ELSE (SELECT CASE WHEN COUNT(*) = 1 THEN MAX(id) END FROM legacy)
     END
+    """
+
+    /// An unseen RBF negotiation belongs only to the one active operation on this exact channel,
+    /// anchored by its prior negotiation and the node's current funding (?10). Existing receipts
+    /// are aliases: redelivery never moves the operation back to an older candidate.
+    static let captureReplacementSQL = """
+    WITH candidates AS (
+        SELECT p.id FROM payments p JOIN splice_operations o ON o.payment_row_id = p.id
+        WHERE (?2 = 'negotiated' OR (?2 = 'ready' AND EXISTS (
+                  SELECT 1 FROM splice_events prior WHERE prior.event_type = 'negotiated'
+                    AND prior.txid = ?5 AND prior.user_channel_id = ?3 AND prior.channel_id = ?4)))
+          AND ?7 = 0 AND ?5 IS NOT NULL AND ?10 IS NOT NULL
+          AND p.status = 'pending' AND p.txid IS NOT NULL AND p.txid != ?5
+          AND o.user_channel_id = ?3 AND o.channel_id = ?4
+          AND (o.previous_funding_txid = ?10 OR ?5 = ?10)
+          AND EXISTS (SELECT 1 FROM splice_events e WHERE e.payment_row_id = p.id
+                      AND e.event_type = 'negotiated' AND e.txid = p.txid)
+          AND NOT EXISTS (SELECT 1 FROM splice_events e WHERE e.payment_row_id = p.id AND e.event_type = 'ready')
+          AND NOT EXISTS (SELECT 1 FROM splice_events e WHERE e.event_type = 'closed'
+                          AND e.user_channel_id = ?3 AND e.channel_id = ?4)
+          AND NOT EXISTS (SELECT 1 FROM lsp_splices l WHERE l.txid = ?5)
+          AND NOT EXISTS (SELECT 1 FROM payments other WHERE other.txid = ?5)
+          AND (SELECT COUNT(*) FROM payments other JOIN splice_operations op ON op.payment_row_id = other.id
+               WHERE other.status = 'pending' AND op.user_channel_id = ?3 AND op.channel_id = ?4) = 1
+        LIMIT 2
+    )
+    UPDATE splice_events SET payment_row_id = (SELECT CASE WHEN COUNT(*) = 1 THEN MAX(id) END FROM candidates)
+    WHERE event_key = ?1 AND payment_row_id IS NULL
+    """
+
+    /// Preserve row identity, amount and accounting. A first ChannelReady can select any previously
+    /// negotiated candidate that actually won; a later replay cannot replace already-locked funding.
+    static let replaceFundingSQL = """
+    UPDATE payments SET txid = ?5, confirmations = 0, tx_block_height = NULL
+    WHERE status = 'pending' AND txid IS NOT NULL AND txid != ?5
+      AND ?2 IN ('negotiated', 'ready')
+      AND id = (SELECT payment_row_id FROM splice_events WHERE event_key = ?1)
+      AND EXISTS (SELECT 1 FROM splice_operations o WHERE o.payment_row_id = payments.id
+                  AND o.user_channel_id = ?3 AND o.channel_id = ?4 AND o.previous_funding_txid != ?5)
+      AND NOT EXISTS (SELECT 1 FROM payments other WHERE other.txid = ?5)
+      AND NOT EXISTS (SELECT 1 FROM splice_events e WHERE e.payment_row_id = payments.id
+                      AND e.event_type = 'ready' AND e.event_key != ?1)
     """
 
     /// The tracked tier: NULL-txid operations on the event's channel, and the ones preferred among
@@ -121,11 +176,10 @@ enum SpliceEventRecorder {
     tracked AS (
         SELECT p.id, p.status = 'pending' AS live
         FROM payments p JOIN splice_operations s ON s.payment_row_id = p.id
-        WHERE p.status IN ('pending', 'expired') AND p.txid IS NULL
+        WHERE ?2 = 'negotiated'
+          AND p.status IN ('pending', 'expired') AND p.txid IS NULL
           AND s.user_channel_id = ?3 AND s.channel_id = ?4
-          AND CASE WHEN ?2 = 'ready'
-              THEN s.previous_funding_txid IS NOT NULL AND (?5 IS NULL OR s.previous_funding_txid != ?5)
-              ELSE s.previous_funding_txid IS NULL OR s.previous_funding_txid != ?5 END
+          AND (s.previous_funding_txid IS NULL OR s.previous_funding_txid != ?5)
     ),
     preferred AS (
         SELECT id FROM tracked WHERE live = (SELECT MAX(live) FROM tracked) LIMIT 2
@@ -149,8 +203,9 @@ enum SpliceEventRecorder {
     WHERE ?2 = 'negotiated' AND ?5 IS NOT NULL
       AND EXISTS (SELECT 1 FROM splice_events WHERE event_key = ?1 AND payment_row_id IS NULL)
       AND (?7 = 1 OR NOT EXISTS (
-          SELECT 1 FROM payments
-          WHERE status IN ('pending', 'expired') AND txid IS NULL AND payment_type IN \(spliceTypesSQL)
+          SELECT 1 FROM payments p LEFT JOIN splice_operations o ON o.payment_row_id = p.id
+          WHERE p.status IN ('pending', 'expired') AND p.payment_type IN \(spliceTypesSQL)
+            AND (p.txid IS NULL OR (p.status = 'pending' AND o.user_channel_id = ?3 AND o.channel_id = ?4))
       ))
     """
 
@@ -220,10 +275,13 @@ enum SpliceEventRecorder {
         """
     }
 
-    /// A replayed ready event may carry funding its first receipt lacked.
+    /// Resolve an outpoint-less ready receipt only against funding already known to the payment.
     static let attachFundingSQL = """
-    UPDATE splice_events SET txid = ?5, vout = ?6
-    WHERE event_key = ?1 AND txid IS NULL AND ?5 IS NOT NULL
+    WITH \(knownFundingCTEs)
+    UPDATE splice_events SET txid = ?5, vout = ?6, payment_row_id = CASE
+        \(knownFundingCases)
+    END
+    WHERE event_key = ?1 AND ?2 = 'ready' AND txid IS NULL AND ?5 IS NOT NULL
     """
 
     /// Each captured, still-unassigned operation with the txid its latest event carries.

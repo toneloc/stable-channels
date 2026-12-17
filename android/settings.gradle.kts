@@ -12,8 +12,8 @@ dependencyResolutionManagement {
         mavenCentral()
         // ldk-node-android binding, pulled from the toneloc/ldk-node fork's
         // GitHub release (mirrors how iOS pulls the xcframework via SwiftPM).
-        // Resolves org.lightningdevkit:ldk-node-android:0.7.5@aar ->
-        //   https://github.com/toneloc/ldk-node/releases/download/v0.7.5/ldk-node-android-0.7.5.aar
+        // Resolves org.lightningdevkit:ldk-node-android:<version>@aar ->
+        //   https://github.com/toneloc/ldk-node/releases/download/v<version>/ldk-node-android-<version>.aar
         ivy {
             url = uri("https://github.com/toneloc/ldk-node/releases/download")
             patternLayout {

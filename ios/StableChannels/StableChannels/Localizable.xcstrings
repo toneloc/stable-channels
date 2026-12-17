@@ -28957,6 +28957,17 @@
         }
       }
     },
+    "status_waiting_channel_lock" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Waiting for channel lock"
+          }
+        }
+      }
+    },
     "status_waiting_lsp" : {
       "extractionState" : "manual",
       "localizations" : {

@@ -864,6 +864,25 @@ impl Database {
         // reconciled/newest row under the real payment id.
         ensure_unique_payment_ids(&conn)?;
 
+        // Desktop splice identity survives restart and RBF without moving an unrelated
+        // latest payment row. Funding aliases also make late events harmless.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS desktop_splice_operations (
+                payment_row_id INTEGER PRIMARY KEY REFERENCES payments(id),
+                user_channel_id TEXT NOT NULL,
+                base_funding_txo TEXT NOT NULL,
+                current_funding_txo TEXT,
+                terminated INTEGER NOT NULL DEFAULT 0,
+                submitted INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS desktop_splice_funding (
+                funding_txo TEXT PRIMARY KEY,
+                payment_row_id INTEGER NOT NULL REFERENCES desktop_splice_operations(payment_row_id)
+             );",
+        )?;
+        let _ = conn.execute("ALTER TABLE desktop_splice_operations ADD COLUMN terminated INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE desktop_splice_operations ADD COLUMN submitted INTEGER NOT NULL DEFAULT 0", []);
+
         // On-chain transactions table - stores on-chain tx history
         conn.execute(
             "CREATE TABLE IF NOT EXISTS onchain_txs (
@@ -3318,14 +3337,16 @@ impl Database {
         Ok(exists)
     }
 
-    /// Complete the payment carrying this txid. LDK's confirmed status is authoritative, so it
+    /// Complete a non-splice payment carrying this txid. LDK's confirmed status is authoritative, so it
     /// may recover a row that a prior mempool eviction marked failed before the same transaction
-    /// was rebroadcast. Returns true if a row transitioned.
+    /// was rebroadcast. Splices instead wait for ChannelReady for their exact funding transaction.
+    /// Returns true if a row transitioned.
     pub fn complete_payment_by_txid(&self, txid: &str) -> SqliteResult<bool> {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute(
             "UPDATE payments SET status = 'completed'
-             WHERE txid = ?1 AND status IN ('pending', 'failed')",
+             WHERE txid = ?1 AND status IN ('pending', 'failed')
+                 AND payment_type NOT IN ('splice_in', 'splice_out')",
             params![txid],
         )?;
         Ok(changed > 0)
@@ -4419,7 +4440,237 @@ impl Database {
         Ok(rows)
     }
 
-    /// Set txid on the most recent pending splice_in payment (recorded before txid was known)
+    /// Persist a desktop splice's operation identity before submitting it to LDK.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_desktop_splice(
+        &self,
+        user_channel_id: &str,
+        base_funding_txo: &str,
+        direction: &str,
+        amount_msat: u64,
+        amount_usd: Option<f64>,
+        btc_price: Option<f64>,
+        address: Option<&str>,
+    ) -> SqliteResult<i64> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM desktop_splice_operations o JOIN payments p ON p.id = o.payment_row_id
+             WHERE o.user_channel_id = ?1 AND o.terminated = 0 AND p.status IN ('pending', 'failed'))",
+            params![user_channel_id], |row| row.get(0),
+        )?;
+        if active || !matches!(direction, "in" | "out") || base_funding_txo.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName("splice operation already pending or missing identity".into()));
+        }
+        let (kind, payment_direction) = if direction == "in" { ("splice_in", "received") } else { ("splice_out", "sent") };
+        tx.execute(
+            "INSERT INTO payments (payment_type, direction, amount_msat, amount_usd, btc_price, status, address, user_channel_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7)",
+            params![kind, payment_direction, amount_msat as i64, amount_usd, btc_price, address, user_channel_id],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO desktop_splice_operations (payment_row_id, user_channel_id, base_funding_txo) VALUES (?1, ?2, ?3)",
+            params![id, user_channel_id, base_funding_txo],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Bind a negotiated funding output to its exact pending operation. A remembered
+    /// old output is returned as stale and cannot replace a newer association.
+    pub fn associate_desktop_splice_funding(
+        &self,
+        user_channel_id: &str,
+        live_funding_txo: Option<&str>,
+        funding_txo: &str,
+        txid: &str,
+    ) -> SqliteResult<Option<DesktopSpliceFunding>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let known = tx.query_row(
+            "SELECT o.payment_row_id, p.payment_type, o.current_funding_txo = ?2 AND o.terminated = 0 AND p.status != 'completed'
+             FROM desktop_splice_funding f JOIN desktop_splice_operations o ON o.payment_row_id = f.payment_row_id
+             JOIN payments p ON p.id = o.payment_row_id
+             WHERE o.user_channel_id = ?1 AND f.funding_txo = ?2",
+            params![user_channel_id, funding_txo],
+            |row| Ok(DesktopSpliceFunding {
+                payment_row_id: row.get(0)?,
+                direction: if row.get::<_, String>(1)? == "splice_in" { "in" } else { "out" }.into(),
+                is_current: row.get(2)?,
+            }),
+        ).optional()?;
+        if known.is_some() { return Ok(known); }
+
+        // Exact base funding is the operation boundary. If the splice already locked,
+        // its output can be live, but it cannot also be the operation's starting funding.
+        let candidates = {
+            let mut stmt = tx.prepare(
+                "SELECT o.payment_row_id, p.payment_type FROM desktop_splice_operations o
+                 JOIN payments p ON p.id = o.payment_row_id
+                 WHERE o.user_channel_id = ?1 AND o.terminated = 0 AND p.status IN ('pending', 'failed')
+                   AND o.base_funding_txo != ?3 AND (o.base_funding_txo = ?2 OR ?2 = ?3)",
+            )?;
+            let rows = stmt.query_map(params![user_channel_id, live_funding_txo, funding_txo],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<SqliteResult<Vec<_>>>()?;
+            rows
+        };
+        // An operation that expired unnegotiated was never proved abandoned. If LDK accepted
+        // that exact request (`submitted`), it can still own a late negotiation. An active Move
+        // based on the negotiated output started after this splice locked, so it cannot own it.
+        let candidates = if candidates.is_empty() {
+            let expired = tx.query_row(
+                "SELECT o.payment_row_id, p.payment_type FROM desktop_splice_operations o
+                 JOIN payments p ON p.id = o.payment_row_id
+                 WHERE o.user_channel_id = ?1 AND o.terminated = 2 AND o.submitted = 1
+                   AND p.status IN ('pending', 'failed')
+                   AND o.base_funding_txo != ?3 AND (o.base_funding_txo = ?2 OR ?2 = ?3)
+                   AND NOT EXISTS (SELECT 1 FROM desktop_splice_operations a JOIN payments ap ON ap.id = a.payment_row_id
+                       WHERE a.user_channel_id = ?1 AND a.terminated = 0 AND ap.status IN ('pending', 'failed')
+                         AND a.base_funding_txo != ?3)
+                 ORDER BY o.payment_row_id DESC LIMIT 1",
+                params![user_channel_id, live_funding_txo, funding_txo],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            ).optional()?;
+            if let Some((id, _)) = expired.as_ref() {
+                tx.execute("UPDATE desktop_splice_operations SET terminated = 0 WHERE payment_row_id = ?1", params![id])?;
+            }
+            expired.into_iter().collect()
+        } else {
+            candidates
+        };
+        let [(id, kind)] = candidates.as_slice() else { return Ok(None) };
+        tx.execute("INSERT INTO desktop_splice_funding (funding_txo, payment_row_id) VALUES (?1, ?2)", params![funding_txo, id])?;
+        tx.execute("UPDATE desktop_splice_operations SET current_funding_txo = ?1 WHERE payment_row_id = ?2", params![funding_txo, id])?;
+        // The operation's payment ID and accounting marker are immutable across RBF.
+        tx.execute("UPDATE payments SET txid = ?1, payment_id = COALESCE(payment_id, ?1), confirmations = 0, status = 'pending' WHERE id = ?2", params![txid, id])?;
+        let result = DesktopSpliceFunding { payment_row_id: *id, direction: if kind == "splice_in" { "in" } else { "out" }.into(), is_current: true };
+        tx.commit()?;
+        Ok(Some(result))
+    }
+
+    pub fn desktop_splice_has_negotiated_funding(&self, user_channel_id: &str) -> SqliteResult<bool> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM desktop_splice_operations o JOIN payments p ON p.id = o.payment_row_id
+             WHERE o.user_channel_id = ?1 AND o.terminated = 0 AND p.status IN ('pending', 'failed') AND o.current_funding_txo IS NOT NULL)",
+            params![user_channel_id], |row| row.get(0),
+        )
+    }
+
+    /// The first ChannelReady chooses the winning candidate, which may be an older
+    /// transaction that confirmed before its replacement. Completion is irreversible.
+    pub fn complete_desktop_splice(&self, user_channel_id: &str, funding_txo: &str) -> SqliteResult<Option<i64>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let id = tx.query_row(
+            "SELECT o.payment_row_id FROM desktop_splice_operations o
+             JOIN desktop_splice_funding f ON f.payment_row_id = o.payment_row_id
+             JOIN payments p ON p.id = o.payment_row_id
+             WHERE o.user_channel_id = ?1 AND f.funding_txo = ?2 AND o.terminated = 0 AND p.status IN ('pending', 'failed')",
+            params![user_channel_id, funding_txo], |row| row.get::<_, i64>(0),
+        ).optional()?;
+        if let Some(id) = id {
+            let (txid, _) = funding_txo.rsplit_once(':')
+                .ok_or_else(|| rusqlite::Error::InvalidParameterName("invalid funding output".into()))?;
+            tx.execute("UPDATE desktop_splice_operations SET current_funding_txo = ?1 WHERE payment_row_id = ?2", params![funding_txo, id])?;
+            tx.execute("UPDATE payments SET txid = ?1, status = 'completed' WHERE id = ?2", params![txid, id])?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// LDK accepted this exact request. Only then can a negotiation that arrives after the
+    /// operation expired be its own (see `associate_desktop_splice_funding`).
+    pub fn mark_desktop_splice_submitted(&self, payment_row_id: i64) -> SqliteResult<usize> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE desktop_splice_operations SET submitted = 1 WHERE payment_row_id = ?1",
+            params![payment_row_id],
+        )
+    }
+
+    /// Pending splice rows from before operations were recorded that still carry no
+    /// transaction ID: `(row id, payment type, amount_msat)`. A negotiation that matches no
+    /// operation may be one of these; it is reported with them, never attached to one.
+    pub fn legacy_pending_splices_without_txid(&self) -> SqliteResult<Vec<(i64, String, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, payment_type, amount_msat FROM payments
+             WHERE payment_type IN ('splice_in', 'splice_out') AND status = 'pending'
+               AND (txid IS NULL OR txid = '')
+               AND id NOT IN (SELECT payment_row_id FROM desktop_splice_operations)
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Release operations that produced no funding transaction within `max_age_secs`.
+    /// Recording precedes the LDK call, so a crash in between leaves a request LDK never
+    /// saw and will never report, which would hold the channel's splices until it closed.
+    /// Releasing the hold submits nothing: LDK refuses a second request while it still holds
+    /// one that is queued, being negotiated or negotiated, so the retry cannot become a
+    /// second splice. Expired (2) is not terminated (1): if LDK accepted the request and
+    /// kept it, its late negotiation still finds this operation. Returns the rows released.
+    pub fn expire_unnegotiated_desktop_splices(
+        &self,
+        user_channel_id: &str,
+        now_secs: i64,
+        max_age_secs: i64,
+    ) -> SqliteResult<Vec<i64>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let ids = {
+            let mut stmt = tx.prepare(
+                "SELECT o.payment_row_id FROM desktop_splice_operations o JOIN payments p ON p.id = o.payment_row_id
+                 WHERE o.user_channel_id = ?1 AND o.terminated = 0 AND o.current_funding_txo IS NULL
+                   AND p.status IN ('pending', 'failed') AND p.created_at <= ?2",
+            )?;
+            let rows = stmt.query_map(params![user_channel_id, now_secs.saturating_sub(max_age_secs)],
+                |row| row.get::<_, i64>(0))?
+                .collect::<SqliteResult<Vec<_>>>()?;
+            rows
+        };
+        for id in &ids {
+            tx.execute("UPDATE desktop_splice_operations SET terminated = 2 WHERE payment_row_id = ?1", params![id])?;
+            tx.execute("UPDATE payments SET status = 'failed' WHERE id = ?1 AND status = 'pending'", params![id])?;
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// LDK refused this exact request, so only it ends. An older operation that expired
+    /// while LDK may still hold its request stays available to a late negotiation.
+    pub fn fail_desktop_splice_operation(&self, payment_row_id: i64) -> SqliteResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE payments SET status = 'failed' WHERE status = 'pending' AND id IN
+             (SELECT payment_row_id FROM desktop_splice_operations WHERE payment_row_id = ?1)",
+            params![payment_row_id],
+        )?;
+        tx.execute("UPDATE desktop_splice_operations SET terminated = 1 WHERE payment_row_id = ?1", params![payment_row_id])?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// A definitive end for the channel's operations, expired ones included: the
+    /// negotiation failed with no funding transaction, or the channel closed.
+    pub fn fail_desktop_splice(&self, user_channel_id: &str) -> SqliteResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE payments SET status = 'failed' WHERE status = 'pending' AND id IN
+             (SELECT payment_row_id FROM desktop_splice_operations WHERE user_channel_id = ?1)",
+            params![user_channel_id],
+        )?;
+        tx.execute("UPDATE desktop_splice_operations SET terminated = 1 WHERE user_channel_id = ?1", params![user_channel_id])?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Set txid on the most recent pending splice_in payment (legacy caller only)
     pub fn set_pending_splice_txid(&self, txid: &str) -> SqliteResult<usize> {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute(
@@ -4446,14 +4697,12 @@ impl Database {
         let rows = match txid {
             Some(txid) if !txid.is_empty() => conn.execute(
                 "UPDATE payments SET status = 'completed'
-                 WHERE payment_type IN ('splice_in','splice_out') AND txid = ?1 AND status IN ('pending','failed')",
+                 WHERE payment_type IN ('splice_in','splice_out') AND txid = ?1 AND status IN ('pending','failed')
+                   AND id NOT IN (SELECT payment_row_id FROM desktop_splice_operations)",
                 params![txid],
             )?,
-            _ => conn.execute(
-                "UPDATE payments SET status = 'completed'
-                 WHERE id = (SELECT id FROM payments WHERE payment_type IN ('splice_in','splice_out') AND status IN ('pending','failed') ORDER BY id DESC LIMIT 1)",
-                [],
-            )?,
+            // No funding identity means there is no proof this splice has locked.
+            _ => 0,
         };
         Ok(rows)
     }
@@ -4497,7 +4746,8 @@ impl Database {
         .optional()
     }
 
-    /// Atomically persist post-splice allocation state and its durable idempotency marker.
+    /// Atomically persist splice allocation state and its durable idempotency marker.
+    /// This may run before channel lock, so payment completion is recorded separately.
     /// Returns false when this funding transaction was already reconciled.
     pub fn persist_splice_reconciliation(
         &self,
@@ -4555,7 +4805,7 @@ impl Database {
             }
 
             conn.execute(
-                "UPDATE payments SET status = 'completed', stable_reconciled = 1 WHERE id = ?1",
+                "UPDATE payments SET stable_reconciled = 1 WHERE id = ?1",
                 params![payment.0],
             )?;
             let draft = LedgerEventDraft {
@@ -4614,7 +4864,8 @@ impl Database {
         committed
     }
 
-    /// Update confirmations and status for a payment by txid
+    /// Update wallet confirmations. Only ChannelReady can complete a splice; even six
+    /// confirmations alone do not establish that the counterparty has locked its funding.
     pub fn update_payment_confirmations(
         &self,
         txid: &str,
@@ -4623,7 +4874,10 @@ impl Database {
     ) -> SqliteResult<usize> {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute(
-            "UPDATE payments SET confirmations = ?1, status = ?2 WHERE txid = ?3",
+            "UPDATE payments SET confirmations = ?1,
+                status = CASE WHEN payment_type IN ('splice_in', 'splice_out') AND ?2 = 'completed'
+                    THEN status ELSE ?2 END
+             WHERE txid = ?3",
             params![confirmations as i32, status, txid],
         )?;
         Ok(rows)
@@ -5824,6 +6078,17 @@ pub struct PriceRecord {
     pub timestamp: i64,
 }
 
+/// How long a desktop splice may wait for its funding transaction before it stops holding
+/// the channel's splices. The mobile apps release a splice without a txid after the same wait.
+pub const DESKTOP_SPLICE_NEGOTIATION_TIMEOUT_SECS: i64 = 10 * 60;
+
+#[derive(Debug, Clone)]
+pub struct DesktopSpliceFunding {
+    pub payment_row_id: i64,
+    pub direction: String,
+    pub is_current: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct PaymentRecord {
     pub id: i64,
@@ -6375,6 +6640,233 @@ mod tests {
     }
 
     #[test]
+    fn splice_replacement_keeps_operation_identity_and_accounting_across_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let id;
+        {
+            let db = Database::open(directory.path()).unwrap();
+            id = db.record_desktop_splice("7", "base:0", "out", 60_000_000, None, None, Some("address")).unwrap();
+            assert!(db.record_desktop_splice("7", "base:0", "in", 1_000, None, None, None).is_err());
+            let unrelated = db.record_desktop_splice("8", "other-base:0", "in", 1_000, None, None, None).unwrap();
+            assert_ne!(id, unrelated);
+            assert!(db.associate_desktop_splice_funding("7", Some("wrong-base:0"), "first:0", "first").unwrap().is_none());
+            let first = db.associate_desktop_splice_funding("7", Some("base:0"), "first:0", "first").unwrap().unwrap();
+            assert_eq!(first.payment_row_id, id);
+            assert_eq!(first.direction, "out");
+            assert!(first.is_current);
+            db.save_channel("channel", "7", 1.0, 1_000, 1_000, None).unwrap();
+            assert!(db.persist_splice_reconciliation("first", "channel", "7", 0.5, 500, 1_000, None).unwrap());
+            // A mempool eviction is not definitive abandonment of the splice operation.
+            assert!(db.fail_payment_by_txid("first").unwrap());
+            assert!(db.desktop_splice_has_negotiated_funding("7").unwrap());
+        }
+        let db = Database::open(directory.path()).unwrap();
+        let replacement = db.associate_desktop_splice_funding("7", Some("base:0"), "replacement:1", "replacement").unwrap().unwrap();
+        assert_eq!(replacement.payment_row_id, id);
+        assert!(replacement.is_current);
+        let row = db.get_recent_payments(10).unwrap().into_iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.txid.as_deref(), Some("replacement"));
+        assert_eq!(row.payment_id.as_deref(), Some("first"));
+        assert_eq!(row.status, "pending");
+        assert!(db.is_splice_stable_reconciled("replacement").unwrap());
+        assert!(!db.persist_splice_reconciliation("replacement", "channel", "7", 0.0, 0, 0, None).unwrap());
+        assert_eq!(db.load_channel("7").unwrap().unwrap().backing_sats, 500);
+
+        // Late old negotiation does not roll history back. Wrong-channel/output ready
+        // events cannot finish the replacement.
+        let old = db.associate_desktop_splice_funding("7", Some("base:0"), "first:0", "first").unwrap().unwrap();
+        assert_eq!(old.payment_row_id, id);
+        assert!(!old.is_current);
+        assert_eq!(db.complete_desktop_splice("8", "replacement:1").unwrap(), None);
+        assert_eq!(db.complete_desktop_splice("7", "replacement:0").unwrap(), None);
+        assert_eq!(db.complete_latest_splice(Some("replacement")).unwrap(), 0);
+        assert_eq!(db.complete_desktop_splice("7", "replacement:1").unwrap(), Some(id));
+        assert_eq!(db.complete_desktop_splice("7", "first:0").unwrap(), None);
+
+        let next = db.record_desktop_splice("7", "replacement:1", "in", 1_000, None, None, None).unwrap();
+        let old = db.associate_desktop_splice_funding("7", Some("replacement:1"), "first:0", "first").unwrap().unwrap();
+        assert_eq!(old.payment_row_id, id);
+        assert_ne!(old.payment_row_id, next);
+        assert!(!old.is_current);
+    }
+
+    #[test]
+    fn first_ready_can_select_an_older_splice_candidate_without_rebooking() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.record_desktop_splice("7", "base:0", "out", 1_000, None, None, None).unwrap();
+        db.associate_desktop_splice_funding("7", Some("base:0"), "first:0", "first").unwrap();
+        db.associate_desktop_splice_funding("7", Some("base:0"), "replacement:1", "replacement").unwrap();
+        assert_eq!(db.complete_desktop_splice("7", "first:0").unwrap(), Some(id));
+        assert_eq!(db.complete_desktop_splice("7", "replacement:1").unwrap(), None);
+        let row = db.get_recent_payments(1).unwrap().remove(0);
+        assert_eq!(row.id, id);
+        assert_eq!(row.txid.as_deref(), Some("first"));
+        assert_eq!(row.status, "completed");
+        assert!(!db.associate_desktop_splice_funding("7", Some("first:0"), "replacement:1", "replacement").unwrap().unwrap().is_current);
+    }
+
+    #[test]
+    fn splice_association_does_not_guess_legacy_rows_or_other_operations() {
+        let db = Database::open_in_memory().unwrap();
+        db.record_payment(None, "splice_in", "received", 1_000, None, None, None, "pending", None, None).unwrap();
+        assert!(db.associate_desktop_splice_funding("7", Some("base:0"), "new:0", "new").unwrap().is_none());
+        let id = db.record_desktop_splice("7", "base:0", "in", 1_000, None, None, None).unwrap();
+        assert!(!db.desktop_splice_has_negotiated_funding("7").unwrap());
+        db.update_payment_status(id, "failed", None).unwrap();
+        assert!(db.record_desktop_splice("7", "base:0", "in", 1_000, None, None, None).is_err(),
+            "an expired history row cannot authorize another splice while the operation is unresolved");
+        // Negotiation can be processed after Node has already activated the new output.
+        assert_eq!(db.associate_desktop_splice_funding("7", Some("new:0"), "new:0", "new").unwrap().unwrap().payment_row_id, id);
+        assert!(db.desktop_splice_has_negotiated_funding("7").unwrap());
+        assert!(!db.desktop_splice_has_negotiated_funding("8").unwrap());
+        assert_eq!(db.fail_desktop_splice("8").unwrap(), 0);
+        assert_eq!(db.fail_desktop_splice("7").unwrap(), 1);
+        assert!(!db.desktop_splice_has_negotiated_funding("7").unwrap());
+        assert_eq!(db.complete_desktop_splice("7", "new:0").unwrap(), None);
+        assert!(db.record_desktop_splice("7", "base:0", "out", 1_000, None, None, None).is_ok(),
+            "definitive termination releases the operation hold");
+        let rows = db.get_recent_payments(10).unwrap();
+        assert_eq!(rows.iter().find(|row| row.id == id).unwrap().status, "failed");
+        assert!(rows.iter().filter(|row| row.id != id).all(|row| row.status == "pending"));
+    }
+
+    #[test]
+    fn unnegotiated_splice_expires_after_the_wait_and_a_late_negotiation_revives_it() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.record_desktop_splice("7", "base:0", "out", 60_000_000, None, None, Some("address")).unwrap();
+        assert_eq!(db.mark_desktop_splice_submitted(id).unwrap(), 1, "LDK accepted the request");
+        db.conn.lock().unwrap().execute("UPDATE payments SET created_at = 1000 WHERE id = ?1", params![id]).unwrap();
+        let status = |row: i64| db.get_recent_payments(10).unwrap().into_iter().find(|p| p.id == row).unwrap().status;
+
+        // Inside the wait the operation still holds the channel; another channel's wait is its own.
+        assert!(db.expire_unnegotiated_desktop_splices("7", 1599, 600).unwrap().is_empty());
+        assert!(db.expire_unnegotiated_desktop_splices("8", 9999, 600).unwrap().is_empty());
+        assert!(db.record_desktop_splice("7", "base:0", "in", 1_000, None, None, None).is_err());
+        assert_eq!(status(id), "pending");
+
+        assert_eq!(db.expire_unnegotiated_desktop_splices("7", 1600, 600).unwrap(), vec![id]);
+        assert!(db.expire_unnegotiated_desktop_splices("7", 1600, 600).unwrap().is_empty());
+        assert_eq!(status(id), "failed");
+        assert!(!db.desktop_splice_has_negotiated_funding("7").unwrap());
+
+        // The hold is released, but LDK refuses the retry: it kept the first request after all.
+        // Only the retry ends.
+        let retry = db.record_desktop_splice("7", "base:0", "in", 1_000, None, None, None).unwrap();
+        assert_eq!(db.fail_desktop_splice_operation(retry).unwrap(), 1);
+        assert_eq!(status(retry), "failed");
+
+        // The first request negotiates late and finds its own operation, not a guessed row.
+        assert!(db.associate_desktop_splice_funding("7", Some("other-base:0"), "late:0", "late").unwrap().is_none());
+        let late = db.associate_desktop_splice_funding("7", Some("base:0"), "late:0", "late").unwrap().unwrap();
+        assert_eq!((late.payment_row_id, late.direction.as_str(), late.is_current), (id, "out", true));
+        assert_eq!(status(id), "pending");
+        assert!(db.desktop_splice_has_negotiated_funding("7").unwrap());
+        assert!(db.record_desktop_splice("7", "base:0", "in", 1_000, None, None, None).is_err());
+        // Negotiated funding waits for its lock however long that takes.
+        assert!(db.expire_unnegotiated_desktop_splices("7", i64::MAX, 600).unwrap().is_empty());
+        assert_eq!(db.complete_desktop_splice("7", "late:0").unwrap(), Some(id));
+        assert_eq!(status(id), "completed");
+    }
+
+    #[test]
+    fn delayed_negotiation_does_not_claim_a_move_based_on_its_locked_output() {
+        for expire_newer in [false, true] {
+            let db = Database::open_in_memory().unwrap();
+            let first = db.record_desktop_splice("7", "base:0", "out", 60_000_000, None, None, None).unwrap();
+            db.mark_desktop_splice_submitted(first).unwrap();
+            db.conn.lock().unwrap().execute("UPDATE payments SET created_at = 1000 WHERE id = ?1", params![first]).unwrap();
+            assert_eq!(db.expire_unnegotiated_desktop_splices("7", 1600, 600).unwrap(), vec![first]);
+
+            // The first splice locked between event polls. A later Move starts on that funding.
+            let next = db.record_desktop_splice("7", "first:0", "in", 1_000, None, None, None).unwrap();
+            db.mark_desktop_splice_submitted(next).unwrap();
+            if expire_newer {
+                db.conn.lock().unwrap().execute("UPDATE payments SET created_at = 1600 WHERE id = ?1", params![next]).unwrap();
+                assert_eq!(db.expire_unnegotiated_desktop_splices("7", 2200, 600).unwrap(), vec![next]);
+            }
+
+            let funding = db.associate_desktop_splice_funding("7", Some("first:0"), "first:0", "first").unwrap().unwrap();
+            assert_eq!((funding.payment_row_id, funding.direction.as_str()), (first, "out"));
+            assert_eq!(db.complete_desktop_splice("7", "first:0").unwrap(), Some(first));
+            assert!(db.get_recent_payments(2).unwrap().iter().find(|row| row.id == next).unwrap().txid.is_none());
+
+            let funding = db.associate_desktop_splice_funding("7", Some("first:0"), "next:0", "next").unwrap().unwrap();
+            assert_eq!((funding.payment_row_id, funding.direction.as_str()), (next, "in"));
+        }
+    }
+
+    #[test]
+    fn an_accepted_retry_takes_the_negotiation_and_a_definitive_end_covers_expired_operations() {
+        let db = Database::open_in_memory().unwrap();
+        let lost = db.record_desktop_splice("7", "base:0", "out", 60_000_000, None, None, None).unwrap();
+        db.conn.lock().unwrap().execute("UPDATE payments SET created_at = 1000 WHERE id = ?1", params![lost]).unwrap();
+        assert_eq!(db.expire_unnegotiated_desktop_splices("7", 1600, 600).unwrap(), vec![lost]);
+
+        // LDK never saw the lost request, so it accepts the retry and the negotiation is the retry's.
+        let retry = db.record_desktop_splice("7", "base:0", "in", 1_000, None, None, None).unwrap();
+        let funding = db.associate_desktop_splice_funding("7", Some("base:0"), "new:0", "new").unwrap().unwrap();
+        assert_eq!((funding.payment_row_id, funding.direction.as_str()), (retry, "in"));
+        assert_eq!(db.complete_desktop_splice("7", "new:0").unwrap(), Some(retry));
+
+        // A failed negotiation or a closed channel ends an expired operation for good.
+        let next = db.record_desktop_splice("7", "new:0", "out", 1_000, None, None, None).unwrap();
+        db.mark_desktop_splice_submitted(next).unwrap();
+        db.conn.lock().unwrap().execute("UPDATE payments SET created_at = 1000 WHERE id = ?1", params![next]).unwrap();
+        assert_eq!(db.expire_unnegotiated_desktop_splices("7", 1600, 600).unwrap(), vec![next]);
+        assert_eq!(db.fail_desktop_splice("7").unwrap(), 0);
+        assert!(db.associate_desktop_splice_funding("7", Some("new:0"), "after-close:0", "after-close").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_request_ldk_never_accepted_is_never_given_a_negotiation() {
+        let db = Database::open_in_memory().unwrap();
+        // The wallet stopped between recording the operation and LDK accepting it.
+        let lost = db.record_desktop_splice("7", "base:0", "out", 60_000_000, None, None, None).unwrap();
+        db.conn.lock().unwrap().execute("UPDATE payments SET created_at = 1000 WHERE id = ?1", params![lost]).unwrap();
+        // A move from before operations were recorded is still waiting for its transaction.
+        let legacy = db.record_payment(None, "splice_in", "received", 5_000, None, None, None, "pending", None, None).unwrap();
+        assert_eq!(db.legacy_pending_splices_without_txid().unwrap(), vec![(legacy, "splice_in".to_string(), 5_000)]);
+
+        assert_eq!(db.expire_unnegotiated_desktop_splices("7", 1600, 600).unwrap(), vec![lost]);
+        // Whatever negotiated this funding, it was not the request LDK never saw: the event stays
+        // unmatched for the audit instead of booking a withdrawal that was never submitted.
+        assert!(db.associate_desktop_splice_funding("7", Some("base:0"), "foreign:0", "foreign").unwrap().is_none());
+        assert!(db.associate_desktop_splice_funding("7", Some("foreign:0"), "foreign:0", "foreign").unwrap().is_none());
+        assert_eq!(db.complete_desktop_splice("7", "foreign:0").unwrap(), None);
+        let rows = db.get_recent_payments(10).unwrap();
+        assert_eq!(rows.iter().find(|row| row.id == lost).unwrap().status, "failed");
+        let legacy_row = rows.iter().find(|row| row.id == legacy).unwrap();
+        assert_eq!((legacy_row.status.as_str(), legacy_row.txid.as_deref()), ("pending", None));
+        // The hold is released all the same.
+        assert!(db.record_desktop_splice("7", "base:0", "in", 1_000, None, None, None).is_ok());
+    }
+
+    #[test]
+    fn wallet_confirmations_cannot_complete_a_splice_before_channel_lock() {
+        let db = Database::open_in_memory().unwrap();
+        for (kind, direction) in [("splice_in", "received"), ("splice_out", "sent")] {
+            db.record_payment(None, kind, direction, 60_000_000, None, None, None,
+                "pending", Some(kind), None).unwrap();
+            assert!(!db.complete_payment_by_txid(kind).unwrap());
+            for confirmations in [1, 6, 100] {
+                assert_eq!(db.update_payment_confirmations(kind, confirmations, "completed").unwrap(), 1);
+                let row = db.get_recent_payments(10).unwrap().into_iter()
+                    .find(|row| row.txid.as_deref() == Some(kind)).unwrap();
+                assert_eq!(row.status, "pending");
+                assert_eq!(row.confirmations, confirmations);
+            }
+            assert_eq!(db.complete_latest_splice(Some("other_funding")).unwrap(), 0);
+            assert_eq!(db.complete_latest_splice(None).unwrap(), 0);
+            assert_eq!(db.complete_latest_splice(Some("")).unwrap(), 0);
+            assert_eq!(db.complete_latest_splice(Some(kind)).unwrap(), 1);
+            db.update_payment_confirmations(kind, 6, "completed").unwrap();
+            let row = db.get_recent_payments(10).unwrap().into_iter()
+                .find(|row| row.txid.as_deref() == Some(kind)).unwrap();
+            assert_eq!(row.status, "completed");
+        }
+    }
+
+    #[test]
     fn websocket_receive_reconciliation_helpers() {
         let db = Database::open_in_memory().unwrap();
         let record_pending = |payment_id: &str, amount_msat: u64, txid: &str| {
@@ -6796,6 +7288,10 @@ mod tests {
         assert_eq!(channel.backing_sats, 1_742);
         assert_eq!(channel.native_sats, 0);
         assert!(db.is_splice_stable_reconciled("splice-txid").unwrap());
+        let payment = db.get_recent_payments(1).unwrap().remove(0);
+        assert_eq!(payment.status, "pending", "accounting can reconcile before channel lock");
+        assert_eq!(db.complete_latest_splice(Some("splice-txid")).unwrap(), 1);
+        assert_eq!(db.get_recent_payments(1).unwrap()[0].status, "completed");
 
         db.record_payment(
             None,

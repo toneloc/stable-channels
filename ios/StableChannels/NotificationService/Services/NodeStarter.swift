@@ -66,9 +66,11 @@ final class DefaultNodeStarter: NodeStarter {
         config.storageDirPath = dataDir.path
         config.network = .bitcoin
         config.trustedPeers0conf = [Self.lspPubkey]
+        config.lsps2MaxTotalLspFeeLimitMsat = Constants.maxLspFeeMsat
         config.anchorChannelsConfig = LDKNode.AnchorChannelsConfig(
             trustedPeersNoReserve: [Self.lspPubkey],
-            perChannelReserveSats: 25_000
+            perChannelReserveSats: 25_000,
+            enableZeroFeeCommitments: false
         )
 
         // Derive node entropy
@@ -78,7 +80,10 @@ final class DefaultNodeStarter: NodeStarter {
            let words = (try? String(contentsOfFile: seedPhrasePath.path, encoding: .utf8))?
            .trimmingCharacters(in: .whitespacesAndNewlines),
            !words.isEmpty {
-            nodeEntropy = NodeEntropy.fromBip39Mnemonic(mnemonic: words, passphrase: nil)
+            nodeEntropy = NodeEntropy.fromBip39Mnemonic(
+                mnemonic: try Mnemonic.fromStr(mnemonicStr: words),
+                passphrase: nil
+            )
         } else {
             let keySeedPath = dataDir.appendingPathComponent("keys_seed")
             nodeEntropy = try NodeEntropy.fromSeedPath(seedPath: keySeedPath.path)
@@ -97,7 +102,7 @@ final class DefaultNodeStarter: NodeStarter {
             let builder = LDKNode.Builder.fromConfig(config: config)
             builder.setChainSourceEsplora(
                 serverUrl: primaryURL,
-                config: syncConfig
+                syncConfig: syncConfig
             )
             let node = try builder.build(nodeEntropy: nodeEntropy)
             let memAfterBuild = Diagnostics.residentMemoryBytes()
@@ -123,7 +128,7 @@ final class DefaultNodeStarter: NodeStarter {
                 let fallbackBuilder = LDKNode.Builder.fromConfig(config: config)
                 fallbackBuilder.setChainSourceEsplora(
                     serverUrl: fallbackURL,
-                    config: syncConfig
+                    syncConfig: syncConfig
                 )
                 let fallbackNode = try fallbackBuilder.build(nodeEntropy: nodeEntropy)
                 try fallbackNode.start()

@@ -21,7 +21,7 @@ struct ChannelOpenCancelCheck {
         let serversKnowFunding = await chainServers.isKnown(txid: txid)
         let channel = opener.listChannels().first { $0.userChannelId == open.userChannelId }
         guard let sight = opener.fundingSight(open, confirmations: channel?.confirmations ?? 0) else {
-            return (.tooLate, nil)
+            return (.unanswered, nil)
         }
         let check = ChannelOpenPolicy.cancelCheck(
             sight: sight,
@@ -69,7 +69,7 @@ struct CancelledChannelOpens {
     @discardableResult
     func dropFundingsSeen() -> [String] {
         var seen: [String] = []
-        for (channelId, txid) in store.cancelledOpens where opener.listsOnchainTx(txid) {
+        for (channelId, txid) in store.cancelledOpens where (try? opener.listsOnchainTx(txid)) == true {
             store.cancelledOpens[channelId] = nil
             seen.append(txid)
             log("CHANNEL_OPEN_CANCELLED_FUNDING_SEEN", ["channel_id": channelId, "funding_txid": txid])

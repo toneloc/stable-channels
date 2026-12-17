@@ -241,6 +241,20 @@ final class FakeSpliceStore: SpliceStorePort {
         )
     }
 
+    var closedChannels: Set<String> = []
+    var closedTxids: Set<String> = []
+
+    func recordChannelClosed(userChannelId: String, channelId: String) throws {
+        if let recordEventError { throw recordEventError }
+        closedChannels.insert("\(userChannelId):\(channelId)")
+    }
+
+    func canCompleteConfirmedSplice(txid _: String) throws -> Bool { true }
+    func channelExplicitlyClosed(forSplice txid: String) throws -> Bool { closedTxids.contains(txid) }
+
+    func unnegotiatedRowId(userChannelId _: String, channelId _: String,
+                           matching rowId: Int64?) throws -> Int64? { rowId }
+
     func getPendingSpliceTxid() throws -> String? { pendingTxid }
     func getPendingSpliceTxid(userChannelId: String, channelId: String) throws -> String? {
         pendingTxidByChannel["\(userChannelId):\(channelId)"]
@@ -260,6 +274,7 @@ final class FakeSpliceStore: SpliceStorePort {
         return failPendingSpliceResult
     }
 
+    func recoverClosedSpliceFailureChecks() throws {}
     func pendingFailureChecks() throws -> [PendingSpliceFailureCheck] { deferredFailureChecks }
     func clearFailureCheck(txid: String) throws {
         clearedFailureTxids.append(txid)

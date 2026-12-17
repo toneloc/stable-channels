@@ -101,7 +101,7 @@ private fun ChannelDetails.toCandidate() =
     SpliceChannelCandidate(
         channelId = channelId,
         userChannelId = userChannelId,
-        counterpartyNodeId = counterpartyNodeId,
+        counterpartyNodeId = counterparty.nodeId,
         outboundCapacityMsat = outboundCapacityMsat.toLong(),
         isReady = isChannelReady,
     )

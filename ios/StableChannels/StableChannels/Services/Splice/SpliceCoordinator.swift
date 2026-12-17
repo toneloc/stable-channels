@@ -33,7 +33,7 @@ final class SpliceCoordinator {
     }
 
     var expectsLspSplice: Bool {
-        host.expectsLspSplice(moveInFlight: host.pendingSplice != nil)
+        host.expectsLspSplice(moveInFlight: host.pendingSplice != nil || host.spliceTxid != nil || host.isSweeping)
     }
 
     func stopMonitoring() {

@@ -568,6 +568,7 @@ final class PaymentRepository {
         paymentType: String? = nil,
         txBlockHeight: UInt32,
         currentBlockHeight: UInt32,
+        expectedTxid: String? = nil,
         calculator: ConfirmationCalculating = ConfirmationCalculator()
     ) throws {
         let type: String
@@ -584,12 +585,20 @@ final class PaymentRepository {
         )
         let status = progress.isComplete ? "completed" : "pending"
         try rawSQL.execute(
-            "UPDATE payments SET confirmations = ?, tx_block_height = ?, status = ? WHERE id = ?",
+            // A mined splice still waits for ChannelReady/live funding activation and book reconciliation.
+            // Only SpliceCompletionService owns its terminal status.
+            """
+            UPDATE payments SET confirmations = ?, tx_block_height = ?,
+                status = CASE WHEN payment_type IN \(SpliceEventRecorder.spliceTypesSQL) THEN status ELSE ? END
+            WHERE id = ? AND (? IS NULL OR txid = ?)
+            """,
             params: [
                 .integer(Int64(progress.display)),
                 .integer(Int64(txBlockHeight)),
                 .text(status),
-                .integer(paymentId)
+                .integer(paymentId),
+                expectedTxid.map { .text($0) } ?? .null,
+                expectedTxid.map { .text($0) } ?? .null
             ]
         )
     }

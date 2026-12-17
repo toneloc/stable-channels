@@ -34,7 +34,7 @@ enum PendingSpliceOwnership: Equatable {
 
 /// Decision for handling an LDK `spliceNegotiationFailed` event.
 enum SpliceNegotiationFailureAction: Equatable {
-    case deferNetworkCheck(txid: String)
+    case keepNegotiatedSplice(txid: String)
     case logLspSpliceFailed
     case failPendingMove
 }
@@ -106,7 +106,7 @@ enum SpliceEngine {
         lspHoldsMove: Bool
     ) -> SpliceNegotiationFailureAction {
         if let capturedTxid, !capturedTxid.isEmpty {
-            return .deferNetworkCheck(txid: capturedTxid)
+            return .keepNegotiatedSplice(txid: capturedTxid)
         }
         if expectsLspSplice || lspHoldsMove {
             return .logLspSpliceFailed

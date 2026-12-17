@@ -128,7 +128,8 @@ extension ConfirmationPollingService {
                     paymentId: payment.id,
                     paymentType: payment.paymentType,
                     txBlockHeight: blockHeight,
-                    currentBlockHeight: currentHeight
+                    currentBlockHeight: currentHeight,
+                    expectedTxid: payment.txid
                 )
                 return (true, false)
             } catch {

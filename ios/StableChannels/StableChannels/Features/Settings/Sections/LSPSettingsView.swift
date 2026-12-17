@@ -315,7 +315,7 @@ struct LSPSettingsView: View {
         guard appState.isOnline else { return .orange }
         guard appState.nodeService.isRunning else { return .red }
         let isConnected = appState.nodeService.channels.contains {
-            $0.counterpartyNodeId == appState.activeLSP.pubkey
+            $0.counterparty.nodeId == appState.activeLSP.pubkey
         }
         return isConnected || appState.nodeService.isRunning ? .green : .orange
     }

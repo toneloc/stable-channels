@@ -16,6 +16,7 @@ use sc_rest_client::ldk_server_grpc::api::{
 	ListPeersRequest, OnchainReceiveRequest, OnchainSendRequest, OnchainSendResponse, OpenChannelRequest,
 	SignMessageRequest, SpliceOutRequest, SpliceOutResponse, SpontaneousSendRequest,
 	UpdateChannelConfigRequest, VerifySignatureRequest, AllFunds, onchain_send_request, open_channel_request,
+	splice_out_request,
 };
 use sc_rest_client::ldk_server_grpc::endpoints::{
 	GET_BALANCES_PATH, GET_NODE_INFO_PATH, GET_PAYMENT_DETAILS_PATH,
@@ -1084,6 +1085,7 @@ pub fn open_channel(ctx: AppCtx) {
 					channel_config,
 					announce_channel,
 					disable_counterparty_reserve: false,
+					fee_rate_sat_per_vb: None,
 				})
 				.await
 		},
@@ -1340,7 +1342,13 @@ pub fn splice_out(ctx: AppCtx) {
 		Op::SpliceOut,
 		async move {
 			client
-				.splice_out(SpliceOutRequest { user_channel_id, counterparty_node_id, address, splice_amount_sats })
+				.splice_out(SpliceOutRequest {
+					user_channel_id,
+					counterparty_node_id,
+					address,
+					amount: Some(splice_out_request::Amount::SpliceAmountSats(splice_amount_sats)),
+					min_fee_rate_sat_per_vb: None,
+				})
 				.await
 		},
 		splice_out_started,

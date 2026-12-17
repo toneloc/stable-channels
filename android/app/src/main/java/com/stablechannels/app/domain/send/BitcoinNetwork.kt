@@ -4,6 +4,7 @@ package com.stablechannels.app.domain.send
 enum class BitcoinNetwork {
     BITCOIN,
     TESTNET,
+    TESTNET4,
     SIGNET,
     REGTEST,
 }

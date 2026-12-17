@@ -40,7 +40,7 @@ final class LSPToUserHandler: PaymentHandler {
                 case .controlHandled, .stop:
                     break eventLoop
                 }
-            case .spliceNegotiated, .channelReady, .spliceNegotiationFailed:
+            case .spliceNegotiated, .channelReady, .spliceNegotiationFailed, .channelClosed:
                 // Commit splice details before acking; a failure while a splice is pending is
                 // left for the foreground.
                 guard SpliceEventAcknowledgement.backgroundMayAcknowledge(

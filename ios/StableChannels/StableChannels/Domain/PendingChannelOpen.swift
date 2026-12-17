@@ -166,6 +166,8 @@ struct EndedOpen: Codable, Equatable {
 
 /// What a channel event is to the saved open.
 enum ChannelOpenStep: Equatable {
+    /// Retry this close when wallet history can distinguish a cancelled open from a funded close.
+    case awaitingFundingHistory
     /// Another channel, or no saved open.
     case unrelated
     /// The open's channel was funded: save this record.
@@ -207,7 +209,7 @@ enum ChannelOpenStep: Equatable {
         case .refused: Self.refusedMessage
         case .cancelled: Self.cancelledMessage
         case let .endedEarlier(ended): ended.wasCancelled ? Self.cancelledMessage : Self.refusedMessage
-        case .unrelated, .save, .ready, .fundedClose, .released: nil
+        case .unrelated, .save, .ready, .fundedClose, .released, .awaitingFundingHistory: nil
         }
     }
 }

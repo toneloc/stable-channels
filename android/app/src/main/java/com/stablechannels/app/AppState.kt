@@ -742,7 +742,15 @@ class AppState(private val context: Context) : ViewModel() {
         db.recordPendingLightningPayment(paymentId, paymentType, amountMsat, price)
         // A terminal event may beat the history insert. Read the node after writing pending;
         // any later event will update the now-existing row through the normal event handler.
-        val payment = nodeService.node?.payment(paymentId)
+        val payment =
+            try {
+                nodeService.node?.payment(paymentId)
+            } catch (e: Exception) {
+                // The send already happened and its pending row is durable. Let event/restart
+                // recovery finish it instead of presenting a sent payment as a dispatch failure.
+                Log.w("AppState", "Sent payment status unreadable: ${e.message}")
+                null
+            }
         when (payment?.status) {
             PaymentStatus.SUCCEEDED ->
                 db.updatePaymentStatus(paymentId, "completed", payment.feePaidMsat?.toLong() ?: 0)
@@ -2213,7 +2221,7 @@ class AppState(private val context: Context) : ViewModel() {
         check(!emergencyCloseWaitsForMove(channel)) { EmergencyClose.MOVE_PENDING }
         val node = nodeService.node
         val lspOnline =
-            node?.listPeers()?.any { it.nodeId == channel.counterpartyNodeId && it.isConnected } ==
+            node?.listPeers()?.any { it.nodeId == channel.counterparty.nodeId && it.isConnected } ==
                 true
         // LDK knows of a close under way also after a restart, or when the LSP started it.
         val shutdownState =
@@ -2236,11 +2244,14 @@ class AppState(private val context: Context) : ViewModel() {
                 force,
                 close = {
                     setStatus("Closing channel...")
-                    nodeService.closeChannel(channel.userChannelId, channel.counterpartyNodeId)
+                    nodeService.closeChannel(channel.userChannelId, channel.counterparty.nodeId)
                 },
                 forceClose = {
                     setStatus("Force closing channel...")
-                    nodeService.forceCloseChannel(channel.userChannelId, channel.counterpartyNodeId)
+                    nodeService.forceCloseChannel(
+                        channel.userChannelId,
+                        channel.counterparty.nodeId,
+                    )
                 },
                 onRefused = { e ->
                     AuditService.log(
@@ -2401,7 +2412,7 @@ class AppState(private val context: Context) : ViewModel() {
             }
             is Event.PaymentFailed -> {
                 val pid = event.paymentId
-                val recorded = pid?.let {
+                val recorded = pid.let {
                     val db =
                         databaseService ?: throw IllegalStateException("Trade database unavailable")
                     PaymentFailureRecorder.record(db, it, event.reason?.name) {
@@ -2432,14 +2443,13 @@ class AppState(private val context: Context) : ViewModel() {
                         val message =
                             "Payment failed: ${WalletErrorMessages.paymentFailure(event.reason)}"
                         _statusMessage.value = message
-                        if (pid != null)
-                            _paymentOutcomes.update { it + (pid to PaymentOutcome(false, message)) }
+                        _paymentOutcomes.update { it + (pid to PaymentOutcome(false, message)) }
                     }
                 }
                 AuditService.log(
                     "PAYMENT_FAILED",
                     mapOf(
-                        "payment_id" to (pid ?: ""),
+                        "payment_id" to pid,
                         "payment_hash" to (event.paymentHash ?: ""),
                         "reason" to (event.reason?.name ?: "unknown"),
                         "is_trade" to (recorded?.isTrade == true),
@@ -2495,20 +2505,21 @@ class AppState(private val context: Context) : ViewModel() {
                 val capturedPaymentRowId =
                     pendingSplice?.paymentRowId
                         ?: restoredTxid?.let { databaseService?.getSplice(it)?.id }
-                if (capturedTxid != null) {
-                    // A signed splice tx exists. It may already be broadcast/confirmed (even by
-                    // the counterparty), in which case this failed event is a stale/duplicate
-                    // replay — rolling back would mark a real splice "failed" and desync Stable
-                    // USD from the node's actual balance. But the tx could also have been
-                    // genuinely abandoned before broadcast (or this could be a real failure on a
-                    // later attempt), so verify against esplora rather than assuming: if the tx
-                    // was never broadcast, this is a real failure, and it must be handled or the
-                    // confirmation monitor + "Move" lock (isSweeping) hang forever.
-                    failSpliceIfNeverBroadcast(
-                        event.channelId,
-                        capturedTxid,
-                        capturedGeneration,
-                        capturedPaymentRowId,
+                if (
+                    capturedTxid != null ||
+                        databaseService?.let {
+                            SpliceEventRecorder.hasNegotiatedOperation(
+                                it,
+                                event.userChannelId,
+                                event.channelId,
+                            )
+                        } == true
+                ) {
+                    // In Node 0.8 this may be a failed fee bump while the original signed
+                    // splice remains active. Neither this event nor a 404 proves abandonment.
+                    AuditService.log(
+                        "SPLICE_FEE_BUMP_FAILED_PENDING",
+                        mapOf("channel_id" to event.channelId, "splice_txid" to capturedTxid),
                     )
                 } else if (
                     capturedPaymentRowId == null &&
@@ -2545,6 +2556,10 @@ class AppState(private val context: Context) : ViewModel() {
                 }
             }
             is Event.ChannelClosed -> {
+                SpliceEventRecorder.recordClosure(
+                    databaseService ?: throw IllegalStateException("Channel history unavailable"),
+                    event,
+                )
                 // An open the LSP did not take never held funds: there is no close to record.
                 val endedOpen =
                     onChannelOpenClosed(
@@ -3621,7 +3636,27 @@ class AppState(private val context: Context) : ViewModel() {
                 // reasons unrelated to wallet freshness (e.g. no trusted price yet).
                 var walletSyncedForThisTxid = false
                 while (isActive) {
-                    if (isTxConfirmed(normalizedTxid)) {
+                    val db = databaseService ?: break
+                    val confirmed = isTxConfirmed(normalizedTxid)
+                    val conflictingClose =
+                        recoverSpliceClosureAfterUpgrade(
+                            db,
+                            monitorPaymentRowId,
+                            normalizedTxid,
+                            confirmed,
+                        )
+                    if (
+                        conflictingClose != null &&
+                            failTrackedSplice(
+                                conflictingClose.channelId,
+                                normalizedTxid,
+                                monitorGeneration,
+                                monitorPaymentRowId,
+                                "confirmed_conflicting_funding_spend",
+                            )
+                    )
+                        break
+                    if (confirmed) {
                         // Sync on-chain wallet before accounting for completion, or the enlarged
                         // Lightning balance can be read alongside a stale on-chain balance and
                         // briefly double-count the spliced amount.
@@ -3649,6 +3684,16 @@ class AppState(private val context: Context) : ViewModel() {
                                 break
                             }
                         }
+                    } else if (
+                        spliceClosureRecorded(db, monitorPaymentRowId, normalizedTxid) &&
+                            failSpliceIfNeverBroadcast(
+                                "",
+                                normalizedTxid,
+                                monitorGeneration,
+                                monitorPaymentRowId,
+                            )
+                    ) {
+                        break
                     }
                     delay(30_000)
                 }
@@ -3718,12 +3763,81 @@ class AppState(private val context: Context) : ViewModel() {
         spliceTxid = txid
         _statusMessage.value = "Move pending confirmation"
         startSpliceConfirmationMonitor(txid)
-        // No channel is left: the splice's channel closed, maybe while the app was not running.
-        if (nodeService.isRunning && nodeService.channels.isEmpty()) {
-            val generation = spliceGeneration.get()
-            viewModelScope.launch(Dispatchers.IO) {
-                failSpliceIfNeverBroadcast("", txid, generation, row.id)
+    }
+
+    private fun spliceClosureRecorded(
+        db: DatabaseService,
+        paymentRowId: Long,
+        txid: String,
+    ): Boolean =
+        try {
+            spliceLockEvidence(db, paymentRowId, txid) { _, _ -> null } == SpliceLockEvidence.CLOSED
+        } catch (_: Exception) {
+            false
+        }
+
+    /**
+     * Older push handlers could acknowledge ChannelClosed without saving it. Recover from positive
+     * evidence tied to this exact channel. A confirmed close spending the base output also proves
+     * that this Move cannot be mined, even if an explorer still has its txid.
+     */
+    private fun recoverSpliceClosureAfterUpgrade(
+        db: DatabaseService,
+        paymentRowId: Long,
+        txid: String,
+        confirmed: Boolean,
+    ): SpliceOperation? {
+        val node = nodeService.node ?: return null
+        if (!nodeService.isRunning || spliceClosureRecorded(db, paymentRowId, txid)) return null
+        return try {
+            val operation = spliceOperation(db, paymentRowId) ?: return null
+            if (
+                node.listChannels().any {
+                    it.userChannelId == operation.userChannelId ||
+                        it.channelId == operation.channelId
+                }
+            )
+                return null
+
+            val prefs = context.getSharedPreferences("balance_cache", Context.MODE_PRIVATE)
+            val cachedFunding =
+                if (
+                    prefs.getString(BalanceCacheKey.CACHED_USER_CHANNEL_ID, null) ==
+                        operation.userChannelId &&
+                        prefs.getString(BalanceCacheKey.CACHED_CHANNEL_ID, null) ==
+                            operation.channelId
+                ) {
+                    val cachedTxid = prefs.getString(BalanceCacheKey.FUNDING_TXID, null)
+                    val cachedVout = prefs.getInt("funding_vout", -1)
+                    if (cachedTxid != null && cachedVout >= 0)
+                        OutPoint(cachedTxid, cachedVout.toUInt())
+                    else null
+                } else null
+            val urls = listOf(chainUrl, Constants.PRIMARY_CHAIN_URL, Constants.FALLBACK_CHAIN_URL)
+            val funding =
+                if (confirmed) recordedSpliceFunding(db, operation, paymentRowId, txid)
+                else previousSpliceFunding(db, operation, cachedFunding)
+            val closeTxid = funding?.let { spliceBroadcastChecker.confirmedFundingClose(it, urls) }
+            if (!confirmed && closeTxid != null && !closeTxid.equals(txid, ignoreCase = true))
+                return operation
+
+            if (
+                (confirmed && closeTxid != null) ||
+                    node.listBalances().let { balances ->
+                        hasConfirmedClose(
+                            operation.channelId,
+                            balances.lightningBalances,
+                            balances.pendingBalancesFromChannelClosures,
+                            node::listAllPayments,
+                        )
+                    }
+            ) {
+                SpliceEventRecorder.recordClosure(db, operation.userChannelId, operation.channelId)
             }
+            null
+        } catch (e: Exception) {
+            Log.w("AppState", "Splice closure recovery unavailable: ${e.message}")
+            null
         }
     }
 
@@ -3753,7 +3867,7 @@ class AppState(private val context: Context) : ViewModel() {
         txid: String,
         generation: Long,
         paymentRowId: Long?,
-    ) {
+    ): Boolean {
         when (doesTxExist(txid)) {
             TxBroadcastStatus.EXISTS -> {
                 AuditService.log(
@@ -3769,36 +3883,52 @@ class AppState(private val context: Context) : ViewModel() {
                     mapOf("channel_id" to channelId, "splice_txid" to txid),
                 )
             }
-            TxBroadcastStatus.NOT_FOUND -> {
-                // The DB row genuinely failed regardless of what's current now — this uses the
-                // captured row id, never a live re-read, so it can only ever touch the row that
-                // belonged to this specific splice.
-                databaseService?.failNegotiatedSplice(txid, paymentRowId)
-                if (spliceGeneration.get() != generation) {
-                    // A newer splice has started while the check was in flight — none of its
-                    // in-memory state belongs to this stale handler.
-                    AuditService.log(
-                        "SPLICE_FAILED_STALE_GENERATION",
-                        mapOf("channel_id" to channelId, "splice_txid" to txid),
-                    )
-                } else {
-                    isSweeping = false
-                    spliceConfirmationJob?.cancel()
-                    spliceConfirmationJob = null
-                    monitoredSpliceTxid = null
-                    pendingSplice = null
-                    if (spliceTxid == txid) spliceTxid = null
-                    AuditService.log(
-                        "SPLICE_FAILED",
-                        mapOf(
-                            "channel_id" to channelId,
-                            "splice_txid" to txid,
-                            "reason" to "txid_never_broadcast",
-                        ),
-                    )
-                }
-            }
+            TxBroadcastStatus.NOT_FOUND ->
+                return failTrackedSplice(
+                    channelId,
+                    txid,
+                    generation,
+                    paymentRowId,
+                    "txid_never_broadcast",
+                )
         }
+        return false
+    }
+
+    private fun failTrackedSplice(
+        channelId: String,
+        txid: String,
+        generation: Long,
+        paymentRowId: Long?,
+        reason: String,
+    ): Boolean {
+        // The txid and row id were captured before the checks. A replacement may have won since.
+        val failed =
+            try {
+                databaseService?.failNegotiatedSplice(txid, paymentRowId) == true
+            } catch (e: Exception) {
+                Log.w("AppState", "Could not persist splice failure: ${e.message}")
+                false
+            }
+        if (!failed) return false
+        if (spliceGeneration.get() != generation) {
+            AuditService.log(
+                "SPLICE_FAILED_STALE_GENERATION",
+                mapOf("channel_id" to channelId, "splice_txid" to txid),
+            )
+            return true
+        }
+        isSweeping = false
+        spliceConfirmationJob?.cancel()
+        spliceConfirmationJob = null
+        monitoredSpliceTxid = null
+        pendingSplice = null
+        if (spliceTxid == txid) spliceTxid = null
+        AuditService.log(
+            "SPLICE_FAILED",
+            mapOf("channel_id" to channelId, "splice_txid" to txid, "reason" to reason),
+        )
+        return true
     }
 
     private fun isTxConfirmed(txid: String): Boolean {
@@ -3866,6 +3996,22 @@ class AppState(private val context: Context) : ViewModel() {
             )
             return SpliceCompletion.DEFERRED
         }
+        val lockEvidence =
+            try {
+                val db = databaseService ?: return SpliceCompletion.DEFERRED
+                spliceLockEvidence(db, row.id, txid) { userChannelId, channelId ->
+                    nodeService.node
+                        ?.listChannels()
+                        ?.singleOrNull {
+                            it.userChannelId == userChannelId && it.channelId == channelId
+                        }
+                        ?.fundingTxo
+                }
+            } catch (e: Exception) {
+                Log.w("AppState", "Splice lock evidence unavailable: ${e.message}")
+                SpliceLockEvidence.WAIT
+            }
+        if (lockEvidence == SpliceLockEvidence.WAIT) return SpliceCompletion.DEFERRED
         val matchesPendingRow = row.status == "pending"
         if (matchesPendingRow) {
             // Books first, history second: a crash or failed history write leaves the row pending
@@ -3876,6 +4022,9 @@ class AppState(private val context: Context) : ViewModel() {
             val accounted =
                 try {
                     synchronized(booksLock) {
+                        // An explicit closure supersedes liquidity reconciliation. An empty or
+                        // unavailable node snapshot alone never proves that the channel closed.
+                        if (lockEvidence == SpliceLockEvidence.CLOSED) return@synchronized true
                         refreshBalances()
                         updateStableBalances()
                         val price = priceService.currentAccountingPrice()
@@ -3891,16 +4040,20 @@ class AppState(private val context: Context) : ViewModel() {
                         } else {
                             val db = databaseService ?: return SpliceCompletion.DEFERRED
                             val sc = _stableChannel.value
-                            // The channel closed while this splice was confirming, so there are no
-                            // stable books left to reconcile. Retrying would fail forever and leave
-                            // the splice in flight, which also blocks new deposits from being
-                            // recorded.
-                            if (sc.userChannelId.isEmpty() && nodeService.channels.isEmpty()) {
+                            val operation = spliceOperation(db, row.id)
+                            val wrongChannel =
+                                operation != null &&
+                                    (sc.userChannelId != operation.userChannelId ||
+                                        sc.channelId != operation.channelId)
+                            if (
+                                wrongChannel ||
+                                    (sc.userChannelId.isEmpty() && nodeService.channels.isEmpty())
+                            ) {
                                 AuditService.log(
-                                    "SPLICE_RECONCILE_SKIPPED",
-                                    mapOf("txid" to txid, "reason" to "channel_closed"),
+                                    "SPLICE_RECONCILE_DEFERRED",
+                                    mapOf("txid" to txid, "reason" to "channel_unavailable"),
                                 )
-                                return@synchronized true
+                                return@synchronized false
                             }
                             // Reconcile against the current row, not a snapshot that may predate a
                             // signed correction or a background settlement. A retry removes no more
@@ -4546,7 +4699,7 @@ class AppState(private val context: Context) : ViewModel() {
                         pending,
                         now = System.currentTimeMillis() / 1000,
                         payment = node::payment,
-                        payments = node::listPayments,
+                        payments = node::listAllPayments,
                         isRecorded = { db.paymentRecorded(it) || db.tradePaymentExists(it) },
                     )
                 } catch (e: Exception) {
@@ -4785,7 +4938,7 @@ class AppState(private val context: Context) : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             val inbound =
                 try {
-                    nodeService.node?.listPayments().orEmpty().mapNotNull { p ->
+                    nodeService.node?.listAllPayments().orEmpty().mapNotNull { p ->
                         val kind = p.kind as? PaymentKind.Onchain ?: return@mapNotNull null
                         val msat = p.amountMsat?.toLong() ?: return@mapNotNull null
                         if (p.direction != PaymentDirection.INBOUND) return@mapNotNull null
@@ -4964,7 +5117,7 @@ class AppState(private val context: Context) : ViewModel() {
             val node = nodeService.node ?: return null
             val heights =
                 node
-                    .listPayments()
+                    .listAllPayments()
                     .filter {
                         it.direction == PaymentDirection.INBOUND &&
                             it.status != PaymentStatus.FAILED
@@ -5025,7 +5178,7 @@ class AppState(private val context: Context) : ViewModel() {
         val deposits =
             try {
                 nodeService.node
-                    ?.listPayments()
+                    ?.listAllPayments()
                     .orEmpty()
                     .filter {
                         it.kind is PaymentKind.Onchain &&
@@ -5036,7 +5189,7 @@ class AppState(private val context: Context) : ViewModel() {
                     .mapNotNull { it.amountMsat?.toLong()?.div(1000) }
             } catch (e: Exception) {
                 Log.w("AppState", "listPayments failed estimating the open fee: ${e.message}")
-                emptyList()
+                return null
             }
         val inputs = ChannelOpenFee.estimateInputs(amount, deposits)
         return ChannelOpenQuote(amount, ChannelOpenFee.estimateSats(rate, inputs))
@@ -5188,7 +5341,7 @@ class AppState(private val context: Context) : ViewModel() {
         OpenCandidate(
             userChannelId = channel.userChannelId,
             outbound = channel.isOutbound,
-            toLsp = isLsp(channel.counterpartyNodeId),
+            toLsp = isLsp(channel.counterparty.nodeId),
         )
 
     /** A channel known from an event: who opened it is in the node's list, while it is listed. */
@@ -5387,7 +5540,7 @@ class AppState(private val context: Context) : ViewModel() {
         if (!marked) return ChannelOpenMessages.CANCEL_FAILED
         updateChannelOpenCancelOffer()
         try {
-            nodeService.closeChannel(channel.userChannelId, channel.counterpartyNodeId)
+            nodeService.closeChannel(channel.userChannelId, channel.counterparty.nodeId)
         } catch (e: Exception) {
             // The channel is still there, so the open goes on as it was, and Cancel is offered.
             channelOpenCancelNode = null
@@ -5489,7 +5642,7 @@ class AppState(private val context: Context) : ViewModel() {
     /** As [walletListsOnchainTx], and null when the wallet could not be asked. */
     private fun walletListsOnchainTxOrNull(txid: String): Boolean? =
         try {
-            nodeService.node?.listPayments()?.any {
+            nodeService.node?.listAllPayments()?.any {
                 (it.kind as? PaymentKind.Onchain)?.txid == txid
             }
         } catch (e: Exception) {
@@ -5694,7 +5847,7 @@ class AppState(private val context: Context) : ViewModel() {
         pendingSplice = PendingSplice("in", sweepAmount, paymentRowId = paymentRowId)
 
         try {
-            nodeService.spliceInWithAll(channel.userChannelId, channel.counterpartyNodeId)
+            nodeService.spliceInWithAll(channel.userChannelId, channel.counterparty.nodeId)
             sweepOnchainStart = spendable
             _statusMessage.value = "Moving all onchain funds to channel..."
             AuditService.log(
@@ -6066,41 +6219,45 @@ class AppState(private val context: Context) : ViewModel() {
 
         // Resolve pending outbound deduction against raw wallet observation
         val effectivePending =
-            synchronized(pendingLock) {
-                // Wallet-incorporation predicate: once LDK tracks the txid (pending or succeeded),
-                // the wallet's raw balance already reflects the spend. Any positive balance delta
-                // is a genuine incoming deposit, not a masked deduction. This fixes the
-                // relaunch+deposit
-                // scenario where the old "succeeded-only" check left funds stuck until 6
-                // confirmations.
-                // Invariant note: ldk-node creates Onchain payment rows strictly from wallet events
-                // (TxUnconfirmed/TxConfirmed) diffing the wallet's tx graph, ensuring raw balances
-                // already incorporate the spend when PENDING is reached.
-                val paymentStatusMap by lazy {
-                    val map = mutableMapOf<String, PaymentStatus>()
-                    nodeService.node?.listPayments()?.forEach { p ->
-                        val kind = p.kind
-                        if (kind is PaymentKind.Onchain) {
-                            map[kind.txid] = p.status
+            try {
+                synchronized(pendingLock) {
+                    // A pending or succeeded on-chain record means the raw wallet incorporates
+                    // the spend: ordinary sends update the wallet before publishing the record,
+                    // while funding/splice records wait for wallet observation. A new deposit
+                    // must not hide that deduction after a relaunch and hold funds until six
+                    // confirmations. A failed/incomplete history read keeps our pending marker.
+                    val paymentStatusMap by lazy {
+                        val map = mutableMapOf<String, PaymentStatus>()
+                        nodeService.node?.listAllPayments()?.forEach { p ->
+                            val kind = p.kind
+                            if (kind is PaymentKind.Onchain) {
+                                map[kind.txid] = p.status
+                            }
                         }
+                        map
                     }
-                    map
+                    val incorporatedPredicate: (String) -> Boolean = { tid ->
+                        val status = paymentStatusMap[tid]
+                        status == PaymentStatus.SUCCEEDED || status == PaymentStatus.PENDING
+                    }
+                    val failedPredicate: (String) -> Boolean = { tid ->
+                        paymentStatusMap[tid] == PaymentStatus.FAILED
+                    }
+                    pendingOutboundSend =
+                        resolvePendingOutboundSend(
+                            rawOnchain = rawOnchain,
+                            pending = pendingOutboundSend,
+                            isTxIncorporated = incorporatedPredicate,
+                            isTxFailed = failedPredicate,
+                        )
+                    pendingOutboundSend
                 }
-                val incorporatedPredicate: (String) -> Boolean = { tid ->
-                    val status = paymentStatusMap[tid]
-                    status == PaymentStatus.SUCCEEDED || status == PaymentStatus.PENDING
-                }
-                val failedPredicate: (String) -> Boolean = { tid ->
-                    paymentStatusMap[tid] == PaymentStatus.FAILED
-                }
-                pendingOutboundSend =
-                    resolvePendingOutboundSend(
-                        rawOnchain = rawOnchain,
-                        pending = pendingOutboundSend,
-                        isTxIncorporated = incorporatedPredicate,
-                        isTxFailed = failedPredicate,
-                    )
-                pendingOutboundSend
+            } catch (e: Exception) {
+                Log.w(
+                    "AppState",
+                    "Payment history unavailable during balance refresh: ${e.message}",
+                )
+                return
             }
         reconcileChannelOpen()
         // An open that was cancelled before its funding reached the network holds nothing, and
@@ -6143,7 +6300,7 @@ class AppState(private val context: Context) : ViewModel() {
             // node the channel is actually with (the channels table doesn't persist the
             // counterparty pubkey, so a relaunch would otherwise fall back to the LSP-pref
             // default and could target the wrong node for trades/keysends).
-            val liveCounterparty = channel.counterpartyNodeId
+            val liveCounterparty = channel.counterparty.nodeId
             if (
                 liveCounterparty.isNotEmpty() &&
                     _stableChannel.value.counterparty != liveCounterparty
@@ -6560,7 +6717,7 @@ class AppState(private val context: Context) : ViewModel() {
         // such as an unpaid invoice, stays pending with nothing taken from the balance.
         val inFlight =
             try {
-                nodeService.node?.listPayments()?.any {
+                nodeService.node?.listAllPayments()?.any {
                     it.status == PaymentStatus.PENDING && it.direction == PaymentDirection.OUTBOUND
                 } ?: true
             } catch (e: Exception) {

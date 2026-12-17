@@ -120,7 +120,8 @@ class OutgoingSpendAccountingPriceTest {
             mock(
                 Node::class.java,
                 Answer<Any?> { call ->
-                    if (call.method.name == "listPayments") payments
+                    if (call.method.name == "listPayments")
+                        org.lightningdevkit.ldknode.PaymentDetailsPage(payments, null)
                     else Answers.RETURNS_DEFAULTS.answer(call)
                 },
             )

@@ -168,6 +168,21 @@ class PlannedPaymentIdEventTest {
     }
 
     @Test
+    fun dispatchedPaymentRemainsPendingWhenTheImmediateStatusReadFails() {
+        val state = appState()
+        val node = Mockito.mock(Node::class.java)
+        Mockito.`when`(node.payment(plannedId))
+            .thenThrow(IllegalStateException("Store unavailable"))
+        setNode(state, node)
+        try {
+            state.recordOutgoingLightningPayment(plannedId, "bolt12", amountMsat, 100_000.0)
+            assertEquals(listOf(plannedId), db.getPendingOutgoingLightningPaymentIds())
+        } finally {
+            setNode(state, null)
+        }
+    }
+
+    @Test
     fun backgroundSuccessEventMarksThePlannedKeysendSent() {
         // LDK may not have saved the keysend, so the node has no record of it; its event does.
         assertTrue(db.claimPendingSend(amountMsat, 100_000.0, plannedId))
@@ -199,8 +214,13 @@ class PlannedPaymentIdEventTest {
             arrayOf<Any>(trade.feeMsat, System.currentTimeMillis() / 1000),
         )
         val node = Mockito.mock(Node::class.java)
-        Mockito.`when`(node.listPayments())
-            .thenReturn(listOf(keysend(feeId, trade.feeMsat, PaymentStatus.SUCCEEDED)))
+        Mockito.`when`(node.listPayments(null))
+            .thenReturn(
+                org.lightningdevkit.ldknode.PaymentDetailsPage(
+                    listOf(keysend(feeId, trade.feeMsat, PaymentStatus.SUCCEEDED)),
+                    null,
+                )
+            )
 
         assertFalse(backgroundReconcile(node))
         assertNotNull(db.loadPendingSend())

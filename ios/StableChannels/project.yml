@@ -15,7 +15,7 @@ configs:
 packages:
   ldk-node:
     url: https://github.com/toneloc/ldk-node.git
-    exactVersion: "0.7.5"
+    exactVersion: "0.8.0-rc.1-sc.1"
   KeychainAccess:
     url: https://github.com/kishikawakatsumi/KeychainAccess.git
     from: "4.2.2"
@@ -39,6 +39,7 @@ targets:
       - path: NotificationService/Services/LogFile.swift
       - path: NotificationService/Services/LdkDbMaintenance.swift
       - path: NotificationService/Services/SharedPaymentSQL.swift
+      - path: NotificationService/Services/LdkPaymentHistory.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.stablechannels.app
@@ -90,6 +91,7 @@ targets:
     sources:
       - path: NotificationService
       - path: StableChannels/Services/Price/PriceOracle.swift
+      - path: StableChannels/Services/SharedNodeSyncConstants.swift
       - path: StableChannels/Domain/BuildFeatures.swift
     settings:
       base:

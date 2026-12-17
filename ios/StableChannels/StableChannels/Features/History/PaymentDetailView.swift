@@ -141,7 +141,9 @@ struct PaymentDetailView: View {
             Text(String(localized: "label_confirmations", defaultValue: "Confirmations"))
                 .foregroundStyle(.secondary)
             Spacer()
-            if progress.isComplete {
+            if progress.awaitingChannelActivation {
+                Text(progress.label).font(.subheadline).foregroundStyle(.secondary)
+            } else if progress.isComplete {
                 Label(
                     String(localized: "confirmations_complete", defaultValue: "Confirmed"),
                     systemImage: "checkmark.circle.fill"

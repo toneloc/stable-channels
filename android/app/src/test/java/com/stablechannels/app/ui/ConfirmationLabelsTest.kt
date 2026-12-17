@@ -63,9 +63,15 @@ class ConfirmationLabelsTest {
     }
 
     @Test
-    fun `a splice goes by its count`() {
+    fun `a confirmed splice waits for channel lock and accounting`() {
         assertFalse(ConfirmationLabels.isConfirmed("splice_out", "pending", 0))
-        assertTrue(ConfirmationLabels.isConfirmed("splice_out", "pending", 1))
-        assertEquals("Confirmed", ConfirmationLabels.status("splice_in", "pending", 1))
+        assertFalse(ConfirmationLabels.isConfirmed("splice_out", "pending", 1))
+        assertFalse(ConfirmationLabels.isConfirmed("splice_in", "pending", 6))
+        assertEquals(
+            "Waiting for channel lock",
+            ConfirmationLabels.status("splice_in", "pending", 1),
+        )
+        assertTrue(ConfirmationLabels.isConfirmed("splice_out", "completed", 1))
+        assertEquals("Confirmed", ConfirmationLabels.status("splice_in", "completed", 1))
     }
 }

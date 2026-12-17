@@ -12,7 +12,7 @@ extension SpliceChannelSnapshot {
         self.init(
             channelId: "\(details.channelId)",
             userChannelId: "\(details.userChannelId)",
-            counterpartyNodeId: "\(details.counterpartyNodeId)",
+            counterpartyNodeId: "\(details.counterparty.nodeId)",
             isChannelReady: details.isChannelReady,
             outboundCapacityMsat: details.outboundCapacityMsat,
             nextOutboundHtlcLimitMsat: details.nextOutboundHtlcLimitMsat,

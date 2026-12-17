@@ -46,7 +46,7 @@ struct AppNodeStabilityAdapter: StabilityNodePort {
     }
 
     func outboundPaymentAmountMsat(paymentId: String) -> UInt64? {
-        guard let details = nodeService.node?.payment(paymentId: paymentId),
+        guard let details = try? nodeService.node?.payment(paymentId: paymentId),
               details.direction == .outbound else {
             return nil
         }
@@ -58,13 +58,13 @@ struct AppNodeStabilityAdapter: StabilityNodePort {
         minTimestampSecs: Int64
     ) -> [StabilitySpontaneousPayment]? {
         guard let node = nodeService.node else { return nil }
-        return node.listPayments().compactMap { payment in
-            guard payment.direction == .outbound,
-                  payment.amountMsat == amountMsat,
+        guard let payments = try? LdkPaymentHistory.collect(node: node, matching: { payment in
+            guard payment.direction == .outbound, payment.amountMsat == amountMsat,
                   Int64(payment.latestUpdateTimestamp) >= minTimestampSecs,
-                  case .spontaneous = payment.kind else {
-                return nil
-            }
+                  case .spontaneous = payment.kind else { return false }
+            return true
+        }) else { return nil }
+        return payments.map { payment in
             let status: StabilitySpontaneousPaymentStatus
             switch payment.status {
             case .succeeded: status = .succeeded

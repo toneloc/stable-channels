@@ -305,6 +305,18 @@ class SendFlowModelTest {
     }
 
     @Test
+    fun `an unreadable payment status blocks invoice confirmation`() = test {
+        lightningFunds()
+        wallet.outboundLookupError = IllegalStateException("Store unavailable")
+
+        proceed("lntb-fixed")
+
+        assertTrue(state.error is SendError.Dispatch)
+        assertEquals(SendFlowStep.RECIPIENT, state.step)
+        assertTrue(node.calls.none { it.startsWith("pay") })
+    }
+
+    @Test
     fun `an expired lnurl quote is replaced, never paid`() = test {
         lightningFunds()
         lnurl.expiresAt = NOW

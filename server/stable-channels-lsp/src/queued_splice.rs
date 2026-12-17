@@ -13,8 +13,9 @@
 //! A lock is attributed by what only the LSP's own splice produces. The channel's funding outpoint
 //! has moved on from the one the call was made on and the channel's value has grown by the amount,
 //! which a user's splice can also do; and the node's wallet took part in the new funding
-//! transaction, which it records as an on-chain payment of its own at broadcast and never does for
-//! a splice the user funded. The job checks this on every pass, so a missed event, a lost answer, a
+//! transaction, which it records as an on-chain payment once its wallet observes it. Payment IDs
+//! are opaque, so the job finds that record by its transaction ID. A missing record may still be
+//! waiting for wallet sync and never proves the splice was the user's. The job checks on every pass, so a missed event, a lost answer, a
 //! restart or a cancel never loses a splice the node completed. While the node cannot be asked, a
 //! row that may have locked gets no new call and no replacement, and stalls with an alert if that
 //! lasts.
@@ -43,16 +44,17 @@
 //! wallet funds, queued or made by hand, on any channel, no push or call goes out for the next one
 //! until the node reports a wallet sync that ended at least 90 seconds after it.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 
 use ldk_server_client::error::{LdkServerError, LdkServerErrorCode};
 use ldk_server_client::ldk_server_grpc::api::{
-    splice_in_request, GetBalancesRequest, GetNodeInfoRequest, GetPaymentDetailsRequest,
-    ListChannelsRequest, SpliceInRequest,
+    splice_in_request, GetBalancesRequest, GetNodeInfoRequest,
+    ListChannelsRequest, ListPaymentsRequest, SpliceInRequest,
 };
-use ldk_server_client::ldk_server_grpc::types::{Channel, PaymentDirection};
+use ldk_server_client::ldk_server_grpc::types::{payment_kind, Channel, PaymentDirection, PaymentStatus};
 use serde_json::{json, Value};
 use stable_channels::audit::audit_event;
 use stable_channels::db::{Database, ManualNoteOutcome, ManualSplice, QueueSpliceOutcome, QueuedSplice};
@@ -61,7 +63,6 @@ use tokio::time::{timeout, MissedTickBehavior};
 use tracing::{info, warn};
 
 use crate::push::PushService;
-use crate::revenue::onchain_payment_id;
 use crate::stable_manager::{channel_peer_balances, parse_user_channel_id, LdkServerCalls};
 use crate::state::AppState;
 
@@ -105,6 +106,44 @@ pub(crate) const WALLET_SYNC_MARGIN_SECS: i64 = 90;
 const WALLET_NOT_SYNCED: &str = "waiting for the on-chain wallet to sync after its last splice-in, so this one cannot spend the same funds";
 /// Bound on one node call, so a stalled call costs one pass and not the whole job.
 const RPC_TIMEOUT_SECS: u64 = 5;
+/// A funding lookup never walks an unbounded history or trusts a partial scan as evidence of absence.
+const FUNDING_LOOKUP_MAX_PAGES: usize = 100;
+const FUNDING_LOOKUP_MAX_SCANS: usize = 256;
+
+#[derive(Default)]
+struct FundingScan {
+    page_token: Option<String>,
+    recent_tokens: VecDeque<String>,
+}
+
+struct FundingScanEntry {
+    last_used: i64,
+    scan: Arc<Mutex<FundingScan>>,
+}
+
+type FundingScanKey = (usize, String);
+static FUNDING_SCANS: LazyLock<StdMutex<HashMap<FundingScanKey, FundingScanEntry>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// Retain page progress between passes, so an old splice eventually reaches the front of the
+/// remaining scan. A per-backend/txid lock serializes the job and operator requests. The cache
+/// only affects work already done: losing it on restart or eviction just starts that scan again.
+fn funding_scan(ldk: &dyn LdkServerCalls, txid: &str, now: i64) -> Option<Arc<Mutex<FundingScan>>> {
+    let key = (ldk as *const dyn LdkServerCalls as *const () as usize, txid.to_ascii_lowercase());
+    let mut scans = FUNDING_SCANS.lock().unwrap();
+    if !scans.contains_key(&key) && scans.len() >= FUNDING_LOOKUP_MAX_SCANS {
+        // Never evict a scan a caller owns or waits on; that would create two independent cursors.
+        let oldest = scans.iter().filter(|(_, entry)| Arc::strong_count(&entry.scan) == 1)
+            .min_by_key(|(_, entry)| entry.last_used).map(|(key, _)| key.clone())?;
+        scans.remove(&oldest);
+    }
+    let entry = scans.entry(key).or_insert_with(|| FundingScanEntry {
+        last_used: now,
+        scan: Arc::new(Mutex::new(FundingScan::default())),
+    });
+    entry.last_used = now;
+    Some(Arc::clone(&entry.scan))
+}
 
 /// The gap before retry `retry` (1 is the first) of request `request_id`: the schedule's gap moved by 10 to 20 percent either way. The move is drawn from the request and the retry, so it is the same on every pass and after a restart.
 pub(crate) fn retry_gap_secs(request_id: i64, retry: u32) -> i64 {
@@ -204,21 +243,83 @@ fn funding_grew_since_call(row: &QueuedSplice, channel: &Channel) -> Option<Stri
         .then(|| outpoint.txid.clone())
 }
 
-/// Whether the node's wallet took part in the transaction, which it records as an outbound on-chain payment of its own as soon as it broadcasts a splice it contributed to, and never for a splice only the user funded. None when the node could not be asked.
-async fn wallet_funded(ldk: &dyn LdkServerCalls, txid: &str, now: i64) -> Option<bool> {
-    let payment_id = onchain_payment_id(txid)?;
-    match timeout(rpc_timeout(), ldk.get_payment_details(GetPaymentDetailsRequest { payment_id })).await {
-        Ok(Ok(response)) => {
-            note_lookup_available(true, "", now);
-            Some(response.payment.is_some_and(|payment| payment.direction == PaymentDirection::Outbound as i32))
+/// Whether the wallet has observed its own contribution to this exact funding transaction.
+/// A replacement keeps its opaque payment ID but changes its on-chain txid. Never infer the ID
+/// from the txid, or accept a record of an earlier candidate as evidence for this one. Missing
+/// records remain unknown: even a completed listing can precede wallet observation, and an older
+/// RBF candidate need not still be exposed by the API. Unknown keeps the existing call protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FundingObservation {
+    Funded,
+    NotFunded,
+    /// A complete listing contains no record yet; only an explicitly checked release can override this.
+    NotObserved,
+    Unknown,
+}
+
+async fn wallet_funded(ldk: &dyn LdkServerCalls, txid: &str, now: i64) -> FundingObservation {
+    if hex::decode(txid).ok().is_none_or(|bytes| bytes.len() != 32) {
+        return FundingObservation::Unknown;
+    }
+    let Some(progress) = funding_scan(ldk, txid, now) else {
+        note_lookup_failure("all wallet funding lookups are busy; retrying next pass");
+        return FundingObservation::Unknown;
+    };
+    let lookup = async {
+        let mut scan = progress.lock().await;
+        for _ in 0..FUNDING_LOOKUP_MAX_PAGES {
+            let response = match ldk.list_payments(ListPaymentsRequest { page_token: scan.page_token.clone() }).await {
+                Ok(response) => response,
+                Err(error) => {
+                    // Continuation tokens can expire; the next pass starts a fresh scan.
+                    *scan = FundingScan::default();
+                    return Err(format!("wallet lookup for funding tx {txid} failed: {error}"));
+                }
+            };
+            for payment in response.payments {
+                let Some(payment_kind::Kind::Onchain(onchain)) = payment.kind.and_then(|kind| kind.kind) else {
+                    continue;
+                };
+                if onchain.txid.eq_ignore_ascii_case(txid) {
+                    *scan = FundingScan::default();
+                    if !matches!(PaymentStatus::from_i32(payment.status), Some(PaymentStatus::Pending | PaymentStatus::Succeeded)) {
+                        return Err(format!("wallet record for funding tx {txid} is failed or has an unknown status"));
+                    }
+                    return match PaymentDirection::from_i32(payment.direction) {
+                        Some(PaymentDirection::Outbound) => Ok(Some(true)),
+                        Some(PaymentDirection::Inbound) => Ok(Some(false)),
+                        None => Err(format!("wallet record for funding tx {txid} has an unknown direction")),
+                    };
+                }
+            }
+            let Some(next) = response.next_page_token else {
+                *scan = FundingScan::default();
+                return Ok(None);
+            };
+            if scan.recent_tokens.contains(&next) {
+                *scan = FundingScan::default();
+                return Err(format!("wallet lookup for funding tx {txid} repeated a page token"));
+            }
+            scan.recent_tokens.push_back(next.clone());
+            if scan.recent_tokens.len() > FUNDING_LOOKUP_MAX_PAGES {
+                scan.recent_tokens.pop_front();
+            }
+            // Commit only after inspecting the whole page. Timeout then resumes with this token.
+            scan.page_token = Some(next);
         }
+        Err(format!("wallet lookup for funding tx {txid} continues next pass after {FUNDING_LOOKUP_MAX_PAGES} pages"))
+    };
+    match timeout(rpc_timeout(), lookup).await {
+        Ok(Ok(Some(true))) => FundingObservation::Funded,
+        Ok(Ok(Some(false))) => FundingObservation::NotFunded,
+        Ok(Ok(None)) => FundingObservation::NotObserved,
         Ok(Err(error)) => {
-            note_lookup_available(false, &format!("wallet lookup for funding tx {txid} failed: {error}"), now);
-            None
+            note_lookup_failure(&error);
+            FundingObservation::Unknown
         }
         Err(_) => {
-            note_lookup_available(false, &format!("wallet lookup for funding tx {txid} timed out"), now);
-            None
+            note_lookup_failure(&format!("wallet lookup for funding tx {txid} timed out"));
+            FundingObservation::Unknown
         }
     }
 }
@@ -232,6 +333,8 @@ enum LockCheck {
     NotOurs,
     /// The channel moved, but the node could not say whether the LSP funded it; nothing may be assumed.
     Unknown,
+    /// The wallet has no record yet; automatic retries wait, but a checked operator release may proceed.
+    NotObserved,
 }
 
 fn audit(event: &str, row: &QueuedSplice, extra: &[(&str, Value)]) {
@@ -308,11 +411,16 @@ pub(crate) async fn queue(
     // A call the last request made may have locked since the job last looked; not one the node or the operator said is over, whose channel may since have been spliced by hand.
     match db.load_queued_splice(&key) {
         Ok(Some(existing)) if existing.channel_funding_txo.is_some() && existing.status != "locked" && !released_for_good(&existing) => {
-            if lock_if_shown(db, ldk, &existing, channel, now).await == LockCheck::Unknown {
-                return (
+            match lock_if_shown(db, ldk, &existing, channel, now).await {
+                LockCheck::Locked => return (
+                    false,
+                    format!("nothing queued: the earlier splice-in of {} sats landed after all. Queue again only if the channel should get more", existing.amount_sats),
+                ),
+                LockCheck::Unknown | LockCheck::NotObserved => return (
                     false,
                     "the node could not say whether the last splice-in call for this channel landed; try again once it answers".into(),
-                );
+                ),
+                LockCheck::NotOurs => {}
             }
         }
         Ok(_) => {}
@@ -340,7 +448,9 @@ pub(crate) async fn queue(
                         "the node could not say whether the released splice-in call for this channel landed; try again once it answers".into(),
                     )
                 }
-                LockCheck::NotOurs => {}
+                // The operator explicitly checked and released this exact call. A complete scan
+                // with no wallet record preserves that release; an actual record above overrides it.
+                LockCheck::NotOurs | LockCheck::NotObserved => {}
             }
         }
         Ok(_) => {}
@@ -510,18 +620,18 @@ async fn release_refusal(db: &Database, ldk: &dyn LdkServerCalls, key: &str, che
     match lock_if_shown(db, ldk, &row, channel, now).await {
         LockCheck::Locked => Some("not released: the call's splice is on the channel, so the request is locked and there is nothing to release".into()),
         LockCheck::Unknown => Some("not released: the node could not say whether the call's splice landed; release once it answers".into()),
-        LockCheck::NotOurs => None,
+        LockCheck::NotOurs | LockCheck::NotObserved => None,
     }
 }
 
 /// Whether the last pass could not list the node's channels, so the next failure is not logged again.
 static NODE_UNREACHABLE: AtomicBool = AtomicBool::new(false);
-/// When wallet lookups started failing; 0 while they work. Logged once per episode, and a row kept from a new call this long stalls with an alert.
-static LOOKUP_UNAVAILABLE_SINCE: AtomicI64 = AtomicI64::new(0);
+/// Tracks wallet lookup failures for logging. Each queued row times its own alert.
+static LOOKUP_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 /// Whether a lookup failed since the current pass began.
 static LOOKUP_FAILED_IN_PASS: AtomicBool = AtomicBool::new(false);
 
-/// Watches a pass for failed lookups. A pass in which none failed ends the outage, so a lookup that failed for a request, or for a row that has since ended, does not stall the next row at its first failed lookup.
+/// Watches a pass for failed lookups. A pass in which none failed ends the outage, so a lookup that failed for a request, or for a row that has since ended, does not suppress a warning for the next outage.
 struct LookupWatch;
 
 impl LookupWatch {
@@ -533,7 +643,7 @@ impl LookupWatch {
 
 impl Drop for LookupWatch {
     fn drop(&mut self) {
-        if !LOOKUP_FAILED_IN_PASS.swap(false, Ordering::SeqCst) && LOOKUP_UNAVAILABLE_SINCE.swap(0, Ordering::SeqCst) != 0 {
+        if !LOOKUP_FAILED_IN_PASS.swap(false, Ordering::SeqCst) && LOOKUP_UNAVAILABLE.swap(false, Ordering::SeqCst) {
             info!("[queued_splice] a pass made no failed wallet lookup; the outage is over");
         }
     }
@@ -550,24 +660,10 @@ fn note_node_reachable(reachable: bool, error: &str) {
 }
 
 /// Log a wallet lookup failure once per episode; a lock waits until the lookup works again.
-fn note_lookup_available(available: bool, error: &str, now: i64) {
-    if available {
-        if LOOKUP_UNAVAILABLE_SINCE.swap(0, Ordering::SeqCst) != 0 {
-            info!("[queued_splice] the node answers wallet lookups again");
-        }
-    } else {
-        LOOKUP_FAILED_IN_PASS.store(true, Ordering::SeqCst);
-        if LOOKUP_UNAVAILABLE_SINCE.compare_exchange(0, now.max(1), Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            warn!("[queued_splice] {}; the lock is checked again next pass", error);
-        }
-    }
-}
-
-/// How long wallet lookups have been failing; 0 while they work.
-fn lookup_unavailable_for(now: i64) -> i64 {
-    match LOOKUP_UNAVAILABLE_SINCE.load(Ordering::SeqCst) {
-        0 => 0,
-        since => now.saturating_sub(since),
+fn note_lookup_failure(error: &str) {
+    LOOKUP_FAILED_IN_PASS.store(true, Ordering::SeqCst);
+    if !LOOKUP_UNAVAILABLE.swap(true, Ordering::SeqCst) {
+        warn!("[queued_splice] {}; the lock is checked again next pass", error);
     }
 }
 
@@ -623,8 +719,8 @@ pub(crate) async fn run_once(
         if row.channel_funding_txo.is_some() {
             match lock_if_shown(db, ldk, &row, channel, now).await {
                 LockCheck::Locked => continue,
-                LockCheck::Unknown => {
-                    hold_for_lookup(db, &row, now);
+                result @ (LockCheck::Unknown | LockCheck::NotObserved) => {
+                    hold_for_lookup(db, &row, result, now);
                     continue;
                 }
                 LockCheck::NotOurs => {}
@@ -716,15 +812,21 @@ fn alert_pending_call(db: &Database, row: &QueuedSplice, called_at: i64, now: i6
 }
 
 /// The channel moved since the row's last call, but the node cannot say whether that was the LSP's own splice: no new call goes out, and once that has lasted as long as an unanswered call may, the row stalls so the operator hears of it, whether it was waiting for its retry or already pushed for it.
-fn hold_for_lookup(db: &Database, row: &QueuedSplice, now: i64) {
-    let note = "the node could not say whether the earlier splice-in landed; no new call until it answers";
+fn hold_for_lookup(db: &Database, row: &QueuedSplice, result: LockCheck, now: i64) {
+    let note = if result == LockCheck::NotObserved {
+        "the wallet has no record of this funding transaction yet; waiting before making another call"
+    } else {
+        "the node could not say whether the earlier splice-in landed; no new call until it answers"
+    };
     if let Err(error) = db.note_queued_splice_wake_issue(&row.user_channel_id, row.request_id, note, now) {
         db_failed("note_queued_splice_wake_issue", &row.user_channel_id, error);
     }
-    if row.status == "stalled" || lookup_unavailable_for(now) < LOOKUP_ALERT_SECS {
+    // The database timestamps a wake note only when it changes. Each request therefore
+    // measures its own wait, including across a restart or a lookup on another channel.
+    if row.status == "stalled" || row.wake_note.as_deref() != Some(note) || now.saturating_sub(row.updated_at) < LOOKUP_ALERT_SECS {
         return;
     }
-    let error = format!("{note}; it has not answered for {LOOKUP_ALERT_SECS}s");
+    let error = format!("{note} (waiting at least {LOOKUP_ALERT_SECS}s)");
     match db.stall_queued_splice(&row.user_channel_id, row.request_id, &error, now) {
         Ok(Some(stalled)) => audit("QUEUED_SPLICE_STALLED", &stalled, &[("dedup_key", dedup_key("stalled", &stalled, format_args!("lookup:{}", since_call(row))))]),
         Ok(None) => {}
@@ -756,13 +858,16 @@ fn stall_uncalled(db: &Database, row: &QueuedSplice, now: i64) {
 
 /// Lock the row when the channel shows its own splice completed: the funding grew since its call, and the node's wallet funded the new transaction. The lock is keyed to the request that was read, so one the operator replaced during the wallet lookup is left to its own pass.
 async fn lock_if_shown(db: &Database, ldk: &dyn LdkServerCalls, row: &QueuedSplice, channel: &Channel, now: i64) -> LockCheck {
+    // A refusal answers only the latest RPC. An older call released by a channel event can
+    // still lock, so even a refused row needs wallet evidence before we retry it.
     let Some(txid) = funding_grew_since_call(row, channel) else {
         return LockCheck::NotOurs;
     };
     match wallet_funded(ldk, &txid, now).await {
-        Some(true) => {}
-        Some(false) => return LockCheck::NotOurs,
-        None => return LockCheck::Unknown,
+        FundingObservation::Funded => {}
+        FundingObservation::NotFunded => return LockCheck::NotOurs,
+        FundingObservation::Unknown => return LockCheck::Unknown,
+        FundingObservation::NotObserved => return LockCheck::NotObserved,
     }
     let current = channel_funding_txo(channel).unwrap_or_default();
     match db.mark_queued_splice_locked(&row.user_channel_id, row.request_id, &current, now) {
@@ -984,8 +1089,8 @@ async fn start_splice(
         fresh_channel = found;
         match lock_if_shown(db, ldk, row, &fresh_channel, now).await {
             LockCheck::Locked => return,
-            LockCheck::Unknown => {
-                hold_for_lookup(db, row, now);
+            result @ (LockCheck::Unknown | LockCheck::NotObserved) => {
+                hold_for_lookup(db, row, result, now);
                 return;
             }
             LockCheck::NotOurs => {}
@@ -1033,6 +1138,7 @@ async fn start_splice(
         user_channel_id: channel.user_channel_id.clone(),
         counterparty_node_id: attempt.counterparty.clone(),
         amount: Some(splice_in_request::Amount::SpliceAmountSats(attempt.amount_sats)),
+        min_fee_rate_sat_per_vb: None,
     };
     match timeout(Duration::from_secs(SPLICE_IN_TIMEOUT_SECS), ldk.splice_in(request)).await {
         Ok(Ok(_)) => {
@@ -1329,10 +1435,10 @@ mod tests {
         fake
     }
 
-    /// The node's wallet took part in `txid`: ldk-node records such a splice as an outbound on-chain payment of its own when it broadcasts it.
+    /// The wallet has observed this splice; its stable opaque payment ID is unrelated to the txid.
     fn wallet_funded_tx(fake: &FakeLdkServer, txid: &str) {
         fake.payments.lock().unwrap().push(GrpcPayment {
-            payment_id: onchain_payment_id(txid).unwrap(),
+            payment_id: format!("{}{}", "01".repeat(31), &txid[..2]),
             kind: Some(PaymentKind {
                 kind: Some(payment_kind::Kind::Onchain(Onchain { txid: txid.into(), status: None, tx_type: None })),
             }),
@@ -1350,7 +1456,8 @@ mod tests {
 
     fn database() -> Database {
         // The job's episode markers are process-wide: a test starts with neither episode open.
-        LOOKUP_UNAVAILABLE_SINCE.store(0, Ordering::SeqCst);
+        FUNDING_SCANS.lock().unwrap().clear();
+        LOOKUP_UNAVAILABLE.store(false, Ordering::SeqCst);
         LOOKUP_FAILED_IN_PASS.store(false, Ordering::SeqCst);
         NODE_UNREACHABLE.store(false, Ordering::SeqCst);
         let dir = tempfile::tempdir().unwrap();
@@ -1662,7 +1769,7 @@ mod tests {
         // The node reports a failure, so the call is no longer pending, but the channel then shows a splice that may be ours.
         on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
         *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
-        ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
+        ldk.payment_listing_failures.store(1_000, Ordering::SeqCst);
         stable_channels::audit::enable_test_capture();
 
         let retry_at = 101 + REVIVE_WINDOW_SECS;
@@ -1681,7 +1788,7 @@ mod tests {
         assert_eq!(row(&db).status, "stalled");
         assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
         // Once the node answers, the splice turns out to be ours: locked, still one call.
-        ldk.payment_lookup_failures.store(0, Ordering::SeqCst);
+        ldk.payment_listing_failures.store(0, Ordering::SeqCst);
         wallet_funded_tx(&ldk, TX_B);
         pass(&db, &ldk, &push, retry_at + LOOKUP_ALERT_SECS + REVIVE_WINDOW_SECS).await;
         assert_eq!(row(&db).status, "locked");
@@ -1689,7 +1796,7 @@ mod tests {
         let events = capture();
         assert_eq!(names(&events), ["QUEUED_SPLICE_STALLED", "QUEUED_SPLICE_LOCKED"]);
         assert!(events[0].1.get("status").is_none());
-        assert!(events[0].1["error"].as_str().unwrap().contains("not answered"));
+        assert!(events[0].1["error"].as_str().unwrap().contains("could not say"));
     }
 
     #[tokio::test]
@@ -1701,7 +1808,7 @@ mod tests {
         let push = service(FakeSender::new(true), dir.path(), &[]);
         called(&db, &ldk, &push, 100).await;
         *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
-        ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
+        ldk.payment_listing_failures.store(1_000, Ordering::SeqCst);
         stable_channels::audit::enable_test_capture();
 
         pass(&db, &ldk, &push, 100 + PENDING_ALERT_SECS - 1).await;
@@ -1711,7 +1818,7 @@ mod tests {
         let day = 24 * 3_600;
         pass(&db, &ldk, &push, 100 + day).await;
         assert_eq!((row(&db).status.as_str(), row(&db).pending_on_node), ("stalled", true), "still waiting for its call");
-        ldk.payment_lookup_failures.store(0, Ordering::SeqCst);
+        ldk.payment_listing_failures.store(0, Ordering::SeqCst);
         wallet_funded_tx(&ldk, TX_B);
         pass(&db, &ldk, &push, 100 + day + 5).await;
         assert_eq!(row(&db).status, "locked");
@@ -1738,7 +1845,7 @@ mod tests {
         assert_eq!((row(&db).status.as_str(), row(&db).wake_sent_at), ("waking", Some(pushed_at)));
         // The channel then moves while the node cannot say whose splice that was.
         *ldk.channels.lock().unwrap() = vec![channel_with(false, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
-        ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
+        ldk.payment_listing_failures.store(1_000, Ordering::SeqCst);
         stable_channels::audit::enable_test_capture();
 
         let held_from = pushed_at + 1;
@@ -1755,14 +1862,14 @@ mod tests {
         assert_eq!((row(&db).status.as_str(), row(&db).pending_on_node), ("stalled", false), "no silent wait");
         assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1, "no new call");
         // Once the node answers, the splice turns out to be ours.
-        ldk.payment_lookup_failures.store(0, Ordering::SeqCst);
+        ldk.payment_listing_failures.store(0, Ordering::SeqCst);
         wallet_funded_tx(&ldk, TX_B);
         pass(&db, &ldk, &push, held_from + LOOKUP_ALERT_SECS + 1).await;
         assert_eq!(row(&db).status, "locked");
         assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
         let events = capture();
         assert_eq!(names(&events), ["QUEUED_SPLICE_STALLED", "QUEUED_SPLICE_LOCKED"]);
-        assert!(events[0].1["error"].as_str().unwrap().contains("not answered"));
+        assert!(events[0].1["error"].as_str().unwrap().contains("could not say"));
     }
 
     #[tokio::test]
@@ -1776,10 +1883,12 @@ mod tests {
         on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
         let stale = row(&db);
         assert_eq!(stale.status, "failed");
-        // The channel then shows the call's splice after all. While a pass holds the failed row for its wallet lookup, the operator's new request locks the row itself and replaces it.
+        // The channel then shows the call's splice after all. While a pass holds the failed row for its wallet lookup, the operator discovers the lock and explicitly requests more.
         *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
         wallet_funded_tx(&ldk, TX_B);
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, 102).await;
+        assert!(!ok && status.contains("landed after all"), "{status}");
+        let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, 103).await;
         assert!(ok, "{status}");
         let replacement = row(&db);
         assert_eq!((replacement.status.as_str(), replacement.amount_sats), ("queued", AMOUNT_SATS * 2));
@@ -1800,7 +1909,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refusal_after_someone_elses_negotiation_counts_the_attempt_and_the_row_is_retried() {
+    async fn a_refused_call_retries_after_the_wallet_identifies_the_peers_splice() {
         let _guard = guard();
         let db = database();
         let ldk = node(true);
@@ -1822,12 +1931,63 @@ mod tests {
             ("failed", 1, false, Some("splice_in: a splice is already in progress"))
         );
         assert!(!failed.is_active(), "a new request is not refused for it");
-        // The user's splice locks; it is not ours, and the retry goes out on the schedule.
+        // A larger channel alone cannot tell us who funded it, even after a refusal.
         *ldk.channels.lock().unwrap() = vec![channel_sides(true, TX_B, 1, LSP_SATS, USER_SATS + AMOUNT_SATS)];
-        pass(&db, &ldk, &push, next_try_at(&failed)).await;
+        let retry_at = next_try_at(&failed);
+        pass(&db, &ldk, &push, retry_at).await;
+        assert!(ldk.splice_ins.lock().unwrap().is_empty());
+
+        wallet_funded_tx(&ldk, TX_B);
+        ldk.payments.lock().unwrap()[0].direction = PaymentDirection::Inbound as i32;
+        pass(&db, &ldk, &push, retry_at + 1).await;
         assert_eq!((row(&db).status.as_str(), row(&db).pending_on_node), ("splicing", true));
         assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
         assert_eq!(names(&capture()), ["QUEUED_SPLICE_FAILED", "QUEUED_SPLICE_STARTED"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_retry_does_not_hide_an_earlier_accepted_splice() {
+        let _guard = guard();
+        for wallet_record_visible in [true, false] {
+            let _reset = database();
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(dir.path()).unwrap();
+            let ldk = node(true);
+            let push_dir = tempfile::tempdir().unwrap();
+            let push = service(FakeSender::new(true), push_dir.path(), &[]);
+            called(&db, &ldk, &push, 100).await;
+            let request_id = row(&db).request_id;
+            on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+
+            *ldk.splice_in_error.lock().unwrap() = Some((LdkServerErrorCode::LightningError, "a splice is already in progress".into()));
+            pass(&db, &ldk, &push, next_try_at(&row(&db))).await;
+            let refused = row(&db);
+            assert!(!refused.pending_on_node);
+            assert_eq!(refused.last_error.as_deref(), Some("splice_in: a splice is already in progress"));
+            *ldk.splice_in_error.lock().unwrap() = None;
+            *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
+
+            drop(db);
+            let db = Database::open(dir.path()).unwrap();
+            let retry_at = next_try_at(&refused);
+            if !wallet_record_visible {
+                pass(&db, &ldk, &push, retry_at).await;
+                assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
+                assert_eq!(row(&db).request_id, request_id);
+                let (ok, _) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, retry_at + 1).await;
+                assert!(!ok, "absent wallet history also blocks a replacement request");
+            }
+            wallet_funded_tx(&ldk, TX_B);
+            if wallet_record_visible {
+                pass(&db, &ldk, &push, retry_at).await;
+            } else {
+                let (ok, note) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, retry_at + 2).await;
+                assert!(!ok && note.contains("landed after all"), "{note}");
+            }
+            let locked = row(&db);
+            assert_eq!((locked.request_id, locked.status.as_str()), (request_id, "locked"));
+            assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
@@ -2038,11 +2198,11 @@ mod tests {
         // The splice confirmed since the job last looked, and the operator releases the call.
         *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
         // While the node cannot say who funded it, nothing is released.
-        ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
+        ldk.payment_listing_failures.store(1_000, Ordering::SeqCst);
         let (ok, status) = release_shown(&db, &ldk, 102).await;
         assert!(!ok && status.contains("could not say"), "{status}");
         assert!(row(&db).pending_on_node);
-        ldk.payment_lookup_failures.store(0, Ordering::SeqCst);
+        ldk.payment_listing_failures.store(0, Ordering::SeqCst);
         wallet_funded_tx(&ldk, TX_B);
         let (ok, status) = release_shown(&db, &ldk, 103).await;
         assert!(!ok && status.contains("locked"), "{status}");
@@ -2114,7 +2274,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_queue_request_locks_a_pending_call_the_channel_shows_completed_before_saving() {
+    async fn requeue_after_a_failure_event_reports_the_original_lock_before_accepting_more_funds() {
+        let _guard = guard();
+        let db = database();
+        let ldk = node(true);
+        let dir = tempfile::tempdir().unwrap();
+        let push = service(FakeSender::new(true), dir.path(), &[]);
+        called(&db, &ldk, &push, 100).await;
+        let original = row(&db).request_id;
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
+        wallet_funded_tx(&ldk, TX_B);
+
+        let now = 102 + REVIVE_WINDOW_SECS;
+        let (ok, message) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, now).await;
+        assert!(!ok && message.contains("landed after all"), "{message}");
+        assert_eq!((row(&db).request_id, row(&db).status.as_str()), (original, "locked"));
+        assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
+        assert!(queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, now + 1).await.0);
+    }
+
+    #[tokio::test]
+    async fn a_queue_request_reports_a_newly_locked_pending_call_before_saving_another() {
         let _guard = guard();
         let db = database();
         let ldk = node(true);
@@ -2126,6 +2307,9 @@ mod tests {
         stable_channels::audit::enable_test_capture();
 
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, 200).await;
+        assert!(!ok && status.contains("landed after all"), "{status}");
+        assert_eq!(row(&db).status, "locked");
+        let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, 201).await;
         assert!(ok, "{status}");
         assert_eq!((row(&db).status.as_str(), row(&db).amount_sats), ("queued", AMOUNT_SATS * 2));
         assert_eq!(names(&capture()), ["QUEUED_SPLICE_LOCKED", "QUEUED_SPLICE_CREATED"]);
@@ -2742,20 +2926,144 @@ mod tests {
         let _guard = guard();
         let _db = database();
         let ldk = node(true);
-        assert_eq!(wallet_funded(&ldk, TX_B, 1).await, Some(false), "the wallet has no record of it");
+        assert_eq!(wallet_funded(&ldk, TX_B, 1).await, FundingObservation::NotObserved, "a successful listing may precede wallet observation");
         wallet_funded_tx(&ldk, TX_B);
-        assert_eq!(wallet_funded(&ldk, TX_B, 1).await, Some(true));
+        assert_eq!(wallet_funded(&ldk, TX_B, 1).await, FundingObservation::Funded);
         // A record the wallet only received on is not a splice it funded.
         ldk.payments.lock().unwrap().push(GrpcPayment {
-            payment_id: onchain_payment_id(TX_C).unwrap(),
+            payment_id: "02".repeat(32),
+            kind: Some(PaymentKind {
+                kind: Some(payment_kind::Kind::Onchain(Onchain { txid: TX_C.into(), status: None, tx_type: None })),
+            }),
             direction: PaymentDirection::Inbound as i32,
             ..Default::default()
         });
-        assert_eq!(wallet_funded(&ldk, TX_C, 1).await, Some(false));
-        assert_eq!(wallet_funded(&ldk, "not-a-txid", 1).await, None);
-        ldk.payment_lookup_failures.store(1, Ordering::SeqCst);
-        assert_eq!(wallet_funded(&ldk, TX_B, 1).await, None, "a node that cannot be asked attributes nothing");
-        assert_eq!(wallet_funded(&ldk, TX_B, 1).await, Some(true));
+        assert_eq!(wallet_funded(&ldk, TX_C, 1).await, FundingObservation::NotFunded);
+        assert_eq!(wallet_funded(&ldk, "not-a-txid", 1).await, FundingObservation::Unknown);
+        ldk.payment_listing_failures.store(1, Ordering::SeqCst);
+        assert_eq!(wallet_funded(&ldk, TX_B, 1).await, FundingObservation::Unknown, "a node that cannot be asked attributes nothing");
+        assert_eq!(wallet_funded(&ldk, TX_B, 1).await, FundingObservation::Funded);
+    }
+
+    #[tokio::test]
+    async fn funding_lookup_follows_pages_and_matches_the_active_txid_with_an_opaque_id() {
+        let _guard = guard();
+        let _db = database();
+        let ldk = node(true).with_payments_page_size(1);
+        wallet_funded_tx(&ldk, TX_A);
+        wallet_funded_tx(&ldk, TX_B);
+        assert_eq!(wallet_funded(&ldk, TX_B, 1).await, FundingObservation::Funded);
+        assert_eq!(ldk.payment_listing_calls.load(Ordering::SeqCst), 2);
+        // RBF preserves the ID while the active candidate changes. The old txid must not match it.
+        {
+            let mut payments = ldk.payments.lock().unwrap();
+            let Some(payment_kind::Kind::Onchain(onchain)) = payments[1].kind.as_mut().and_then(|kind| kind.kind.as_mut()) else { panic!("onchain") };
+            onchain.txid = TX_C.into();
+        }
+        assert_eq!(wallet_funded(&ldk, TX_C, 2).await, FundingObservation::Funded);
+        assert_eq!(wallet_funded(&ldk, TX_B, 2).await, FundingObservation::NotObserved);
+        ldk.payments.lock().unwrap()[1].status = PaymentStatus::Failed as i32;
+        assert_eq!(wallet_funded(&ldk, TX_C, 3).await, FundingObservation::Unknown, "a failed record does not prove a funding contribution landed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_incomplete_funding_scan_never_means_the_wallet_did_not_fund_it() {
+        let _guard = guard();
+        let _db = database();
+        let ldk = node(true).with_payments_page_size(1);
+        wallet_funded_tx(&ldk, TX_A);
+        ldk.payments_repeat_page_token.store(true, Ordering::SeqCst);
+        assert_eq!(wallet_funded(&ldk, TX_B, 1).await, FundingObservation::Unknown);
+        assert_eq!(ldk.payment_listing_calls.load(Ordering::SeqCst), 2, "a repeating token terminates the scan");
+
+        ldk.payments_repeat_page_token.store(false, Ordering::SeqCst);
+        ldk.payment_listing_calls.store(0, Ordering::SeqCst);
+        for _ in 0..FUNDING_LOOKUP_MAX_PAGES {
+            wallet_funded_tx(&ldk, TX_A);
+        }
+        wallet_funded_tx(&ldk, TX_B);
+        assert_eq!(wallet_funded(&ldk, TX_B, 2).await, FundingObservation::Unknown);
+        assert_eq!(ldk.payment_listing_calls.load(Ordering::SeqCst), FUNDING_LOOKUP_MAX_PAGES);
+        assert_eq!(wallet_funded(&ldk, TX_B, 3).await, FundingObservation::Funded, "the next pass resumes beyond the page budget");
+
+        ldk.payment_listing_calls.store(0, Ordering::SeqCst);
+        ldk.payment_listing_delay_ms.store(1_000, Ordering::SeqCst);
+        let before = tokio::time::Instant::now();
+        assert_eq!(wallet_funded(&ldk, TX_B, 4).await, FundingObservation::Unknown);
+        assert_eq!(before.elapsed(), rpc_timeout(), "the timeout bounds the entire scan, not each page");
+        assert!(ldk.payment_listing_calls.load(Ordering::SeqCst) <= RPC_TIMEOUT_SECS as usize + 1);
+        let mut found = false;
+        for now in 5..40 {
+            if wallet_funded(&ldk, TX_B, now).await == FundingObservation::Funded {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "timed-out scans retain their last complete page and eventually find old funding");
+    }
+
+    #[tokio::test]
+    async fn delayed_wallet_observation_survives_restart_without_retrying_or_replacing_the_splice() {
+        let _guard = guard();
+        let _reset = database();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let ldk = node(true);
+        let push_dir = tempfile::tempdir().unwrap();
+        let push = service(FakeSender::new(true), push_dir.path(), &[]);
+        called(&db, &ldk, &push, 100).await;
+        let request_id = row(&db).request_id;
+        // A failure event releases the call just before its funding is seen on the channel.
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
+        let retry_at = next_try_at(&row(&db));
+        pass(&db, &ldk, &push, retry_at).await;
+        assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
+        assert!(row(&db).wake_note.unwrap().contains("no record"));
+        assert!(!LOOKUP_UNAVAILABLE.load(Ordering::SeqCst), "a complete scan is not an outage");
+        let (ok, _) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, retry_at + 1).await;
+        assert!(!ok);
+        assert_eq!(row(&db).request_id, request_id);
+        drop(db);
+
+        let db = Database::open(dir.path()).unwrap();
+        pass(&db, &ldk, &push, retry_at + 2).await;
+        assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1, "restart does not turn absence into permission to retry");
+        wallet_funded_tx(&ldk, TX_B);
+        pass(&db, &ldk, &push, retry_at + 3).await;
+        assert_eq!((row(&db).status.as_str(), row(&db).request_id), ("locked", request_id));
+        assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_checked_release_overrides_complete_absence_but_a_late_wallet_record_still_prevents_a_duplicate_queue() {
+        let _guard = guard();
+        for record_arrives in [false, true] {
+            let db = database();
+            let ldk = node(true);
+            let dir = tempfile::tempdir().unwrap();
+            let push = service(FakeSender::new(true), dir.path(), &[]);
+            called(&db, &ldk, &push, 100).await;
+            on_splice_negotiated(&db, USER_CHANNEL_ID_DECIMAL, &txo(TX_B, 1), 101);
+            *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
+            let checked = CheckedCall::of(&row(&db));
+            // Explicit release still requires a complete successful listing.
+            ldk.payment_listing_failures.store(1, Ordering::SeqCst);
+            assert!(!release(&db, &ldk, USER_CHANNEL_ID_DECIMAL, &checked, 102).await.0);
+            assert!(release(&db, &ldk, USER_CHANNEL_ID_DECIMAL, &checked, 103).await.0);
+            if record_arrives {
+                wallet_funded_tx(&ldk, TX_B);
+            }
+            let (ok, note) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 104).await;
+            if record_arrives {
+                assert!(!ok && note.contains("landed after all"), "{note}");
+                assert_eq!(row(&db).status, "locked");
+            } else {
+                assert!(ok, "a completed absent lookup must preserve the checked release: {note}");
+                assert_eq!(row(&db).status, "queued");
+            }
+            assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
@@ -3340,11 +3648,11 @@ mod tests {
         called(&db, &ldk, &push, 100).await;
         on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
         *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
-        ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
+        ldk.payment_listing_failures.store(1_000, Ordering::SeqCst);
         // The operator's request fails its lookup; then the row is released and the lookups recover with nothing left to look up.
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, 102).await;
         assert!(!ok && status.contains("could not say"), "{status}");
-        ldk.payment_lookup_failures.store(0, Ordering::SeqCst);
+        ldk.payment_listing_failures.store(0, Ordering::SeqCst);
         let (ok, _) = release_shown(&db, &ldk, 103).await;
         assert!(ok);
         pass(&db, &ldk, &push, 104).await;
@@ -3355,7 +3663,7 @@ mod tests {
         assert_eq!((row(&db).status.as_str(), row(&db).pending_on_node), ("splicing", true));
         on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 4_002);
         *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_C, 1, LSP_SATS + 2 * AMOUNT_SATS)];
-        ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
+        ldk.payment_listing_failures.store(1_000, Ordering::SeqCst);
         stable_channels::audit::enable_test_capture();
         let retry_at = 4_002 + REVIVE_WINDOW_SECS;
         pass(&db, &ldk, &push, retry_at).await;

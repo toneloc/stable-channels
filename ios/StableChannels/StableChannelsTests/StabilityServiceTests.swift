@@ -814,28 +814,64 @@ final class StabilityServiceTests: XCTestCase {
         appState.stableChannel.userChannelId = "self-send-chan"
         appState.saveChannelToDB()
         appState.transactionLinkService.onchainReceiveAddress = "bc1qown"
-        _ = try db.paymentRepo.recordPayment(
-            paymentId: "splice-self-send",
-            paymentType: SplicePaymentType.spliceOut.rawValue,
-            direction: SplicePaymentType.spliceOut.direction,
-            amountMsat: 50_000_000,
-            amountUSD: nil,
-            btcPrice: nil,
-            counterparty: nil,
-            status: "pending",
-            txid: txA,
-            address: "bc1qown"
+        try db.spliceRepo.recordPendingSplice(
+            paymentType: .spliceOut, amountMsat: 50_000_000, amountUSD: nil, btcPrice: nil,
+            address: "bc1qown", selfSend: true,
+            channel: SpliceChannelIdentity(
+                userChannelId: "self-send-chan",
+                channelId: "self-send-id",
+                previousFundingTxid: txB
+            )
         )
+        try db.spliceRepo.recordEvent(SpliceEventReceipt(
+            kind: .negotiated, userChannelId: "self-send-chan", channelId: "self-send-id",
+            identityTxid: txA, funding: OutPoint(txid: txA, vout: 0)
+        ))
         appState.walletInbound = WalletInboundOnchain(txids: [txA])
         appState.onchainBalanceSats = 55000
 
+        appState.isSweeping = true
+        XCTAssertFalse(appState.completeConfirmedSplice(txid: txA, expectedGeneration: 0))
+        XCTAssertTrue(appState.isSweeping, "a confirmed transaction alone must retain the move lock")
+        XCTAssertEqual(db.paymentRepo.payment(txid: txA)?.status, "pending")
+        XCTAssertFalse(appState.depositBaseline.counts(txA))
+        try db.spliceRepo.recordEvent(SpliceEventReceipt(
+            kind: .ready, userChannelId: "self-send-chan", channelId: "self-send-id",
+            identityTxid: txA, funding: OutPoint(txid: txA, vout: 0)
+        ))
         XCTAssertTrue(appState.completeConfirmedSplice(txid: txA, expectedGeneration: 0))
+        XCTAssertFalse(appState.isSweeping)
 
         XCTAssertEqual(appState.depositBaseline.sats, 55000)
         XCTAssertTrue(appState.depositBaseline.counts(txA))
         XCTAssertEqual(db.paymentRepo.payment(txid: txA)?.status, "completed")
         poll(appState, balance: 55000, wallet: [txA])
         XCTAssertEqual(try receivedSats(db), [], "the splice's own output is not a deposit")
+    }
+
+    @MainActor
+    func testConfirmedSpliceOfAnExplicitlyClosedChannelDoesNotRecreateItsBooks() throws {
+        let (appState, db) = try makeDepositAppState()
+        try db.spliceRepo.recordPendingSplice(
+            paymentType: .spliceOut, amountMsat: 50_000_000, amountUSD: nil, btcPrice: nil,
+            address: "bc1qexternal", channel: SpliceChannelIdentity(
+                userChannelId: "closed-chan", channelId: "closed-id", previousFundingTxid: txB
+            )
+        )
+        try db.spliceRepo.recordEvent(SpliceEventReceipt(
+            kind: .negotiated, userChannelId: "closed-chan", channelId: "closed-id",
+            identityTxid: txA, funding: OutPoint(txid: txA, vout: 0)
+        ))
+        try db.spliceRepo.recordEvent(SpliceEventReceipt(
+            kind: .closed, userChannelId: "closed-chan", channelId: "closed-id", identityTxid: nil, funding: nil
+        ))
+        appState.stableChannel.forgetChannel()
+        appState.isSweeping = true
+        XCTAssertTrue(appState.completeConfirmedSplice(txid: txA, expectedGeneration: 0))
+        XCTAssertFalse(appState.isSweeping)
+        XCTAssertEqual(db.paymentRepo.payment(txid: txA)?.status, "completed")
+        XCTAssertNil(try db.channelRepo.loadChannel(userChannelId: "closed-chan"))
+        XCTAssertEqual(appState.stableChannel.userChannelId, "")
     }
 
     @MainActor
@@ -1286,7 +1322,7 @@ final class StabilityServiceTests: XCTestCase {
                      msat: UInt64?) -> PaymentDetails {
             PaymentDetails(
                 id: txid,
-                kind: .onchain(txid: txid, status: .unconfirmed),
+                kind: .onchain(txid: txid, status: .unconfirmed, txType: nil),
                 amountMsat: msat,
                 feePaidMsat: nil,
                 direction: direction,
@@ -1900,7 +1936,18 @@ final class StabilityServiceTests: XCTestCase {
     ) -> ChannelDetails {
         ChannelDetails(
             channelId: channelId,
-            counterpartyNodeId: "020202020202020202020202020202020202020202020202020202020202020202",
+            counterparty: ChannelCounterparty(
+                nodeId: "020202020202020202020202020202020202020202020202020202020202020202",
+                features: InitFeatures.fromBytes(bytes: Data()),
+                unspendablePunishmentReserve: 25_000,
+                forwardingInfo: CounterpartyForwardingInfo(
+                    feeBaseMsat: 1_000,
+                    feeProportionalMillionths: 100,
+                    cltvExpiryDelta: 144
+                ),
+                outboundHtlcMinimumMsat: 1_000,
+                outboundHtlcMaximumMsat: 200_000_000
+            ),
             fundingTxo: nil,
             fundingRedeemScript: nil,
             shortChannelId: nil,
@@ -1919,14 +1966,9 @@ final class StabilityServiceTests: XCTestCase {
             isUsable: isChannelReady,
             isAnnounced: false,
             cltvExpiryDelta: 144,
-            counterpartyUnspendablePunishmentReserve: 25_000,
-            counterpartyOutboundHtlcMinimumMsat: 1_000,
-            counterpartyOutboundHtlcMaximumMsat: 200_000_000,
-            counterpartyForwardingInfoFeeBaseMsat: 1_000,
-            counterpartyForwardingInfoFeeProportionalMillionths: 100,
-            counterpartyForwardingInfoCltvExpiryDelta: 144,
             nextOutboundHtlcLimitMsat: nextOutboundHtlcLimitMsat ?? outboundCapacityMsat,
             nextOutboundHtlcMinimumMsat: 1_000,
+            nextSpliceOutMaximumSat: 0,
             forceCloseSpendDelay: 144,
             inboundHtlcMinimumMsat: 1_000,
             inboundHtlcMaximumMsat: 200_000_000,
@@ -1938,7 +1980,12 @@ final class StabilityServiceTests: XCTestCase {
                 forceCloseAvoidanceMaxFeeSatoshis: 10_000,
                 acceptUnderpayingHtlcs: false
             ),
-            channelShutdownState: nil
+            channelShutdownState: nil,
+            reserveType: nil,
+            channelType: nil,
+            pendingInboundHtlcs: [],
+            pendingOutboundHtlcs: [],
+            currentDustExposureMsat: nil
         )
     }
 

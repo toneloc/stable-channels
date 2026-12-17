@@ -205,9 +205,20 @@ final class SendFlowModel {
                 errorMessage = WalletErrorMessages.operation(error, fallback: error.localizedDescription)
             }
         case .bolt11(let invoice, _, let msat):
+            guard !invoice.isExpired() else {
+                errorMessage = InvoicePayability.expired.userMessage
+                return
+            }
+            let existingPayment: PaymentStatus?
+            do {
+                existingPayment = try appState.nodeService.outboundPaymentStatus(paymentHash: invoice.paymentHash())
+            } catch {
+                errorMessage = "Unable to check previous payments. Please try again."
+                return
+            }
             let payability = InvoicePayability.evaluate(
                 isExpired: invoice.isExpired(),
-                existingOutboundPayment: appState.nodeService.outboundPaymentStatus(paymentHash: invoice.paymentHash())
+                existingOutboundPayment: existingPayment
             )
             if let message = payability.userMessage {
                 errorMessage = message

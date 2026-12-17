@@ -14,11 +14,11 @@ protocol ChannelOpening: AnyObject {
     /// The node's channels read now, without a sync; none while it is stopped.
     func listChannels() -> [ChannelSnapshot]
     /// Whether the on-chain wallet has a record of the transaction `txid`.
-    func listsOnchainTx(_ txid: String) -> Bool
+    func listsOnchainTx(_ txid: String) throws -> Bool
     /// When the last on-chain wallet sync ended; nil before the first.
     func lastOnchainSyncEndedAt() -> Date?
     /// The amounts of the wallet's on-chain deposits, newest first.
-    func depositSatsNewestFirst() -> [UInt64]
+    func depositSatsNewestFirst() throws -> [UInt64]
     /// Confirmations of the wallet's newest confirmed on-chain deposit; nil without one or while the node is down.
     func newestDepositConfirmations() -> Int?
     func closeChannel(userChannelId: String, counterpartyNodeId: String) throws
@@ -26,8 +26,9 @@ protocol ChannelOpening: AnyObject {
 
 extension ChannelOpening {
     /// Read live: whether the wallet lists the open's funding; false with no open or nothing sent yet.
-    func listsFunding(of open: PendingChannelOpen?) -> Bool {
-        open?.fundingTxid.map { !$0.isEmpty && listsOnchainTx($0) } ?? false
+    func listsFunding(of open: PendingChannelOpen?) throws -> Bool {
+        guard let txid = open?.fundingTxid, !txid.isEmpty else { return false }
+        return try listsOnchainTx(txid)
     }
 
     /// What the wallet knows of the open's funding, with the confirmations its channel has; nil before it is sent.
@@ -38,8 +39,9 @@ extension ChannelOpening {
         walletListsFunding: Bool? = nil
     ) -> FundingSight? {
         guard let txid = open.fundingTxid, !txid.isEmpty else { return nil }
+        guard let listed = walletListsFunding ?? (try? listsOnchainTx(txid)) else { return nil }
         return ChannelOpenPolicy.fundingSight(
-            walletListsFunding: walletListsFunding ?? listsOnchainTx(txid),
+            walletListsFunding: listed,
             confirmations: confirmations,
             fundedAt: open.fundedAt,
             lastSyncEndedAt: lastOnchainSyncEndedAt()

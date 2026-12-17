@@ -352,7 +352,7 @@ pub struct Snapshot {
     /// Newest first, at most `REVENUE_MAX_ITEMS`.
     pub items: Vec<RevenueItem>,
     pub built_at: i64,
-    /// The payment scan hit its page cap, so older payments are missing.
+    /// The payment scan hit its page cap or a pending payment could not be refreshed.
     pub partial_scan: bool,
     /// More than `REVENUE_MAX_ITEMS` were classified and the oldest dropped.
     pub truncated: bool,
@@ -363,20 +363,18 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// True when totals from `since` on miss something: a capped scan, dropped items or pruned forwards.
+    /// True when totals from `since` on miss something: incomplete reads, dropped items or pruned forwards.
     pub fn partial(&self, since: i64) -> bool {
         self.partial_scan || self.truncated || self.pruned_before.is_some_and(|cutoff| since < cutoff)
     }
 }
 
-/// What rebuilds carry forward: ledger facts, listed payments and funding transactions already found in the wallet.
+/// What rebuilds carry forward: ledger facts and payments indexed by LDK's actual payment IDs.
 #[derive(Default)]
 struct Cache {
     ledger: LedgerFacts,
     labels: Vec<SettlementLabel>,
     labels_after: i64,
-    /// Wallet payments of funding txids, one per funding transaction like `LedgerFacts::funding_txids`; kept so each is fetched once.
-    onchain: HashMap<String, Payment>,
     payments: PaymentBook,
     /// Sticky: the cutoff of the last prune that dropped a forward.
     pruned_before: Option<i64>,
@@ -445,19 +443,28 @@ async fn scan_payments(book: &mut PaymentBook, ldk: &dyn LdkServerCalls, cutoff:
 }
 
 /// Pages are in creation order, so a pending payment below where the scan stopped is re-read directly.
-async fn refresh_pending(book: &mut PaymentBook, ldk: &dyn LdkServerCalls) {
+/// Its payment ID is stable across on-chain fee bumps even when its txid changes.
+/// Returns true if any pending state could not be checked.
+async fn refresh_pending(book: &mut PaymentBook, ldk: &dyn LdkServerCalls) -> bool {
     let pending: Vec<String> =
         book.by_id.values().filter(|p| p.status == PaymentStatus::Pending as i32).map(|p| p.payment_id.clone()).collect();
+    let mut incomplete = false;
     for payment_id in pending {
         match ldk.get_payment_details(GetPaymentDetailsRequest { payment_id: payment_id.clone() }).await {
             Ok(response) => {
                 if let Some(payment) = response.payment {
                     book.absorb(payment);
+                } else {
+                    incomplete = true;
                 }
             },
-            Err(error) => warn!("[revenue] pending payment {} lookup failed: {}", payment_id, error),
+            Err(error) => {
+                warn!("[revenue] pending payment {} lookup failed: {}", payment_id, error);
+                incomplete = true;
+            },
         }
     }
+    incomplete
 }
 
 /// Shared by the rebuild task and the routes.
@@ -479,13 +486,6 @@ impl RevenueStore {
     }
 }
 
-/// ldk-node keys an on-chain payment by the txid's internal byte order, the reverse of its displayed hex.
-pub fn onchain_payment_id(txid: &str) -> Option<String> {
-    let mut bytes = hex::decode(txid).ok().filter(|b| b.len() == 32)?;
-    bytes.reverse();
-    Some(hex::encode(bytes))
-}
-
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -498,12 +498,13 @@ pub async fn rebuild(store: &RevenueStore, ldk: &dyn LdkServerCalls, db: &Arc<Da
     let mut cache = store.cache.lock().await;
     // The cache never prunes on its own; bound it by age here and remember where it now starts.
     let cutoff = now - REVENUE_LOOKBACK_SECS;
-    let partial_scan = scan_payments(&mut cache.payments, ldk, cutoff).await?;
-    refresh_pending(&mut cache.payments, ldk).await;
+    let capped_scan = scan_payments(&mut cache.payments, ldk, cutoff).await?;
+    let incomplete_pending = refresh_pending(&mut cache.payments, ldk).await;
+    let partial_scan = capped_scan || incomplete_pending;
     let payments_pruned = cache.payments.prune(cutoff);
-    let mut payments: Vec<Payment> = cache.payments.by_id.values().cloned().collect();
+    let payments: Vec<Payment> = cache.payments.by_id.values().cloned().collect();
     let channels = ldk.list_channels(ListChannelsRequest {}).await.map_err(|e| e.to_string())?.channels;
-    // Coverage is what ListPayments reports, so it is judged before the wallet lookups below add funding payments.
+    // Payment IDs are opaque. Funding transactions are matched through Onchain.txid when classified.
     let listed_onchain = payments.iter().any(|p| onchain_tx(p).is_some());
     // An LDK Server that classifies on-chain payments reports close, bump and sweep fees; an older one never does.
     let typed_onchain = payments.iter().any(|p| onchain_tx(p).is_some_and(|(_, kind)| kind.is_some()));
@@ -548,33 +549,6 @@ pub async fn rebuild(store: &RevenueStore, ldk: &dyn LdkServerCalls, db: &Arc<Da
     labels.retain(|l| book.by_id.contains_key(&l.payment_id));
     cache.labels.extend(new_labels.0);
     cache.labels_after = new_labels.1;
-    // LDK Server's list can lack on-chain payments; find funding transactions in the wallet instead.
-    let listed: HashSet<String> = payments.iter().map(|p| p.payment_id.clone()).collect();
-    let mut funding: HashSet<String> = cache.ledger.funding_txids.clone();
-    funding.extend(channels.iter().filter_map(|c| c.funding_txo.as_ref().map(|o| o.txid.clone())));
-    let mut lookup_failed = false;
-    for txid in funding {
-        if cache.onchain.contains_key(&txid) {
-            continue;
-        }
-        let Some(payment_id) = onchain_payment_id(&txid).filter(|id| !listed.contains(id)) else { continue };
-        match ldk.get_payment_details(GetPaymentDetailsRequest { payment_id }).await {
-            Ok(response) => {
-                if let Some(payment) = response.payment {
-                    if payment.status == PaymentStatus::Succeeded as i32 {
-                        cache.onchain.insert(txid, payment);
-                    } else {
-                        payments.push(payment);
-                    }
-                }
-            },
-            Err(error) => {
-                warn!("[revenue] wallet lookup for funding tx {} failed: {}", txid, error);
-                lookup_failed = true;
-            },
-        }
-    }
-    payments.extend(cache.onchain.values().filter(|p| !listed.contains(&p.payment_id)).cloned());
     let (mut items, unpriced) = classify(&Sources {
         payments: &payments,
         labels: &cache.labels,
@@ -585,7 +559,7 @@ pub async fn rebuild(store: &RevenueStore, ldk: &dyn LdkServerCalls, db: &Arc<Da
     });
     let pruned_before = cache.pruned_before;
     drop(cache);
-    if partial_scan {
+    if capped_scan {
         warn!("[revenue] payment scan stopped after {} pages; totals are partial", PAYMENT_PAGE_CAP);
     }
     let truncated = forwards_capped || items.len() > REVENUE_MAX_ITEMS;
@@ -594,8 +568,12 @@ pub async fn rebuild(store: &RevenueStore, ldk: &dyn LdkServerCalls, db: &Arc<Da
         items.truncate(REVENUE_MAX_ITEMS);
     }
     tracing::debug!("[revenue] snapshot rebuilt: {} items", items.len());
-    // A funding transaction the wallet could not be asked about has an unknown fee.
-    let mut untracked = if listed_onchain && !lookup_failed { Vec::new() } else { vec![ONCHAIN_FEE.to_string()] };
+    // Without listed on-chain records, none of their fee categories can be measured.
+    let mut untracked = if listed_onchain {
+        Vec::new()
+    } else {
+        [ONCHAIN_FEE, CHANNEL_FUNDING_FEE, JIT_OPEN_FEE].map(String::from).to_vec()
+    };
     if !typed_onchain {
         untracked.extend([CLOSE_FEE, CLOSE_FEE_BUMP, CLAIM_SWEEP_FEE].map(String::from));
     }
@@ -604,7 +582,7 @@ pub async fn rebuild(store: &RevenueStore, ldk: &dyn LdkServerCalls, db: &Arc<Da
             untracked.push(category.into());
         }
     }
-    // A scan that stopped early cannot vouch for any cost read from the payment list, so every
+    // An incomplete payment scan or refresh cannot vouch for costs read from the payment list, so every
     // such category is unknown and the tiles read as a floor, not an exact figure.
     if partial_scan {
         for category in PAYMENT_LIST_SPENT_CATEGORIES {
@@ -1061,7 +1039,6 @@ mod tests {
     #[derive(Default)]
     pub(crate) struct Fake {
         pub payments: StdMutex<Vec<Payment>>,
-        pub wallet: StdMutex<Vec<Payment>>,
         pub channels: Vec<Channel>,
         pub endless: bool,
         pub fail_list: AtomicBool,
@@ -1069,6 +1046,8 @@ mod tests {
         pub send_denied: bool,
         pub ambiguous_send: bool,
         pub details_fail: bool,
+        pub details_missing: bool,
+        pub details_calls: StdMutex<Vec<String>>,
         pub sends: StdMutex<Vec<SpontaneousSendRequest>>,
         // Serve `payments` (newest first) in pages of this size, like LDK Server does.
         pub page_size: Option<usize>,
@@ -1115,11 +1094,16 @@ mod tests {
             Ok(ListPaymentsResponse { payments, next_page_token: self.endless.then(|| "t".to_owned()) })
         }
         async fn get_payment_details(&self, req: GetPaymentDetailsRequest) -> Result<GetPaymentDetailsResponse, LdkServerError> {
+            self.details_calls.lock().unwrap().push(req.payment_id.clone());
             if self.details_fail {
                 return Err(LdkServerError::new(LdkServerErrorCode::InternalServerError, "down".to_string()));
             }
-            let find = |list: &StdMutex<Vec<Payment>>| list.lock().unwrap().iter().find(|p| p.payment_id == req.payment_id).cloned();
-            Ok(GetPaymentDetailsResponse { payment: find(&self.payments).or_else(|| find(&self.wallet)) })
+            let payment = if self.details_missing {
+                None
+            } else {
+                self.payments.lock().unwrap().iter().find(|p| p.payment_id == req.payment_id).cloned()
+            };
+            Ok(GetPaymentDetailsResponse { payment })
         }
     }
 
@@ -1374,54 +1358,103 @@ mod tests {
         assert!(fake.sends.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn onchain_payment_ids_are_the_txid_bytes_reversed() {
-        let txid: String = (1..=32u8).map(|b| format!("{b:02x}")).collect();
-        let expected: String = (1..=32u8).rev().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(onchain_payment_id(&txid), Some(expected));
-        assert_eq!(onchain_payment_id("zz"), None);
-    }
-
     #[tokio::test]
-    async fn funding_fees_come_from_the_wallet_when_the_payment_list_has_no_onchain_payments() {
+    async fn funding_fees_use_the_listed_txid_with_an_unrelated_payment_id_on_a_later_page() {
         use ldk_server_client::ldk_server_grpc::types::OutPoint;
         let (_dir, db) = temp_db();
         let txid = format!("4669d6b4924a{}", "00".repeat(26));
         let fake = Fake {
             channels: vec![Channel { funding_txo: Some(OutPoint { txid: txid.clone(), vout: 0 }), ..Default::default() }],
+            page_size: Some(1),
             ..Default::default()
         };
-        fake.payments.lock().unwrap().push(pay("keysend", false, PaymentStatus::Succeeded, Some(1), Some(0), 5, None));
-        let wallet_id = onchain_payment_id(&txid).unwrap();
-        fake.wallet.lock().unwrap().push(pay(&wallet_id, false, PaymentStatus::Succeeded, Some(100_000_000), Some(227_000), 7, Some(&txid)));
+        fake.payments.lock().unwrap().extend([
+            pay("keysend", false, PaymentStatus::Succeeded, Some(1), Some(0), 8, None),
+            pay("opaque-funding-id", false, PaymentStatus::Succeeded, Some(100_000_000), Some(227_000), 7, Some(&txid)),
+        ]);
         let store = RevenueStore::default();
         rebuild(&store, &fake, &db, 10).await.unwrap();
         let snap = store.snapshot().unwrap();
-        let fund = snap.items.iter().find(|i| i.category == CHANNEL_FUNDING_FEE).expect("funding fee found through the wallet");
-        assert_eq!((fund.amount_msat, fund.txid.as_str()), (227_000, txid.as_str()));
+        let fund = snap.items.iter().find(|i| i.category == CHANNEL_FUNDING_FEE).expect("funding fee found through its txid");
+        assert_eq!((fund.amount_msat, fund.txid.as_str(), fund.payment_id.as_str()), (227_000, txid.as_str(), "opaque-funding-id"));
+        assert_eq!(fake.list_calls.load(Ordering::SeqCst), 2);
+        assert!(fake.details_calls.lock().unwrap().is_empty(), "never derive an RPC payment ID from a funding txid");
         assert_eq!(
             snap.untracked,
-            [ONCHAIN_FEE, CLOSE_FEE, CLOSE_FEE_BUMP, CLAIM_SWEEP_FEE].map(String::from),
-            "other on-chain fees cannot be measured from this list, and nothing in it carries LDK's transaction type"
+            [CLOSE_FEE, CLOSE_FEE_BUMP, CLAIM_SWEEP_FEE].map(String::from),
+            "nothing in the list carries LDK's transaction type"
         );
     }
 
     #[tokio::test]
-    async fn a_failed_funding_lookup_leaves_onchain_fees_untracked() {
-        use ldk_server_client::ldk_server_grpc::types::{Funding, OutPoint};
+    async fn absent_onchain_records_leave_funding_costs_unknown_without_guessing_payment_ids() {
+        use ldk_server_client::ldk_server_grpc::types::OutPoint;
         let (_dir, db) = temp_db();
         let fake = Fake {
             channels: vec![Channel { funding_txo: Some(OutPoint { txid: "aa".repeat(32), vout: 0 }), ..Default::default() }],
-            details_fail: true,
+            ..Default::default()
+        };
+        let store = RevenueStore::default();
+        rebuild(&store, &fake, &db, 10).await.unwrap();
+        let snap = store.snapshot().unwrap();
+        for category in [ONCHAIN_FEE, CHANNEL_FUNDING_FEE, JIT_OPEN_FEE] {
+            assert!(snap.untracked.iter().any(|c| c == category), "{category} is unknown when no onchain records are listed");
+        }
+        assert!(fake.details_calls.lock().unwrap().is_empty(), "a txid is not a payment ID");
+    }
+
+    #[tokio::test]
+    async fn a_pending_funding_payment_keeps_its_id_but_replaces_its_txid_and_fee_after_rbf() {
+        use ldk_server_client::ldk_server_grpc::types::OutPoint;
+        let (_dir, db) = temp_db();
+        let mut fake = Fake {
+            channels: vec![Channel { funding_txo: Some(OutPoint { txid: "original".into(), vout: 0 }), ..Default::default() }],
+            page_size: Some(1),
             ..Default::default()
         };
         fake.payments.lock().unwrap().extend([
-            pay("spend", false, PaymentStatus::Succeeded, Some(1_000), Some(100), 5, Some("bb")),
-            typed("open", 100, 6, "cc", transaction_type::Kind::Funding(Funding { channels: vec![] })),
+            pay("newer", false, PaymentStatus::Succeeded, Some(1), Some(0), 8, None),
+            pay("stable-funding-id", false, PaymentStatus::Pending, Some(100_000_000), Some(227_000), 7, Some("original")),
         ]);
         let store = RevenueStore::default();
         rebuild(&store, &fake, &db, 10).await.unwrap();
-        assert_eq!(store.snapshot().unwrap().untracked, [ONCHAIN_FEE], "an unknown funding fee is missing from the total");
+        assert!(!store.snapshot().unwrap().items.iter().any(|i| i.category == CHANNEL_FUNDING_FEE), "pending costs are not booked");
+
+        *fake.payments.lock().unwrap().last_mut().unwrap() =
+            pay("stable-funding-id", false, PaymentStatus::Succeeded, Some(100_000_000), Some(333_000), 20, Some("replacement"));
+        fake.channels[0].funding_txo.as_mut().unwrap().txid = "replacement".into();
+        rebuild(&store, &fake, &db, 30).await.unwrap();
+        assert_eq!(fake.list_calls.load(Ordering::SeqCst), 3, "the warm scan stops above the older payment");
+        assert_eq!(*fake.details_calls.lock().unwrap(), ["stable-funding-id", "stable-funding-id"]);
+        let snap = store.snapshot().unwrap();
+        let fees: Vec<_> = snap.items.iter().filter(|i| i.category == CHANNEL_FUNDING_FEE).collect();
+        assert_eq!(fees.len(), 1);
+        assert_eq!((fees[0].txid.as_str(), fees[0].amount_msat), ("replacement", 333_000));
+        assert!(snap.items.iter().all(|i| i.txid != "original"), "the replaced transaction has no stale cached cost");
+        assert!(!snap.partial_scan);
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_pending_payment_marks_cost_coverage_partial_until_it_can_be_refreshed() {
+        for missing in [false, true] {
+            let (_dir, db) = temp_db();
+            let mut fake = Fake { details_fail: !missing, details_missing: missing, ..Default::default() };
+            fake.payments.lock().unwrap().push(
+                pay("pending-id", false, PaymentStatus::Pending, Some(100_000_000), Some(227_000), 7, Some("funding")),
+            );
+            let store = RevenueStore::default();
+            rebuild(&store, &fake, &db, 10).await.unwrap();
+            let snap = store.snapshot().unwrap();
+            assert!(snap.partial_scan, "missing={missing}: incomplete pending state must be visible");
+            for category in PAYMENT_LIST_SPENT_CATEGORIES {
+                assert!(snap.untracked.iter().any(|c| c == category), "{category} has incomplete payment coverage");
+            }
+
+            fake.details_fail = false;
+            fake.details_missing = false;
+            rebuild(&store, &fake, &db, 20).await.unwrap();
+            assert!(!store.snapshot().unwrap().partial_scan, "a successful refresh restores coverage");
+        }
     }
 
     #[tokio::test]

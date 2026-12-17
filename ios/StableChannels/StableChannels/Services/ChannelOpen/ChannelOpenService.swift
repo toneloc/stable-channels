@@ -116,7 +116,7 @@ final class ChannelOpenService {
             lspPubkey: lspPubkey,
             knownChannelIds: knownChannelIds,
             ended: store.endedOpen,
-            fundingInWallet: opener.listsFunding(of: pendingOpen),
+            fundingInWallet: try? opener.listsFunding(of: pendingOpen),
             now: now
         )
         commit(step, userChannelId: userChannelId)
@@ -132,7 +132,10 @@ final class ChannelOpenService {
         let syncEndedAt = opener.lastOnchainSyncEndedAt()
         // Each read scans every payment, so it is read once and again only if the step changed the open.
         let openBefore = pendingOpen
-        let listsFundingBefore = opener.listsFunding(of: pendingOpen)
+        guard let listsFundingBefore = try? opener.listsFunding(of: pendingOpen) else {
+            fundingSight = nil
+            return .unrelated
+        }
         let step = ChannelOpenPolicy.reconcile(
             open: pendingOpen,
             listed: listedChannels,
@@ -145,7 +148,11 @@ final class ChannelOpenService {
         )
         commit(step, userChannelId: pendingOpen?.userChannelId)
         if !ChannelOpenPolicy.cancelInFlight(askedAt: cancelAskedAt, now: now) { cancelAskedAt = nil }
-        let listsFunding = pendingOpen == openBefore ? listsFundingBefore : opener.listsFunding(of: pendingOpen)
+        let listsNow = pendingOpen == openBefore ? listsFundingBefore : (try? opener.listsFunding(of: pendingOpen))
+        guard let listsFunding = listsNow else {
+            fundingSight = nil
+            return step
+        }
         openChannel = pendingOpen.flatMap { open in listedChannels.first { open.owns($0, lspPubkey: lspPubkey) } }
         fundingSight = pendingOpen.flatMap {
             opener.fundingSight($0, confirmations: openChannel?.confirmations ?? 0, walletListsFunding: listsFunding)
@@ -186,7 +193,11 @@ final class ChannelOpenService {
     }
 
     func refreshFee(balanceSats: UInt64) async {
-        quotedFeeSats = await feeSats(balanceSats: balanceSats, depositsNewestFirst: opener.depositSatsNewestFirst())
+        guard let deposits = try? opener.depositSatsNewestFirst() else {
+            quotedFeeSats = nil
+            return
+        }
+        quotedFeeSats = await feeSats(balanceSats: balanceSats, depositsNewestFirst: deposits)
     }
 
     var canCancel: Bool {
@@ -265,7 +276,7 @@ final class ChannelOpenService {
 
     private func commit(_ step: ChannelOpenStep, userChannelId: String?) {
         switch step {
-        case .unrelated, .endedEarlier:
+        case .unrelated, .endedEarlier, .awaitingFundingHistory:
             return
         case let .save(open):
             save(open)

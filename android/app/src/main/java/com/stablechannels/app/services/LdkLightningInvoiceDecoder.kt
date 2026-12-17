@@ -26,15 +26,23 @@ object LdkLightningInvoiceDecoder : LightningInvoiceDecoder {
         .getOrNull()
 
     override fun decodeBolt12(raw: String): DecodedBolt12? = runCatching {
-        DecodedBolt12(Offer.fromStr(raw).chains().map { it.toDomain() }.toSet())
+        decodedOfferNetworks(Offer.fromStr(raw).networks())
     }
         .getOrNull()
+}
+
+internal fun decodedOfferNetworks(networks: List<Network>): DecodedBolt12? {
+    // LDK omits unknown chain hashes from networks(). Empty must not become the classifier's
+    // implicit-mainnet offer; reject an offer with no recognized chain.
+    if (networks.isEmpty()) return null
+    return DecodedBolt12(networks.map { it.toDomain() }.toSet())
 }
 
 fun Network.toDomain(): BitcoinNetwork =
     when (this) {
         Network.BITCOIN -> BitcoinNetwork.BITCOIN
         Network.TESTNET -> BitcoinNetwork.TESTNET
+        Network.TESTNET4 -> BitcoinNetwork.TESTNET4
         Network.SIGNET -> BitcoinNetwork.SIGNET
         Network.REGTEST -> BitcoinNetwork.REGTEST
     }

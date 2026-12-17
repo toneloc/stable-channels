@@ -6,13 +6,16 @@ internal class FakeSendWallet(
     var price: Double = 100_000.0,
     var snapshot: SendBalanceSnapshot = balances(),
     var outbound: Map<String, OutboundPaymentStatus> = emptyMap(),
+    var outboundLookupError: Exception? = null,
 ) : SendWallet {
     override fun accountingPrice(): Double = price
 
     override fun balances(): SendBalanceSnapshot = snapshot
 
-    override fun outboundPaymentStatus(paymentHash: String): OutboundPaymentStatus? =
-        outbound[paymentHash]
+    override fun outboundPaymentStatus(paymentHash: String): OutboundPaymentStatus? {
+        outboundLookupError?.let { throw it }
+        return outbound[paymentHash]
+    }
 }
 
 internal fun balances(
