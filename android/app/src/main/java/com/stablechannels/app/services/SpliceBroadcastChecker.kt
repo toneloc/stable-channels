@@ -3,6 +3,8 @@ package com.stablechannels.app.services
 import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
+import org.lightningdevkit.ldknode.OutPoint
 
 /** Outcome of asking esplora whether it has ever heard of a txid. */
 enum class TxBroadcastStatus {
@@ -33,6 +35,76 @@ class SpliceBroadcastChecker(
     private val sleep: (Long) -> Unit = { Thread.sleep(it) },
     private val logWarning: (String) -> Unit = { Log.w("SpliceBroadcastChecker", it) },
 ) {
+    /**
+     * A confirmed spend of the old funding that cannot create another LDK funding output. LDK
+     * splices create a native P2WSH funding output. A spend that could be a splice stays ambiguous
+     * here, including a replacement the app has not recorded yet.
+     */
+    internal fun confirmedFundingClose(funding: OutPoint, endpointUrls: List<String>): String? {
+        if (!TXID.matches(funding.txid)) return null
+        return endpointUrls
+            .filter { it.isNotBlank() }
+            .distinct()
+            .firstNotNullOfOrNull { baseUrl ->
+                try {
+                    val request =
+                        Request.Builder()
+                            .url(
+                                "${baseUrl.trimEnd('/')}/tx/${funding.txid}/outspend/${funding.vout}"
+                            )
+                            .build()
+                    httpClient
+                        .newCall(request)
+                        .execute()
+                        .use { response ->
+                            if (!response.isSuccessful) return@use null
+                            val spend = JSONObject(response.body?.string() ?: return@use null)
+                            if (
+                                !spend.optBoolean("spent") ||
+                                    spend.optJSONObject("status")?.optBoolean("confirmed") != true
+                            )
+                                return@use null
+                            spend.optString("txid").takeIf { TXID.matches(it) }?.lowercase()
+                        }
+                        ?.takeIf { closesFunding(baseUrl, it, funding) }
+                } catch (e: Exception) {
+                    logWarning("Funding spend check failed: ${e.message}")
+                    null
+                }
+            }
+    }
+
+    private fun closesFunding(baseUrl: String, txid: String, funding: OutPoint): Boolean {
+        val request = Request.Builder().url("${baseUrl.trimEnd('/')}/tx/$txid").build()
+        return httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@use false
+            val tx = JSONObject(response.body?.string() ?: return@use false)
+            val inputs = tx.optJSONArray("vin") ?: return@use false
+            val outputs = tx.optJSONArray("vout") ?: return@use false
+            if (
+                !tx.optString("txid").equals(txid, ignoreCase = true) ||
+                    tx.optJSONObject("status")?.optBoolean("confirmed") != true ||
+                    (0 until inputs.length()).none { index ->
+                        val input = inputs.optJSONObject(index)
+                        input?.optString("txid")?.equals(funding.txid, ignoreCase = true) == true &&
+                            input.optLong("vout", -1) == funding.vout.toLong()
+                    }
+            )
+                return@use false
+            outputs.length() > 0 &&
+                (0 until outputs.length()).all { index ->
+                    val script = outputs.optJSONObject(index)?.optString("scriptpubkey").orEmpty()
+                    SCRIPT.matches(script) && !P2WSH.matches(script)
+                }
+        }
+    }
+
+    private companion object {
+        val TXID = Regex("[0-9a-fA-F]{64}")
+        val SCRIPT = Regex("(?:[0-9a-fA-F]{2})+")
+        val P2WSH = Regex("0020[0-9a-fA-F]{64}")
+    }
+
     fun checkStatus(txid: String, endpointUrls: List<String>): TxBroadcastStatus {
         val normalizedTxid = txid.substringBefore(":")
         val urls = endpointUrls.filter { it.isNotBlank() }.distinct()

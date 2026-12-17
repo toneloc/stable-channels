@@ -3636,7 +3636,27 @@ class AppState(private val context: Context) : ViewModel() {
                 // reasons unrelated to wallet freshness (e.g. no trusted price yet).
                 var walletSyncedForThisTxid = false
                 while (isActive) {
-                    if (isTxConfirmed(normalizedTxid)) {
+                    val db = databaseService ?: break
+                    val confirmed = isTxConfirmed(normalizedTxid)
+                    val conflictingClose =
+                        recoverSpliceClosureAfterUpgrade(
+                            db,
+                            monitorPaymentRowId,
+                            normalizedTxid,
+                            confirmed,
+                        )
+                    if (
+                        conflictingClose != null &&
+                            failTrackedSplice(
+                                conflictingClose.channelId,
+                                normalizedTxid,
+                                monitorGeneration,
+                                monitorPaymentRowId,
+                                "confirmed_conflicting_funding_spend",
+                            )
+                    )
+                        break
+                    if (confirmed) {
                         // Sync on-chain wallet before accounting for completion, or the enlarged
                         // Lightning balance can be read alongside a stale on-chain balance and
                         // briefly double-count the spliced amount.
@@ -3664,6 +3684,16 @@ class AppState(private val context: Context) : ViewModel() {
                                 break
                             }
                         }
+                    } else if (
+                        spliceClosureRecorded(db, monitorPaymentRowId, normalizedTxid) &&
+                            failSpliceIfNeverBroadcast(
+                                "",
+                                normalizedTxid,
+                                monitorGeneration,
+                                monitorPaymentRowId,
+                            )
+                    ) {
+                        break
                     }
                     delay(30_000)
                 }
@@ -3733,19 +3763,81 @@ class AppState(private val context: Context) : ViewModel() {
         spliceTxid = txid
         _statusMessage.value = "Move pending confirmation"
         startSpliceConfirmationMonitor(txid)
-        // Only a durable closure proves this operation ended. An unavailable/empty node
-        // snapshot can occur during startup while a signed splice is still active.
-        val explicitlyClosed =
-            try {
-                spliceLockEvidence(db, row.id, txid) { _, _ -> null } == SpliceLockEvidence.CLOSED
-            } catch (_: Exception) {
-                false
+    }
+
+    private fun spliceClosureRecorded(
+        db: DatabaseService,
+        paymentRowId: Long,
+        txid: String,
+    ): Boolean =
+        try {
+            spliceLockEvidence(db, paymentRowId, txid) { _, _ -> null } == SpliceLockEvidence.CLOSED
+        } catch (_: Exception) {
+            false
+        }
+
+    /**
+     * Older push handlers could acknowledge ChannelClosed without saving it. Recover from positive
+     * evidence tied to this exact channel. A confirmed close spending the base output also proves
+     * that this Move cannot be mined, even if an explorer still has its txid.
+     */
+    private fun recoverSpliceClosureAfterUpgrade(
+        db: DatabaseService,
+        paymentRowId: Long,
+        txid: String,
+        confirmed: Boolean,
+    ): SpliceOperation? {
+        val node = nodeService.node ?: return null
+        if (!nodeService.isRunning || spliceClosureRecorded(db, paymentRowId, txid)) return null
+        return try {
+            val operation = spliceOperation(db, paymentRowId) ?: return null
+            if (
+                node.listChannels().any {
+                    it.userChannelId == operation.userChannelId ||
+                        it.channelId == operation.channelId
+                }
+            )
+                return null
+
+            val prefs = context.getSharedPreferences("balance_cache", Context.MODE_PRIVATE)
+            val cachedFunding =
+                if (
+                    prefs.getString(BalanceCacheKey.CACHED_USER_CHANNEL_ID, null) ==
+                        operation.userChannelId &&
+                        prefs.getString(BalanceCacheKey.CACHED_CHANNEL_ID, null) ==
+                            operation.channelId
+                ) {
+                    val cachedTxid = prefs.getString(BalanceCacheKey.FUNDING_TXID, null)
+                    val cachedVout = prefs.getInt("funding_vout", -1)
+                    if (cachedTxid != null && cachedVout >= 0)
+                        OutPoint(cachedTxid, cachedVout.toUInt())
+                    else null
+                } else null
+            val urls = listOf(chainUrl, Constants.PRIMARY_CHAIN_URL, Constants.FALLBACK_CHAIN_URL)
+            val funding =
+                if (confirmed) recordedSpliceFunding(db, operation, paymentRowId, txid)
+                else previousSpliceFunding(db, operation, cachedFunding)
+            val closeTxid = funding?.let { spliceBroadcastChecker.confirmedFundingClose(it, urls) }
+            if (!confirmed && closeTxid != null && !closeTxid.equals(txid, ignoreCase = true))
+                return operation
+
+            if (
+                (confirmed && closeTxid != null) ||
+                    node.listBalances().let { balances ->
+                        hasConfirmedClose(
+                            operation.channelId,
+                            balances.lightningBalances,
+                            balances.pendingBalancesFromChannelClosures,
+                            node::listAllPayments,
+                        )
+                    }
+            ) {
+                SpliceEventRecorder.recordClosure(db, operation.userChannelId, operation.channelId)
             }
-        if (explicitlyClosed) {
-            val generation = spliceGeneration.get()
-            viewModelScope.launch(Dispatchers.IO) {
-                failSpliceIfNeverBroadcast("", txid, generation, row.id)
-            }
+            null
+        } catch (e: Exception) {
+            Log.w("AppState", "Splice closure recovery unavailable: ${e.message}")
+            null
         }
     }
 
@@ -3775,7 +3867,7 @@ class AppState(private val context: Context) : ViewModel() {
         txid: String,
         generation: Long,
         paymentRowId: Long?,
-    ) {
+    ): Boolean {
         when (doesTxExist(txid)) {
             TxBroadcastStatus.EXISTS -> {
                 AuditService.log(
@@ -3791,36 +3883,52 @@ class AppState(private val context: Context) : ViewModel() {
                     mapOf("channel_id" to channelId, "splice_txid" to txid),
                 )
             }
-            TxBroadcastStatus.NOT_FOUND -> {
-                // The DB row genuinely failed regardless of what's current now — this uses the
-                // captured row id, never a live re-read, so it can only ever touch the row that
-                // belonged to this specific splice.
-                databaseService?.failNegotiatedSplice(txid, paymentRowId)
-                if (spliceGeneration.get() != generation) {
-                    // A newer splice has started while the check was in flight — none of its
-                    // in-memory state belongs to this stale handler.
-                    AuditService.log(
-                        "SPLICE_FAILED_STALE_GENERATION",
-                        mapOf("channel_id" to channelId, "splice_txid" to txid),
-                    )
-                } else {
-                    isSweeping = false
-                    spliceConfirmationJob?.cancel()
-                    spliceConfirmationJob = null
-                    monitoredSpliceTxid = null
-                    pendingSplice = null
-                    if (spliceTxid == txid) spliceTxid = null
-                    AuditService.log(
-                        "SPLICE_FAILED",
-                        mapOf(
-                            "channel_id" to channelId,
-                            "splice_txid" to txid,
-                            "reason" to "txid_never_broadcast",
-                        ),
-                    )
-                }
-            }
+            TxBroadcastStatus.NOT_FOUND ->
+                return failTrackedSplice(
+                    channelId,
+                    txid,
+                    generation,
+                    paymentRowId,
+                    "txid_never_broadcast",
+                )
         }
+        return false
+    }
+
+    private fun failTrackedSplice(
+        channelId: String,
+        txid: String,
+        generation: Long,
+        paymentRowId: Long?,
+        reason: String,
+    ): Boolean {
+        // The txid and row id were captured before the checks. A replacement may have won since.
+        val failed =
+            try {
+                databaseService?.failNegotiatedSplice(txid, paymentRowId) == true
+            } catch (e: Exception) {
+                Log.w("AppState", "Could not persist splice failure: ${e.message}")
+                false
+            }
+        if (!failed) return false
+        if (spliceGeneration.get() != generation) {
+            AuditService.log(
+                "SPLICE_FAILED_STALE_GENERATION",
+                mapOf("channel_id" to channelId, "splice_txid" to txid),
+            )
+            return true
+        }
+        isSweeping = false
+        spliceConfirmationJob?.cancel()
+        spliceConfirmationJob = null
+        monitoredSpliceTxid = null
+        pendingSplice = null
+        if (spliceTxid == txid) spliceTxid = null
+        AuditService.log(
+            "SPLICE_FAILED",
+            mapOf("channel_id" to channelId, "splice_txid" to txid, "reason" to reason),
+        )
+        return true
     }
 
     private fun isTxConfirmed(txid: String): Boolean {
@@ -3932,7 +4040,15 @@ class AppState(private val context: Context) : ViewModel() {
                         } else {
                             val db = databaseService ?: return SpliceCompletion.DEFERRED
                             val sc = _stableChannel.value
-                            if (sc.userChannelId.isEmpty() && nodeService.channels.isEmpty()) {
+                            val operation = spliceOperation(db, row.id)
+                            val wrongChannel =
+                                operation != null &&
+                                    (sc.userChannelId != operation.userChannelId ||
+                                        sc.channelId != operation.channelId)
+                            if (
+                                wrongChannel ||
+                                    (sc.userChannelId.isEmpty() && nodeService.channels.isEmpty())
+                            ) {
                                 AuditService.log(
                                     "SPLICE_RECONCILE_DEFERRED",
                                     mapOf("txid" to txid, "reason" to "channel_unavailable"),

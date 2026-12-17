@@ -23,8 +23,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -248,6 +250,108 @@ class SpliceEventRecoveryTest {
         assertTrue(state.isSpliceInFlight)
     }
 
+    @Test
+    fun upgradeReleasesANegotiatedSpliceWhenTheOldFundingWasClosed() {
+        recoverAfterMissedClose(spliceConfirmed = false)
+    }
+
+    @Test
+    fun upgradeCompletesAConfirmedSpliceWhenItsFundingWasLaterClosed() {
+        recoverAfterMissedClose(spliceConfirmed = true)
+    }
+
+    @Test
+    fun upgradeRecoveryDoesNotTreatAReplacementOrAnUnrelatedOutputAsClosure() {
+        val previous = OutPoint(oldTxid, 3u)
+        val closeTxid = "12".repeat(32)
+        MockWebServer().use { server ->
+            server.start()
+            for ((confirmed, vout, script) in
+                listOf(
+                    Triple(false, 3, "0014${"a0".repeat(20)}"),
+                    Triple(true, 0, "0014${"a0".repeat(20)}"),
+                    Triple(true, 3, "0020${"a0".repeat(32)}"),
+                )) {
+                server.enqueue(
+                    MockResponse()
+                        .setBody(
+                            """{"spent":true,"txid":"$closeTxid","status":{"confirmed":$confirmed}}"""
+                        )
+                )
+                if (confirmed) {
+                    server.enqueue(
+                        MockResponse()
+                            .setBody(
+                                """
+                            {"txid":"$closeTxid","status":{"confirmed":true},
+                             "vin":[{"txid":"$oldTxid","vout":$vout}],
+                             "vout":[{"scriptpubkey":"$script"}]}
+                            """
+                                    .trimIndent()
+                            )
+                    )
+                }
+                val checker = SpliceBroadcastChecker(OkHttpClient())
+                assertNull(
+                    checker.confirmedFundingClose(previous, listOf(server.url("/").toString()))
+                )
+            }
+        }
+    }
+
+    private fun recoverAfterMissedClose(spliceConfirmed: Boolean) {
+        val previous = OutPoint(oldTxid, 3u)
+        record(ready.copy(fundingTxo = previous))
+        val id = pending()
+        record(negotiated)
+        reopen()
+        assertEquals(SpliceLockEvidence.WAIT, spliceLockEvidence(db, id, txid) { _, _ -> null })
+        val state = appState()
+        val node = Mockito.mock(Node::class.java)
+        Mockito.`when`(node.listChannels()).thenReturn(emptyList())
+        set(state.nodeService, "node", node)
+        setRunning(state)
+        val spent = if (spliceConfirmed) funding else previous
+        val closeTxid = "12".repeat(32)
+        MockWebServer().use { server ->
+            server.start()
+            routeEsploraTo(state, server) { request ->
+                when (request.path) {
+                    "/tx/$txid/status" ->
+                        MockResponse().setBody("""{"confirmed":$spliceConfirmed}""")
+                    "/tx/${spent.txid}/outspend/${spent.vout}" ->
+                        MockResponse()
+                            .setBody(
+                                """{"spent":true,"txid":"$closeTxid","status":{"confirmed":true}}"""
+                            )
+                    "/tx/$closeTxid" ->
+                        MockResponse()
+                            .setBody(
+                                """
+                            {"txid":"$closeTxid","status":{"confirmed":true},
+                             "vin":[{"txid":"${spent.txid}","vout":${spent.vout}}],
+                             "vout":[{"scriptpubkey":"0014${"a0".repeat(20)}"}]}
+                            """
+                                    .trimIndent()
+                            )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            try {
+                resume(state)
+                runBlocking {
+                    withTimeout(5_000) {
+                        while (payment(id).status == "pending" || state.isSpliceInFlight) delay(10)
+                    }
+                }
+                assertEquals(if (spliceConfirmed) "completed" else "failed", payment(id).status)
+                assertEquals(10.0, db.loadChannel("7")!!.expectedUSD, 0.0)
+            } finally {
+                runBlocking { (read(state, "spliceConfirmationJob") as? Job)?.cancelAndJoin() }
+            }
+        }
+    }
+
     private fun appState(): AppState = AppState(context).also { set(it, "databaseService", db) }
 
     private fun set(target: Any, name: String, value: Any?) =
@@ -295,11 +399,11 @@ class SpliceEventRecoveryTest {
     private fun routeEsploraTo(
         state: AppState,
         server: MockWebServer,
-        response: () -> MockResponse,
+        response: (RecordedRequest) -> MockResponse,
     ) {
         server.dispatcher =
             object : Dispatcher() {
-                override fun dispatch(request: RecordedRequest): MockResponse = response()
+                override fun dispatch(request: RecordedRequest): MockResponse = response(request)
             }
         val client =
             OkHttpClient.Builder()

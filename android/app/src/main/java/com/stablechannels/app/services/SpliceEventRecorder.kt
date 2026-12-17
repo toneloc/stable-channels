@@ -73,16 +73,20 @@ object SpliceEventRecorder {
             .use { it.moveToFirst() }
 
     /** Persist before acknowledging a closure, including when the push service consumes it. */
-    fun recordClosure(service: DatabaseService, event: Event.ChannelClosed) {
+    fun recordClosure(service: DatabaseService, event: Event.ChannelClosed) =
+        recordClosure(service, event.userChannelId, event.channelId)
+
+    internal fun recordClosure(service: DatabaseService, userChannelId: String, channelId: String) {
+        val key = "closed:$userChannelId:$channelId"
         service.writableDatabase
             .insertWithOnConflict(
                 "splice_events",
                 null,
                 ContentValues().apply {
-                    put("event_key", "closed:${event.userChannelId}:${event.channelId}")
+                    put("event_key", key)
                     put("event_type", "closed")
-                    put("user_channel_id", event.userChannelId)
-                    put("channel_id", event.channelId)
+                    put("user_channel_id", userChannelId)
+                    put("channel_id", channelId)
                 },
                 SQLiteDatabase.CONFLICT_IGNORE,
             )
@@ -94,7 +98,7 @@ object SpliceEventRecorder {
                         service.readableDatabase
                             .rawQuery(
                                 "SELECT 1 FROM splice_events WHERE event_key = ?",
-                                arrayOf("closed:${event.userChannelId}:${event.channelId}"),
+                                arrayOf(key),
                             )
                             .use { it.moveToFirst() }
                     ) {

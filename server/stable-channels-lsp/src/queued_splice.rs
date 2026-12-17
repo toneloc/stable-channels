@@ -416,11 +416,16 @@ pub(crate) async fn queue(
     // A call the last request made may have locked since the job last looked; not one the node or the operator said is over, whose channel may since have been spliced by hand.
     match db.load_queued_splice(&key) {
         Ok(Some(existing)) if existing.channel_funding_txo.is_some() && existing.status != "locked" && !released_for_good(&existing) => {
-            if matches!(lock_if_shown(db, ldk, &existing, channel, now).await, LockCheck::Unknown | LockCheck::NotObserved) {
-                return (
+            match lock_if_shown(db, ldk, &existing, channel, now).await {
+                LockCheck::Locked if existing.refusals > 0 => return (
+                    false,
+                    format!("nothing queued: the earlier splice-in of {} sats landed after all. Queue again only if the channel should get more", existing.amount_sats),
+                ),
+                LockCheck::Unknown | LockCheck::NotObserved => return (
                     false,
                     "the node could not say whether the last splice-in call for this channel landed; try again once it answers".into(),
-                );
+                ),
+                LockCheck::Locked | LockCheck::NotOurs => {}
             }
         }
         Ok(_) => {}
@@ -866,12 +871,8 @@ fn stall_uncalled(db: &Database, row: &QueuedSplice, now: i64) {
 
 /// Lock the row when the channel shows its own splice completed: the funding grew since its call, and the node's wallet funded the new transaction. The lock is keyed to the request that was read, so one the operator replaced during the wallet lookup is left to its own pass.
 async fn lock_if_shown(db: &Database, ldk: &dyn LdkServerCalls, row: &QueuedSplice, channel: &Channel, now: i64) -> LockCheck {
-    // A direct RPC refusal answers this exact attempt, unlike an asynchronous channel event.
-    // A peer's splice may have negotiated while the request was out; missing wallet metadata
-    // must not override the node's definitive refusal and strand its scheduled retry.
-    if !row.pending_on_node && row.last_error.as_deref().is_some_and(|error| error.starts_with(REFUSAL_PREFIX)) {
-        return LockCheck::NotOurs;
-    }
+    // A refusal answers only the latest RPC. An older call released by a channel event can
+    // still lock, so even a refused row needs wallet evidence before we retry it.
     let Some(txid) = funding_grew_since_call(row, channel) else {
         return LockCheck::NotOurs;
     };
@@ -1919,7 +1920,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refusal_after_someone_elses_negotiation_counts_the_attempt_and_the_row_is_retried() {
+    async fn a_refused_call_retries_after_the_wallet_identifies_the_peers_splice() {
         let _guard = guard();
         let db = database();
         let ldk = node(true);
@@ -1941,12 +1942,63 @@ mod tests {
             ("failed", 1, false, Some("splice_in: a splice is already in progress"))
         );
         assert!(!failed.is_active(), "a new request is not refused for it");
-        // The user's splice locks; it is not ours, and the retry goes out on the schedule.
+        // A larger channel alone cannot tell us who funded it, even after a refusal.
         *ldk.channels.lock().unwrap() = vec![channel_sides(true, TX_B, 1, LSP_SATS, USER_SATS + AMOUNT_SATS)];
-        pass(&db, &ldk, &push, next_try_at(&failed)).await;
+        let retry_at = next_try_at(&failed);
+        pass(&db, &ldk, &push, retry_at).await;
+        assert!(ldk.splice_ins.lock().unwrap().is_empty());
+
+        wallet_funded_tx(&ldk, TX_B);
+        ldk.payments.lock().unwrap()[0].direction = PaymentDirection::Inbound as i32;
+        pass(&db, &ldk, &push, retry_at + 1).await;
         assert_eq!((row(&db).status.as_str(), row(&db).pending_on_node), ("splicing", true));
         assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
         assert_eq!(names(&capture()), ["QUEUED_SPLICE_FAILED", "QUEUED_SPLICE_STARTED"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_retry_does_not_hide_an_earlier_accepted_splice() {
+        let _guard = guard();
+        for wallet_record_visible in [true, false] {
+            let _reset = database();
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(dir.path()).unwrap();
+            let ldk = node(true);
+            let push_dir = tempfile::tempdir().unwrap();
+            let push = service(FakeSender::new(true), push_dir.path(), &[]);
+            called(&db, &ldk, &push, 100).await;
+            let request_id = row(&db).request_id;
+            on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+
+            *ldk.splice_in_error.lock().unwrap() = Some((LdkServerErrorCode::LightningError, "a splice is already in progress".into()));
+            pass(&db, &ldk, &push, next_try_at(&row(&db))).await;
+            let refused = row(&db);
+            assert!(!refused.pending_on_node);
+            assert_eq!(refused.last_error.as_deref(), Some("splice_in: a splice is already in progress"));
+            *ldk.splice_in_error.lock().unwrap() = None;
+            *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
+
+            drop(db);
+            let db = Database::open(dir.path()).unwrap();
+            let retry_at = next_try_at(&refused);
+            if !wallet_record_visible {
+                pass(&db, &ldk, &push, retry_at).await;
+                assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
+                assert_eq!(row(&db).request_id, request_id);
+                let (ok, _) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, retry_at + 1).await;
+                assert!(!ok, "absent wallet history also blocks a replacement request");
+            }
+            wallet_funded_tx(&ldk, TX_B);
+            if wallet_record_visible {
+                pass(&db, &ldk, &push, retry_at).await;
+            } else {
+                let (ok, note) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, retry_at + 2).await;
+                assert!(!ok && note.contains("landed after all"), "{note}");
+            }
+            let locked = row(&db);
+            assert_eq!((locked.request_id, locked.status.as_str()), (request_id, "locked"));
+            assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
