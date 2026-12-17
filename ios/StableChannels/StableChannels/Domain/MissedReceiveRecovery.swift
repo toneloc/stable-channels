@@ -25,6 +25,30 @@ enum MissedReceiveRecovery {
         guard sats >= DepositAttribution.minDepositSats, nowSecs - receivedAt <= windowSeconds else { return nil }
         return Receive(txid: txid, sats: sats, timeSecs: receivedAt)
     }
+
+    /// Records [receives] in turn with [record], which commits each in its own transaction and is
+    /// true once it did; returns those. The splice flag is read once per pass: a failed read skips only
+    /// that receive and is read again for the next, and nothing is recorded while a splice has no txid.
+    static func recordEach(
+        _ receives: [Receive],
+        spliceWithoutTxid: () throws -> Bool,
+        record: (Receive) throws -> Bool,
+        onFailure: (Error) -> Void
+    ) -> [Receive] {
+        var splice: Bool?
+        var recorded: [Receive] = []
+        for receive in receives {
+            do {
+                let blocked = try splice ?? spliceWithoutTxid()
+                splice = blocked
+                if blocked { break }
+                if try record(receive) { recorded.append(receive) }
+            } catch {
+                onFailure(error)
+            }
+        }
+        return recorded
+    }
 }
 
 /// Gives pending receive placeholders their txid from the wallet's own payment list. Covers
