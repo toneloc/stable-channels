@@ -198,48 +198,7 @@ struct HomeView: View {
             )
             .opacity(appState.isOnline ? 1.0 : 0.85)
 
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "shield.fill")
-                            .font(.caption2)
-                        Text(String(localized: "label_usd", defaultValue: "USD"))
-                            .font(.caption.bold())
-                    }
-                    .foregroundStyle(.green)
-                    RollingDigitLabel(
-                        text: showBTC ? "\(allocation.stableSats.btcSpacedFormatted) BTC" : appState.stableUSD
-                            .usdFormatted,
-                        value: showBTC ? Double(allocation.stableSats) : appState.stableUSD,
-                        font: .caption,
-                        baseColor: .primary
-                    )
-                }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 1) {
-                    HStack(spacing: 4) {
-                        Text(String(localized: "label_btc", defaultValue: "BTC"))
-                            .font(.caption.bold())
-                        Image(systemName: "bitcoinsign.circle.fill")
-                            .font(.caption2)
-                    }
-                    .foregroundStyle(.orange)
-                    RollingDigitLabel(
-                        text: showBTC ? "\(allocation.nativeSats.btcSpacedFormatted) BTC" : allocation.nativeUSD
-                            .usdFormatted,
-                        value: showBTC ? Double(allocation.nativeSats) : allocation.nativeUSD,
-                        font: .caption,
-                        baseColor: .primary
-                    )
-                }
-            }
-            .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showBTC.toggle()
-                }
-            }
+            HomeBalanceLabels(allocation: allocation, showBTC: $showBTC)
 
             if appState.lspLiquidity.showsUnfundedNote(
                 stabilityShown: StabilitySurface.current.showsStablePosition,

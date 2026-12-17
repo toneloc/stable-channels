@@ -278,7 +278,7 @@ class AppState {
         static let onchainTxids = "cached_onchain_wallet_txids"
         static let spendable = "cached_spendable_onchain_sats"
         static let hasReadyChannel = "cached_has_ready_channel"
-        static let lspSpendable = "cached_lsp_spendable_sats"
+        static let lspSpendable = LSPService.spendableBackingCacheKey
         static let btcPrice = "cached_btc_price"
         static let pendingAmount = "pending_outbound_onchain_sats"
         static let pendingIsSendAll = "pending_outbound_is_send_all"
@@ -350,6 +350,11 @@ class AppState {
 
     var lspLiquidity: LspLiquidity {
         LspLiquidity(channels: channelSnapshots, stableChannelId: stableChannel.userChannelId)
+    }
+
+    var lspCollateralStatus: LspCollateralStatus? {
+        let price = spotOrBookedPrice
+        return LspCollateralPolicy.evaluate(sides: lspLiquidity.stableSides, stabilizedUSD: stableUSD, price: price)
     }
 
     var hasActiveChannel: Bool {
@@ -843,7 +848,7 @@ class AppState {
             }.value
             var channelExists: Bool?
             if let nodeId = derivedNodeId {
-                channelExists = await lspChannelExists(nodeId: nodeId)
+                channelExists = await lspService.channelExists(nodeId: nodeId)
             }
             switch channelExists {
             case .some(true):
@@ -949,7 +954,7 @@ class AppState {
             if let addr = transactionLinkService.onchainReceiveAddress, !addr.isEmpty {
                 mempoolWebSocketService.trackAddress(addr)
             }
-            reregisterPushTokenIfNeeded()
+            lspService.reregisterPushTokenIfNeeded(nodeId: nodeService.nodeId)
             statusMessage = ""
             NotificationCenter.default.post(name: .priceHistoryUpdated, object: nil)
         } catch is CancellationError {
@@ -1014,7 +1019,7 @@ class AppState {
         cachedOnchainTxids = nil
         shared?.set(Int64(0), forKey: BalanceCacheKey.spendable)
         shared?.set(false, forKey: BalanceCacheKey.hasReadyChannel)
-        shared?.set(Int64(0), forKey: BalanceCacheKey.lspSpendable)
+        lspService.clearSpendableBacking(sharedDefaults: shared)
         clearPendingOutboundSendCache(from: shared)
         shared?.set(false, forKey: "pending_push_payment")
         EmailPromptStore.shared.reset()
@@ -1067,24 +1072,6 @@ class AppState {
         let entropy = NodeEntropy.fromBip39Mnemonic(mnemonic: mnemonic, passphrase: nil)
         guard let node = try? builder.build(nodeEntropy: entropy) else { return nil }
         return node.nodeId()
-    }
-
-    /// Ask the LSP whether this node_id still has channels open with it.
-    /// Returns nil (unknown) on any network/parse failure — callers fail open.
-    private func lspChannelExists(nodeId: String) async -> Bool? {
-        guard let url = URL(string: Constants.lspChannelExistsURL) else { return nil }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: ["node_id": nodeId])
-        request.timeoutInterval = 8
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let exists = json["exists"] as? Bool else {
-            return nil
-        }
-        return exists
     }
 
     // MARK: - Startup
@@ -1268,7 +1255,7 @@ class AppState {
                     }
                 }
                 startStabilityTimer()
-                reregisterPushTokenIfNeeded()
+                lspService.reregisterPushTokenIfNeeded(nodeId: nodeService.nodeId)
                 replayPendingTxidWork()
             } catch is CancellationError {
                 endStartPaused("WALLET_CREATE_PAUSED")
@@ -1477,7 +1464,7 @@ class AppState {
         resumePendingSpliceConfirmation()
         startChainWatchers()
         startStabilityTimer()
-        reregisterPushTokenIfNeeded()
+        lspService.reregisterPushTokenIfNeeded(nodeId: nodeService.nodeId)
         await processPendingPushPayment()
         reconcilePendingLightningPayments()
         replayPendingTxidWork()
@@ -1809,49 +1796,6 @@ class AppState {
         }
     }
 
-    // MARK: - Push Token Re-registration
-
-    /// Re-register the push token with the LSP now that we have a node_id.
-    /// The initial registration may have happened before the node started.
-    private func reregisterPushTokenIfNeeded() {
-        guard let token = UserDefaults.standard.string(forKey: "apns_device_token"),
-              !nodeService.nodeId.isEmpty else { return }
-
-        let nodeId = nodeService.nodeId
-        guard let url = URL(string: Constants.lspPushRegisterURL) else { return }
-
-        Task {
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
-            #if DEBUG
-                let apnsEnvironment = "sandbox"
-            #else
-                let apnsEnvironment = "production"
-            #endif
-
-            let body: [String: String] = [
-                "device_token": token,
-                "platform": "ios",
-                "node_id": nodeId,
-                "environment": apnsEnvironment
-            ]
-
-            guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else { return }
-            request.httpBody = httpBody
-
-            do {
-                let (_, response) = try await URLSession.shared.data(for: request)
-                if response is HTTPURLResponse {
-                    print("[Push] Re-registered with node_id: \(nodeId.prefix(16))...")
-                }
-            } catch {
-                print("[Push] Re-registration failed: \(error.localizedDescription)")
-            }
-        }
-    }
-
     // MARK: - Pending Push Payment (app was killed)
 
     /// Check if NSE flagged a pending payment while app was killed
@@ -1868,11 +1812,7 @@ class AppState {
 
         // Reconnect to LSP so pending payment can be received
         do {
-            try nodeService.node?.connect(
-                nodeId: activeLSP.pubkey,
-                address: activeLSP.address,
-                persist: true
-            )
+            try lspService.connect(nodeService: nodeService)
 
             Self.updatePendingPushPaymentFlag(shared, reconnectSucceeded: true)
             refreshBalances()
@@ -1928,11 +1868,7 @@ class AppState {
         ) { [weak self] _ in
             guard let self, self.nodeService.isRunning else { return }
             // Re-connect to LSP to ensure we can receive the pending payment
-            try? self.nodeService.node?.connect(
-                nodeId: self.activeLSP.pubkey,
-                address: self.activeLSP.address,
-                persist: true
-            )
+            try? self.lspService.connect(nodeService: self.nodeService)
             self.refreshBalances()
             self.updateStableBalances()
 
@@ -2975,19 +2911,7 @@ class AppState {
     }
 
     func ensureLSPConnected() {
-        guard let node = nodeService.node else { return }
-        nodeService.refreshChannels()
-        let allUsable = !nodeService.channels.isEmpty && nodeService.channels.allSatisfy(\.isUsable)
-        guard !allUsable else { return }
-        // node.connect() does a TCP + Noise XK handshake (3 RTTs). On bad networks this
-        // can block for seconds — long enough for the iOS watchdog to kill the app.
-        // Dispatch off the main actor so the UI stays responsive. .utility priority because
-        // this is opportunistic plumbing — no user is actively waiting on it.
-        let lspPubkey = activeLSP.pubkey
-        let lspAddress = activeLSP.address
-        Task.detached(priority: .utility) {
-            try? node.connect(nodeId: lspPubkey, address: lspAddress, persist: true)
-        }
+        lspService.ensureConnected(nodeService: nodeService)
     }
 
     private func makeStabilityCoordinator() -> StabilityCoordinator {
@@ -3688,9 +3612,7 @@ class AppState {
     /// Written once the stable channel is known, so a restore never caches another channel's side, or none.
     /// A stopped node lists no channels, so it would cache 0 over the last real value.
     func cacheLspBackingIfNodeRunning() {
-        guard nodeService.isRunning else { return }
-        UserDefaults(suiteName: Constants.appGroupIdentifier)?
-            .set(Int64(bitPattern: lspLiquidity.backingSats), forKey: BalanceCacheKey.lspSpendable)
+        lspService.cacheSpendableBacking(lspLiquidity.backingSats, isNodeRunning: nodeService.isRunning)
     }
 
     private func currentChannelFundingTxidMatches(_ txid: String) -> Bool {
@@ -3835,23 +3757,12 @@ class AppState {
     /// Switch to a new LSP configuration via LSPService.
     @MainActor
     func switchLSP(to newConfig: LSPConfig) async -> Bool {
-        guard !hasActiveChannel else {
-            AuditService.log("LSP_SWITCH_REJECTED_ACTIVE_CHANNEL", data: [
-                "requested_lsp": newConfig.alias
-            ])
-            return false
-        }
-        guard networkMonitor.isOnline else {
-            AuditService.log("LSP_SWITCH_REJECTED_OFFLINE", data: [
-                "requested_lsp": newConfig.alias
-            ])
-            return false
-        }
-        return await lspService.switchLSP(
+        await lspService.switchLSP(
             to: newConfig,
             nodeService: nodeService,
             chainURL: chainURL,
             hasActiveChannel: hasActiveChannel,
+            isOnline: networkMonitor.isOnline,
             onSuccess: { [weak self] in
                 guard let self else { return }
                 if self.stableChannel.channelId.isEmpty {
