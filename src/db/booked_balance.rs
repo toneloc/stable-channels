@@ -193,7 +193,7 @@ impl BookOutcome {
 type Committed = Option<(LedgerEventDraft, i64)>;
 
 /// The row of a change the books took; only these count as booked.
-const BOOKED_EVENT: &str = "BOOKED_BALANCE_CHANGED";
+pub(super) const BOOKED_EVENT: &str = "BOOKED_BALANCE_CHANGED";
 /// The row that refuses a payment for good under its evidence key, written when the peer had a second channel at its booking.
 const REFUSED_EVENT: &str = "BOOKED_BALANCE_REFUSED";
 

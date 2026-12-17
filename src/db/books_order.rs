@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension, Result as SqliteResult, TransactionBehavior};
 
-use super::booked_balance::{book_and_capture, draft, key_prefix, mirror, open_row, table_exists as books_table_exists, BookChange, BookOutcome, BookReason};
+use super::booked_balance::{book_and_capture, draft, key_prefix, mirror, open_row, table_exists as books_table_exists, BookChange, BookOutcome, BookReason, BOOKED_EVENT};
 use super::Database;
 use crate::ledger::{self, LedgerEventDraft};
 
@@ -290,6 +290,10 @@ fn closed_row(conn: &Connection, uid: &str, q: &OrderQuestion, reason: &str, now
 
 /// Claims part of a channel's question back: the forward's event came, so that part was only on its way. What the question does not hold is logged once a day.
 fn claim(conn: &Connection, uid: &str, side: OrderSide, msat: u64, received_ms: i64, now: i64, rows: &mut Vec<Committed>) -> SqliteResult<()> {
+    // A question of earlier books closes with them, so an event on the books open now never claims it.
+    if let Some(anchored) = books_anchor(conn, uid)? {
+        drop_other_books(conn, uid, anchored, now, rows)?;
+    }
     let mut excess = msat;
     if let Some(mut q) = live_question(conn, uid)? {
         let have = q.outstanding.get(side);
@@ -381,14 +385,14 @@ fn skip_mark(conn: &Connection, uid: &str) -> SqliteResult<Option<(i64, OrderSid
     .optional()
 }
 
-/// Whether the books caught the channel up in a row after `after` and before `before`; read off the key's index.
+/// Whether the books caught the channel up in a row after `after` and before `before`; read off the key's index, and only a booking counts, never a refusal under the same key.
 fn caught_up_between(conn: &Connection, uid: &str, after: i64, before: i64) -> SqliteResult<bool> {
     let from = key_prefix(uid, BookReason::ForwardCatchUp);
     // ';' sorts right after ':', so the range holds exactly the keys with this prefix.
     let to = format!("{};", from.trim_end_matches(':'));
     conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM ledger_events WHERE dedup_key >= ?1 AND dedup_key < ?2 AND id > ?3 AND id < ?4)",
-        params![from, to, after, before],
+        "SELECT EXISTS (SELECT 1 FROM ledger_events WHERE dedup_key >= ?1 AND dedup_key < ?2 AND id > ?3 AND id < ?4 AND event_type = ?5)",
+        params![from, to, after, before, BOOKED_EVENT],
         |row| row.get(0),
     )
 }
@@ -894,7 +898,7 @@ mod tests {
         let mut cursor = ForwardCursor::default();
         seen(&db, UID, OrderSide::Spent, Seen::Skipped(3_000_000));
         assert_eq!(db.books_order_marks().unwrap()[0].skipped, sides_of(3_000_000, 0));
-        // A trade fee booked between the mark and its catch-up is not a catch-up, so the mark still explains it.
+        // A trade fee booked between the mark and its catch-up is not a catch-up, nor is one refused for a second channel, so the mark still explains it.
         let fee = BookChange {
             user_channel_id: UID,
             delta_msat: -1_000,
@@ -906,6 +910,8 @@ mod tests {
             peer_channels: Some(1),
         };
         assert!(matches!(db.book(&fee).unwrap(), BookOutcome::Applied { .. }));
+        let refused = BookChange { evidence: "trade-9c1e".into(), peer_channels: Some(2), ..fee.clone() };
+        assert_eq!(db.book(&refused).unwrap(), BookOutcome::ChannelAmbiguous);
         catch_up(&db, UID, &mut cursor, 3_000_000, 0);
         assert!(live(&db).is_empty(), "a skipped forward's place is known");
         assert!(db.books_order_marks().unwrap().is_empty());
@@ -1024,6 +1030,47 @@ mod tests {
         assert_eq!((closed.closed_reason.as_deref(), closed.missed), (Some("books_closed"), sides_of(0, 4_000_000)));
         let q = live(&db);
         assert_eq!((q.len(), q[0].outstanding), (1, sides_of(1_000_000, 0)), "the old mark explains nothing on the new books");
+        assert!(db.books_order_marks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_late_event_on_books_anchored_again_leaves_the_old_question_to_close_with_its_books() {
+        let (_dir, db) = open();
+        anchor(&db, UID);
+        catch_up(&db, UID, &mut ForwardCursor::default(), 0, 4_000_000);
+        for _ in 0..2 {
+            db.settle_order_questions(&clean_pass(&[UID])).unwrap();
+        }
+        assert_eq!(live(&db)[0].state, "open");
+        close_and_capture(&db.conn.lock().unwrap(), &UID.to_string(), chrono::Utc::now().timestamp_millis()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        anchor(&db, UID);
+        // No settle ran since the books started again; an event on the new books shows as much as the old question asks.
+        assert!(seen(&db, UID, OrderSide::Received, Seen::Covered(4_000_000)).is_none());
+        let all = db.books_order_questions(None, false).unwrap();
+        assert_eq!((all.len(), all[0].closed_reason.as_deref(), all[0].outstanding), (1, Some("books_closed"), sides_of(0, 4_000_000)));
+        let reason: String = db.conn.lock().unwrap()
+            .query_row("SELECT json_extract(detail_json, '$.reason') FROM ledger_events WHERE event_type = 'BOOKED_BALANCE_ORDER_QUESTION_CLOSED'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(reason, "books_closed");
+        assert_eq!(ledger_count(&db, "BOOKED_BALANCE_ORDER_CLAIM_UNMATCHED"), 1, "the new books had no question to claim");
+    }
+
+    #[test]
+    fn a_refusal_under_a_catch_up_key_is_never_taken_for_a_catch_up() {
+        let (_dir, db) = open();
+        anchor(&db, UID);
+        catch_up(&db, UID, &mut ForwardCursor::default(), 0, 2_000_000);
+        seen(&db, UID, OrderSide::Received, Seen::Skipped(2_000_000));
+        // The books refuse only record-named payments today, so this row stands in for any refusal the key range could meet.
+        {
+            let conn = db.conn.lock().unwrap();
+            let key = format!("{}0:0:0:9000000", key_prefix(&UID.to_string(), BookReason::ForwardCatchUp));
+            let row = draft("BOOKED_BALANCE_REFUSED", "info", 1, Some(key), &UID.to_string(), "chan890", serde_json::json!({}));
+            assert!(ledger::append_on_connection(&conn, &row).unwrap().inserted);
+        }
+        db.settle_order_questions(&clean_pass(&[UID])).unwrap();
+        assert!(live(&db).is_empty(), "no catch-up came after the mark, so it claims the question");
         assert!(db.books_order_marks().unwrap().is_empty());
     }
 
