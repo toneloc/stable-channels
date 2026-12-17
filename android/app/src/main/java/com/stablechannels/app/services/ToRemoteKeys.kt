@@ -39,11 +39,19 @@ class ToRemoteKeys private constructor(ldkSeed: ByteArray) {
     init {
         val base =
             DeterministicWallet.generate(ldkSeed).derivePrivateKey(DeterministicWallet.hardened(8))
-        keys =
-            (0 until COUNT).map {
-                Key(it, base.derivePrivateKey(DeterministicWallet.hardened(it.toLong())).privateKey)
-            }
-        byScript = keys.associateBy { ByteVector(it.scriptPubKey) }
+        val derivedKeys = ArrayList<Key>(COUNT)
+        val scriptIndex = HashMap<ByteVector, Key>(COUNT * 2)
+        for (index in 0 until COUNT) {
+            val derived =
+                Key(
+                    index,
+                    base.derivePrivateKey(DeterministicWallet.hardened(index.toLong())).privateKey,
+                )
+            derivedKeys.add(derived)
+            scriptIndex[ByteVector(derived.scriptPubKey)] = derived
+        }
+        keys = derivedKeys
+        byScript = scriptIndex
     }
 
     fun match(scriptPubKey: ByteArray): Key? = byScript[ByteVector(scriptPubKey)]

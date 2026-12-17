@@ -1,19 +1,13 @@
 package com.stablechannels.app.services
 
 import com.stablechannels.app.AppState
+import com.stablechannels.app.models.PaymentRecord
+import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.QRCodeUtils
-import java.io.IOException
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
+import com.stablechannels.app.util.boundedConcurrentForEach
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
 import org.json.JSONObject
 
 /**
@@ -33,6 +27,7 @@ class PaymentConfirmationPass(
      * may block on the wallet sync. A manual (bounded) or cut-short pass must hand that work off.
      */
     private val onRowsUpdated: (syncInline: Boolean) -> Unit = {},
+    private val maxConcurrentLookups: Int = Constants.ESPLORA_MAX_CONCURRENT_LOOKUPS,
 ) {
     private data class TxConfirmationStatus(val confirmed: Boolean, val blockHeight: Int?)
 
@@ -41,6 +36,19 @@ class PaymentConfirmationPass(
         val paysToAddress: Boolean,
         val status: TxConfirmationStatus?,
     )
+
+    private sealed interface ResolvedPaymentLookup {
+        data object NoTxid : ResolvedPaymentLookup
+
+        data object NotFound : ResolvedPaymentLookup
+
+        data object Unavailable : ResolvedPaymentLookup
+
+        data class AddressMismatch(val txid: String, val expectedAddress: String) :
+            ResolvedPaymentLookup
+
+        data class Status(val txStatus: TxConfirmationStatus) : ResolvedPaymentLookup
+    }
 
     /** Outcome of a per-transaction explorer lookup. */
     private sealed interface TxLookup<out T> {
@@ -68,89 +76,56 @@ class PaymentConfirmationPass(
         var failedLookups = 0
         var finished = false
 
+        // Absences seen in the concurrent lookups, rechecked one at a time before failing a row.
+        val absent = mutableListOf<PaymentRecord>()
+
+        fun apply(
+            payment: PaymentRecord,
+            resolved: ResolvedPaymentLookup,
+            recheckAbsence: Boolean,
+        ) {
+            when (resolved) {
+                ResolvedPaymentLookup.NoTxid -> Unit
+                ResolvedPaymentLookup.NotFound ->
+                    when {
+                        recheckAbsence -> absent += payment
+                        db.failStaleOnchainRow(payment.id) -> anyUpdated = true
+                        else -> failedLookups++
+                    }
+                ResolvedPaymentLookup.Unavailable -> failedLookups++
+                is ResolvedPaymentLookup.AddressMismatch -> {
+                    val cleared = db.clearPaymentTxidForRow(payment.id)
+                    anyUpdated = anyUpdated || cleared
+                    onReceiveTxidMismatch(resolved.txid)
+                    AuditService.log(
+                        "ONCHAIN_TXID_ADDRESS_MISMATCH",
+                        mapOf(
+                            "payment_id" to payment.id,
+                            "txid" to resolved.txid,
+                            "address" to resolved.expectedAddress,
+                        ),
+                    )
+                }
+                is ResolvedPaymentLookup.Status -> {
+                    if (applyConfirmedStatus(payment, resolved.txStatus, tipHeight, db)) {
+                        anyUpdated = true
+                    }
+                }
+            }
+        }
+
         try {
-            for (payment in pending) {
-                currentCoroutineContext().ensureActive()
-                val txid = payment.txid ?: continue
-                var receiveStatus: TxConfirmationStatus? = null
-
-                if (payment.paymentType == "onchain" && payment.direction == "received") {
-                    val expectedAddress = payment.address?.trim().orEmpty()
-                    if (expectedAddress.isNotEmpty()) {
-                        val lookup =
-                            when (val result = fetchReceiveTx(txid, expectedAddress)) {
-                                is TxLookup.Found -> result.value
-                                TxLookup.NotFound -> {
-                                    if (db.failStaleOnchainRow(payment.id)) anyUpdated = true
-                                    else failedLookups++
-                                    continue
-                                }
-                                TxLookup.Unavailable -> {
-                                    failedLookups++
-                                    continue
-                                }
-                            }
-                        if (!lookup.paysToAddress) {
-                            val cleared = db.clearPaymentTxidForRow(payment.id)
-                            anyUpdated = anyUpdated || cleared
-                            onReceiveTxidMismatch(txid)
-                            AuditService.log(
-                                "ONCHAIN_TXID_ADDRESS_MISMATCH",
-                                mapOf(
-                                    "payment_id" to payment.id,
-                                    "txid" to txid,
-                                    "address" to expectedAddress,
-                                ),
-                            )
-                            continue
-                        }
-                        receiveStatus = lookup.status
-                    }
-                }
-
-                val txStatus =
-                    receiveStatus
-                        ?: when (val result = fetchTxConfirmationStatus(txid)) {
-                            is TxLookup.Found -> result.value
-                            // Only an authoritative "not found" may retire an old row; an outage
-                            // must leave it pollable so a later recovery can still confirm it.
-                            TxLookup.NotFound -> {
-                                if (db.failStaleOnchainRow(payment.id)) anyUpdated = true
-                                else failedLookups++
-                                continue
-                            }
-                            TxLookup.Unavailable -> {
-                                failedLookups++
-                                continue
-                            }
-                        }
-                val required = AppState.requiredConfirmationsForType(payment.paymentType)
-
-                val (newConfirmations, newStatus) =
-                    if (!txStatus.confirmed) {
-                        0 to "pending"
-                    } else {
-                        val blockHeight = txStatus.blockHeight
-                        val confs =
-                            if (blockHeight != null) {
-                                (tipHeight - blockHeight + 1)
-                                    .coerceAtLeast(0)
-                                    .coerceAtMost(required)
-                            } else {
-                                payment.confirmations.coerceAtLeast(1).coerceAtMost(required)
-                            }
-                        confs to if (confs >= required) "completed" else "pending"
-                    }
-
-                if (payment.confirmations != newConfirmations || payment.status != newStatus) {
-                    val updated =
-                        db.updatePaymentConfirmationState(
-                            paymentRowId = payment.id,
-                            confirmations = newConfirmations,
-                            status = newStatus,
-                        )
-                    anyUpdated = anyUpdated || updated
-                }
+            // Lookups finished before a deadline are still applied; cancelled ones never are.
+            pending.boundedConcurrentForEach(
+                maxConcurrentLookups,
+                { payment -> lookupPaymentConfirmation(payment) },
+            ) { payment, resolved ->
+                apply(payment, resolved, recheckAbsence = true)
+            }
+            // An absence may have waited on an earlier, slower lookup while the transaction came
+            // back, so failing a row takes a fresh lookup, applied before the next one starts.
+            for (payment in absent) {
+                apply(payment, lookupPaymentConfirmation(payment), recheckAbsence = false)
             }
             finished = true
         } finally {
@@ -158,6 +133,62 @@ class PaymentConfirmationPass(
             if (anyUpdated) onRowsUpdated(finished && !manual)
         }
         return ConfirmationPollResult.Completed(failedLookups)
+    }
+
+    private suspend fun lookupPaymentConfirmation(payment: PaymentRecord): ResolvedPaymentLookup {
+        val txid = payment.txid ?: return ResolvedPaymentLookup.NoTxid
+        if (payment.paymentType == "onchain" && payment.direction == "received") {
+            val expectedAddress = payment.address?.trim().orEmpty()
+            if (expectedAddress.isNotEmpty()) {
+                val lookup =
+                    when (val result = fetchReceiveTx(txid, expectedAddress)) {
+                        is TxLookup.Found -> result.value
+                        TxLookup.NotFound -> return ResolvedPaymentLookup.NotFound
+                        TxLookup.Unavailable -> return ResolvedPaymentLookup.Unavailable
+                    }
+                if (!lookup.paysToAddress) {
+                    return ResolvedPaymentLookup.AddressMismatch(txid, expectedAddress)
+                }
+                lookup.status?.let {
+                    return ResolvedPaymentLookup.Status(it)
+                }
+            }
+        }
+        return when (val result = fetchTxConfirmationStatus(txid)) {
+            is TxLookup.Found -> ResolvedPaymentLookup.Status(result.value)
+            // Only an authoritative "not found" may retire an old row; an outage
+            // must leave it pollable so a later recovery can still confirm it.
+            TxLookup.NotFound -> ResolvedPaymentLookup.NotFound
+            TxLookup.Unavailable -> ResolvedPaymentLookup.Unavailable
+        }
+    }
+
+    private fun applyConfirmedStatus(
+        payment: PaymentRecord,
+        txStatus: TxConfirmationStatus,
+        tipHeight: Int,
+        db: DatabaseService,
+    ): Boolean {
+        val required = AppState.requiredConfirmationsForType(payment.paymentType)
+        val (newConfirmations, newStatus) =
+            if (!txStatus.confirmed) {
+                0 to "pending"
+            } else {
+                val blockHeight = txStatus.blockHeight
+                val confs =
+                    if (blockHeight != null) {
+                        (tipHeight - blockHeight + 1).coerceAtLeast(0).coerceAtMost(required)
+                    } else {
+                        payment.confirmations.coerceAtLeast(1).coerceAtMost(required)
+                    }
+                confs to if (confs >= required) "completed" else "pending"
+            }
+        if (payment.confirmations == newConfirmations && payment.status == newStatus) return false
+        return db.updatePaymentConfirmationState(
+            paymentRowId = payment.id,
+            confirmations = newConfirmations,
+            status = newStatus,
+        )
     }
 
     private suspend fun fetchChainTipHeight(): Int? {
@@ -255,60 +286,13 @@ class PaymentConfirmationPass(
     /** Body of a successful response, or null on any failure. Rethrows cancellation. */
     private suspend fun fetchBody(url: String): String? = (fetchResponse(url) as? HttpBody.Ok)?.body
 
-    /** Rethrows cancellation; every other failure is [HttpBody.Failed]. */
+    /** [manual] marks a user-initiated, deadline-bounded pass that must never block on sync. */
     private suspend fun fetchResponse(url: String): HttpBody =
         try {
             httpClient.awaitBody(Request.Builder().url(url).build())
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            HttpBody.Failed
+            HttpBody.Failed()
         }
 }
-
-internal sealed interface HttpBody {
-    data class Ok(val body: String) : HttpBody
-
-    data object NotFound : HttpBody
-
-    /** Non-success status other than 404, or a missing body. */
-    data object Failed : HttpBody
-}
-
-/**
- * Runs [request] asynchronously and returns the body of a successful response (null otherwise). The
- * body is read on OkHttp's thread, so cancelling the coroutine cancels the [Call] and aborts both a
- * pending connection and a stalled body read instead of leaving a blocked thread behind.
- */
-internal suspend fun OkHttpClient.awaitSuccessfulBody(request: Request): String? =
-    (awaitBody(request) as? HttpBody.Ok)?.body
-
-internal suspend fun OkHttpClient.awaitBody(request: Request): HttpBody =
-    suspendCancellableCoroutine { continuation ->
-        val call = newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(
-            object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    continuation.resumeWithException(e)
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    val result =
-                        try {
-                            response.use {
-                                when {
-                                    it.code == 404 -> HttpBody.NotFound
-                                    !it.isSuccessful -> HttpBody.Failed
-                                    else -> it.body?.string()?.let(HttpBody::Ok) ?: HttpBody.Failed
-                                }
-                            }
-                        } catch (e: IOException) {
-                            continuation.resumeWithException(e)
-                            return
-                        }
-                    continuation.resume(result)
-                }
-            }
-        )
-    }

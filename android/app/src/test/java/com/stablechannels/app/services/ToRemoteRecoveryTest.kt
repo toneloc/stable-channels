@@ -1198,4 +1198,34 @@ class ToRemoteRecoveryTest {
         assertNull(recovery.state.checkedFundingTxid)
         assertEquals(other, recovery.state.fundingTxid)
     }
+
+    @Test
+    fun deduplicatesSharedCloseTxidAcrossFundingOutputsAndSweepsAll() {
+        val secondOurs = "0020ebc7c7f178b97ab61b89d7e483287ea3393bea45b8770067dfb9c26f33631634"
+        routes["/tx/$funding"] =
+            """{"vout":[{"scriptpubkey":"$p2wsh","value":100000},{"scriptpubkey":"$p2wsh","value":100000}]}"""
+        routes["/tx/$funding/outspends"] =
+            """[{"spent":true,"txid":"$close","vin":0,"status":{"confirmed":true}},{"spent":true,"txid":"$close","vin":1,"status":{"confirmed":true}}]"""
+        routes["/tx/$close"] =
+            """{"vout":[{"scriptpubkey":"$ours","value":94467},{"scriptpubkey":"$secondOurs","value":95000}]}"""
+        routes["/tx/$close/outspends"] = """[{"spent":false},{"spent":false}]"""
+
+        val recovery = recovery()
+        recovery.start(funding, null)
+        recovery.runNow()
+
+        assertEquals(2, recovery.state.found.size)
+        assertEquals(1, requested.count { it == "/tx/$close" })
+        assertEquals(1, requested.count { it == "/tx/$close/outspends" })
+
+        routes["/tx/$close/outspend/0"] = """{"spent":false}"""
+        routes["/tx/$close/outspend/1"] = """{"spent":false}"""
+        routes["/tx/$close/status"] = """{"confirmed":true}"""
+        afterSettleInterval()
+        recovery.runNow()
+
+        assertEquals(1, requested.count { it == "/tx/$close/status" })
+        assertEquals(2, posted.size)
+        assertEquals(2, swept.size)
+    }
 }
