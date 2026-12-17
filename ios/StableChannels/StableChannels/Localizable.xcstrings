@@ -13519,6 +13519,22 @@
         }
       }
     },
+    "info_channel_balances_note" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : { "stringUnit" : { "state" : "translated", "value" : "الرصيد الصادر هو رصيدك المتاح للإنفاق عبر شبكة Lightning. يبقى احتياطي القناة واحتياطيات معاملات الالتزام ومخرجات الارتكاز على السلسلة في القناة حتى إغلاقها." } },
+        "bn" : { "stringUnit" : { "state" : "translated", "value" : "আউটবাউন্ড হলো Lightning-এ আপনার খরচ করার মতো ব্যালেন্স। চ্যানেলের রিজার্ভ এবং অনচেইন কমিটমেন্ট ও অ্যাঙ্করের জন্য রাখা রিজার্ভ চ্যানেল বন্ধ না হওয়া পর্যন্ত সেখানেই থাকে।" } },
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "„Ausgehend“ ist dein verfügbares Lightning-Guthaben. Die Kanalreserve und die Rücklagen für Onchain-Commitment-Transaktionen und Anchor-Outputs bleiben bis zur Schließung im Kanal." } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Outbound is your spendable Lightning balance. The channel reserve and onchain commitment and anchor reserves are held in the channel until it closes." } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "«Saliente» es tu saldo disponible para gastar en Lightning. La reserva del canal y las reservas para las transacciones de compromiso y las salidas de anclaje en cadena permanecen en el canal hasta que se cierra." } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "« Sortant » correspond à votre solde Lightning disponible pour les paiements. La réserve du canal et les réserves pour les transactions d’engagement et les sorties d’ancrage sur la blockchain restent dans le canal jusqu’à sa fermeture." } },
+        "hi" : { "stringUnit" : { "state" : "translated", "value" : "आउटबाउंड वह Lightning बैलेंस है जिसे आप खर्च कर सकते हैं। चैनल रिज़र्व और ऑनचेन कमिटमेंट व एंकर के लिए रखी गई राशि चैनल बंद होने तक उसी में रहती है।" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "「アウトバウンド」は、Lightningで支払いに使える残高です。チャネル準備金と、オンチェーンのコミットメント取引およびアンカー出力のための準備金は、チャネルが閉じるまでチャネル内に保持されます。" } },
+        "pt-BR" : { "stringUnit" : { "state" : "translated", "value" : "“Saída” é o saldo Lightning disponível para pagamentos. A reserva do canal e as reservas para transações de compromisso e saídas de ancoragem na blockchain permanecem no canal até o fechamento." } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "«Исходящая» — это сумма, которую можно потратить в сети Lightning. Резерв канала и средства, зарезервированные для транзакций обязательства и якорных выходов в блокчейне, остаются в канале до его закрытия." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "“出站 (Outbound)”是您可用于支付的闪电网络余额。通道储备金以及为链上承诺交易和锚点输出预留的资金会一直保留在通道中，直到通道关闭。" } }
+      }
+    },
     "info_backup_seed" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
@@ -16975,6 +16991,22 @@
             "value" : "需要相机权限。请在设置中启用。"
           }
         }
+      }
+    },
+    "label_channel_reserve" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : { "stringUnit" : { "state" : "translated", "value" : "احتياطي القناة" } },
+        "bn" : { "stringUnit" : { "state" : "translated", "value" : "চ্যানেলের রিজার্ভ" } },
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Kanalreserve" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Channel Reserve" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Reserva del canal" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Réserve du canal" } },
+        "hi" : { "stringUnit" : { "state" : "translated", "value" : "चैनल रिज़र्व" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "チャネル準備金" } },
+        "pt-BR" : { "stringUnit" : { "state" : "translated", "value" : "Reserva do canal" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Резерв канала" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "通道储备金" } }
       }
     },
     "label_capacity" : {

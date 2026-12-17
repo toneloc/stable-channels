@@ -34,6 +34,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.stablechannels.app.AppState
 import com.stablechannels.app.domain.EmailPromptPolicy
 import com.stablechannels.app.domain.EmailPromptStoring
+import com.stablechannels.app.domain.balance.ChannelAllocation
 import com.stablechannels.app.models.PaymentRecord
 import com.stablechannels.app.models.TradeRecord
 import com.stablechannels.app.services.ChannelOpenMessages
@@ -71,7 +72,7 @@ fun HomeScreen(
     val lightningSats by appState.lightningBalanceSats.collectAsState()
     val btcPrice by appState.priceService.currentPrice.collectAsState()
     val sc by appState.stableChannel.collectAsState()
-    val nativeSatsCached by appState.nativeSats.collectAsState()
+    val hasAuthoritativeBacking by appState.hasAuthoritativeBacking.collectAsState()
     val lastRxTxid by appState.lastReceiveTxid.collectAsState()
     val lastCloseTxid by appState.lastCloseTxid.collectAsState()
     val statusMessage by appState.statusMessage.collectAsState()
@@ -267,9 +268,17 @@ fun HomeScreen(
             Spacer(Modifier.height(8.dp))
 
             // Balance bar
+            val allocation =
+                ChannelAllocation.forChannel(
+                    stableUSD = sc.expectedUSD.amount,
+                    lightningBalanceSats = lightningSats,
+                    btcPrice = btcPrice,
+                    backingSats = sc.backingSats,
+                    hasBackingSats = hasAuthoritativeBacking,
+                )
             BalanceBar(
                 stableUSD = sc.expectedUSD.amount,
-                nativeSats = nativeSatsCached,
+                nativeSats = allocation.nativeSats,
                 totalSats = lightningSats,
                 btcPrice = btcPrice,
                 maxSellUSD = sellLimit.maxCents / 100.0,
@@ -278,6 +287,7 @@ fun HomeScreen(
                 isOnline = isOnline,
                 showBtcFormat = showBTC,
                 modifier = Modifier.padding(horizontal = 18.dp),
+                stableSats = allocation.stableSats,
                 onDragStarted = { appState.ensureLSPConnected() },
                 onTradeRequest =
                     if (hasReadyChannel && isOnline)
