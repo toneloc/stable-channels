@@ -86,6 +86,23 @@ class SpliceCompletionGuardTest {
     }
 
     @Test
+    fun aLegacyPaymentWithNoOperationAcceptsItsExactReadyReceipt() {
+        db.writableDatabase.delete(
+            "splice_operations",
+            "payment_row_id = ?",
+            arrayOf(row.toString()),
+        )
+        assertEquals(SpliceLockEvidence.WAIT, evidence(funding))
+        SpliceEventRecorder.record(db, Event.ChannelReady(channel, "7", "peer", funding)) { null }
+        reopen()
+        assertEquals(SpliceLockEvidence.LOCKED, evidence(null))
+        assertEquals(
+            SpliceLockEvidence.WAIT,
+            spliceLockEvidence(db, row, previous) { _, _ -> null },
+        )
+    }
+
+    @Test
     fun closureEvidenceIsSpecificToTheChannelAndSurvivesRestart() {
         SpliceEventRecorder.recordClosure(db, Event.ChannelClosed("other", "8", "peer", null))
         assertEquals(SpliceLockEvidence.WAIT, evidence(null))

@@ -14,6 +14,8 @@ import com.stablechannels.app.services.DatabaseService
 import com.stablechannels.app.services.LdkBackgroundService
 import com.stablechannels.app.services.SpliceBroadcastChecker
 import com.stablechannels.app.services.SpliceEventRecorder
+import com.stablechannels.app.services.SpliceLockEvidence
+import com.stablechannels.app.services.spliceLockEvidence
 import com.stablechannels.app.util.Constants
 import java.io.File
 import java.util.Date
@@ -451,15 +453,21 @@ class SpliceEventRecoveryTest {
     }
 
     @Test
-    fun readyAloneRecoversWithUnchangedChannelIdAndUsesTheEventFunding() {
+    fun peerOnlyReadyCannotClaimAMoveWaitingForItsNegotiation() {
         val id = pending()
-        // LDK keeps the channel ID across a splice. Its funding outpoint identifies the move.
+        val peerFunding = OutPoint("peer-only-funding", 0u)
+        assertTrue(record(ready.copy(fundingTxo = peerFunding)))
+        reopen()
+        assertNull(payment(id).txid)
+
+        assertTrue(record(negotiated))
         assertTrue(SpliceEventRecorder.record(db, ready) { OutPoint("wrong-live-snapshot", 0u) })
         reopen()
         assertEquals(txid, payment(id).txid)
         assertEquals(txid, db.getPendingSpliceTxid())
         assertEquals("pending", payment(id).status)
         assertEquals(0, payment(id).confirmations)
+        assertEquals(SpliceLockEvidence.LOCKED, spliceLockEvidence(db, id, txid) { _, _ -> null })
     }
 
     @Test
@@ -547,21 +555,23 @@ class SpliceEventRecoveryTest {
         val id = pending()
         assertTrue(record(ready.copy(fundingTxo = OutPoint(oldTxid, 0u))))
         assertNull(payment(id).txid)
-        assertTrue(record(ready))
+        assertTrue(record(negotiated))
         assertEquals(txid, payment(id).txid)
     }
 
     @Test
     fun legacyReadyWithoutFundingIsSavedThenResolvedAgainstTheSameChannel() {
         val id = pending()
+        assertTrue(record(negotiated))
         assertTrue(record(ready.copy(fundingTxo = null)))
         reopen()
+        assertEquals(SpliceLockEvidence.WAIT, spliceLockEvidence(db, id, txid) { _, _ -> null })
         SpliceEventRecorder.recoverReadyEvents(db) { user, chan ->
             assertEquals("7", user)
             assertEquals(channel, chan)
             funding
         }
-        assertEquals(txid, payment(id).txid)
+        assertEquals(SpliceLockEvidence.LOCKED, spliceLockEvidence(db, id, txid) { _, _ -> null })
     }
 
     @Test
@@ -668,6 +678,7 @@ class SpliceEventRecoveryTest {
     @Test
     fun legacyReadyReplayCannotRecaptureANewerOperationFromALiveSnapshot() {
         pending()
+        assertTrue(record(negotiated))
         val legacy = ready.copy(fundingTxo = null)
         assertTrue(SpliceEventRecorder.record(db, legacy) { funding })
         assertTrue(db.completeSplice(txid))

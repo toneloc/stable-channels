@@ -911,12 +911,15 @@ final class SQLitePaymentDatabase: PaymentDatabase {
             && runSpliceStatement(db, SpliceEventRecorder.insertEventSQL, receipt, extra: [lsp])
         // Only the event's first receipt can record the LSP's splice, as in the app.
         let firstReceipt = inserted && sqlite3_changes(db) > 0
-        let committed = inserted
+        let recorded = inserted
             && (!firstReceipt || (
                 runSpliceStatement(db, SpliceEventRecorder.captureReplacementSQL, receipt, extra: [lsp, now])
                     && runSpliceStatement(db, SpliceEventRecorder.replaceFundingSQL, receipt)
             ))
             && runSpliceStatement(db, SpliceEventRecorder.attachFundingSQL, receipt)
+        let resolvedFunding = recorded && sqlite3_changes(db) > 0
+        let committed = recorded
+            && (!resolvedFunding || runSpliceStatement(db, SpliceEventRecorder.replaceFundingSQL, receipt))
             && (!firstReceipt
                 || runSpliceStatement(db, SpliceEventRecorder.recordLspSpliceSQL, receipt, extra: [lsp, now]))
             && runSpliceStatement(db, SpliceEventRecorder.lockLspSpliceSQL, receipt, extra: [lsp, now])

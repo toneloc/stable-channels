@@ -226,7 +226,9 @@ final class SpliceRepository {
                 try rawSQL.execute(SpliceEventRecorder.captureReplacementSQL, params: replacementParams)
                 try rawSQL.execute(SpliceEventRecorder.replaceFundingSQL, params: params)
             }
-            try rawSQL.execute(SpliceEventRecorder.attachFundingSQL, params: params)
+            if try rawSQL.executeReturningChanges(SpliceEventRecorder.attachFundingSQL, params: params) > 0 {
+                try rawSQL.execute(SpliceEventRecorder.replaceFundingSQL, params: params)
+            }
             if firstReceipt,
                try rawSQL.executeReturningChanges(SpliceEventRecorder.recordLspSpliceSQL, params: lspParams) > 0 {
                 change = .negotiated
@@ -265,10 +267,13 @@ final class SpliceRepository {
             )
             for event in events {
                 guard let funding = liveFunding(event.string(1), event.string(2)) else { continue }
-                try rawSQL.execute(
-                    "UPDATE splice_events SET txid = ?, vout = ? WHERE event_key = ? AND txid IS NULL",
-                    params: [.text(funding.txid), .integer(Int64(funding.vout)), .text(event.string(0))]
-                )
+                let params: [SQLValue] = [
+                    .text(event.string(0)), .text(SpliceEventReceipt.Kind.ready.rawValue),
+                    .text(event.string(1)), .text(event.string(2)),
+                    .text(funding.txid), .integer(Int64(funding.vout))
+                ]
+                try rawSQL.execute(SpliceEventRecorder.attachFundingSQL, params: params)
+                try rawSQL.execute(SpliceEventRecorder.replaceFundingSQL, params: params)
             }
             try rawSQL.execute(
                 """

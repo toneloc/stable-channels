@@ -250,10 +250,16 @@ final class SpliceEventRecorderTests: XCTestCase {
 
     // MARK: - ChannelReady
 
-    func testReadyAloneRecoversWithUnchangedChannelIdUsingTheEventFunding() throws {
+    func testPeerOnlyReadyCannotClaimAMoveWaitingForItsNegotiation() throws {
         let id = try begin()
-        try service.spliceRepo.recordEvent(ready(eventFunding: newFunding))
+        try service.spliceRepo.recordEvent(ready(eventFunding: "peer-foreground"))
+        XCTAssertTrue(backgroundDB.recordSpliceEvent(ready(eventFunding: "peer-background"), lspSplice: false))
+        XCTAssertNil(try row(id).txid)
+
+        try service.spliceRepo.recordEvent(negotiated(newFunding))
+        try service.spliceRepo.recordEvent(ready(eventFunding: newFunding, liveFunding: oldFunding))
         XCTAssertEqual(try row(id).txid, newFunding)
+        XCTAssertTrue(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in nil })
     }
 
     func testInitialChannelReadyCannotClaimAPendingSplice() throws {
@@ -273,14 +279,15 @@ final class SpliceEventRecorderTests: XCTestCase {
 
     func testLegacyReadyWithoutFundingIsSavedThenResolvedAgainstTheSameChannel() throws {
         let id = try begin()
+        try service.spliceRepo.recordEvent(negotiated(newFunding))
         try service.spliceRepo.recordEvent(ready(eventFunding: nil))
-        XCTAssertNil(try row(id).txid)
-        XCTAssertEqual(try eventCount(), 1)
+        XCTAssertEqual(try row(id).txid, newFunding)
+        XCTAssertFalse(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in nil })
 
         try service.spliceRepo.recoverReadyEvents { userChannelId, channelId in
             userChannelId == self.ucid && channelId == self.cid ? (self.newFunding, 0) : nil
         }
-        XCTAssertEqual(try row(id).txid, newFunding)
+        XCTAssertTrue(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in nil })
     }
 
     func testLegacyReadyForTheOriginalFundingReleasesItsCapture() throws {
@@ -312,10 +319,12 @@ final class SpliceEventRecorderTests: XCTestCase {
     func testOutpointLessReadyAfterTheOpenStillReachesTheSplice() throws {
         try service.spliceRepo.recordEvent(ready(eventFunding: nil, liveFunding: oldFunding))
         let id = try begin()
+        try service.spliceRepo.recordEvent(negotiated(newFunding))
         try service.spliceRepo.recordEvent(ready(eventFunding: nil, liveFunding: newFunding))
 
-        XCTAssertEqual(try eventCount(), 2)
+        XCTAssertEqual(try eventCount(), 3)
         XCTAssertEqual(try row(id).txid, newFunding)
+        XCTAssertTrue(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in nil })
     }
 
     // MARK: - Legacy rows and identity

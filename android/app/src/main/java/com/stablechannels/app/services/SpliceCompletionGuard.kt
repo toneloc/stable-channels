@@ -22,13 +22,12 @@ internal fun spliceLockEvidence(
                 arrayOf(paymentRowId.toString()),
             )
             .use { c ->
-                if (!c.moveToFirst()) return SpliceLockEvidence.WAIT
-                Triple(c.getString(0), c.getString(1), c.getString(2))
+                if (c.moveToFirst()) Triple(c.getString(0), c.getString(1), c.getString(2))
+                else null
             }
-    val (userChannelId, channelId, previousTxid) = operation
-    if (txid == previousTxid) return SpliceLockEvidence.WAIT
+    if (txid == operation?.third) return SpliceLockEvidence.WAIT
 
-    val closed =
+    val closed = operation?.let { (userChannelId, channelId) ->
         db.rawQuery(
                 """
                 SELECT 1 FROM splice_events
@@ -40,20 +39,25 @@ internal fun spliceLockEvidence(
                 arrayOf(userChannelId, channelId, channelId),
             )
             .use { it.moveToFirst() }
-    if (closed) return SpliceLockEvidence.CLOSED
+    }
+    if (closed == true) return SpliceLockEvidence.CLOSED
 
+    // A legacy payment may predate splice_operations. Its exact ready receipt still proves lock.
     val ready =
         db.rawQuery(
                 """
-                SELECT 1 FROM splice_events WHERE event_type = 'ready' AND payment_row_id = ?
-                AND user_channel_id = ? AND channel_id = ? AND txid = ? AND vout IS NOT NULL LIMIT 1
+                SELECT 1 FROM splice_events e LEFT JOIN splice_operations o ON o.payment_row_id = e.payment_row_id
+                WHERE e.event_type = 'ready' AND e.payment_row_id = ? AND e.txid = ? AND e.vout IS NOT NULL
+                AND (o.payment_row_id IS NULL OR
+                    (e.user_channel_id = o.user_channel_id AND e.channel_id = o.channel_id)) LIMIT 1
                 """
                     .trimIndent(),
-                arrayOf(paymentRowId.toString(), userChannelId, channelId, txid),
+                arrayOf(paymentRowId.toString(), txid),
             )
             .use { it.moveToFirst() }
     if (ready) return SpliceLockEvidence.LOCKED
 
+    val (userChannelId, channelId) = operation ?: return SpliceLockEvidence.WAIT
     val outputs =
         db.rawQuery(
                 """

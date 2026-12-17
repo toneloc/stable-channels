@@ -4503,13 +4503,13 @@ impl Database {
         if known.is_some() { return Ok(known); }
 
         // Exact base funding is the operation boundary. If the splice already locked,
-        // the event's own active output provides the same proof after a delayed replay.
+        // its output can be live, but it cannot also be the operation's starting funding.
         let candidates = {
             let mut stmt = tx.prepare(
                 "SELECT o.payment_row_id, p.payment_type FROM desktop_splice_operations o
                  JOIN payments p ON p.id = o.payment_row_id
                  WHERE o.user_channel_id = ?1 AND o.terminated = 0 AND p.status IN ('pending', 'failed')
-                   AND (o.base_funding_txo = ?2 OR ?2 = ?3)",
+                   AND o.base_funding_txo != ?3 AND (o.base_funding_txo = ?2 OR ?2 = ?3)",
             )?;
             let rows = stmt.query_map(params![user_channel_id, live_funding_txo, funding_txo],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
@@ -4517,18 +4517,18 @@ impl Database {
             rows
         };
         // An operation that expired unnegotiated was never proved abandoned. If LDK accepted
-        // that exact request (`submitted`) and nothing is active on the channel, LDK kept it
-        // after all and this is its negotiation. A request LDK never accepted cannot have
-        // negotiated anything, so it is never given a negotiation it did not make.
+        // that exact request (`submitted`), it can still own a late negotiation. An active Move
+        // based on the negotiated output started after this splice locked, so it cannot own it.
         let candidates = if candidates.is_empty() {
             let expired = tx.query_row(
                 "SELECT o.payment_row_id, p.payment_type FROM desktop_splice_operations o
                  JOIN payments p ON p.id = o.payment_row_id
                  WHERE o.user_channel_id = ?1 AND o.terminated = 2 AND o.submitted = 1
                    AND p.status IN ('pending', 'failed')
-                   AND (o.base_funding_txo = ?2 OR ?2 = ?3)
+                   AND o.base_funding_txo != ?3 AND (o.base_funding_txo = ?2 OR ?2 = ?3)
                    AND NOT EXISTS (SELECT 1 FROM desktop_splice_operations a JOIN payments ap ON ap.id = a.payment_row_id
-                       WHERE a.user_channel_id = ?1 AND a.terminated = 0 AND ap.status IN ('pending', 'failed'))
+                       WHERE a.user_channel_id = ?1 AND a.terminated = 0 AND ap.status IN ('pending', 'failed')
+                         AND a.base_funding_txo != ?3)
                  ORDER BY o.payment_row_id DESC LIMIT 1",
                 params![user_channel_id, live_funding_txo, funding_txo],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
@@ -6766,6 +6766,33 @@ mod tests {
         assert!(db.expire_unnegotiated_desktop_splices("7", i64::MAX, 600).unwrap().is_empty());
         assert_eq!(db.complete_desktop_splice("7", "late:0").unwrap(), Some(id));
         assert_eq!(status(id), "completed");
+    }
+
+    #[test]
+    fn delayed_negotiation_does_not_claim_a_move_based_on_its_locked_output() {
+        for expire_newer in [false, true] {
+            let db = Database::open_in_memory().unwrap();
+            let first = db.record_desktop_splice("7", "base:0", "out", 60_000_000, None, None, None).unwrap();
+            db.mark_desktop_splice_submitted(first).unwrap();
+            db.conn.lock().unwrap().execute("UPDATE payments SET created_at = 1000 WHERE id = ?1", params![first]).unwrap();
+            assert_eq!(db.expire_unnegotiated_desktop_splices("7", 1600, 600).unwrap(), vec![first]);
+
+            // The first splice locked between event polls. A later Move starts on that funding.
+            let next = db.record_desktop_splice("7", "first:0", "in", 1_000, None, None, None).unwrap();
+            db.mark_desktop_splice_submitted(next).unwrap();
+            if expire_newer {
+                db.conn.lock().unwrap().execute("UPDATE payments SET created_at = 1600 WHERE id = ?1", params![next]).unwrap();
+                assert_eq!(db.expire_unnegotiated_desktop_splices("7", 2200, 600).unwrap(), vec![next]);
+            }
+
+            let funding = db.associate_desktop_splice_funding("7", Some("first:0"), "first:0", "first").unwrap().unwrap();
+            assert_eq!((funding.payment_row_id, funding.direction.as_str()), (first, "out"));
+            assert_eq!(db.complete_desktop_splice("7", "first:0").unwrap(), Some(first));
+            assert!(db.get_recent_payments(2).unwrap().iter().find(|row| row.id == next).unwrap().txid.is_none());
+
+            let funding = db.associate_desktop_splice_funding("7", Some("first:0"), "next:0", "next").unwrap().unwrap();
+            assert_eq!((funding.payment_row_id, funding.direction.as_str()), (next, "in"));
+        }
     }
 
     #[test]
