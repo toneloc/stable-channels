@@ -24,6 +24,21 @@ final class SpliceRepository {
         )
     }
 
+    /// The extension may have recorded the channel close without queueing the broadcast check.
+    func recoverClosedSpliceFailureChecks() throws {
+        try rawSQL.execute(
+            """
+            INSERT INTO pending_splice_failure_checks (txid, channel_id, user_channel_id)
+            SELECT p.txid, o.channel_id, o.user_channel_id
+            FROM payments p JOIN splice_operations o ON o.payment_row_id = p.id
+            WHERE p.status = 'pending' AND p.txid IS NOT NULL
+              AND p.payment_type IN \(SpliceEventRecorder.spliceTypesSQL)
+              AND \(Self.operationClosedSQL)
+            ON CONFLICT(txid) DO NOTHING
+            """
+        )
+    }
+
     func pendingFailureChecks() throws -> [PendingSpliceFailureCheck] {
         try rawSQL.query(
             "SELECT txid, channel_id, user_channel_id FROM pending_splice_failure_checks ORDER BY created_at, rowid"
@@ -375,6 +390,18 @@ final class SpliceRepository {
     /// A Move an LSP splice first named before this is no longer held (see `heldByLspSpliceSQL`).
     private static func lspSpliceHoldSince(_ now: Int64) -> Int64 {
         now - SpliceEventRecorder.lspSplicePendingMaxAgeSecs
+    }
+
+    func unnegotiatedRowId(userChannelId: String, channelId: String, matching rowId: Int64?) throws -> Int64? {
+        try rawSQL.query(
+            """
+            SELECT p.id FROM payments p JOIN splice_operations o ON o.payment_row_id = p.id
+            WHERE o.user_channel_id = ?1 AND o.channel_id = ?2 AND (?3 IS NULL OR p.id = ?3)
+              AND p.status IN ('pending', 'expired') AND p.txid IS NULL
+            ORDER BY p.id DESC LIMIT 1
+            """,
+            params: [.text(userChannelId), .text(channelId), rowId.map { .integer($0) } ?? .null]
+        ).first?.optInt64(0)
     }
 
     func getPendingSpliceTxid() throws -> String? {

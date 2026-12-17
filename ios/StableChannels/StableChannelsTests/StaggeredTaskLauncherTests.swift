@@ -164,6 +164,25 @@ final class BoundedConcurrentMapTests: XCTestCase {
         XCTAssertEqual(results, delays)
     }
 
+    func testDeliversEachResultInInputOrderOnceEveryEarlierOneFinished() async {
+        // 0 is slow, so 1 and 2 wait for it; 3 is delivered while the slowest (4) still runs.
+        let delays: [UInt64] = [40, 0, 0, 0, 300]
+        var delivered: [Int] = []
+        var finished: Set<Int> = []
+        var slowestRunningAtThree = false
+        _ = await Array(delays.indices).boundedConcurrentMap(maxConcurrent: 5) { index in
+            try? await Task.sleep(nanoseconds: delays[index] * 1_000_000)
+            finished.insert(index)
+            return index
+        } inOrder: { index, value in
+            XCTAssertEqual(index, value)
+            delivered.append(index)
+            if index == 3 { slowestRunningAtThree = !finished.contains(4) }
+        }
+        XCTAssertEqual(delivered, [0, 1, 2, 3, 4])
+        XCTAssertTrue(slowestRunningAtThree, "results are not held back for the slowest one")
+    }
+
     func testNeverRunsMoreThanTheLimitAtOnce() async {
         var running = 0
         var peak = 0

@@ -46,6 +46,8 @@ fun BalanceBar(
     isOnline: Boolean = true,
     showBtcFormat: Boolean = false,
     modifier: Modifier = Modifier,
+    stableSats: Long =
+        if (btcPrice > 0) (stableUSD / btcPrice * Constants.SATS_IN_BTC).toLong() else 0L,
     onDragStarted: (() -> Unit)? = null,
     onTradeRequest: ((TradeRequest) -> Unit)? = null,
     onEmptyInteraction: (() -> Unit)? = null,
@@ -333,6 +335,7 @@ fun BalanceBar(
             isEmpty = isEmpty,
             stableColor = stableColor,
             nativeColor = nativeColor,
+            stableSats = stableSats,
         )
     }
 }

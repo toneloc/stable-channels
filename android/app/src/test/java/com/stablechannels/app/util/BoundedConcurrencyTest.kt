@@ -4,7 +4,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -53,5 +55,25 @@ class BoundedConcurrencyTest {
                 }
             assertEquals((0 until 20).map { it * 2 }, results)
             assertTrue("peak concurrency was ${peak.get()}", peak.get() in 2..4)
+        }
+
+    @Test
+    fun `cancelled caller still gets finished results in order and never cancelled ones`() =
+        runBlocking {
+            val handed = mutableListOf<Long>()
+            val result =
+                withTimeoutOrNull(300) {
+                    listOf(5_000L, 0L, 5_000L, 10L).boundedConcurrentForEach(
+                        maxConcurrent = 4,
+                        transform = { ms ->
+                            delay(ms)
+                            ms
+                        },
+                    ) { _, ms ->
+                        handed += ms
+                    }
+                }
+            assertNull(result)
+            assertEquals(listOf(0L, 10L), handed)
         }
 }

@@ -2856,20 +2856,55 @@ class DatabaseService(context: Context) :
         btcPrice: Double?,
         address: String,
         sinceSecs: Long,
+    ): Long = writableDatabase.transaction {
+        if (hasPendingSpliceWithoutTxid(this)) return@transaction -1L
+        insertMissedReceiveIfNew(this, txid, amountSats, amountUSD, btcPrice, address, sinceSecs)
+    }
+
+    /**
+     * Records recovered missed receives in one transaction; see [MissedReceiveRecovery.recordEach].
+     */
+    fun recordMissedReceives(
+        receives: List<MissedReceiveRecovery.Receive>,
+        btcPrice: Double,
+        address: String,
+        sinceSecs: Long,
+    ): List<MissedReceiveRecovery.Receive> = writableDatabase.transaction {
+        MissedReceiveRecovery.recordEach(
+            receives,
+            btcPrice,
+            spliceWithoutTxid = { hasPendingSpliceWithoutTxid(this) },
+        ) { receive, amountUsd, price ->
+            insertMissedReceiveIfNew(
+                this,
+                receive.txid,
+                receive.sats,
+                amountUsd,
+                price,
+                address,
+                sinceSecs,
+            )
+        }
+    }
+
+    private fun hasPendingSpliceWithoutTxid(db: SQLiteDatabase): Boolean =
+        db.rawQuery(
+                "SELECT 1 FROM payments WHERE status = 'pending' AND payment_type IN ('splice_in','splice_out') AND (txid IS NULL OR txid = '') LIMIT 1",
+                null,
+            )
+            .use { it.moveToFirst() }
+
+    private fun insertMissedReceiveIfNew(
+        db: SQLiteDatabase,
+        txid: String,
+        amountSats: Long,
+        amountUSD: Double?,
+        btcPrice: Double?,
+        address: String,
+        sinceSecs: Long,
     ): Long {
-        // Until a splice has its txid, a payment to our address could be that splice (a
-        // self-send), not a deposit. Retried on a later check.
-        val spliceWithoutTxid =
-            readableDatabase
-                .rawQuery(
-                    "SELECT 1 FROM payments WHERE status = 'pending' AND payment_type IN ('splice_in','splice_out') AND (txid IS NULL OR txid = '') LIMIT 1",
-                    null,
-                )
-                .use { it.moveToFirst() }
-        if (spliceWithoutTxid) return -1L
         val duplicate =
-            readableDatabase
-                .rawQuery(
+            db.rawQuery(
                     """
                     SELECT 1 FROM payments
                     WHERE payment_type = 'onchain' AND direction = 'received'

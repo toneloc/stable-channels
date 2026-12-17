@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.messaging.FirebaseMessaging
+import com.stablechannels.app.domain.balance.BalanceLaunchCache
 import com.stablechannels.app.models.*
 import com.stablechannels.app.push.CpuHold
 import com.stablechannels.app.push.FCMService
@@ -216,7 +217,6 @@ class AppState(private val context: Context) : ViewModel() {
             const val LIGHTNING = "cached_lightning_sats"
             const val ONCHAIN = "cached_onchain_sats"
             const val SPENDABLE = "cached_spendable_sats"
-            const val NATIVE = "cached_native_sats"
             const val HAS_READY_CHANNEL = "cached_has_ready_channel"
             const val NODE_ID = "node_id"
             const val PENDING_AMOUNT = "pending_outbound_onchain_sats"
@@ -230,9 +230,10 @@ class AppState(private val context: Context) : ViewModel() {
             const val LAST_CLOSE_TXID_AT = "last_close_txid_at"
             const val FUNDING_TXID = "funding_txid"
             const val CLOSING_FUNDING_TXID = "closing_funding_txid"
-            const val CACHED_CHANNEL_ID = "cached_channel_id"
-            const val CACHED_USER_CHANNEL_ID = "cached_user_channel_id"
-            const val CACHED_EXPECTED_USD = "cached_expected_usd"
+            const val CACHED_CHANNEL_ID = BalanceLaunchCache.KEY_CHANNEL_ID
+            const val CACHED_USER_CHANNEL_ID = BalanceLaunchCache.KEY_USER_CHANNEL_ID
+            const val CACHED_EXPECTED_USD = BalanceLaunchCache.KEY_EXPECTED_USD
+            const val CACHED_BACKING_SATS = BalanceLaunchCache.KEY_BACKING_SATS
             /** Payment id of the last trade failure already shown in the status capsule. */
             const val LAST_SHOWN_TRADE_FAILURE = "last_shown_trade_failure"
             const val PENDING_TXIDS = "pending_outbound_txids"
@@ -915,9 +916,9 @@ class AppState(private val context: Context) : ViewModel() {
     var pendingOutboundSend: PendingOutboundSend = PendingOutboundSend()
         private set
 
-    private val _nativeSats: MutableStateFlow<Long>
-    val nativeSats: StateFlow<Long>
-        get() = _nativeSats
+    private val _hasAuthoritativeBacking = MutableStateFlow(true)
+    val hasAuthoritativeBacking: StateFlow<Boolean>
+        get() = _hasAuthoritativeBacking
 
     init {
         // Before any start: the restore guard logs before an intro restore sets up the services.
@@ -929,7 +930,6 @@ class AppState(private val context: Context) : ViewModel() {
         _lightningBalanceSats = MutableStateFlow(cachedLightning)
         _onchainBalanceSats = MutableStateFlow(cachedOnchain)
         _totalBalanceSats = MutableStateFlow(cachedLightning + cachedOnchain)
-        _nativeSats = MutableStateFlow(prefs.getLong(BalanceCacheKey.NATIVE, 0L))
         _onchainReceiveAddress.value =
             prefs.getString(BalanceCacheKey.RECEIVE_ADDRESS, null)?.let {
                 QRCodeUtils.normalizeAddress(it)
@@ -949,17 +949,17 @@ class AppState(private val context: Context) : ViewModel() {
         }
 
         // Restore cached channel state so UI shows correct slider position immediately
-        val cachedChannelId = prefs.getString(BalanceCacheKey.CACHED_CHANNEL_ID, null)
-        val cachedUserChannelId = prefs.getString(BalanceCacheKey.CACHED_USER_CHANNEL_ID, null)
-        val cachedExpectedUsd = prefs.getFloat(BalanceCacheKey.CACHED_EXPECTED_USD, 0f)
-        if (cachedUserChannelId != null) {
+        val cachedChannel = BalanceLaunchCache.restore(prefs)
+        if (cachedChannel != null) {
             _stableChannel.value =
                 StableChannel.defaultWithLsp(context)
                     .copy(
-                        channelId = cachedChannelId ?: "",
-                        userChannelId = cachedUserChannelId,
-                        expectedUSD = USD(cachedExpectedUsd.toDouble()),
+                        channelId = cachedChannel.channelId,
+                        userChannelId = cachedChannel.userChannelId,
+                        expectedUSD = USD(cachedChannel.expectedUsd),
+                        backingSats = cachedChannel.backingSats,
                     )
+            _hasAuthoritativeBacking.value = cachedChannel.hasBackingSats
         }
 
         configureMempoolWebSocket()
@@ -4312,13 +4312,13 @@ class AppState(private val context: Context) : ViewModel() {
 
             databaseService?.deleteChannel(userChannelId)
             _stableChannel.value = StableChannel.defaultWithLsp(context)
+            _hasAuthoritativeBacking.value = true
             // Clear cached channel state
-            context
-                .getSharedPreferences("balance_cache", Context.MODE_PRIVATE)
-                .edit()
-                .remove("cached_channel_id")
-                .remove("cached_user_channel_id")
-                .remove("cached_expected_usd")
+            BalanceLaunchCache.clear(
+                    context
+                        .getSharedPreferences(BalanceCacheKey.PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                )
                 .apply()
         }
 
@@ -4994,33 +4994,24 @@ class AppState(private val context: Context) : ViewModel() {
                         httpClient.newCall(request).execute().use { response ->
                             if (response.isSuccessful) response.body?.string() else null
                         } ?: continue
-                    val price = priceService.currentPrice.value
-                    var recorded = false
-                    MissedReceiveRecovery.recentReceives(body, address, now).forEach { receive ->
-                        val rowId =
-                            db.recordMissedReceive(
-                                txid = receive.txid,
-                                amountSats = receive.sats,
-                                amountUSD =
-                                    if (price > 0) {
-                                        receive.sats.toDouble() / Constants.SATS_IN_BTC * price
-                                    } else null,
-                                btcPrice = price.takeIf { it > 0 },
-                                address = address,
-                                sinceSecs = now - MissedReceiveRecovery.WINDOW_SECS,
-                            )
-                        if (rowId != -1L) {
-                            recorded = true
-                            // Lets the balance-delta path see this txid already has a row, as the
-                            // websocket path does, instead of adding a second placeholder row.
-                            setLastReceiveTxid(receive.txid, address)
-                            AuditService.log(
-                                "ONCHAIN_RECEIVE_RECOVERED",
-                                mapOf("txid" to receive.txid, "sats" to receive.sats),
-                            )
-                        }
+                    val receives = MissedReceiveRecovery.recentReceives(body, address, now)
+                    val recorded =
+                        db.recordMissedReceives(
+                            receives = receives,
+                            btcPrice = priceService.currentPrice.value,
+                            address = address,
+                            sinceSecs = now - MissedReceiveRecovery.WINDOW_SECS,
+                        )
+                    recorded.forEach { receive ->
+                        // Lets the balance-delta path see this txid already has a row, as the
+                        // websocket path does, instead of adding a second placeholder row.
+                        setLastReceiveTxid(receive.txid, address)
+                        AuditService.log(
+                            "ONCHAIN_RECEIVE_RECOVERED",
+                            mapOf("txid" to receive.txid, "sats" to receive.sats),
+                        )
                     }
-                    if (recorded) notifyPaymentRecorded()
+                    if (recorded.isNotEmpty()) notifyPaymentRecorded()
                     return@launch
                 } catch (e: Exception) {
                     Log.w("AppState", "Missed receive check failed: ${e.message}")
@@ -6213,13 +6204,16 @@ class AppState(private val context: Context) : ViewModel() {
         if (nodeService.channels.isEmpty() && _stableChannel.value.userChannelId.isNotEmpty()) {
             val closingReceiverSats = _stableChannel.value.stableReceiverBTC.sats
             _stableChannel.value = StableChannel.defaultWithLsp(context)
-            context
-                .getSharedPreferences("balance_cache", android.content.Context.MODE_PRIVATE)
-                .edit()
-                .putLong("closing_receiver_sats", closingReceiverSats)
-                .remove(BalanceCacheKey.CACHED_CHANNEL_ID)
-                .remove(BalanceCacheKey.CACHED_USER_CHANNEL_ID)
-                .remove(BalanceCacheKey.CACHED_EXPECTED_USD)
+            _hasAuthoritativeBacking.value = true
+            BalanceLaunchCache.clear(
+                    context
+                        .getSharedPreferences(
+                            BalanceCacheKey.PREFS_NAME,
+                            android.content.Context.MODE_PRIVATE,
+                        )
+                        .edit()
+                        .putLong("closing_receiver_sats", closingReceiverSats)
+                )
                 .apply()
         }
 
@@ -6410,16 +6404,6 @@ class AppState(private val context: Context) : ViewModel() {
         ldkFundsLeftOut = closedChannelFundsLeftOut(ldkClosedChannelFunds, lightning, channelState)
         publishClosedChannelFunds()
 
-        // Calculate native sats (lightning minus stable portion) for slider position
-        // On-chain funds excluded — they're not in the channel yet
-        val sc = _stableChannel.value
-        val btcPrice = priceService.currentPrice.value
-        val stableSats =
-            if (btcPrice > 0) (sc.expectedUSD.amount / btcPrice * Constants.SATS_IN_BTC).toLong()
-            else 0L
-        val native = (lightning - stableSats).coerceAtLeast(0L)
-        _nativeSats.value = native
-
         // Cache for instant display on next launch
         val editor =
             context
@@ -6428,7 +6412,6 @@ class AppState(private val context: Context) : ViewModel() {
                 .putLong(BalanceCacheKey.LIGHTNING, lightning)
                 .putLong(BalanceCacheKey.ONCHAIN, onchain)
                 .putLong(BalanceCacheKey.SPENDABLE, spendable)
-                .putLong(BalanceCacheKey.NATIVE, native)
                 .putBoolean(BalanceCacheKey.HAS_READY_CHANNEL, hasReady)
         persistPendingOutboundSend(editor, pendingOutboundSend)
         editor.apply()
@@ -6525,6 +6508,7 @@ class AppState(private val context: Context) : ViewModel() {
                 )
 
             if (sc.userChannelId.isNotEmpty() && sc.userChannelId != oldSc.userChannelId) {
+                _hasAuthoritativeBacking.value = true
                 val dbRow = databaseService?.loadChannel(sc.userChannelId)
                 if (dbRow != null) {
                     val updatedSc =
@@ -6600,12 +6584,17 @@ class AppState(private val context: Context) : ViewModel() {
      */
     private fun cacheBalanceForLaunch() {
         val sc = _stableChannel.value
-        context
-            .getSharedPreferences("balance_cache", Context.MODE_PRIVATE)
-            .edit()
-            .putString("cached_channel_id", sc.channelId)
-            .putString("cached_user_channel_id", sc.userChannelId)
-            .putFloat("cached_expected_usd", sc.expectedUSD.amount.toFloat())
+        _hasAuthoritativeBacking.value = true
+        BalanceLaunchCache.save(
+                editor =
+                    context
+                        .getSharedPreferences(BalanceCacheKey.PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit(),
+                channelId = sc.channelId,
+                userChannelId = sc.userChannelId,
+                expectedUsd = sc.expectedUSD.amount,
+                backingSats = sc.backingSats,
+            )
             .apply()
     }
 
@@ -6800,6 +6789,7 @@ class AppState(private val context: Context) : ViewModel() {
                 )
                 .also { c -> if (recomputeNative) StabilityService.recomputeNative(c) }
         }
+        cacheBalanceForLaunch()
     }
 
     private fun loadChannelFromDB() {
@@ -6831,6 +6821,7 @@ class AppState(private val context: Context) : ViewModel() {
             priceService.seedPrice(record.latestPrice)
         }
         _stableChannel.value = updated
+        cacheBalanceForLaunch()
     }
 
     fun recordCurrentPrice() {

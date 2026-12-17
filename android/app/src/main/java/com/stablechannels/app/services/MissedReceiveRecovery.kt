@@ -1,5 +1,6 @@
 package com.stablechannels.app.services
 
+import com.stablechannels.app.util.Constants
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -42,5 +43,25 @@ object MissedReceiveRecovery {
             }
         }
         return sats
+    }
+
+    /**
+     * Records [receives] in order and returns those [insertIfNew] wrote; it returns -1 for one that
+     * already has a row. Nothing is recorded while [spliceWithoutTxid]: until a splice has its
+     * txid, a payment to our address could be that splice (a self-send), not a deposit, so it is
+     * retried on a later check. The caller runs this in one transaction.
+     */
+    fun recordEach(
+        receives: List<Receive>,
+        btcPrice: Double,
+        spliceWithoutTxid: () -> Boolean,
+        insertIfNew: (receive: Receive, amountUsd: Double?, btcPrice: Double?) -> Long,
+    ): List<Receive> {
+        if (receives.isEmpty() || spliceWithoutTxid()) return emptyList()
+        val price = btcPrice.takeIf { it > 0 }
+        return receives.filter { receive ->
+            val amountUsd = price?.let { receive.sats.toDouble() / Constants.SATS_IN_BTC * it }
+            insertIfNew(receive, amountUsd, price) != -1L
+        }
     }
 }

@@ -34,6 +34,13 @@ struct ChannelSettingsView: View {
                         Spacer()
                         Text("\((channel.inboundCapacityMsat / 1000).btcSpacedFormatted) BTC")
                     }
+                    if let reserve = channel.unspendablePunishmentReserve, reserve > 0 {
+                        HStack {
+                            Text(String(localized: "label_channel_reserve", defaultValue: "Channel Reserve"))
+                            Spacer()
+                            Text("\(reserve.btcSpacedFormatted) BTC")
+                        }
+                    }
 
                     if let closeTxid = appState.transactionLinkService.lastCloseTxid, !closeTxid.isEmpty {
                         HStack {
@@ -81,6 +88,11 @@ struct ChannelSettingsView: View {
                             }
                         }
                     }
+                } footer: {
+                    Text(String(
+                        localized: "info_channel_balances_note",
+                        defaultValue: "Outbound is your spendable Lightning balance. The channel reserve and onchain commitment and anchor reserves are held in the channel until it closes."
+                    ))
                 }
 
                 if !appState.isChannelClosing {

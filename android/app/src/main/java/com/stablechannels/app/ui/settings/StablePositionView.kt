@@ -14,16 +14,46 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.stablechannels.app.AppState
+import com.stablechannels.app.domain.balance.ChannelAllocation
+import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.services.StabilityService
 import com.stablechannels.app.util.btcSpacedFormatted
 
 @Composable
 fun StablePositionView(appState: AppState) {
     val sc by appState.stableChannel.collectAsState()
+    val hasAuthoritativeBacking by appState.hasAuthoritativeBacking.collectAsState()
+    val lightningSats by appState.lightningBalanceSats.collectAsState()
     val btcPrice by appState.priceService.currentPrice.collectAsState()
+
+    StablePositionContent(
+        sc = sc,
+        lightningSats = lightningSats,
+        btcPrice = btcPrice,
+        hasBackingSats = hasAuthoritativeBacking,
+    )
+}
+
+@Composable
+internal fun StablePositionContent(
+    sc: StableChannel,
+    lightningSats: Long,
+    btcPrice: Double,
+    hasBackingSats: Boolean = true,
+) {
     val clipboardManager = LocalClipboardManager.current
     var copiedCounterparty by remember { mutableStateOf(false) }
 
+    val allocation =
+        remember(sc.expectedUSD.amount, lightningSats, btcPrice, sc.backingSats, hasBackingSats) {
+            ChannelAllocation.forChannel(
+                stableUSD = sc.expectedUSD.amount,
+                lightningBalanceSats = lightningSats,
+                btcPrice = btcPrice,
+                backingSats = sc.backingSats,
+                hasBackingSats = hasBackingSats,
+            )
+        }
     val stabilityResult =
         remember(sc, btcPrice) {
             StabilityService.checkStabilityAction(sc, btcPrice)
@@ -43,14 +73,14 @@ fun StablePositionView(appState: AppState) {
             // Backing Sats
             SettingsDetailRow(
                 label = "Backing BTC",
-                value = "${sc.backingSats.btcSpacedFormatted()} BTC",
+                value = "${allocation.stableSats.btcSpacedFormatted()} BTC",
             )
             Spacer(Modifier.height(16.dp))
 
             // Native BTC
             SettingsDetailRow(
                 label = "Native BTC",
-                value = sc.nativeChannelBTC.formatted,
+                value = "${allocation.nativeSats.btcSpacedFormatted()} BTC",
                 valueColor = Color(0xFFF59E0B),
             )
             Spacer(Modifier.height(16.dp))
