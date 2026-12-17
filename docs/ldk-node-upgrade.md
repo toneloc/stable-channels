@@ -51,9 +51,19 @@ never restore an old live-channel snapshot as a rollback procedure.
 
 Desktop splice bookkeeping now records the exact operation and its negotiated funding
 candidates. Existing rows with a known transaction ID still complete by that exact ID.
-A legacy row with no transaction ID and no operation/channel association is held for
-reconciliation rather than attached to whichever row happens to be newest. Finish such
-in-flight legacy moves before rollout; a balance drop alone cannot identify their funding.
+A negotiation that matches no recorded operation is audited as `SPLICE_NEGOTIATED_UNMATCHED`
+and acknowledged: it is never attached to whichever row happens to be newest, and it is never
+retained either, because LDK redelivers an unacknowledged event ahead of every later payment
+and channel event, across restarts. This covers a legacy row with no transaction ID, whose
+history entry stays pending for manual reconciliation, and the negotiation LDK reports after
+`ChannelClosed` when a channel closes with our funding signatures ready. Finish in-flight
+legacy moves before rollout; a balance drop alone cannot identify their funding.
+
+An operation is recorded before LDK is asked for the splice. One that negotiates no funding
+transaction within 10 minutes stops holding the channel's splices (`SPLICE_OPERATION_EXPIRED`),
+as the mobile apps release a Move without a txid. Expiry is not abandonment: if LDK kept the
+request and negotiates it later, that negotiation still finds the expired operation, and a
+retry LDK refuses ends only the retry. `SpliceNegotiationFailed` or a closed channel ends it.
 
 ## Release validation
 

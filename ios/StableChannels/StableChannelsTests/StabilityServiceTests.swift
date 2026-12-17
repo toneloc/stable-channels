@@ -817,7 +817,11 @@ final class StabilityServiceTests: XCTestCase {
         try db.spliceRepo.recordPendingSplice(
             paymentType: .spliceOut, amountMsat: 50_000_000, amountUSD: nil, btcPrice: nil,
             address: "bc1qown", selfSend: true,
-            channel: SpliceChannelIdentity(userChannelId: "self-send-chan", channelId: "self-send-id", previousFundingTxid: txB)
+            channel: SpliceChannelIdentity(
+                userChannelId: "self-send-chan",
+                channelId: "self-send-id",
+                previousFundingTxid: txB
+            )
         )
         try db.spliceRepo.recordEvent(SpliceEventReceipt(
             kind: .negotiated, userChannelId: "self-send-chan", channelId: "self-send-id",

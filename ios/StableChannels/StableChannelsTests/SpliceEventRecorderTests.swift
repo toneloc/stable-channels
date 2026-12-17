@@ -372,7 +372,7 @@ final class SpliceEventRecorderTests: XCTestCase {
         try service.paymentRepo.updateConfirmations(paymentId: id, txBlockHeight: 100, currentBlockHeight: 110)
         let pending = try XCTUnwrap(service.paymentRepo.getPayment(byId: id))
         XCTAssertEqual(pending.status, "pending")
-        XCTAssertEqual(pending.confirmationProgress.label, "Waiting for channel")
+        XCTAssertEqual(pending.confirmationProgress.label, "Waiting for channel lock")
         XCTAssertFalse(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in nil })
         try service.spliceRepo.recordEvent(ready(eventFunding: newFunding))
         XCTAssertTrue(service.spliceRepo.completeSplice(txid: newFunding))
@@ -387,8 +387,14 @@ final class SpliceEventRecorderTests: XCTestCase {
         try service.spliceRepo.recordEvent(negotiated(replacement))
         XCTAssertEqual(try row(id).txid, newFunding)
         XCTAssertFalse(try service.spliceRepo.isLspSplice(txid: replacement))
-        let locked = SpliceEventReceipt(kind: .ready, userChannelId: ucid, channelId: cid,
-            identityTxid: replacement, funding: OutPoint(txid: replacement, vout: 1), liveFundingTxid: replacement)
+        let locked = SpliceEventReceipt(
+            kind: .ready,
+            userChannelId: ucid,
+            channelId: cid,
+            identityTxid: replacement,
+            funding: OutPoint(txid: replacement, vout: 1),
+            liveFundingTxid: replacement
+        )
         try service.spliceRepo.recordEvent(locked)
         XCTAssertEqual(try row(id).txid, replacement)
         XCTAssertTrue(try service.spliceRepo.canCompleteConfirmedSplice(txid: replacement) { _, _ in nil })
@@ -399,8 +405,12 @@ final class SpliceEventRecorderTests: XCTestCase {
         try service.spliceRepo.recordEvent(negotiated(newFunding))
         try service.rawSQL.execute("UPDATE payments SET confirmations = 1 WHERE id = ?", params: [.integer(id)])
         XCTAssertFalse(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in nil })
-        XCTAssertFalse(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in (self.oldFunding, 1) })
-        XCTAssertFalse(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in (self.newFunding, 0) })
+        XCTAssertFalse(
+            try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in (self.oldFunding, 1) }
+        )
+        XCTAssertFalse(
+            try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in (self.newFunding, 0) }
+        )
         XCTAssertTrue(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { userId, channelId in
             XCTAssertEqual(userId, self.ucid)
             XCTAssertEqual(channelId, self.cid)
@@ -424,15 +434,41 @@ final class SpliceEventRecorderTests: XCTestCase {
         XCTAssertTrue(SpliceEventAcknowledgement.backgroundMayAcknowledge(closed, db: backgroundDB) { [] })
         XCTAssertTrue(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in nil })
         XCTAssertFalse(try service.spliceRepo.canCompleteConfirmedSplice(txid: oldFunding) { _, _ in nil })
-        XCTAssertTrue(try service.rawSQL.query("SELECT 1 FROM splice_events WHERE event_type = 'closed' AND payment_row_id IS NOT NULL").isEmpty,
-                      "a close receipt must never bind an unrelated funding transaction")
+        let boundCloses = try service.rawSQL.query(
+            "SELECT 1 FROM splice_events WHERE event_type = 'closed' AND payment_row_id IS NOT NULL"
+        )
+        XCTAssertTrue(boundCloses.isEmpty, "a close receipt must never bind an unrelated funding transaction")
+    }
+
+    func testACloseBookedBeforeThisVersionAlsoPermitsConfirmedSpliceRecovery() throws {
+        try begin()
+        try service.spliceRepo.recordEvent(negotiated(newFunding))
+        // An earlier version booked the close once its transaction was found, and wrote no receipt.
+        func bookClose(_ paymentId: String) throws {
+            try service.rawSQL.execute(
+                """
+                INSERT INTO payments (payment_id, payment_type, direction, amount_msat, status)
+                VALUES (?, 'channel_close', 'received', 0, 'completed')
+                """,
+                params: [.text(paymentId)]
+            )
+        }
+        try bookClose("close-other")
+        XCTAssertFalse(try service.spliceRepo.channelExplicitlyClosed(forSplice: newFunding))
+        XCTAssertFalse(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in nil })
+        try bookClose("close-\(ucid)")
+        XCTAssertTrue(try service.spliceRepo.channelExplicitlyClosed(forSplice: newFunding))
+        XCTAssertTrue(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in nil })
+        XCTAssertFalse(try service.spliceRepo.channelExplicitlyClosed(forSplice: oldFunding))
     }
 
     func testUnreadableActivationEvidenceDoesNotPermitCompletionOrCloseAcknowledgement() throws {
         try begin()
         try service.spliceRepo.recordEvent(negotiated(newFunding))
         try service.rawSQL.execute("DROP TABLE splice_events")
-        XCTAssertThrowsError(try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in (self.newFunding, 1) })
+        XCTAssertThrowsError(
+            try service.spliceRepo.canCompleteConfirmedSplice(txid: newFunding) { _, _ in (self.newFunding, 1) }
+        )
         let missing = SQLitePaymentDatabase(dbPath: dataDir.appendingPathComponent("missing/none.db").path)
         let closed = Event.channelClosed(channelId: cid, userChannelId: ucid, counterpartyNodeId: "lsp", reason: nil)
         XCTAssertFalse(SpliceEventAcknowledgement.backgroundMayAcknowledge(closed, db: missing) { [] })
@@ -448,12 +484,17 @@ final class SpliceEventRecorderTests: XCTestCase {
         )
         XCTAssertTrue(backgroundDB.recordSpliceEvent(receipt, lspSplice: false))
         XCTAssertEqual(try row(id).txid, replacement)
-        try service.paymentRepo.updateConfirmations(paymentId: id, txBlockHeight: 100, currentBlockHeight: 110,
-                                                   expectedTxid: newFunding)
+        try service.paymentRepo.updateConfirmations(
+            paymentId: id,
+            txBlockHeight: 100,
+            currentBlockHeight: 110,
+            expectedTxid: newFunding
+        )
         XCTAssertEqual(try service.paymentRepo.getPayment(byId: id)?.confirmations, 0,
                        "an explorer response for the replaced transaction cannot update its successor")
         XCTAssertEqual(try service.rawSQL.query("SELECT COUNT(*) FROM payments").first?.int64(0), 1)
-        XCTAssertEqual(try service.rawSQL.query("SELECT amount_msat FROM payments WHERE id = ?", params: [.integer(id)]).first?.int64(0), 50_000_000)
+        let amounts = try service.rawSQL.query("SELECT amount_msat FROM payments WHERE id = ?", params: [.integer(id)])
+        XCTAssertEqual(amounts.first?.int64(0), 50_000_000)
         XCTAssertEqual(try service.spliceRepo.isSelfSendSplice(txid: replacement), true)
         try service.spliceRepo.recordEvent(negotiated(newFunding))
         XCTAssertEqual(try row(id).txid, replacement, "old negotiated aliases are not a fresh replacement")
@@ -471,8 +512,14 @@ final class SpliceEventRecorderTests: XCTestCase {
         try service.spliceRepo.recordEvent(negotiated(newFunding))
         func candidate(_ byte: String, base: String?) -> SpliceEventReceipt {
             let tx = String(repeating: byte, count: 32)
-            return SpliceEventReceipt(kind: .negotiated, userChannelId: ucid, channelId: cid,
-                identityTxid: tx, funding: OutPoint(txid: tx, vout: 0), liveFundingTxid: base)
+            return SpliceEventReceipt(
+                kind: .negotiated,
+                userChannelId: ucid,
+                channelId: cid,
+                identityTxid: tx,
+                funding: OutPoint(txid: tx, vout: 0),
+                liveFundingTxid: base
+            )
         }
         try service.spliceRepo.recordEvent(candidate("0c", base: nil))
         try service.spliceRepo.recordEvent(candidate("0d", base: "wrong-base"))
@@ -1025,7 +1072,13 @@ final class SpliceEventRecorderTests: XCTestCase {
     }
 
     func testBackgroundLeavesASpliceFailureForTheForegroundOnlyWhileAnOperationIsPending() throws {
-        let failure = Event.spliceNegotiationFailed(channelId: cid, userChannelId: ucid, counterpartyNodeId: "peer", reason: nil, parameters: nil)
+        let failure = Event.spliceNegotiationFailed(
+            channelId: cid,
+            userChannelId: ucid,
+            counterpartyNodeId: "peer",
+            reason: nil,
+            parameters: nil
+        )
         func mayAcknowledge() -> Bool {
             SpliceEventAcknowledgement.backgroundMayAcknowledge(failure, db: backgroundDB, channels: { [] })
         }

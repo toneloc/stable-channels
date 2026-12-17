@@ -80,7 +80,10 @@ final class DefaultNodeStarter: NodeStarter {
            let words = (try? String(contentsOfFile: seedPhrasePath.path, encoding: .utf8))?
            .trimmingCharacters(in: .whitespacesAndNewlines),
            !words.isEmpty {
-            nodeEntropy = NodeEntropy.fromBip39Mnemonic(mnemonic: try Mnemonic.fromStr(mnemonicStr: words), passphrase: nil)
+            nodeEntropy = NodeEntropy.fromBip39Mnemonic(
+                mnemonic: try Mnemonic.fromStr(mnemonicStr: words),
+                passphrase: nil
+            )
         } else {
             let keySeedPath = dataDir.appendingPathComponent("keys_seed")
             nodeEntropy = try NodeEntropy.fromSeedPath(seedPath: keySeedPath.path)

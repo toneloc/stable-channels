@@ -230,7 +230,7 @@ pub fn payment_status_display(
     match status {
         "completed" => ("Confirmed".to_string(), theme::SUCCESS),
         "pending" if matches!(payment_type, "splice_in" | "splice_out") => {
-            ("Awaiting channel lock".to_string(), theme::WARNING)
+            ("Waiting for channel lock".to_string(), theme::WARNING)
         }
         "pending" => {
             let threshold = required_confirmations_for_payment(payment_type, direction);
@@ -2005,6 +2005,7 @@ impl UserApp {
                             };
                             let amount_msat = amount_sats * 1000;
                             let (amount_usd, btc_price_opt) = history_valuation(amount_msat);
+                            self.expire_stale_desktop_splices(&ch.user_channel_id.0.to_string());
                             let payment_row_id = match self.db.record_desktop_splice(
                                 &ch.user_channel_id.0.to_string(), &base_funding.to_string(), "out",
                                 amount_msat, amount_usd, btc_price_opt, Some(normalized_addr),
@@ -2056,7 +2057,9 @@ impl UserApp {
                                     return true;
                                 }
                                 Err(e) => {
-                                    let _ = self.db.fail_desktop_splice(&ch.user_channel_id.0.to_string());
+                                    // Only this request ends: LDK may have refused it because it
+                                    // still holds an earlier one that expired here.
+                                    let _ = self.db.fail_desktop_splice_operation(payment_row_id);
                                     self.send_error = format!("Splice-out failed: {}", e);
                                     return false;
                                 }
@@ -2321,6 +2324,38 @@ impl UserApp {
             .unwrap_or(false)
     }
 
+    /// A splice is recorded before LDK is asked for it, so a crash in between leaves an operation
+    /// LDK never saw and will never report. Release it after the negotiation wait instead of
+    /// holding the channel's splices until it closes; a late negotiation still finds it.
+    fn expire_stale_desktop_splices(&self, user_channel_id: &str) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        match self.db.expire_unnegotiated_desktop_splices(
+            user_channel_id,
+            now,
+            db::DESKTOP_SPLICE_NEGOTIATION_TIMEOUT_SECS,
+        ) {
+            Ok(expired) => {
+                for payment_row_id in expired {
+                    audit_event(
+                        "SPLICE_OPERATION_EXPIRED",
+                        json!({
+                            "user_channel_id": user_channel_id,
+                            "payment_row_id": payment_row_id,
+                            "reason": "no funding transaction was negotiated",
+                        }),
+                    );
+                }
+            }
+            Err(error) => audit_event(
+                "DB_WRITE_FAILED",
+                json!({ "op": "expire_unnegotiated_desktop_splices", "error": error.to_string() }),
+            ),
+        }
+    }
+
     /// User-initiated splice-in: move spendable onchain BTC into the channel.
     /// Mirrors iOS `AppState.sweepToChannel` (pending the same rename on iOS / Android)
     /// — see decisions/cross-platform-consistency.
@@ -2367,6 +2402,7 @@ impl UserApp {
             self.status_message = "Channel funding is unavailable".to_string();
             return;
         };
+        self.expire_stale_desktop_splices(&ch.user_channel_id.0.to_string());
         let payment_row_id = match self.db.record_desktop_splice(
             &ch.user_channel_id.0.to_string(), &base_funding.to_string(), "in",
             splice_amount * 1000, amount_usd, btc_price, None,
@@ -2403,7 +2439,9 @@ impl UserApp {
                 self.show_toast("Splice started", "~");
             }
             Err(e) => {
-                let _ = self.db.fail_desktop_splice(&ch.user_channel_id.0.to_string());
+                // Only this request ends: LDK may have refused it because it still holds an
+                // earlier one that expired here.
+                let _ = self.db.fail_desktop_splice_operation(payment_row_id);
                 audit_event("SPLICE_FAILED", json!({ "error": format!("{e}") }));
                 self.status_message = format!("Splice failed: {}", e);
             }
@@ -4692,13 +4730,36 @@ impl UserApp {
                         let _ = self.node.event_handled();
                         continue;
                     }
-                    let pending_direction = association.as_ref().map(|operation| operation.direction.clone())
+                    let pending_direction = match association.as_ref() {
+                        Some(operation) => Some(operation.direction.clone()),
                         // Legacy rows can only be identified by an already-known exact txid.
-                        .or_else(|| self.db.get_splice_direction(&txid_str).ok().flatten());
+                        None => match self.db.get_splice_direction(&txid_str) {
+                            Ok(direction) => direction,
+                            Err(error) => {
+                                audit_event("DB_WRITE_FAILED", json!({ "op": "get_splice_direction", "txid": txid_str, "error": error.to_string() }));
+                                break; // Preserve the event for a storage retry.
+                            }
+                        },
+                    };
                     if pending_direction.is_none() {
-                        self.status_message = "Splice history needs its original operation identity; event retained".to_string();
-                        audit_event("DB_WRITE_FAILED", json!({ "op": "associate_desktop_splice_funding", "txid": txid_str, "error": "missing exact splice operation identity" }));
-                        break;
+                        // No retry can supply an identity that was never recorded. LDK reports a
+                        // negotiation after ChannelClosed when the channel closed with our funding
+                        // signatures ready, and a pre-upgrade row may carry no transaction ID.
+                        // Retaining the event would block every later payment and channel event,
+                        // across restarts, so record it for reconciliation and move on.
+                        audit_event(
+                            "SPLICE_NEGOTIATED_UNMATCHED",
+                            json!({
+                                "channel_id": format!("{channel_id}"),
+                                "user_channel_id": format!("{}", user_channel_id.0),
+                                "funding_txo": format!("{new_funding_txo}"),
+                                "channel_listed": live_funding.is_some(),
+                            }),
+                        );
+                        self.status_message = "Splice transaction matches no recorded operation".to_string();
+                        self.update_balances();
+                        let _ = self.node.event_handled();
+                        continue;
                     }
                     if let Some(operation) = association.as_ref() {
                         if let Ok(mut pending) = self.pending_splice.lock() {
@@ -13378,7 +13439,7 @@ mod tests {
         for (kind, direction) in [("splice_in", "inbound"), ("splice_out", "outbound")] {
             for confirmations in [0, 1, 6, 100] {
                 let (label, color) = super::payment_status_display("pending", kind, direction, confirmations);
-                assert_eq!(label, "Awaiting channel lock");
+                assert_eq!(label, "Waiting for channel lock");
                 assert_eq!(color, super::theme::WARNING);
             }
         }

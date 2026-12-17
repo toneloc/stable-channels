@@ -72,7 +72,9 @@ struct ConfirmationProgress: Equatable {
     }
 
     var label: String {
-        if awaitingChannelActivation { return "Waiting for channel" }
+        if awaitingChannelActivation {
+            return String(localized: "status_waiting_channel_lock", defaultValue: "Waiting for channel lock")
+        }
         if isComplete {
             return String(localized: "status_confirmed", defaultValue: "Confirmed")
         } else if raw <= 0 {

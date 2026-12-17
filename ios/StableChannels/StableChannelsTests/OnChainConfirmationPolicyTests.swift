@@ -133,7 +133,7 @@ final class OnChainConfirmationPolicyTests: XCTestCase {
         for confirmations: UInt32 in [1, 6, 20] {
             let pending = onchainRow(type: "splice_in", createdAt: 0, confirmations: confirmations)
             XCTAssertFalse(pending.confirmationProgress.isComplete)
-            XCTAssertEqual(pending.confirmationProgress.label, "Waiting for channel")
+            XCTAssertEqual(pending.confirmationProgress.label, "Waiting for channel lock")
         }
         let completed = onchainRow(type: "splice_out", status: "completed", createdAt: 0, confirmations: 1)
         XCTAssertTrue(completed.confirmationProgress.isComplete)

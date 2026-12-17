@@ -140,9 +140,7 @@ final class SpliceRepository {
                     WHERE e.event_type = 'ready' AND e.payment_row_id = p.id AND e.txid = p.txid
                       AND (o.payment_row_id IS NULL OR
                            (e.user_channel_id = o.user_channel_id AND e.channel_id = o.channel_id))),
-                EXISTS (SELECT 1 FROM splice_events e
-                    WHERE e.event_type = 'closed' AND e.user_channel_id = o.user_channel_id
-                      AND e.channel_id = o.channel_id),
+                \(SpliceRepository.operationClosedSQL),
                 (SELECT e.vout FROM splice_events e
                     WHERE e.payment_row_id = p.id AND e.txid = p.txid AND e.vout IS NOT NULL
                       AND e.user_channel_id = o.user_channel_id AND e.channel_id = o.channel_id
@@ -161,14 +159,27 @@ final class SpliceRepository {
         }
     }
 
+    /// Closure evidence for the operation aliased `o`: the `closed` receipt this version records, or
+    /// the close an earlier version booked under the channel's id once its transaction was found
+    /// (`close-<user channel id>`, as `DefaultChannelCloseChecker` reads it). A close that was only asked
+    /// for is not evidence. Without an operation every id is NULL and neither matches.
+    static let operationClosedSQL = """
+    (EXISTS (SELECT 1 FROM splice_events e
+             WHERE e.event_type = 'closed' AND e.user_channel_id = o.user_channel_id
+               AND e.channel_id = o.channel_id)
+     OR EXISTS (SELECT 1 FROM payments c
+                WHERE c.payment_type = 'channel_close'
+                  AND c.payment_id IN (o.channel_id, 'close-' || o.channel_id,
+                                       o.user_channel_id, 'close-' || o.user_channel_id)))
+    """
+
     /// A closed operation must not reconcile the books of a replacement channel.
     func channelExplicitlyClosed(forSplice txid: String) throws -> Bool {
         try !rawSQL.query(
             """
             SELECT 1 FROM payments p JOIN splice_operations o ON o.payment_row_id = p.id
-            JOIN splice_events e ON e.user_channel_id = o.user_channel_id AND e.channel_id = o.channel_id
             WHERE p.txid = ? AND p.payment_type IN \(SpliceEventRecorder.spliceTypesSQL)
-              AND e.event_type = 'closed' LIMIT 1
+              AND \(SpliceRepository.operationClosedSQL) LIMIT 1
             """,
             params: [.text(txid)]
         ).isEmpty

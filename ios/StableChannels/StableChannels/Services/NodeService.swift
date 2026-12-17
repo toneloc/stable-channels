@@ -376,7 +376,10 @@ class NodeService: AppNodeService {
         if !words.isEmpty {
             try saveSeedPhrase(words)
             self.savedMnemonic = words
-            nodeEntropy = NodeEntropy.fromBip39Mnemonic(mnemonic: try Mnemonic.fromStr(mnemonicStr: words), passphrase: nil)
+            nodeEntropy = NodeEntropy.fromBip39Mnemonic(
+                mnemonic: try Mnemonic.fromStr(mnemonicStr: words),
+                passphrase: nil
+            )
         } else {
             // Pre-upgrade wallet with only keys_seed: derive entropy from that seed file.
             nodeEntropy = try NodeEntropy.fromSeedPath(seedPath: keySeedPath.path)

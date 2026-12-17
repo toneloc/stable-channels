@@ -31,7 +31,13 @@ final class LspSplicePushTests: XCTestCase {
     }
 
     private func failed(channel: String? = nil) -> Event {
-        .spliceNegotiationFailed(channelId: "chan", userChannelId: channel ?? ucid, counterpartyNodeId: "lsp", reason: nil, parameters: nil)
+        .spliceNegotiationFailed(
+            channelId: "chan",
+            userChannelId: channel ?? ucid,
+            counterpartyNodeId: "lsp",
+            reason: nil,
+            parameters: nil
+        )
     }
 
     private func at(_ secs: TimeInterval) -> Date {

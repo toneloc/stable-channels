@@ -149,7 +149,8 @@ final class ChannelOpenService {
         )
         commit(step, userChannelId: pendingOpen?.userChannelId)
         if !ChannelOpenPolicy.cancelInFlight(askedAt: cancelAskedAt, now: now) { cancelAskedAt = nil }
-        guard let listsFunding = pendingOpen == openBefore ? listsFundingBefore : (try? opener.listsFunding(of: pendingOpen)) else {
+        let listsNow = pendingOpen == openBefore ? listsFundingBefore : (try? opener.listsFunding(of: pendingOpen))
+        guard let listsFunding = listsNow else {
             fundingSight = nil
             return step
         }

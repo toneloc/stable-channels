@@ -3367,11 +3367,11 @@ class AppState {
         let completion = databaseService.map { SpliceCompletionService(databaseService: $0) }
         completion?.recoverAssignments()
         let channels = nodeService.channels
-        guard let databaseService,
-              (try? databaseService.spliceRepo.canCompleteConfirmedSplice(txid: txid, liveFunding: { userId, channelId in
-                  SpliceEventReceipt.liveFunding(in: channels, userChannelId: userId, channelId: channelId)
-                      .map { ($0.txid, $0.vout) }
-              })) == true else {
+        let locked = try? databaseService?.spliceRepo.canCompleteConfirmedSplice(txid: txid) { userId, channelId in
+            SpliceEventReceipt.liveFunding(in: channels, userChannelId: userId, channelId: channelId)
+                .map { ($0.txid, $0.vout) }
+        }
+        guard let databaseService, locked == true else {
             AuditService.log("SPLICE_COMPLETE_DEFERRED", data: ["txid": txid, "reason": "funding_not_locked"])
             return false
         }
