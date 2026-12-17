@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import sys
+import urllib.error
 import urllib.request
 
 
@@ -76,8 +77,14 @@ def check(root, platform, node_lock=None):
     if node_lock is None:
         path = repository.removeprefix("https://github.com/")
         url = "https://raw.githubusercontent.com/{}/v{}/Cargo.lock".format(path, version)
-        with urllib.request.urlopen(url, timeout=30) as response:
-            lock = response.read().decode("utf-8")
+        try:
+            with urllib.request.urlopen(url, timeout=30) as response:
+                lock = response.read().decode("utf-8")
+        except (urllib.error.URLError, TimeoutError) as error:
+            raise ValueError(
+                f"cannot read {url}: {error}. For an offline build, set LDK_NODE_RELEASE_LOCKFILE "
+                f"to the Cargo.lock from {repository} tag v{version}"
+            ) from error
     else:
         lock = pathlib.Path(node_lock).read_text()
     theirs = node_lightning_identity(lock)

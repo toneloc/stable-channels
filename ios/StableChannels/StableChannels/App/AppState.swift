@@ -2089,7 +2089,12 @@ class AppState {
                 ackToken: ackToken
             ) else { return }
             // An open that ended with nothing moved: no close to record or recover, only its channel to forget.
-            if let message = routeToChannelOpen(.closed, userChannelId, counterparty, reason).endedWithNothingMoved {
+            let step = routeToChannelOpen(.closed, userChannelId, counterparty, reason)
+            guard step != .awaitingFundingHistory else {
+                ackToken?.shouldAck = false
+                return
+            }
+            if let message = step.endedWithNothingMoved {
                 rememberCooperativeClose(channelId, reason)
                 if stableChannel.userChannelId == userChannelId || nodeService.channels.isEmpty {
                     stableChannel.forgetChannel()

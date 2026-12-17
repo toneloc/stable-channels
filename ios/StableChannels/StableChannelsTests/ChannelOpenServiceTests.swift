@@ -821,7 +821,12 @@ final class ChannelOpenEventRoutingTests: XCTestCase {
     private let lsp = LSPService().activeLSP.pubkey
 
     private class RoutingNodeService: NodeService {
-        override func listsOnchainTx(_: String) throws -> Bool { false }
+        var historyUnavailable = false
+
+        override func listsOnchainTx(_: String) throws -> Bool {
+            if historyUnavailable { throw LdkPaymentHistory.ReadError.repeatedPageToken }
+            return false
+        }
     }
 
     private var dataDir: URL!
@@ -846,6 +851,60 @@ final class ChannelOpenEventRoutingTests: XCTestCase {
     private func appState(_ open: PendingChannelOpen) -> (AppState, InMemoryChannelOpenStore) {
         let store = InMemoryChannelOpenStore(pendingOpen: open)
         return (state(store: store), store)
+    }
+
+    func testConfirmedCloseWithUnreadableHistorySettlesOnlyTheSavedChannel() {
+        let node = RoutingNodeService()
+        node.historyUnavailable = true
+        let open = PendingChannelOpen(
+            startedAt: Date(), amountSats: 50_000, userChannelId: "u1", fundingTxid: "tx1",
+            cancelRequested: true, cancelChannelId: "c1"
+        )
+        let store = InMemoryChannelOpenStore(pendingOpen: open)
+        let state = AppState(nodeService: node, channelOpenStore: store)
+        state.databaseService = database
+
+        func close(_ id: String, _ uid: String, _ reason: ClosureReason) -> Bool {
+            let token = EventAckToken()
+            state.handleEvent(
+                .channelClosed(channelId: id, userChannelId: uid, counterpartyNodeId: lsp, reason: reason),
+                ackToken: token
+            )
+            return token.shouldAck
+        }
+        XCTAssertTrue(close("other", "u2", .commitmentTxConfirmed))
+        XCTAssertEqual(store.pendingOpen, open)
+        XCTAssertTrue(close("c1", "u1", .commitmentTxConfirmed))
+        XCTAssertNil(store.pendingOpen)
+        XCTAssertTrue(store.cancelledOpens.isEmpty)
+    }
+
+    func testCancelledOpenRetriesCooperativeCloseWhenHistoryReturns() {
+        let node = RoutingNodeService()
+        node.historyUnavailable = true
+        let open = PendingChannelOpen(
+            startedAt: Date(), amountSats: 50_000, userChannelId: "u1", fundingTxid: "tx1",
+            cancelRequested: true, cancelChannelId: "c1"
+        )
+        let store = InMemoryChannelOpenStore(pendingOpen: open)
+        let state = AppState(nodeService: node, channelOpenStore: store)
+        state.databaseService = database
+        let event = Event.channelClosed(
+            channelId: "c1", userChannelId: "u1", counterpartyNodeId: lsp, reason: .locallyInitiatedCooperativeClosure
+        )
+
+        let first = EventAckToken()
+        state.handleEvent(event, ackToken: first)
+        XCTAssertFalse(first.shouldAck)
+        XCTAssertEqual(store.pendingOpen, open)
+        XCTAssertTrue(store.cancelledOpens.isEmpty)
+
+        node.historyUnavailable = false
+        let retry = EventAckToken()
+        state.handleEvent(event, ackToken: retry)
+        XCTAssertTrue(retry.shouldAck)
+        XCTAssertNil(store.pendingOpen)
+        XCTAssertEqual(store.cancelledOpens["c1"], "tx1")
     }
 
     /// The ready comes before the wallet lists the funding, which it still counts: the open is kept, its row

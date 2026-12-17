@@ -107,7 +107,6 @@ final class ChannelOpenService {
         closeReason: ClosureReason? = nil,
         now: Date = Date()
     ) -> ChannelOpenStep {
-        guard let fundingInWallet = try? opener.listsFunding(of: pendingOpen) else { return .unrelated }
         let step = ChannelOpenPolicy.step(
             open: pendingOpen,
             event: ChannelOpenEvent(
@@ -117,7 +116,7 @@ final class ChannelOpenService {
             lspPubkey: lspPubkey,
             knownChannelIds: knownChannelIds,
             ended: store.endedOpen,
-            fundingInWallet: fundingInWallet,
+            fundingInWallet: try? opener.listsFunding(of: pendingOpen),
             now: now
         )
         commit(step, userChannelId: userChannelId)
@@ -277,7 +276,7 @@ final class ChannelOpenService {
 
     private func commit(_ step: ChannelOpenStep, userChannelId: String?) {
         switch step {
-        case .unrelated, .endedEarlier:
+        case .unrelated, .endedEarlier, .awaitingFundingHistory:
             return
         case let .save(open):
             save(open)

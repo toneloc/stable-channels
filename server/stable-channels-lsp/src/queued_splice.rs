@@ -45,7 +45,7 @@
 //! until the node reports a wallet sync that ended at least 90 seconds after it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -262,7 +262,7 @@ async fn wallet_funded(ldk: &dyn LdkServerCalls, txid: &str, now: i64) -> Fundin
         return FundingObservation::Unknown;
     }
     let Some(progress) = funding_scan(ldk, txid, now) else {
-        note_lookup_available(false, "all wallet funding lookups are busy; retrying next pass", now);
+        note_lookup_failure("all wallet funding lookups are busy; retrying next pass");
         return FundingObservation::Unknown;
     };
     let lookup = async {
@@ -310,20 +310,15 @@ async fn wallet_funded(ldk: &dyn LdkServerCalls, txid: &str, now: i64) -> Fundin
         Err(format!("wallet lookup for funding tx {txid} continues next pass after {FUNDING_LOOKUP_MAX_PAGES} pages"))
     };
     match timeout(rpc_timeout(), lookup).await {
-        Ok(Ok(Some(funded))) => {
-            note_lookup_available(true, "", now);
-            if funded { FundingObservation::Funded } else { FundingObservation::NotFunded }
-        }
-        Ok(Ok(None)) => {
-            note_lookup_available(false, &format!("waiting for the wallet to observe funding tx {txid}"), now);
-            FundingObservation::NotObserved
-        }
+        Ok(Ok(Some(true))) => FundingObservation::Funded,
+        Ok(Ok(Some(false))) => FundingObservation::NotFunded,
+        Ok(Ok(None)) => FundingObservation::NotObserved,
         Ok(Err(error)) => {
-            note_lookup_available(false, &error, now);
+            note_lookup_failure(&error);
             FundingObservation::Unknown
         }
         Err(_) => {
-            note_lookup_available(false, &format!("wallet lookup for funding tx {txid} timed out"), now);
+            note_lookup_failure(&format!("wallet lookup for funding tx {txid} timed out"));
             FundingObservation::Unknown
         }
     }
@@ -417,7 +412,7 @@ pub(crate) async fn queue(
     match db.load_queued_splice(&key) {
         Ok(Some(existing)) if existing.channel_funding_txo.is_some() && existing.status != "locked" && !released_for_good(&existing) => {
             match lock_if_shown(db, ldk, &existing, channel, now).await {
-                LockCheck::Locked if existing.refusals > 0 => return (
+                LockCheck::Locked => return (
                     false,
                     format!("nothing queued: the earlier splice-in of {} sats landed after all. Queue again only if the channel should get more", existing.amount_sats),
                 ),
@@ -425,7 +420,7 @@ pub(crate) async fn queue(
                     false,
                     "the node could not say whether the last splice-in call for this channel landed; try again once it answers".into(),
                 ),
-                LockCheck::Locked | LockCheck::NotOurs => {}
+                LockCheck::NotOurs => {}
             }
         }
         Ok(_) => {}
@@ -631,12 +626,12 @@ async fn release_refusal(db: &Database, ldk: &dyn LdkServerCalls, key: &str, che
 
 /// Whether the last pass could not list the node's channels, so the next failure is not logged again.
 static NODE_UNREACHABLE: AtomicBool = AtomicBool::new(false);
-/// When wallet lookups started failing; 0 while they work. Logged once per episode, and a row kept from a new call this long stalls with an alert.
-static LOOKUP_UNAVAILABLE_SINCE: AtomicI64 = AtomicI64::new(0);
+/// Tracks wallet lookup failures for logging. Each queued row times its own alert.
+static LOOKUP_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 /// Whether a lookup failed since the current pass began.
 static LOOKUP_FAILED_IN_PASS: AtomicBool = AtomicBool::new(false);
 
-/// Watches a pass for failed lookups. A pass in which none failed ends the outage, so a lookup that failed for a request, or for a row that has since ended, does not stall the next row at its first failed lookup.
+/// Watches a pass for failed lookups. A pass in which none failed ends the outage, so a lookup that failed for a request, or for a row that has since ended, does not suppress a warning for the next outage.
 struct LookupWatch;
 
 impl LookupWatch {
@@ -648,7 +643,7 @@ impl LookupWatch {
 
 impl Drop for LookupWatch {
     fn drop(&mut self) {
-        if !LOOKUP_FAILED_IN_PASS.swap(false, Ordering::SeqCst) && LOOKUP_UNAVAILABLE_SINCE.swap(0, Ordering::SeqCst) != 0 {
+        if !LOOKUP_FAILED_IN_PASS.swap(false, Ordering::SeqCst) && LOOKUP_UNAVAILABLE.swap(false, Ordering::SeqCst) {
             info!("[queued_splice] a pass made no failed wallet lookup; the outage is over");
         }
     }
@@ -665,24 +660,10 @@ fn note_node_reachable(reachable: bool, error: &str) {
 }
 
 /// Log a wallet lookup failure once per episode; a lock waits until the lookup works again.
-fn note_lookup_available(available: bool, error: &str, now: i64) {
-    if available {
-        if LOOKUP_UNAVAILABLE_SINCE.swap(0, Ordering::SeqCst) != 0 {
-            info!("[queued_splice] the node answers wallet lookups again");
-        }
-    } else {
-        LOOKUP_FAILED_IN_PASS.store(true, Ordering::SeqCst);
-        if LOOKUP_UNAVAILABLE_SINCE.compare_exchange(0, now.max(1), Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            warn!("[queued_splice] {}; the lock is checked again next pass", error);
-        }
-    }
-}
-
-/// How long wallet lookups have been failing; 0 while they work.
-fn lookup_unavailable_for(now: i64) -> i64 {
-    match LOOKUP_UNAVAILABLE_SINCE.load(Ordering::SeqCst) {
-        0 => 0,
-        since => now.saturating_sub(since),
+fn note_lookup_failure(error: &str) {
+    LOOKUP_FAILED_IN_PASS.store(true, Ordering::SeqCst);
+    if !LOOKUP_UNAVAILABLE.swap(true, Ordering::SeqCst) {
+        warn!("[queued_splice] {}; the lock is checked again next pass", error);
     }
 }
 
@@ -738,8 +719,8 @@ pub(crate) async fn run_once(
         if row.channel_funding_txo.is_some() {
             match lock_if_shown(db, ldk, &row, channel, now).await {
                 LockCheck::Locked => continue,
-                LockCheck::Unknown | LockCheck::NotObserved => {
-                    hold_for_lookup(db, &row, now);
+                result @ (LockCheck::Unknown | LockCheck::NotObserved) => {
+                    hold_for_lookup(db, &row, result, now);
                     continue;
                 }
                 LockCheck::NotOurs => {}
@@ -831,15 +812,21 @@ fn alert_pending_call(db: &Database, row: &QueuedSplice, called_at: i64, now: i6
 }
 
 /// The channel moved since the row's last call, but the node cannot say whether that was the LSP's own splice: no new call goes out, and once that has lasted as long as an unanswered call may, the row stalls so the operator hears of it, whether it was waiting for its retry or already pushed for it.
-fn hold_for_lookup(db: &Database, row: &QueuedSplice, now: i64) {
-    let note = "the node could not say whether the earlier splice-in landed; no new call until it answers";
+fn hold_for_lookup(db: &Database, row: &QueuedSplice, result: LockCheck, now: i64) {
+    let note = if result == LockCheck::NotObserved {
+        "the wallet has no record of this funding transaction yet; waiting before making another call"
+    } else {
+        "the node could not say whether the earlier splice-in landed; no new call until it answers"
+    };
     if let Err(error) = db.note_queued_splice_wake_issue(&row.user_channel_id, row.request_id, note, now) {
         db_failed("note_queued_splice_wake_issue", &row.user_channel_id, error);
     }
-    if row.status == "stalled" || lookup_unavailable_for(now) < LOOKUP_ALERT_SECS {
+    // The database timestamps a wake note only when it changes. Each request therefore
+    // measures its own wait, including across a restart or a lookup on another channel.
+    if row.status == "stalled" || row.wake_note.as_deref() != Some(note) || now.saturating_sub(row.updated_at) < LOOKUP_ALERT_SECS {
         return;
     }
-    let error = format!("{note}; it has not answered for {LOOKUP_ALERT_SECS}s");
+    let error = format!("{note} (waiting at least {LOOKUP_ALERT_SECS}s)");
     match db.stall_queued_splice(&row.user_channel_id, row.request_id, &error, now) {
         Ok(Some(stalled)) => audit("QUEUED_SPLICE_STALLED", &stalled, &[("dedup_key", dedup_key("stalled", &stalled, format_args!("lookup:{}", since_call(row))))]),
         Ok(None) => {}
@@ -1102,8 +1089,8 @@ async fn start_splice(
         fresh_channel = found;
         match lock_if_shown(db, ldk, row, &fresh_channel, now).await {
             LockCheck::Locked => return,
-            LockCheck::Unknown | LockCheck::NotObserved => {
-                hold_for_lookup(db, row, now);
+            result @ (LockCheck::Unknown | LockCheck::NotObserved) => {
+                hold_for_lookup(db, row, result, now);
                 return;
             }
             LockCheck::NotOurs => {}
@@ -1470,7 +1457,7 @@ mod tests {
     fn database() -> Database {
         // The job's episode markers are process-wide: a test starts with neither episode open.
         FUNDING_SCANS.lock().unwrap().clear();
-        LOOKUP_UNAVAILABLE_SINCE.store(0, Ordering::SeqCst);
+        LOOKUP_UNAVAILABLE.store(false, Ordering::SeqCst);
         LOOKUP_FAILED_IN_PASS.store(false, Ordering::SeqCst);
         NODE_UNREACHABLE.store(false, Ordering::SeqCst);
         let dir = tempfile::tempdir().unwrap();
@@ -1809,7 +1796,7 @@ mod tests {
         let events = capture();
         assert_eq!(names(&events), ["QUEUED_SPLICE_STALLED", "QUEUED_SPLICE_LOCKED"]);
         assert!(events[0].1.get("status").is_none());
-        assert!(events[0].1["error"].as_str().unwrap().contains("not answered"));
+        assert!(events[0].1["error"].as_str().unwrap().contains("could not say"));
     }
 
     #[tokio::test]
@@ -1882,7 +1869,7 @@ mod tests {
         assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
         let events = capture();
         assert_eq!(names(&events), ["QUEUED_SPLICE_STALLED", "QUEUED_SPLICE_LOCKED"]);
-        assert!(events[0].1["error"].as_str().unwrap().contains("not answered"));
+        assert!(events[0].1["error"].as_str().unwrap().contains("could not say"));
     }
 
     #[tokio::test]
@@ -1896,10 +1883,12 @@ mod tests {
         on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
         let stale = row(&db);
         assert_eq!(stale.status, "failed");
-        // The channel then shows the call's splice after all. While a pass holds the failed row for its wallet lookup, the operator's new request locks the row itself and replaces it.
+        // The channel then shows the call's splice after all. While a pass holds the failed row for its wallet lookup, the operator discovers the lock and explicitly requests more.
         *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
         wallet_funded_tx(&ldk, TX_B);
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, 102).await;
+        assert!(!ok && status.contains("landed after all"), "{status}");
+        let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, 103).await;
         assert!(ok, "{status}");
         let replacement = row(&db);
         assert_eq!((replacement.status.as_str(), replacement.amount_sats), ("queued", AMOUNT_SATS * 2));
@@ -2285,7 +2274,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_queue_request_locks_a_pending_call_the_channel_shows_completed_before_saving() {
+    async fn requeue_after_a_failure_event_reports_the_original_lock_before_accepting_more_funds() {
+        let _guard = guard();
+        let db = database();
+        let ldk = node(true);
+        let dir = tempfile::tempdir().unwrap();
+        let push = service(FakeSender::new(true), dir.path(), &[]);
+        called(&db, &ldk, &push, 100).await;
+        let original = row(&db).request_id;
+        on_splice_negotiation_failed(&db, USER_CHANNEL_ID_DECIMAL, 101);
+        *ldk.channels.lock().unwrap() = vec![channel_with(true, TX_B, 1, LSP_SATS + AMOUNT_SATS)];
+        wallet_funded_tx(&ldk, TX_B);
+
+        let now = 102 + REVIVE_WINDOW_SECS;
+        let (ok, message) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, now).await;
+        assert!(!ok && message.contains("landed after all"), "{message}");
+        assert_eq!((row(&db).request_id, row(&db).status.as_str()), (original, "locked"));
+        assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
+        assert!(queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS, now + 1).await.0);
+    }
+
+    #[tokio::test]
+    async fn a_queue_request_reports_a_newly_locked_pending_call_before_saving_another() {
         let _guard = guard();
         let db = database();
         let ldk = node(true);
@@ -2297,6 +2307,9 @@ mod tests {
         stable_channels::audit::enable_test_capture();
 
         let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, 200).await;
+        assert!(!ok && status.contains("landed after all"), "{status}");
+        assert_eq!(row(&db).status, "locked");
+        let (ok, status) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, 201).await;
         assert!(ok, "{status}");
         assert_eq!((row(&db).status.as_str(), row(&db).amount_sats), ("queued", AMOUNT_SATS * 2));
         assert_eq!(names(&capture()), ["QUEUED_SPLICE_LOCKED", "QUEUED_SPLICE_CREATED"]);
@@ -3006,6 +3019,8 @@ mod tests {
         let retry_at = next_try_at(&row(&db));
         pass(&db, &ldk, &push, retry_at).await;
         assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1);
+        assert!(row(&db).wake_note.unwrap().contains("no record"));
+        assert!(!LOOKUP_UNAVAILABLE.load(Ordering::SeqCst), "a complete scan is not an outage");
         let (ok, _) = queue(&db, &ldk, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, AMOUNT_SATS * 2, retry_at + 1).await;
         assert!(!ok);
         assert_eq!(row(&db).request_id, request_id);

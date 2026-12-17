@@ -49,6 +49,15 @@ channel-monitor compatibility or make downgrades safe. Recovery words do not con
 live channel state. Test upgrades with stopped regtest nodes and preserved state;
 never restore an old live-channel snapshot as a rollback procedure.
 
+On Android, finish pending Moves before upgrading from 0.7.5 when possible. An older
+payment may have a splice txid but no saved operation. An exact ready receipt can
+settle it. Without that evidence the app keeps the Move pending for reconciliation.
+
+An LSP-only splice can deliver just `ChannelReady` to the mobile wallet. The ready
+receipt records the funding outpoint, but the separate LSP splice history currently
+expects a negotiation first. Exercise this case on a real channel when validating
+the mobile history display.
+
 Desktop splice bookkeeping now records the exact operation and its negotiated funding
 candidates. Existing rows with a known transaction ID still complete by that exact ID.
 A negotiation that matches no recorded operation is audited as `SPLICE_NEGOTIATED_UNMATCHED`
@@ -64,9 +73,10 @@ transaction within 10 minutes stops holding the channel's splices (`SPLICE_OPERA
 as the mobile apps release a Move without a txid. Releasing the hold submits nothing: LDK
 refuses a second request while it still holds one that is queued, being negotiated or
 negotiated, and a refused retry ends only the retry. Expiry is not abandonment either: an
-operation is marked once LDK accepts its request, and if LDK negotiates that request later the
-negotiation still finds the expired operation. An operation LDK never accepted is never given
-a negotiation. `SpliceNegotiationFailed` or a closed channel ends an operation for good.
+operation marked as submitted can still claim a later negotiation after expiry.
+If the process exits between LDK accepting the call and the app saving that marker,
+the expired operation can require manual reconciliation. A definitive negotiation
+failure or channel closure ends the operation.
 
 ## Release validation
 
@@ -74,6 +84,10 @@ Run Rust workspace, Android, and iOS tests and builds. Regression coverage must 
 payment histories beyond the first 50 records, empty intermediate pages, errors after
 a successful first page, restart reconciliation, and failures of direct payment lookups.
 Exercise foreground/background handoff and notification-extension-first startup.
+
+Upgrade the LSP daemon together with its pinned LDK Server revision. Before rollout,
+exercise an existing 0.7.5 wallet with an in-flight JIT payment and verify the final
+payment status after the upgrade.
 
 Run the force-close regtests against monitors written by the upgraded node, including
 pending monitor updates and a close after a block has been processed. Also exercise
