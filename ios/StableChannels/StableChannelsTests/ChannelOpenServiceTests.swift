@@ -821,8 +821,9 @@ final class ChannelOpenEventRoutingTests: XCTestCase {
     private let lsp = LSPService().activeLSP.pubkey
 
     private class RoutingNodeService: NodeService {
-        override func listsOnchainTx(_ txid: String) throws -> Bool { false }
+        override func listsOnchainTx(_: String) throws -> Bool { false }
     }
+
     private var dataDir: URL!
     private var database: DatabaseService!
 

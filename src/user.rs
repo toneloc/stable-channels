@@ -2024,6 +2024,7 @@ impl UserApp {
                                 None,
                             ) {
                                 Ok(()) => {
+                                    self.note_desktop_splice_submitted(payment_row_id);
                                     // Block auto-splice while this splice is in flight
                                     self.auto_splice_in_progress
                                         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2356,6 +2357,17 @@ impl UserApp {
         }
     }
 
+    /// LDK accepted the request. Only a submitted operation can be given a negotiation that
+    /// arrives after it expired; one LDK never accepted cannot have negotiated anything.
+    fn note_desktop_splice_submitted(&self, payment_row_id: i64) {
+        if let Err(error) = self.db.mark_desktop_splice_submitted(payment_row_id) {
+            audit_event(
+                "DB_WRITE_FAILED",
+                json!({ "op": "mark_desktop_splice_submitted", "error": error.to_string() }),
+            );
+        }
+    }
+
     /// User-initiated splice-in: move spendable onchain BTC into the channel.
     /// Mirrors iOS `AppState.sweepToChannel` (pending the same rename on iOS / Android)
     /// — see decisions/cross-platform-consistency.
@@ -2418,6 +2430,7 @@ impl UserApp {
             .splice_in_with_all(&ch.user_channel_id, ch.counterparty.node_id, None)
         {
             Ok(()) => {
+                self.note_desktop_splice_submitted(payment_row_id);
                 self.auto_splice_in_progress
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 self.auto_splice_onchain_at_start.store(
@@ -4747,6 +4760,18 @@ impl UserApp {
                         // signatures ready, and a pre-upgrade row may carry no transaction ID.
                         // Retaining the event would block every later payment and channel event,
                         // across restarts, so record it for reconciliation and move on.
+                        //
+                        // Nothing is attached: a legacy row stays pending and is named in the
+                        // record, and no splice-out deduction is booked from a guess. If this
+                        // was a withdrawal past the native balance, the over-backed repair
+                        // lowers the stable claim to what the channel holds once it locks.
+                        let legacy_rows = match self.db.legacy_pending_splices_without_txid() {
+                            Ok(rows) => rows,
+                            Err(error) => {
+                                audit_event("DB_WRITE_FAILED", json!({ "op": "legacy_pending_splices_without_txid", "txid": txid_str, "error": error.to_string() }));
+                                break; // Preserve the event for a storage retry.
+                            }
+                        };
                         audit_event(
                             "SPLICE_NEGOTIATED_UNMATCHED",
                             json!({
@@ -4754,9 +4779,17 @@ impl UserApp {
                                 "user_channel_id": format!("{}", user_channel_id.0),
                                 "funding_txo": format!("{new_funding_txo}"),
                                 "channel_listed": live_funding.is_some(),
+                                "stable_deduction": "not booked; left to the over-backed repair",
+                                "legacy_rows_awaiting_reconciliation": legacy_rows.iter().map(|(id, kind, amount_msat)| json!({
+                                    "payment_row_id": id, "payment_type": kind, "amount_msat": amount_msat,
+                                })).collect::<Vec<_>>(),
                             }),
                         );
-                        self.status_message = "Splice transaction matches no recorded operation".to_string();
+                        self.status_message = if legacy_rows.is_empty() {
+                            "Splice transaction matches no recorded operation".to_string()
+                        } else {
+                            "Splice transaction matches no recorded operation; an earlier move needs reconciliation".to_string()
+                        };
                         self.update_balances();
                         let _ = self.node.event_handled();
                         continue;

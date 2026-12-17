@@ -872,7 +872,8 @@ impl Database {
                 user_channel_id TEXT NOT NULL,
                 base_funding_txo TEXT NOT NULL,
                 current_funding_txo TEXT,
-                terminated INTEGER NOT NULL DEFAULT 0
+                terminated INTEGER NOT NULL DEFAULT 0,
+                submitted INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS desktop_splice_funding (
                 funding_txo TEXT PRIMARY KEY,
@@ -880,6 +881,7 @@ impl Database {
              );",
         )?;
         let _ = conn.execute("ALTER TABLE desktop_splice_operations ADD COLUMN terminated INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE desktop_splice_operations ADD COLUMN submitted INTEGER NOT NULL DEFAULT 0", []);
 
         // On-chain transactions table - stores on-chain tx history
         conn.execute(
@@ -4514,13 +4516,16 @@ impl Database {
                 .collect::<SqliteResult<Vec<_>>>()?;
             rows
         };
-        // An operation that expired unnegotiated was never proved abandoned. With nothing
-        // active on the channel, LDK kept that request after all and this is its negotiation.
+        // An operation that expired unnegotiated was never proved abandoned. If LDK accepted
+        // that exact request (`submitted`) and nothing is active on the channel, LDK kept it
+        // after all and this is its negotiation. A request LDK never accepted cannot have
+        // negotiated anything, so it is never given a negotiation it did not make.
         let candidates = if candidates.is_empty() {
             let expired = tx.query_row(
                 "SELECT o.payment_row_id, p.payment_type FROM desktop_splice_operations o
                  JOIN payments p ON p.id = o.payment_row_id
-                 WHERE o.user_channel_id = ?1 AND o.terminated = 2 AND p.status IN ('pending', 'failed')
+                 WHERE o.user_channel_id = ?1 AND o.terminated = 2 AND o.submitted = 1
+                   AND p.status IN ('pending', 'failed')
                    AND (o.base_funding_txo = ?2 OR ?2 = ?3)
                    AND NOT EXISTS (SELECT 1 FROM desktop_splice_operations a JOIN payments ap ON ap.id = a.payment_row_id
                        WHERE a.user_channel_id = ?1 AND a.terminated = 0 AND ap.status IN ('pending', 'failed'))
@@ -4575,11 +4580,39 @@ impl Database {
         Ok(id)
     }
 
+    /// LDK accepted this exact request. Only then can a negotiation that arrives after the
+    /// operation expired be its own (see `associate_desktop_splice_funding`).
+    pub fn mark_desktop_splice_submitted(&self, payment_row_id: i64) -> SqliteResult<usize> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE desktop_splice_operations SET submitted = 1 WHERE payment_row_id = ?1",
+            params![payment_row_id],
+        )
+    }
+
+    /// Pending splice rows from before operations were recorded that still carry no
+    /// transaction ID: `(row id, payment type, amount_msat)`. A negotiation that matches no
+    /// operation may be one of these; it is reported with them, never attached to one.
+    pub fn legacy_pending_splices_without_txid(&self) -> SqliteResult<Vec<(i64, String, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, payment_type, amount_msat FROM payments
+             WHERE payment_type IN ('splice_in', 'splice_out') AND status = 'pending'
+               AND (txid IS NULL OR txid = '')
+               AND id NOT IN (SELECT payment_row_id FROM desktop_splice_operations)
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Release operations that produced no funding transaction within `max_age_secs`.
     /// Recording precedes the LDK call, so a crash in between leaves a request LDK never
     /// saw and will never report, which would hold the channel's splices until it closed.
-    /// Expired (2) is not terminated (1): if LDK did keep the request, its late negotiation
-    /// still finds this operation. Returns the payment rows released.
+    /// Releasing the hold submits nothing: LDK refuses a second request while it still holds
+    /// one that is queued, being negotiated or negotiated, so the retry cannot become a
+    /// second splice. Expired (2) is not terminated (1): if LDK accepted the request and
+    /// kept it, its late negotiation still finds this operation. Returns the rows released.
     pub fn expire_unnegotiated_desktop_splices(
         &self,
         user_channel_id: &str,
@@ -6701,6 +6734,7 @@ mod tests {
     fn unnegotiated_splice_expires_after_the_wait_and_a_late_negotiation_revives_it() {
         let db = Database::open_in_memory().unwrap();
         let id = db.record_desktop_splice("7", "base:0", "out", 60_000_000, None, None, Some("address")).unwrap();
+        assert_eq!(db.mark_desktop_splice_submitted(id).unwrap(), 1, "LDK accepted the request");
         db.conn.lock().unwrap().execute("UPDATE payments SET created_at = 1000 WHERE id = ?1", params![id]).unwrap();
         let status = |row: i64| db.get_recent_payments(10).unwrap().into_iter().find(|p| p.id == row).unwrap().status;
 
@@ -6749,10 +6783,35 @@ mod tests {
 
         // A failed negotiation or a closed channel ends an expired operation for good.
         let next = db.record_desktop_splice("7", "new:0", "out", 1_000, None, None, None).unwrap();
+        db.mark_desktop_splice_submitted(next).unwrap();
         db.conn.lock().unwrap().execute("UPDATE payments SET created_at = 1000 WHERE id = ?1", params![next]).unwrap();
         assert_eq!(db.expire_unnegotiated_desktop_splices("7", 1600, 600).unwrap(), vec![next]);
         assert_eq!(db.fail_desktop_splice("7").unwrap(), 0);
         assert!(db.associate_desktop_splice_funding("7", Some("new:0"), "after-close:0", "after-close").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_request_ldk_never_accepted_is_never_given_a_negotiation() {
+        let db = Database::open_in_memory().unwrap();
+        // The wallet stopped between recording the operation and LDK accepting it.
+        let lost = db.record_desktop_splice("7", "base:0", "out", 60_000_000, None, None, None).unwrap();
+        db.conn.lock().unwrap().execute("UPDATE payments SET created_at = 1000 WHERE id = ?1", params![lost]).unwrap();
+        // A move from before operations were recorded is still waiting for its transaction.
+        let legacy = db.record_payment(None, "splice_in", "received", 5_000, None, None, None, "pending", None, None).unwrap();
+        assert_eq!(db.legacy_pending_splices_without_txid().unwrap(), vec![(legacy, "splice_in".to_string(), 5_000)]);
+
+        assert_eq!(db.expire_unnegotiated_desktop_splices("7", 1600, 600).unwrap(), vec![lost]);
+        // Whatever negotiated this funding, it was not the request LDK never saw: the event stays
+        // unmatched for the audit instead of booking a withdrawal that was never submitted.
+        assert!(db.associate_desktop_splice_funding("7", Some("base:0"), "foreign:0", "foreign").unwrap().is_none());
+        assert!(db.associate_desktop_splice_funding("7", Some("foreign:0"), "foreign:0", "foreign").unwrap().is_none());
+        assert_eq!(db.complete_desktop_splice("7", "foreign:0").unwrap(), None);
+        let rows = db.get_recent_payments(10).unwrap();
+        assert_eq!(rows.iter().find(|row| row.id == lost).unwrap().status, "failed");
+        let legacy_row = rows.iter().find(|row| row.id == legacy).unwrap();
+        assert_eq!((legacy_row.status.as_str(), legacy_row.txid.as_deref()), ("pending", None));
+        // The hold is released all the same.
+        assert!(db.record_desktop_splice("7", "base:0", "in", 1_000, None, None, None).is_ok());
     }
 
     #[test]

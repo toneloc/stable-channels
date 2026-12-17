@@ -914,7 +914,7 @@ final class SQLitePaymentDatabase: PaymentDatabase {
         let committed = inserted
             && (!firstReceipt || (
                 runSpliceStatement(db, SpliceEventRecorder.captureReplacementSQL, receipt, extra: [lsp, now])
-                && runSpliceStatement(db, SpliceEventRecorder.replaceFundingSQL, receipt)
+                    && runSpliceStatement(db, SpliceEventRecorder.replaceFundingSQL, receipt)
             ))
             && runSpliceStatement(db, SpliceEventRecorder.attachFundingSQL, receipt)
             && (!firstReceipt

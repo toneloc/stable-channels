@@ -61,9 +61,12 @@ legacy moves before rollout; a balance drop alone cannot identify their funding.
 
 An operation is recorded before LDK is asked for the splice. One that negotiates no funding
 transaction within 10 minutes stops holding the channel's splices (`SPLICE_OPERATION_EXPIRED`),
-as the mobile apps release a Move without a txid. Expiry is not abandonment: if LDK kept the
-request and negotiates it later, that negotiation still finds the expired operation, and a
-retry LDK refuses ends only the retry. `SpliceNegotiationFailed` or a closed channel ends it.
+as the mobile apps release a Move without a txid. Releasing the hold submits nothing: LDK
+refuses a second request while it still holds one that is queued, being negotiated or
+negotiated, and a refused retry ends only the retry. Expiry is not abandonment either: an
+operation is marked once LDK accepts its request, and if LDK negotiates that request later the
+negotiation still finds the expired operation. An operation LDK never accepted is never given
+a negotiation. `SpliceNegotiationFailed` or a closed channel ends an operation for good.
 
 ## Release validation
 
