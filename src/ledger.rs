@@ -555,7 +555,10 @@ static LIST_EVENTS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The cross-channel feed: no identifier, state rows only, walked straight down the timeline index.
+/// Routine books rows, one per booking or refusal: each channel's history keeps them, the cross-channel feed leaves them out so they cannot push failures off its page.
+pub const FEED_ROUTINE_EVENTS: &[&str] = &["BOOKED_BALANCE_ANCHORED", "BOOKED_BALANCE_CHANGED", "BOOKED_BALANCE_REFUSED", "BOOKED_BALANCE_CLOSED"];
+
+// The cross-channel feed: no identifier, state rows only bar routine books rows, walked straight down the timeline index.
 static RECENT_STATE_EVENTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id, event_type, category, severity, status, source, completeness,
@@ -569,7 +572,13 @@ static RECENT_STATE_EVENTS_SQL: LazyLock<String> = LazyLock::new(|| {
       AND e.event_type IN ({})
     ORDER BY e.occurred_at_ms DESC, e.id DESC
     LIMIT ?6",
-        state_types_sql(),
+        CHANNEL_STATE_EVENTS
+            .iter()
+            .chain(DIRECT_STATE_EVENTS)
+            .filter(|event| !FEED_ROUTINE_EVENTS.contains(event))
+            .map(|event| format!("'{event}'"))
+            .collect::<Vec<_>>()
+            .join(", "),
     )
 });
 
@@ -978,6 +987,10 @@ pub const CHANNEL_STATE_EVENTS: &[&str] = &[
     "BACKSTOP_STABLE_DEDUCTED",
     "OUTGOING_STABLE_DEDUCTED",
     "STABLE_SPEND_DEDUCTED",
+    // A channel whose books have not started after an hour of ticks, once a day, with what keeps them from starting; logged only.
+    "BOOKED_BALANCE_NOT_STARTED",
+    // A books change an event or tick left unmade, once a day for each reason, with why; logged only.
+    "BOOKED_BALANCE_SKIPPED",
     "OVERBACKED_ALLOCATION_REPAIRED",
     "MAX_STABILIZATION_REJECTED",
     "STABLE_EDITED",
@@ -1115,6 +1128,16 @@ const DIRECT_STATE_EVENTS: &[&str] = &[
     "STABILITY_PAYMENT_ROLLED_BACK",
     "SPLICE_RECONCILED",
     "TRADE_RESERVED",
+    "BOOKED_BALANCE_ANCHORED",
+    "BOOKED_BALANCE_CHANGED",
+    // A payment the books refused for good, as its peer had a second channel with the LSP when it was booked.
+    "BOOKED_BALANCE_REFUSED",
+    "BOOKED_BALANCE_CLOSED",
+    "BOOKED_BALANCE_MISMATCH",
+    "BOOKED_BALANCE_MISMATCH_CLEARED",
+    "BOOKED_BALANCE_ORDER_QUESTION",
+    "BOOKED_BALANCE_ORDER_QUESTION_CLOSED",
+    "BOOKED_BALANCE_ORDER_CLAIM_UNMATCHED",
 ];
 
 /// Events that are deliberately JSONL-only: high-volume or transport noise whose durable signal
@@ -1138,6 +1161,10 @@ pub const OPERATIONAL_EVENTS: &[&str] = &[
     "EVENT_BUFFER_FULL",
     // Price-feed transport.
     "WEBSOCKET_DISCONNECTED",
+    // The books' shadow log, one line each time what disagrees changes; BOOKED_BALANCE_MISMATCH is the durable record.
+    "BOOKED_BALANCE_DISAGREES",
+    // Native from the books against today's stored native, one line each time the difference changes; it moves no money.
+    "BOOKED_BALANCE_NATIVE_DIFFERS",
     // Per-tick and per-attempt traces whose outcome is recorded elsewhere, transport, and UI.
     "STABILITY_CHECK", "STABILITY_COOLDOWN", "STABILITY_PAY_COOLDOWN_CHECK", "RECONCILE_FORWARDED_COOLDOWN_SET",
     "TRADE_PROTOCOL_PATH", "CHANNEL_EXISTS_CHECK", "REGISTER_PUSH_OK", "REGISTER_PUSH_LEGACY_OK",
@@ -1574,6 +1601,31 @@ mod tests {
         let second = list_recent_state_events(&conn, &query(Some(cursor), 2)).unwrap();
         assert_eq!(second.events.iter().map(|e| e.event_type.as_str()).collect::<Vec<_>>(), ["CHANNEL_PENDING"]);
         assert_eq!(second.next_cursor, None);
+    }
+
+    #[test]
+    fn routine_books_rows_cannot_push_a_failure_off_the_feed() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE channels (channel_id TEXT, user_channel_id TEXT, expected_usd REAL,
+                stable_sats INTEGER, native_sats INTEGER, updated_at INTEGER);",
+        )
+        .unwrap();
+        append_on_connection(&conn, &LedgerEventDraft::from_audit_event("PAYMENT_FAILED", serde_json::json!({"user_channel_id": "uid-1", "payment_id": "p-1"}))).unwrap();
+        append_on_connection(&conn, &LedgerEventDraft::from_audit_event("BOOKED_BALANCE_ANCHORED", serde_json::json!({"user_channel_id": "uid-2"}))).unwrap();
+        for i in 0..150 {
+            append_on_connection(&conn, &LedgerEventDraft::from_audit_event("BOOKED_BALANCE_CHANGED", serde_json::json!({"user_channel_id": "uid-2", "n": i}))).unwrap();
+        }
+        append_on_connection(&conn, &LedgerEventDraft::from_audit_event("BOOKED_BALANCE_MISMATCH", serde_json::json!({"user_channel_id": "uid-2", "effect": "log_only"}))).unwrap();
+        append_on_connection(&conn, &LedgerEventDraft::from_audit_event("BOOKED_BALANCE_REFUSED", serde_json::json!({"user_channel_id": "uid-2", "refused": "channel_ambiguous"}))).unwrap();
+        append_on_connection(&conn, &LedgerEventDraft::from_audit_event("BOOKED_BALANCE_CLOSED", serde_json::json!({"user_channel_id": "uid-2"}))).unwrap();
+        let feed = list_recent_state_events(&conn, &LedgerQuery::default()).unwrap();
+        let types: Vec<&str> = feed.events.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(types, ["PAYMENT_FAILED", "BOOKED_BALANCE_MISMATCH"], "the failure and the books' mismatch are on the first page");
+        let history = list_on_connection(&conn, &LedgerQuery { identifier: Some("uid-2".to_owned()), state_changes_only: true, limit: 200, ..Default::default() }).unwrap();
+        assert_eq!(history.events.iter().filter(|e| e.event_type == "BOOKED_BALANCE_CHANGED").count(), 150, "the channel's own history keeps every booking");
+        assert!(["BOOKED_BALANCE_ANCHORED", "BOOKED_BALANCE_REFUSED", "BOOKED_BALANCE_CLOSED"].iter().all(|kind| history.events.iter().any(|e| e.event_type == *kind)));
     }
 
     #[test]

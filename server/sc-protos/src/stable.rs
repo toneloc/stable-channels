@@ -52,6 +52,61 @@ pub struct StableChannelInfo {
 	/// Unix seconds when the daemon started tracking the channel; 0 when unknown.
 	#[prost(int64, tag = "10")]
 	pub created_at: i64,
+	/// The user's balance by the LSP's books, in sats; None until the books start.
+	#[prost(uint64, optional, tag = "11")]
+	pub booked_sats: ::core::option::Option<u64>,
+	/// How the books compare with the live balance: ok, watching or paused (a lasting gap, logged only); None until the books start.
+	#[prost(string, optional, tag = "12")]
+	pub books_state: ::core::option::Option<::prost::alloc::string::String>,
+	/// Sats the books' last check found apart from the live balance; None until the books start.
+	#[prost(uint64, optional, tag = "13")]
+	pub books_gap_sats: ::core::option::Option<u64>,
+	/// Unix milliseconds when the current gap was first seen; None without one.
+	#[prost(int64, optional, tag = "14")]
+	pub books_gap_since_ms: ::core::option::Option<i64>,
+	// Tag 15 is reserved: an unmerged draft used it, so never reuse it.
+	/// Which figure the gap is: balance (the user holds less than the books), backing (the stable part stands above them) or surplus (the user holds more than the books); None without one, or when the check did not record it.
+	#[prost(string, optional, tag = "16")]
+	pub books_gap_kind: ::core::option::Option<::prost::alloc::string::String>,
+	/// The channel's order questions still waiting or open: forwards the books caught up whose events never came. Log only.
+	#[prost(message, repeated, tag = "17")]
+	pub books_order_questions: ::prost::alloc::vec::Vec<BooksOrderQuestion>,
+}
+
+/// Forwards LDK counted on a channel whose events never came, which the books caught up away from their place; it moves no money.
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BooksOrderQuestion {
+	#[prost(int64, tag = "1")]
+	pub id: i64,
+	/// What is asked about; forward for now.
+	#[prost(string, tag = "2")]
+	pub kind: ::prost::alloc::string::String,
+	/// waiting (late events may still come) or open (asked).
+	#[prost(string, tag = "3")]
+	pub state: ::prost::alloc::string::String,
+	/// Moves on every change, so an answer can name the question it saw.
+	#[prost(int64, tag = "4")]
+	pub version: i64,
+	#[prost(uint64, tag = "5")]
+	pub missed_spent_msat: u64,
+	#[prost(uint64, tag = "6")]
+	pub missed_received_msat: u64,
+	/// What late events have not claimed back yet.
+	#[prost(uint64, tag = "7")]
+	pub outstanding_spent_msat: u64,
+	#[prost(uint64, tag = "8")]
+	pub outstanding_received_msat: u64,
+	/// The lost forwards lie after this ledger row of the channel, which bounds only where they start; None means since the books started.
+	#[prost(int64, optional, tag = "9")]
+	pub window_from_event_id: ::core::option::Option<i64>,
+	#[prost(int64, tag = "10")]
+	pub created_ms: i64,
+	#[prost(int64, optional, tag = "11")]
+	pub opened_ms: ::core::option::Option<i64>,
+	/// Opened after quiet passes, not on the cap.
+	#[prost(bool, tag = "12")]
+	pub settled: bool,
 }
 
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -433,6 +488,53 @@ mod tests {
 		assert_eq!(ReleaseStabilityPaymentRequest::decode(request.encode_to_vec().as_slice()).unwrap(), request);
 		let response = ReleaseStabilityPaymentResponse { ok: false, status: "confirm".into(), needs_acknowledgement: true };
 		assert_eq!(ReleaseStabilityPaymentResponse::decode(response.encode_to_vec().as_slice()).unwrap(), response);
+	}
+
+	#[test]
+	fn books_fields_roundtrip() {
+		let info = StableChannelInfo {
+			channel_id: "7c3e9a".into(),
+			booked_sats: Some(50_000),
+			books_state: Some("paused".into()),
+			books_gap_sats: Some(20_000),
+			books_gap_since_ms: Some(1_764_200_000_000),
+			books_gap_kind: Some("backing".into()),
+			..Default::default()
+		};
+		assert_eq!(StableChannelInfo::decode(info.encode_to_vec().as_slice()).unwrap(), info);
+		// A reader built before the books fields still reads the rest of the row.
+		let old = StableChannelInfo { channel_id: "7c3e9a".into(), ..Default::default() };
+		assert_eq!(StableChannelInfo::decode(old.encode_to_vec().as_slice()).unwrap().booked_sats, None);
+	}
+
+	#[test]
+	fn books_order_questions_roundtrip() {
+		let question = BooksOrderQuestion {
+			id: 41,
+			kind: "forward".into(),
+			state: "open".into(),
+			version: 3,
+			missed_spent_msat: 2_500_000,
+			missed_received_msat: 10_000_000,
+			outstanding_spent_msat: 1_000_000,
+			outstanding_received_msat: 10_000_000,
+			window_from_event_id: Some(1_207),
+			created_ms: 1_765_800_000_000,
+			opened_ms: Some(1_765_800_120_000),
+			settled: true,
+		};
+		let info = StableChannelInfo { channel_id: "7c3e9a".into(), booked_sats: Some(50_000), books_order_questions: vec![question], ..Default::default() };
+		assert_eq!(StableChannelInfo::decode(info.encode_to_vec().as_slice()).unwrap(), info);
+		// A reader built before field 17 skips it and reads the rest.
+		#[derive(Clone, PartialEq, ::prost::Message)]
+		struct OldInfo {
+			#[prost(string, tag = "1")]
+			channel_id: ::prost::alloc::string::String,
+			#[prost(uint64, optional, tag = "11")]
+			booked_sats: ::core::option::Option<u64>,
+		}
+		let old = OldInfo::decode(info.encode_to_vec().as_slice()).unwrap();
+		assert_eq!((old.channel_id.as_str(), old.booked_sats), ("7c3e9a", Some(50_000)));
 	}
 
 	#[test]

@@ -1175,6 +1175,75 @@ mod tests {
 		assert!(html.contains("Send refund"));
 	}
 
+	const DISAGREES_SINCE_MS: i64 = 1_764_200_000_000;
+
+	/// A stable user on the Stable tab whose books are in `state`.
+	fn books_channel(uid: &str, state: Option<&str>, gap_sats: u64, kind: Option<&str>) -> sc_rest_client::sc_protos::stable::StableChannelInfo {
+		sc_rest_client::sc_protos::stable::StableChannelInfo {
+			channel_id: format!("7c3e9a{uid}"),
+			user_channel_id: uid.into(),
+			counterparty: format!("02{uid}"),
+			expected_usd: 50.0,
+			expected_msats: 50_000_000,
+			booked_sats: state.map(|_| 50_000),
+			books_state: state.map(str::to_owned),
+			books_gap_sats: state.map(|_| gap_sats),
+			books_gap_since_ms: (gap_sats > 0).then_some(DISAGREES_SINCE_MS),
+			books_gap_kind: kind.map(str::to_owned),
+			..Default::default()
+		}
+	}
+
+	#[component]
+	fn BooksHarness(channels: Vec<sc_rest_client::sc_protos::stable::StableChannelInfo>) -> Element {
+		let ctx = use_context_provider(|| {
+			let conn = Connection::signed_in("ops", &["admin"]);
+			AppCtx::new(conn, Forms::default(), Nav { active_tab: ActiveTab::StableChannels, ..Default::default() }, Prefs::default(), false)
+		});
+		use_hook(move || {
+			let mut data = ctx.data;
+			data.write().stable_channels = Some(sc_rest_client::sc_protos::stable::ListStableChannelsResponse { channels: channels.clone() });
+		});
+		rsx! { CurrentTab {} }
+	}
+
+	fn render_books(channels: Vec<sc_rest_client::sc_protos::stable::StableChannelInfo>) -> String {
+		let mut dom = VirtualDom::new_with_props(BooksHarness, BooksHarnessProps { channels });
+		dom.rebuild_in_place();
+		dioxus_ssr::render(&dom)
+	}
+
+	#[test]
+	fn a_disagreeing_channel_shows_its_gap_and_no_resolve_button() {
+		let since = crate::format::local_datetime((DISAGREES_SINCE_MS / 1000) as u64);
+		let html = render_books(vec![
+			books_channel("41", Some("paused"), 20_000, Some("balance")),
+			books_channel("42", Some("paused"), 12_000, Some("backing")),
+			books_channel("43", Some("paused"), 7_000, None),
+			books_channel("44", Some("paused"), 3_000, Some("surplus")),
+		]);
+		assert!(html.contains(">Disagrees</span>"));
+		assert!(html.contains(&format!("Disagrees since {since}: the user holds 20,000 sats less than the books")));
+		assert!(html.contains(&format!("Disagrees since {since}: the stable part is 12,000 sats above the books")));
+		assert!(html.contains(&format!("Disagrees since {since}: the user holds 7,000 sats less than the books")), "a gap of unknown kind reads as the balance's");
+		assert!(html.contains(&format!("Disagrees since {since}: the user holds 3,000 sats more than the books")), "money the books cannot name reads as a surplus");
+		assert!(!html.contains("Resolve"), "the books only log, so there is nothing to resolve");
+		assert!(!html.contains("Paused") && !html.contains("paused"));
+	}
+
+	#[test]
+	fn books_badges_read_ok_checking_and_disagrees() {
+		let html = render_books(vec![
+			books_channel("51", Some("ok"), 0, None),
+			books_channel("52", Some("watching"), 9_000, Some("balance")),
+			books_channel("53", Some("paused"), 9_000, Some("balance")),
+			books_channel("54", None, 0, None),
+		]);
+		assert!(html.contains(">Books OK</span>") && html.contains(">Checking</span>") && html.contains(">Disagrees</span>"));
+		assert_eq!(html.matches("Disagrees since").count(), 1, "only a lasting gap names its figures");
+		assert!(!html.contains("Resolve"));
+	}
+
 	use sc_rest_client::ldk_server_grpc::permissions::{INVOICE_PERMISSIONS, READONLY_PERMISSIONS};
 
 	/// A logged-in session with these permissions, over one channel, stable user, peer and refundable trade.

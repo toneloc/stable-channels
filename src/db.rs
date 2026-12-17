@@ -16,10 +16,14 @@ use crate::ledger::{
     LedgerQuery, LedgerRef, LegacyImportReport,
 };
 
+mod booked_balance;
+mod books_order;
 mod forward_history;
 mod onchain_audit;
 mod stream_checkpoint;
 
+pub use booked_balance::{BookChange, BookOutcome, BookReason, BookedBalance, BooksCheck, CheckState, ForwardCursor, GapDirection, GapKind};
+pub use books_order::{ForwardSeen, OrderPass, OrderQuestion, OrderSettled, OrderSide, OrderSides, Seen, ORDER_CAP_PASSES, ORDER_QUIET_PASSES};
 pub use forward_history::fingerprint as forward_detail_fingerprint;
 
 /// Outcome of `record_payment_and_maybe_update_backing`.
@@ -47,6 +51,8 @@ pub enum InboundStabilityRegistration {
 pub struct PendingInboundStabilitySettlement {
     pub settlement_id: String,
     pub payment_id: String,
+    /// The channel id the signed payload names, as the wallet wrote it.
+    pub channel_id: String,
     pub amount_msat: u64,
     pub envelope: String,
 }
@@ -461,6 +467,15 @@ pub struct ManualSplice {
     pub user_channel_id: String,
     pub channel_funding_txo: String,
     pub made_at: i64,
+}
+
+/// The LSP's own part in a splice it took part in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspSplicePart {
+    /// The channel's queued splice-in of this many sats, which LDK adds with a small drift of its own on top, merged with the user's or not.
+    Queued(u64),
+    /// The node reported negotiating it, or a splice-in made by hand may be it, and no record holds what the LSP put in or took out.
+    Unknown,
 }
 
 /// What noting a splice-in made by hand did.
@@ -1481,6 +1496,37 @@ impl Database {
     pub fn last_lsp_wallet_splice_at(&self) -> SqliteResult<Option<i64>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row("SELECT made_at FROM lsp_wallet_splices WHERE id = 1", [], |row| row.get(0)).optional()
+    }
+
+    /// The LSP's part in the splice that moved the channel from `value_before_sats` onto `funding_txo`: the queued amount when the channel's queued splice-in names that funding, unknown when the node only reported negotiating it or a splice-in made by hand is newer than the channel's books and their last splice; None when no record says the LSP took part.
+    pub fn lsp_splice_part(&self, uid: u128, funding_txo: &str, value_before_sats: u64, value_after_sats: u64) -> SqliteResult<Option<LspSplicePart>> {
+        let conn = self.conn.lock().unwrap();
+        let key = uid.to_string();
+        if !funding_txo.is_empty() {
+            // The node's negotiation writes the funding on the row before the job sees the lock, and the lock writes it again; a new request replaces the row and clears it.
+            let queued: Option<i64> = conn
+                .query_row("SELECT amount_sats FROM queued_splices WHERE user_channel_id = ?1 AND funding_txo = ?2", params![key, funding_txo], |row| row.get(0))
+                .optional()?;
+            if let Some(amount_sats) = queued {
+                return Ok(Some(LspSplicePart::Queued(amount_sats.max(0) as u64)));
+            }
+            // LDK reports a negotiated splice only to a node that put inputs or outputs of its own into it, and the audit keeps one row per funding.
+            let negotiated = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ledger_events WHERE dedup_key = ?1)",
+                params![format!("lsp:splice-negotiated:{key}:{funding_txo}")],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if negotiated {
+                return Ok(Some(LspSplicePart::Unknown));
+            }
+        }
+        // A note outlives its lock until a later request, a close or a cancel clears it, so one the books have moved past is spent.
+        match Self::manual_splice_on(&conn, &key)? {
+            Some(manual) if value_after_sats > value_before_sats && manual.channel_funding_txo != funding_txo => {
+                Ok(booked_balance::noted_since_books(&conn, &key, manual.made_at)?.then_some(LspSplicePart::Unknown))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Apply one update and return the row when it changed; None when the row is missing or not in a state the update applies to.
@@ -2592,13 +2638,25 @@ impl Database {
         Ok(())
     }
 
+    /// Closes a channel for good: soft-closes its row and closes its books, even when a listing blip soft-closed the row first.
+    pub fn mark_channel_closed(&self, user_channel_id: &str) -> SqliteResult<()> {
+        self.soft_close_channel(user_channel_id, true)
+    }
+
+    /// Soft-closes a channel one listing left out; its books stay open, as the channel may be listed and saved again.
+    pub fn mark_unlisted_channel_closed(&self, user_channel_id: &str) -> SqliteResult<()> {
+        self.soft_close_channel(user_channel_id, false)
+    }
+
     /// Soft-close a channel row: set `closed_at` to now if not already set.
     /// Idempotent — preserves the original close time on subsequent calls so
     /// the audit trail stays meaningful.
-    pub fn mark_channel_closed(&self, user_channel_id: &str) -> SqliteResult<()> {
+    fn soft_close_channel(&self, user_channel_id: &str, close_books: bool) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let mut mirror = None;
+        let mut closed_books = None;
+        let mut books_failed = None;
         let result: SqliteResult<()> = (|| {
             let before: Option<(String, f64, i64, i64)> = conn
                 .query_row(
@@ -2615,6 +2673,12 @@ impl Database {
                  WHERE user_channel_id = ?1 AND closed_at IS NULL",
                 params![user_channel_id],
             )?;
+            if close_books {
+                match booked_balance::best_effort_books(&conn, |conn| booked_balance::close_and_capture(conn, user_channel_id, Utc::now().timestamp_millis()))? {
+                    Ok(entry) => closed_books = entry,
+                    Err(error) => books_failed = Some(error),
+                }
+            }
             if updated == 0 {
                 return Ok(());
             }
@@ -2661,6 +2725,12 @@ impl Database {
             if let Some((draft, event_id)) = mirror {
                 crate::audit::mirror_committed_ledger_event(&draft, event_id);
             }
+            booked_balance::mirror(closed_books);
+        }
+        // The books' own record of a skipped close is logged without the lock, as it may write to this database.
+        drop(conn);
+        if let (true, Some(error)) = (committed.is_ok(), books_failed) {
+            booked_balance::log_skipped_books("close_booked_balance", user_channel_id, &error);
         }
         committed
     }
@@ -4991,6 +5061,16 @@ impl Database {
             .transpose()
     }
 
+    /// Lowercased channel ids of pending inbound stability settlements registered at or after `since` (unix seconds).
+    pub fn channels_with_inbound_stability_settlements_since(&self, since: i64) -> SqliteResult<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT channel_id FROM inbound_stability_settlements WHERE state = 'pending' AND created_at >= ?1",
+        )?;
+        let rows = statement.query_map(params![since], |row| row.get::<_, String>(0))?;
+        rows.map(|row| row.map(|channel_id| channel_id.to_ascii_lowercase())).collect()
+    }
+
     pub fn pending_inbound_stability_settlements(
         &self,
         limit: usize,
@@ -4998,7 +5078,7 @@ impl Database {
         let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare(
-            "SELECT settlement_id, payment_id, amount_msat, envelope
+            "SELECT settlement_id, payment_id, amount_msat, envelope, channel_id
              FROM inbound_stability_settlements
              WHERE state = 'pending'
              ORDER BY created_at ASC, settlement_id ASC
@@ -5013,6 +5093,7 @@ impl Database {
                 Ok(PendingInboundStabilitySettlement {
                     settlement_id: row.get(0)?,
                     payment_id: row.get(1)?,
+                    channel_id: row.get(4)?,
                     amount_msat,
                     envelope: row.get(3)?,
                 })
@@ -5163,12 +5244,19 @@ impl Database {
         rows.collect()
     }
 
-    /// Mark a top-up claimed and add its sats to the channel's backing in one transaction. The transition to succeeded makes it apply once; None means there was nothing to claim. One an operator released as not arrived is still booked, since its sats did reach the user.
+    /// The channel a top-up still to be claimed was sent on, one an operator released as not arrived included; None when there is none.
+    pub fn stability_top_up_channel(&self, payment_id: &str) -> SqliteResult<Option<u128>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(pending_top_up(&conn, payment_id, true)?.and_then(|(user_channel_id, ..)| user_channel_id_value(&user_channel_id)))
+    }
+
+    /// Mark a top-up claimed and add its sats to the channel's backing in one transaction. The transition to succeeded makes it apply once; None means there was nothing to claim. One an operator released as not arrived is still booked, since its sats did reach the user, when `peer_channels`, listed for this claim, says its peer has no other channel.
     pub fn claim_stability_top_up(
         &self,
         payment_id: &str,
         amount_msat: Option<u64>,
         fee_paid_msat: Option<u64>,
+        peer_channels: Option<u64>,
     ) -> SqliteResult<Option<StabilityTopUpClaim>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -5229,9 +5317,39 @@ impl Database {
             refs,
         };
         let ledger_outcome = ledger::append_on_connection(&tx, &draft)?;
+        // The user's side gets the whole top-up; a pay-back of part of it is booked as its own payment.
+        let change = user_channel_id_value(&user_channel_id).map(|uid| BookChange {
+            user_channel_id: uid,
+            delta_msat: top_up_sats.saturating_mul(1000),
+            reason: BookReason::TopUpClaimed,
+            evidence: payment_id.to_owned(),
+            cursor: None,
+            channel_value_sats: None,
+            detail: serde_json::json!({ "top_up_sats": top_up_sats, "amount_msat": amount_msat }),
+            peer_channels,
+        });
+        let books = match &change {
+            Some(change) => booked_balance::best_effort_books(&tx, |conn| booked_balance::book_and_capture(conn, change, Utc::now().timestamp_millis()))?,
+            None => Ok((BookOutcome::NotAnchored, None)),
+        };
         tx.commit()?;
         if ledger_outcome.inserted {
             crate::audit::mirror_committed_ledger_event(&draft, ledger_outcome.event_id);
+        }
+        let (books_failed, peer_skip) = match books {
+            Ok((outcome, entry)) => {
+                booked_balance::mirror(entry);
+                (None, outcome.peer_skip_reason())
+            }
+            Err(error) => (Some(error), None),
+        };
+        // The books' own record of a skipped booking is logged without the lock, as it may write to this database.
+        drop(conn);
+        if let Some(error) = books_failed {
+            booked_balance::log_skipped_books("book_claimed_top_up", &user_channel_id, &error);
+        }
+        if let Some(reason) = peer_skip {
+            booked_balance::log_peer_skip("top_up_claimed", reason, &user_channel_id, after.as_ref().map_or("", |row| row.1.as_str()));
         }
         Ok(Some(StabilityTopUpClaim {
             user_channel_id,
@@ -5775,6 +5893,87 @@ impl Database {
         } else {
             Ok(None)
         }
+    }
+
+    /// What a top-up an older daemon booked when it sent it added to backing, in msat; None for any other payment.
+    pub fn legacy_top_up_msat(&self, payment_id: &str) -> SqliteResult<Option<u64>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(Option<i64>, i64)> = conn
+            .query_row(
+                "SELECT backing_sats_before, backing_sats_after FROM settlement_payments
+                 WHERE payment_id = ?1 AND kind = 'stability' AND top_up_sats IS NULL AND backing_sats_after IS NOT NULL",
+                params![payment_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row
+            .and_then(|(before, after)| u64::try_from(after.saturating_sub(before?)).ok())
+            .filter(|sats| *sats > 0)
+            .map(|sats| sats.saturating_mul(1000)))
+    }
+
+    /// The channel of a SYNC, fee refund, trade response or send-time top-up the LSP sent to a user; a top-up booked on claim is left to its claim.
+    pub fn lsp_payment_channel(&self, payment_id: &str) -> SqliteResult<Option<u128>> {
+        const REFUND_CLAIM: &str = "SELECT d.user_channel_id FROM trade_fee_refunds r
+             JOIN trade_decisions d ON d.inbound_payment_id = r.trade_payment_id WHERE r.refund_payment_id = ?1";
+        let conn = self.conn.lock().unwrap();
+        // Only a top-up sent the old way carries a backing transition; a pay-back the user sent never does. A refund's row names no channel, so its claim does.
+        let settlement: Option<Option<String>> = conn
+            .query_row(
+                "SELECT user_channel_id FROM settlement_payments
+                 WHERE payment_id = ?1 AND (kind = 'sync'
+                    OR (kind = 'stability' AND top_up_sats IS NULL AND backing_sats_after IS NOT NULL))",
+                params![payment_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut user_channel_id = match settlement.flatten() {
+            Some(user_channel_id) => Some(user_channel_id),
+            None => conn
+                .query_row(
+                    "SELECT user_channel_id FROM trade_decisions WHERE response_payment_id = ?1",
+                    params![payment_id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
+        if user_channel_id.is_none() {
+            // A refund's claim holds its payment id from before the send and keeps the one it was sent with, so its outcome finds the channel there.
+            user_channel_id = conn.query_row(REFUND_CLAIM, params![payment_id], |row| row.get(0)).optional()?;
+        }
+        Ok(user_channel_id.as_deref().and_then(user_channel_id_value))
+    }
+
+    /// Channels with a payment from the LSP whose outcome is not known yet: a SYNC, a top-up sent the old way, a fee refund claimed or sent, or a trade response; rows from before `since` (unix seconds) do not count, as a failed refund's row is never marked.
+    pub fn channels_awaiting_lsp_payment(&self, since: i64) -> SqliteResult<HashSet<u128>> {
+        self.channels_awaiting_lsp(since, true)
+    }
+
+    /// As `channels_awaiting_lsp_payment`, for the payments that carry money: a SYNC and a trade response carry one msat.
+    pub fn channels_awaiting_lsp_money(&self, since: i64) -> SqliteResult<HashSet<u128>> {
+        self.channels_awaiting_lsp(since, false)
+    }
+
+    fn channels_awaiting_lsp(&self, since: i64, with_messages: bool) -> SqliteResult<HashSet<u128>> {
+        let conn = self.conn.lock().unwrap();
+        // A trade response's next attempt is set when it is sent, to that time plus its backoff, so it dates the send.
+        let mut stmt = conn.prepare(
+            "SELECT user_channel_id FROM settlement_payments
+             WHERE outcome = 'pending' AND user_channel_id IS NOT NULL AND recorded_at >= ?1
+               AND ((?2 AND kind = 'sync') OR (kind = 'stability' AND top_up_sats IS NULL AND backing_sats_after IS NOT NULL))
+             UNION
+             SELECT d.user_channel_id FROM trade_fee_refunds r JOIN trade_decisions d ON d.inbound_payment_id = r.trade_payment_id
+             WHERE r.created_at >= ?1
+               AND NOT EXISTS (SELECT 1 FROM settlement_payments s WHERE s.payment_id = r.refund_payment_id AND s.outcome <> 'pending')
+             UNION
+             SELECT user_channel_id FROM trade_decisions WHERE ?2 AND response_status = 'in_flight' AND next_response_attempt_at >= ?1",
+        )?;
+        let rows = stmt.query_map(params![since, with_messages], |row| row.get::<_, String>(0))?;
+        let mut channels = HashSet::new();
+        for row in rows {
+            channels.extend(user_channel_id_value(&row?));
+        }
+        Ok(channels)
     }
 
     /// List recorded settlements as (payment_id, kind) pairs, oldest first.
@@ -8525,11 +8724,11 @@ mod tests {
         assert!(db.rollback_failed_stability_settlement("top-up").unwrap().is_none());
         assert_eq!(settlement_outcome(&db), "pending");
 
-        let claim = db.claim_stability_top_up("top-up", Some(2_500_000), None).unwrap().unwrap();
+        let claim = db.claim_stability_top_up("top-up", Some(2_500_000), None, None).unwrap().unwrap();
         assert_eq!(claim.backing_sats_after, Some(12_500));
         assert_eq!(claim.booked_sats, 2_500);
         assert!(!claim.after_release);
-        assert!(db.claim_stability_top_up("top-up", Some(2_500_000), None).unwrap().is_none());
+        assert!(db.claim_stability_top_up("top-up", Some(2_500_000), None, None).unwrap().is_none());
         assert!(db.fail_stability_top_up("top-up").unwrap().is_none());
         assert!(db.release_stability_top_up("top-up", &serde_json::json!({})).unwrap().is_none(), "a claimed top-up cannot be released");
         let released: i64 = db.conn.lock().unwrap()
@@ -8550,7 +8749,7 @@ mod tests {
 
         assert_eq!(db.fail_stability_top_up("top-up").unwrap().as_deref(), Some("stable"));
         assert!(db.fail_stability_top_up("top-up").unwrap().is_none());
-        assert!(db.claim_stability_top_up("top-up", None, None).unwrap().is_none(), "a failed top-up can never be booked");
+        assert!(db.claim_stability_top_up("top-up", None, None, None).unwrap().is_none(), "a failed top-up can never be booked");
         let saved = db.load_channel("stable").unwrap().unwrap();
         assert_eq!((saved.backing_sats, saved.native_sats), (10_000, 5_000));
         assert_eq!(settlement_outcome(&db), "failed");
@@ -8572,7 +8771,7 @@ mod tests {
         let saved = db.load_channel("stable").unwrap().unwrap();
         assert_eq!((saved.backing_sats, saved.native_sats), (10_000, 5_000), "the offset itself changes no books");
 
-        let claim = db.claim_stability_top_up("top-up", Some(2_500_000), None).unwrap().unwrap();
+        let claim = db.claim_stability_top_up("top-up", Some(2_500_000), None, None).unwrap().unwrap();
         assert_eq!((claim.top_up_sats, claim.booked_sats, claim.backing_sats_after), (2_500, 1_500, Some(11_500)));
         assert_eq!(db.load_channel("stable").unwrap().unwrap().backing_sats, 11_500);
         assert_eq!(db.offset_stability_top_up_on_the_way("stable", 500).unwrap(), 0, "a booked top-up takes no more offsets");
@@ -8589,11 +8788,11 @@ mod tests {
         assert_eq!(db.offset_stability_top_up_on_the_way("255", 2_000).unwrap(), 500, "never more than the top-up itself");
         assert_eq!(db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 2_500);
 
-        let claim = db.claim_stability_top_up("top-up", Some(2_500_000), None).unwrap().unwrap();
+        let claim = db.claim_stability_top_up("top-up", Some(2_500_000), None, None).unwrap().unwrap();
         assert_eq!((claim.booked_sats, claim.backing_sats_after), (0, Some(10_000)));
         assert_eq!(settlement_outcome(&db), "succeeded");
         assert!(db.stability_top_ups_in_flight().unwrap().is_empty());
-        assert!(db.claim_stability_top_up("top-up", Some(2_500_000), None).unwrap().is_none());
+        assert!(db.claim_stability_top_up("top-up", Some(2_500_000), None, None).unwrap().is_none());
     }
 
     #[test]
@@ -8622,10 +8821,10 @@ mod tests {
         assert_eq!((saved.backing_sats, saved.native_sats), (10_000, 5_000), "a release changes no books");
 
         // The node reports it claimed after all: its sats did reach the user, so they are booked, once.
-        let claim = db.claim_stability_top_up("top-up", Some(2_500_000), None).unwrap().unwrap();
+        let claim = db.claim_stability_top_up("top-up", Some(2_500_000), None, None).unwrap().unwrap();
         assert!(claim.after_release);
         assert_eq!(claim.backing_sats_after, Some(12_500));
-        assert!(db.claim_stability_top_up("top-up", Some(2_500_000), None).unwrap().is_none());
+        assert!(db.claim_stability_top_up("top-up", Some(2_500_000), None, None).unwrap().is_none());
         assert!(db.release_stability_top_up("top-up", &record).unwrap().is_none());
         assert_eq!(db.load_channel("stable").unwrap().unwrap().backing_sats, 12_500);
         assert_eq!(settlement_outcome(&db), "succeeded");
@@ -8641,7 +8840,7 @@ mod tests {
             db.save_channel("other", "27", 10.0, 7_000, 0, None).unwrap();
             top_up_in_flight(&db, top_up_key);
 
-            let claim = db.claim_stability_top_up("top-up", None, None).unwrap().unwrap();
+            let claim = db.claim_stability_top_up("top-up", None, None, None).unwrap().unwrap();
             assert_eq!(claim.backing_sats_after, Some(12_500), "row {row_key}");
             assert_eq!(db.load_channel(row_key).unwrap().unwrap().backing_sats, 12_500);
             assert_eq!(db.load_channel("27").unwrap().unwrap().backing_sats, 7_000);
@@ -8654,7 +8853,7 @@ mod tests {
         db.save_channel("other", "27", 10.0, 7_000, 0, None).unwrap();
         top_up_in_flight(&db, "stable");
 
-        let claim = db.claim_stability_top_up("top-up", None, None).unwrap().unwrap();
+        let claim = db.claim_stability_top_up("top-up", None, None, None).unwrap().unwrap();
         assert_eq!(claim.backing_sats_after, None);
         assert_eq!(settlement_outcome(&db), "pending", "settling it would let the same need be paid again");
         assert_eq!(db.stability_top_ups_in_flight().unwrap().len(), 1);
@@ -8662,7 +8861,7 @@ mod tests {
 
         // Once the row exists the same claim books it.
         db.save_channel("physical", "stable", 10.0, 10_000, 5_000, None).unwrap();
-        let claim = db.claim_stability_top_up("top-up", None, None).unwrap().unwrap();
+        let claim = db.claim_stability_top_up("top-up", None, None, None).unwrap().unwrap();
         assert_eq!(claim.backing_sats_after, Some(12_500));
         assert_eq!(settlement_outcome(&db), "succeeded");
     }
@@ -8699,7 +8898,7 @@ mod tests {
         db.save_channel("other", "0x1a", 10.0, 7_000, 0, None).unwrap();
         top_up_in_flight(&db, "0000000000000000000000000000001a");
 
-        let claim = db.claim_stability_top_up("top-up", None, None).unwrap().unwrap();
+        let claim = db.claim_stability_top_up("top-up", None, None, None).unwrap().unwrap();
         assert_eq!(claim.backing_sats_after, None, "booking either row would be a guess");
         assert_eq!(settlement_outcome(&db), "pending");
         assert_eq!(db.load_channel("26").unwrap().unwrap().backing_sats, 10_000);
@@ -8740,7 +8939,7 @@ mod tests {
 
         assert!(db.rekey_stability_top_up("hash", "node-id").unwrap());
         assert_eq!(db.stability_top_ups_in_flight().unwrap()[0].payment_id, "node-id");
-        assert!(db.claim_stability_top_up("node-id", Some(2_500_000), None).unwrap().is_some(), "the node's outcome events carry its id");
+        assert!(db.claim_stability_top_up("node-id", Some(2_500_000), None, None).unwrap().is_some(), "the node's outcome events carry its id");
         assert_eq!(db.load_channel("stable").unwrap().unwrap().backing_sats, 12_500);
         assert!(!db.rekey_stability_top_up("node-id", "other").unwrap(), "only a top-up still on the way is rekeyed");
     }
@@ -8766,9 +8965,275 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'injected ledger failure'); END;",
         ).unwrap();
 
-        assert!(db.claim_stability_top_up("top-up", None, None).is_err());
+        assert!(db.claim_stability_top_up("top-up", None, None, None).is_err());
         assert_eq!(db.load_channel("stable").unwrap().unwrap().backing_sats, 10_000);
         assert_eq!(settlement_outcome(&db), "pending");
+    }
+
+    const BOOKED_UID: u128 = 189_476_124_653_200_987_495_269_098_788_434_301_048;
+
+    fn booked_changes(db: &Database) -> Vec<serde_json::Value> {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT detail_json FROM ledger_events WHERE event_type = 'BOOKED_BALANCE_CHANGED' ORDER BY id").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        rows.map(|row| serde_json::from_str(&row.unwrap()).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_claimed_top_up_is_booked_and_a_books_failure_never_fails_the_claim() {
+        let db = Database::open_in_memory().unwrap();
+        let uid = BOOKED_UID.to_string();
+        db.save_channel("physical", &uid, 10.0, 10_000, 5_000, None).unwrap();
+        assert!(db.anchor_booked_balance(BOOKED_UID, "physical", 15_000_000, 100_000, 1, ForwardCursor::default(), serde_json::json!({})).unwrap());
+        top_up_in_flight(&db, &uid);
+        // The wallet paid 500 sats back while it was on the way: backing takes the rest, the user's side still gets all of it.
+        assert_eq!(db.offset_stability_top_up_on_the_way(&uid, 500).unwrap(), 500);
+        db.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER inject_books_failure BEFORE INSERT ON ledger_events WHEN NEW.event_type = 'BOOKED_BALANCE_CHANGED'
+             BEGIN SELECT RAISE(ABORT, 'injected books failure'); END;",
+        ).unwrap();
+        // The claim lands as on main; only its booking is undone.
+        assert_eq!(db.claim_stability_top_up("top-up", Some(2_500_000), None, Some(1)).unwrap().unwrap().booked_sats, 2_000);
+        assert!(db.claim_stability_top_up("top-up", Some(2_500_000), None, Some(1)).unwrap().is_none());
+        assert_eq!(settlement_outcome(&db), "succeeded");
+        assert_eq!(db.load_channel(&uid).unwrap().unwrap().backing_sats, 12_000);
+        assert_eq!(db.booked_balance(BOOKED_UID).unwrap().unwrap().booked_user_msat, 15_000_000);
+        assert!(booked_changes(&db).is_empty());
+        db.conn.lock().unwrap().execute_batch("DROP TRIGGER inject_books_failure;").unwrap();
+
+        // A claim whose booking lands books the whole top-up.
+        assert!(db
+            .record_stability_top_up_in_flight("top-up-2", &uid, "physical", 2_500, 10.0, 12_000, 5_000, 2_500_000, "lsp_to_user", "counterparty")
+            .unwrap());
+        assert_eq!(db.claim_stability_top_up("top-up-2", Some(2_500_000), None, Some(1)).unwrap().unwrap().booked_sats, 2_500);
+        let changes = booked_changes(&db);
+        assert_eq!(changes.len(), 1);
+        assert_eq!((&changes[0]["reason"], &changes[0]["evidence"], &changes[0]["delta_msat"]), (&serde_json::json!("top_up_claimed"), &serde_json::json!("top-up-2"), &serde_json::json!(2_500_000)));
+        assert_eq!(db.booked_balance(BOOKED_UID).unwrap().unwrap().booked_user_msat, 15_000_000 + 2_500_000);
+        assert_eq!(db.load_channel(&uid).unwrap().unwrap().backing_sats, 14_500);
+    }
+
+    #[test]
+    fn a_claimed_top_up_books_its_whole_amount_when_a_pay_back_offset_part_of_it() {
+        let db = Database::open_in_memory().unwrap();
+        let uid = BOOKED_UID.to_string();
+        db.save_channel("physical", &uid, 10.0, 10_000, 5_000, None).unwrap();
+        assert!(db.anchor_booked_balance(BOOKED_UID, "physical", 15_000_000, 100_000, 1, ForwardCursor::default(), serde_json::json!({})).unwrap());
+        top_up_in_flight(&db, &uid);
+        // 1,000 of the 2,500 sats came back before the claim: backing takes 1,500, the user's side still gets all 2,500.
+        assert_eq!(db.offset_stability_top_up_on_the_way(&uid, 1_000).unwrap(), 1_000);
+        assert_eq!(db.claim_stability_top_up("top-up", Some(2_500_000), None, Some(1)).unwrap().unwrap().booked_sats, 1_500);
+        let changes = booked_changes(&db);
+        assert_eq!(changes.len(), 1);
+        assert_eq!((&changes[0]["reason"], &changes[0]["delta_msat"]), (&serde_json::json!("top_up_claimed"), &serde_json::json!(2_500_000)));
+        assert_eq!(db.booked_balance(BOOKED_UID).unwrap().unwrap().booked_user_msat, 15_000_000 + 2_500_000);
+        assert_eq!(db.load_channel(&uid).unwrap().unwrap().backing_sats, 11_500);
+    }
+
+    #[test]
+    fn a_top_up_is_booked_only_when_the_count_listed_for_its_claim_is_one() {
+        let db = Database::open_in_memory().unwrap();
+        let uid = BOOKED_UID.to_string();
+        db.save_channel("physical", &uid, 10.0, 10_000, 5_000, None).unwrap();
+        // The stored count still says one channel, as it does until the next tick after a second one opens.
+        assert!(db.anchor_booked_balance(BOOKED_UID, "physical", 15_000_000, 100_000, 1, ForwardCursor::default(), serde_json::json!({})).unwrap());
+        let _capture = crate::audit::capture_test_guard();
+        crate::audit::enable_test_capture();
+        // The send names no channel, so with a second channel listed, or no listing, the top-up may have reached another one: each claim lands, the books do not move.
+        for (payment_id, peer_channels, backing_sats) in [("top-up", Some(2), 10_000), ("top-up-2", None, 12_500)] {
+            assert!(db
+                .record_stability_top_up_in_flight(payment_id, &uid, "physical", 2_500, 10.0, backing_sats, 5_000, 2_500_000, "lsp_to_user", "counterparty")
+                .unwrap());
+            assert_eq!(db.stability_top_up_channel(payment_id).unwrap(), Some(BOOKED_UID));
+            assert_eq!(db.claim_stability_top_up(payment_id, Some(2_500_000), None, peer_channels).unwrap().unwrap().booked_sats, 2_500, "{peer_channels:?}");
+            assert_eq!(db.stability_top_up_channel(payment_id).unwrap(), None, "claimed");
+        }
+        let events = crate::audit::drain_test_capture();
+        crate::audit::disable_test_capture();
+        assert!(booked_changes(&db).is_empty());
+        assert_eq!(db.booked_balance(BOOKED_UID).unwrap().unwrap().booked_user_msat, 15_000_000);
+        assert_eq!(db.booked_balance(BOOKED_UID).unwrap().unwrap().peer_channels, Some(2), "the listed count is kept");
+        assert_eq!(db.load_channel(&uid).unwrap().unwrap().backing_sats, 15_000);
+        let skipped: Vec<_> = events.iter().filter(|(name, _)| name == "BOOKED_BALANCE_SKIPPED").map(|(_, data)| (data["context"].clone(), data["reason"].clone(), data["channel_id"].clone())).collect();
+        let skip = |reason: &str| (serde_json::json!("top_up_claimed"), serde_json::json!(reason), serde_json::json!("physical"));
+        assert_eq!(skipped, [skip("channel_ambiguous"), skip("peer_count_unknown")]);
+        // One channel listed for the claim books it, whatever is stored.
+        assert!(db
+            .record_stability_top_up_in_flight("top-up-3", &uid, "physical", 2_500, 10.0, 15_000, 5_000, 2_500_000, "lsp_to_user", "counterparty")
+            .unwrap());
+        db.claim_stability_top_up("top-up-3", Some(2_500_000), None, Some(1)).unwrap().unwrap();
+        assert_eq!(db.booked_balance(BOOKED_UID).unwrap().unwrap().booked_user_msat, 15_000_000 + 2_500_000);
+    }
+
+    #[test]
+    fn a_books_write_that_ends_the_claims_transaction_fails_the_claim_and_changes_nothing() {
+        let db = Database::open_in_memory().unwrap();
+        let uid = BOOKED_UID.to_string();
+        db.save_channel("physical", &uid, 10.0, 10_000, 5_000, None).unwrap();
+        assert!(db.anchor_booked_balance(BOOKED_UID, "physical", 15_000_000, 100_000, 1, ForwardCursor::default(), serde_json::json!({})).unwrap());
+        top_up_in_flight(&db, &uid);
+        db.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER end_the_transaction BEFORE INSERT ON ledger_events WHEN NEW.event_type = 'BOOKED_BALANCE_CHANGED'
+             BEGIN SELECT RAISE(ROLLBACK, 'injected end of the transaction'); END;",
+        ).unwrap();
+        // The savepoint goes with the transaction, so the claim fails whole and is retried, never left half written.
+        assert!(db.claim_stability_top_up("top-up", Some(2_500_000), None, Some(1)).is_err());
+        assert_eq!(settlement_outcome(&db), "pending");
+        assert_eq!(db.load_channel(&uid).unwrap().unwrap().backing_sats, 10_000);
+        assert_eq!(db.booked_balance(BOOKED_UID).unwrap().unwrap().booked_user_msat, 15_000_000);
+        db.conn.lock().unwrap().execute_batch("DROP TRIGGER end_the_transaction;").unwrap();
+        assert_eq!(db.claim_stability_top_up("top-up", Some(2_500_000), None, Some(1)).unwrap().unwrap().booked_sats, 2_500);
+        assert_eq!(booked_changes(&db).len(), 1);
+        assert_eq!(db.load_channel(&uid).unwrap().unwrap().backing_sats, 12_500);
+    }
+
+    #[test]
+    fn only_payments_the_lsp_sent_to_a_user_are_found_for_the_books() {
+        let db = Database::open_in_memory().unwrap();
+        let uid = BOOKED_UID.to_string();
+        db.save_channel("physical", &uid, 10.0, 10_000, 5_000, None).unwrap();
+        db.record_sync_payment("sync", &uid, 1).unwrap();
+        db.record_settlement("trade", "trade").unwrap();
+        assert!(db.persist_trade_rejection("trade", "trade-1", "hash", "physical", &uid, "02cd", "quote_expired", 100, "{}").unwrap());
+        assert!(db.mark_trade_response_in_flight("trade", "reply").unwrap());
+        db.claim_trade_fee_refund("trade", 5_000, "02cd", 100, Some("refund")).unwrap();
+        db.record_trade_fee_refund_payment("trade", "refund").unwrap();
+        assert!(db
+            .record_stability_settlement_with_rollback("sent-the-old-way", &uid, "physical", 10_000, 12_500, 5_000, 10.0, 0, 2_500_000, "lsp_to_user", "counterparty", None)
+            .unwrap());
+        top_up_in_flight(&db, &uid);
+        db.record_settlement_with_channel("pay-back", "stability", &uid).unwrap();
+        for payment_id in ["sync", "reply", "refund", "sent-the-old-way"] {
+            assert_eq!(db.lsp_payment_channel(payment_id).unwrap(), Some(BOOKED_UID), "{payment_id}");
+        }
+        // A top-up is booked by its claim, and the rest are payments the user sent or not stable payments at all.
+        for payment_id in ["top-up", "pay-back", "trade", "elsewhere"] {
+            assert_eq!(db.lsp_payment_channel(payment_id).unwrap(), None, "{payment_id}");
+        }
+        assert_eq!(db.get_settlement_channel("refund").unwrap(), None, "a refund's row names no channel, as on main");
+        assert_eq!(db.get_settlement_channel("sync").unwrap(), Some(uid));
+    }
+
+    #[test]
+    fn a_refund_writes_the_rows_main_writes_and_its_books_find_the_channel_by_its_claim() {
+        let db = Database::open_in_memory().unwrap();
+        let uid = BOOKED_UID.to_string();
+        db.save_channel("physical", &uid, 10.0, 10_000, 5_000, None).unwrap();
+        let trade = "6b9e2d5a8c1f4b7e0d3a6c9f2b5e8d1a4c7f0b3e6d9a2c5f8b1e4d7a0c3f6b9e";
+        let refund = "e1a4d7b0c3f6e9a2d5b8c1f4e7a0d3b6c9f2e5a8d1b4c7f0e3a6d9b2c5f8e1a4";
+        assert!(db.persist_trade_rejection(trade, "trade-1", "hash", "physical", &uid, "02cd", "quote_expired", 100, "{}").unwrap());
+        db.claim_trade_fee_refund(trade, 5_000, "02cd", 100, Some(refund)).unwrap();
+        db.record_trade_fee_refund_payment(trade, refund).unwrap();
+        // Main's readers of the row see no channel: its label, its outcome's ledger row and the revenue built from them.
+        let (labels, _) = db.list_settlement_labels_after(0).unwrap();
+        let label = labels.iter().find(|label| label.payment_id == refund).unwrap();
+        assert_eq!((label.kind.as_str(), label.user_channel_id.as_deref()), ("refund", None));
+        assert!(db.mark_settlement_succeeded(refund, Some(5_000), None, Some("outbound")).unwrap());
+        let detail: String = db.conn.lock().unwrap()
+            .query_row("SELECT detail_json FROM ledger_events WHERE event_type = 'PAYMENT_SETTLED'", [], |row| row.get(0))
+            .unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!((&detail["user_channel_id"], &detail["channel_id"]), (&serde_json::Value::Null, &serde_json::Value::Null));
+        let refs: i64 = db.conn.lock().unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM ledger_event_refs r JOIN ledger_events e ON e.id = r.event_id
+                 WHERE e.event_type = 'PAYMENT_SETTLED' AND r.role IN ('user_channel_id', 'channel_id')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(refs, 0);
+        assert_eq!(db.lsp_payment_channel(refund).unwrap(), Some(BOOKED_UID), "the books find the channel by the refund's claim");
+    }
+
+    #[test]
+    fn channels_waiting_for_the_outcome_of_an_lsp_payment_are_found() {
+        let db = Database::open_in_memory().unwrap();
+        let (syncing, refunding, replying, old_way, idle): (u128, u128, u128, u128, u128) = (
+            189_476_124_653_200_987_495_269_098_788_434_301_048,
+            62_017_533_480_118_296_655_802_247_309_961_417_623,
+            301_558_946_207_734_119_840_266_513_078_092_554_071,
+            97_864_210_335_670_481_925_113_768_402_659_870_316,
+            245_093_118_776_402_563_981_150_437_826_014_779_582,
+        );
+        let now = chrono::Utc::now().timestamp();
+        let waiting = |db: &Database| {
+            let mut found: Vec<u128> = db.channels_awaiting_lsp_payment(now - 3_600).unwrap().into_iter().collect();
+            found.sort_unstable();
+            found
+        };
+        let sorted = |mut uids: Vec<u128>| {
+            uids.sort_unstable();
+            uids
+        };
+        assert!(waiting(&db).is_empty());
+
+        db.record_sync_payment("8a0f4c2e6b1d9e3f7a5c0b2d4e6f8a1c3e5b7d9f0a2c4e6b8d1f3a5c7e9b0d2f", &syncing.to_string(), 1).unwrap();
+        let refund_trade = "3f9a6c1e8b2d7f4a0c5e9b3d1f6a8c2e4b7d0f9a3c6e1b8d5f2a7c4e0b9d6f13";
+        let refund_id = "c4d7e0a3b6f9c2e5a8d1b4f7e0c3a6d9b2e5f8a1c4d7e0b3a6f9c2d5e8b1a4f7";
+        assert!(db.persist_trade_rejection(refund_trade, "trade-1", "hash", "physical", &refunding.to_string(), "02cd", "quote_expired", now, "{}").unwrap());
+        assert!(db.claim_trade_fee_refund(refund_trade, 5_000, "02cd", now, Some(refund_id)).unwrap().is_none());
+        let reply_trade = "d2b5e8a1c4f7b0d3e6a9c2f5b8e1d4a7c0f3b6e9d2a5c8f1b4e7a0d3c6f9b2e5";
+        let reply_id = "1e4b7d0a3c6f9e2b5d8a1c4f7b0e3d6a9c2f5e8b1d4a7c0f3e6b9d2a5c8f1e4b";
+        assert!(db.persist_trade_rejection(reply_trade, "trade-2", "hash", "physical", &replying.to_string(), "02ef", "quote_expired", now, "{}").unwrap());
+        assert!(db.mark_trade_response_in_flight(reply_trade, reply_id).unwrap());
+        db.save_channel("physical", &old_way.to_string(), 10.0, 10_000, 5_000, None).unwrap();
+        let old_way_id = "5b8e1d4a7c0f3b6e9d2a5c8f1b4e7a0d3c6f9b2e5d8a1c4f7b0e3d6a9c2f5e8b";
+        assert!(db
+            .record_stability_settlement_with_rollback(old_way_id, &old_way.to_string(), "physical", 10_000, 12_500, 5_000, 10.0, 0, 2_500_000, "lsp_to_user", "02ab", None)
+            .unwrap());
+        // A top-up booked on claim and a pay-back the user sent are no outcome to wait for here.
+        top_up_in_flight(&db, &idle.to_string());
+        db.record_settlement_with_channel("7c0f3b6e9d2a5c8f1b4e7a0d3c6f9b2e5d8a1c4f7b0e3d6a9c2f5e8b1d4a7c0f", "stability", &idle.to_string()).unwrap();
+        assert_eq!(waiting(&db), sorted(vec![syncing, refunding, replying, old_way]), "a refund claimed but not yet recorded is open");
+        let mut money: Vec<u128> = db.channels_awaiting_lsp_money(now - 3_600).unwrap().into_iter().collect();
+        money.sort_unstable();
+        assert_eq!(money, sorted(vec![refunding, old_way]), "a SYNC and a trade response carry no money");
+
+        db.record_trade_fee_refund_payment(refund_trade, refund_id).unwrap();
+        assert!(waiting(&db).contains(&refunding), "and once recorded until its outcome");
+        for payment_id in ["8a0f4c2e6b1d9e3f7a5c0b2d4e6f8a1c3e5b7d9f0a2c4e6b8d1f3a5c7e9b0d2f", refund_id, old_way_id] {
+            assert!(db.mark_settlement_succeeded(payment_id, Some(1), None, Some("outbound")).unwrap(), "{payment_id}");
+        }
+        assert!(db.mark_trade_response_delivered(reply_id, now).unwrap());
+        assert!(waiting(&db).is_empty());
+
+        // A failed refund's row stays pending, so it stops counting an hour after it was claimed and sent.
+        let failed_trade = "9e2b5d8a1c4f7b0e3d6a9c2f5e8b1d4a7c0f3e6b9d2a5c8f1e4b7d0a3c6f9e2b";
+        let failed_id = "a6d9b2e5f8a1c4d7e0b3a6f9c2d5e8b1a4f7c0d3e6a9b2f5c8e1d4a7b0f3c6e9";
+        assert!(db.persist_trade_rejection(failed_trade, "trade-3", "hash", "physical", &refunding.to_string(), "02cd", "quote_expired", now, "{}").unwrap());
+        assert!(db.claim_trade_fee_refund(failed_trade, 5_000, "02cd", now, Some(failed_id)).unwrap().is_none());
+        db.record_trade_fee_refund_payment(failed_trade, failed_id).unwrap();
+        assert_eq!(waiting(&db), vec![refunding]);
+        db.conn.lock().unwrap().execute("UPDATE trade_fee_refunds SET created_at = ?1 WHERE trade_payment_id = ?2", params![now - 7_200, failed_trade]).unwrap();
+        assert!(waiting(&db).is_empty());
+    }
+
+    #[test]
+    fn a_trade_response_in_flight_stops_counting_an_hour_after_it_was_sent() {
+        let db = Database::open_in_memory().unwrap();
+        let (stuck, fresh): (u128, u128) = (
+            118_406_377_952_013_486_620_948_751_330_276_904_115,
+            276_590_134_847_216_903_558_017_462_391_805_726_449,
+        );
+        let now = chrono::Utc::now().timestamp();
+        let waiting = || {
+            let mut found: Vec<u128> = db.channels_awaiting_lsp_payment(now - 3_600).unwrap().into_iter().collect();
+            found.sort_unstable();
+            found
+        };
+        // A response sent two hours ago whose outcome never came.
+        let stuck_trade = "6c9f2b5e8a1d4c7f0b3e6a9d2c5f8b1e4a7d0c3f6b9e2a5d8c1f4b7e0a3d6c9f";
+        assert!(db.persist_trade_rejection(stuck_trade, "trade-4", "hash", "physical", &stuck.to_string(), "02ef", "quote_expired", now - 7_200, "{}").unwrap());
+        assert!(db.reserve_trade_response_attempt(stuck_trade, 0, now - 7_200).unwrap());
+        assert!(db.mark_trade_response_in_flight(stuck_trade, "f0c3a6d9b2e5f8c1a4d7b0e3f6c9a2d5b8e1f4c7a0d3b6e9f2c5a8d1b4e7f0c3").unwrap());
+        assert!(waiting().is_empty(), "no longer a payment that could still land");
+        // One sent now still counts.
+        let fresh_trade = "2a5d8b1e4c7f0a3d6b9e2c5f8a1d4b7e0c3f6a9d2b5e8c1f4a7d0b3e6c9f2a5d";
+        assert!(db.persist_trade_rejection(fresh_trade, "trade-5", "hash", "physical", &fresh.to_string(), "02ef", "quote_expired", now, "{}").unwrap());
+        assert!(db.reserve_trade_response_attempt(fresh_trade, 0, now).unwrap());
+        assert!(db.mark_trade_response_in_flight(fresh_trade, "9d2c5f8b1e4a7d0c3f6b9e2a5d8c1f4b7e0a3d6c9f2b5e8a1d4c7f0b3e6a9d2c").unwrap());
+        assert_eq!(waiting(), vec![fresh]);
     }
 
     #[test]
@@ -9510,5 +9975,60 @@ mod tests {
         let QueueSpliceOutcome::Queued(row) = db.queue_splice_in("9", "peer", 1, 110, 0, "", None).unwrap() else { panic!("queued") };
         db.mark_queued_splice_locked("9", row.request_id, "bb:1", 111).unwrap();
         assert!(db.close_queued_splice_channel("9", "the channel closed", true, 112).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_splice_is_the_lsps_by_its_negotiation_its_queued_funding_or_a_note_newer_than_the_books() {
+        let db = Database::open_in_memory().unwrap();
+        let uid: u128 = 189476124653200987495269098788434301048;
+        let key = uid.to_string();
+        let channel_id = "c11ceecf75fcf7e365a0b9ff9c3432e5c296fec25e6f67834f5726e4d6e5ebaa";
+        let peer = "02f79713acb95af7a3213f69f5d08d7c11abbfa2aa12f90025c818e41aac782324";
+        let before = "be859468d6051544a13110383786b959c4d88a602c99dbc870ce9ffaa855e5e0:0";
+        let negotiated = "18421e773d8d839b83196331d7687fb2681939520af61de5cb65fb39b04a8ff3:1";
+        let users = "f39cc5760e8936073c8fb24e17ad8fb4573ced71a79e3ed4506f1a5a831ced27:1";
+        let QueueSpliceOutcome::Queued(row) = db.queue_splice_in(&key, peer, 50_000, 100, 0, "", None).unwrap() else { panic!("queued") };
+        db.mark_queued_splice_splicing(&key, row.request_id, Some(before), 100_000, 50_000, 101).unwrap();
+        assert_eq!(db.lsp_splice_part(uid, negotiated, 100_000, 150_000).unwrap(), None, "no funding noted until the node negotiates");
+        db.note_queued_splice_negotiated(&key, row.request_id, negotiated, 102).unwrap();
+        assert_eq!(db.lsp_splice_part(uid, negotiated, 100_000, 150_000).unwrap(), Some(LspSplicePart::Queued(50_000)), "negotiated, before the job sees the lock");
+        assert_eq!(db.lsp_splice_part(uid, users, 100_000, 150_000).unwrap(), None);
+        assert_eq!(db.lsp_splice_part(uid, "", 100_000, 150_000).unwrap(), None);
+        db.mark_queued_splice_locked(&key, row.request_id, negotiated, 103).unwrap();
+        assert_eq!(db.lsp_splice_part(uid, negotiated, 100_000, 150_000).unwrap(), Some(LspSplicePart::Queued(50_000)), "and once locked");
+
+        // The operator's splice-out by hand leaves no note or row, but the node reports a negotiation only to a node that contributed to it.
+        let operator_out = "ad9d2d8d4526a8e59add5fed56bfd930b171452ed9b28db8be2e3e12154b9976:0";
+        assert_eq!(db.lsp_splice_part(uid, operator_out, 150_000, 130_000).unwrap(), None);
+        let reported = serde_json::json!({
+            "channel_id": channel_id, "user_channel_id": key, "counterparty_node_id": peer, "funding_txo": operator_out,
+            "dedup_key": format!("lsp:splice-negotiated:{key}:{operator_out}"),
+        });
+        db.append_ledger_event(&LedgerEventDraft::from_audit_event("SPLICE_NEGOTIATED", reported)).unwrap();
+        assert_eq!(db.lsp_splice_part(uid, operator_out, 150_000, 130_000).unwrap(), Some(LspSplicePart::Unknown), "a negotiation holds no amount");
+        assert_eq!(db.lsp_splice_part(uid, users, 150_000, 130_000).unwrap(), None, "a negotiation of another funding says nothing of this one");
+
+        // A splice-in by hand counts only while the value grows onto new funding and its note is newer than the books and every splice booked on them.
+        let now = chrono::Utc::now().timestamp();
+        db.anchor_booked_balance(uid, channel_id, 50_000_000, 150_000, 1, ForwardCursor::default(), serde_json::json!({})).unwrap();
+        db.conn.lock().unwrap().execute("UPDATE booked_balances SET anchored_at_ms = ?1", params![(now - 7_200) * 1000]).unwrap();
+        db.note_manual_splice_unless(&key, before, now - 10_800, |_| false).unwrap();
+        assert_eq!(db.lsp_splice_part(uid, users, 150_000, 200_000).unwrap(), None, "a note older than the books is spent");
+        db.note_manual_splice_unless(&key, before, now - 3_600, |_| false).unwrap();
+        assert_eq!(db.lsp_splice_part(uid, users, 150_000, 200_000).unwrap(), Some(LspSplicePart::Unknown), "a note holds no amount");
+        assert_eq!(db.lsp_splice_part(uid, users, 150_000, 130_000).unwrap(), None, "a splice-out inside the note's window is the user's");
+        assert_eq!(db.lsp_splice_part(uid, before, 150_000, 200_000).unwrap(), None, "the note's own funding is no new funding");
+        let splice = BookChange {
+            user_channel_id: uid,
+            delta_msat: 0,
+            reason: BookReason::Splice,
+            evidence: "4e3c1e43500e59fe492c8c2eb19f7ab8645a305d26770b548fd5e1ffea361bcf:1".into(),
+            cursor: None,
+            channel_value_sats: Some(200_000),
+            detail: serde_json::json!({}),
+            peer_channels: None,
+        };
+        db.book(&splice).unwrap();
+        assert_eq!(db.lsp_splice_part(uid, users, 200_000, 250_000).unwrap(), None, "its splice is booked, so a later one is not it");
     }
 }

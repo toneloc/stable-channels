@@ -24,6 +24,13 @@ pub fn drain_test_capture() -> Vec<(String, Value)> {
     std::mem::take(&mut *CAPTURE.lock().unwrap())
 }
 
+/// Held by every root test that uses the capture, since one capture serves the whole process; a test that panicked leaves it usable.
+#[cfg(test)]
+pub(crate) fn capture_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GUARD: Mutex<()> = Mutex::new(());
+    GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 static AUDIT_LOG_PATH: OnceLock<String> = OnceLock::new();
 static AUDIT_LEDGER: Mutex<Option<Database>> = Mutex::new(None);
 
@@ -249,6 +256,7 @@ mod tests {
 
     #[test]
     fn test_capture_records_events_when_enabled() {
+        let _capture = capture_test_guard();
         enable_test_capture();
         audit_event("CAP_TEST", serde_json::json!({"user_channel_id": "42"}));
         let got = drain_test_capture();

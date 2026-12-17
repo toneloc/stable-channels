@@ -1,12 +1,17 @@
 //! The daemon's durable event inbox: each event read from LDK Server is saved here before it is handled and deleted once handled, in its own SQLite file so saving never waits on the main database.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use ldk_server_client::ldk_server_grpc::events::EventEnvelope;
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use stable_channels::db::ForwardCursor;
 use tracing::warn;
+
+/// Sums per channel of the forwards LDK counts in its totals that wait in the inbox; forwards it leaves out are not summed.
+pub(crate) type WaitingForwards = HashMap<String, ForwardCursor>;
 
 /// Kept next to the main database; transient, so it must not be restored from a backup.
 pub(crate) const INBOX_FILENAME: &str = "event_inbox.db";
@@ -227,12 +232,54 @@ impl Inbox {
         self.lock().query_row("SELECT NOT EXISTS (SELECT 1 FROM events)", [], |row| row.get(0))
     }
 
+    /// Whether a row other than a forward is held, which may book a payment from the LSP once handled; with `started_too` false only rows no handler has started count, so a handler can ask while its own row is held.
+    pub(crate) fn holds_besides_forwards(&self, started_too: bool) -> rusqlite::Result<bool> {
+        let key = forward_key();
+        self.lock().query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE (?3 OR started = 0) AND NOT (kind = 'event' AND substr(payload, 1, ?1) = ?2))",
+            params![key.len() as i64, key, started_too],
+            |row| row.get(0),
+        )
+    }
+
     /// The rows whose handler was running when the daemon stopped, left in place until each is recorded.
     pub(crate) fn interrupted(&self) -> rusqlite::Result<Vec<Row>> {
         self.lock()
             .prepare("SELECT id, kind, payload, dropped, received_ms, started FROM events WHERE started != 0 ORDER BY id")?
             .query_map([], read_row)?
             .collect()
+    }
+
+    /// Forwards LDK counts in its totals (`books::counted_by_ldk`) in events not yet started, per channel, in one read, each summed as the forward handler books it: out of its incoming channel with its fee, into its outgoing one; the handler books no other forward. None when more than `limit` rows of any kind are saved, so a backlog is never read whole.
+    pub(crate) fn waiting_forwards(&self, limit: usize) -> rusqlite::Result<Option<WaitingForwards>> {
+        use ldk_server_client::ldk_server_grpc::events::event_envelope::Event as EventVariant;
+        let key = forward_key();
+        let conn = self.lock();
+        // Counting stops one past the limit, so a backlog costs at most that many rows.
+        let saved: i64 = conn.query_row("SELECT COUNT(*) FROM (SELECT 1 FROM events LIMIT ?1)", [limit.saturating_add(1) as i64], |row| row.get(0))?;
+        if saved > limit as i64 {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, payload, dropped, received_ms, started FROM events
+             WHERE kind = 'event' AND started = 0 AND substr(payload, 1, ?1) = ?2 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![key.len() as i64, key], read_row)?;
+        let mut waiting = WaitingForwards::new();
+        for row in rows {
+            let Entry::Event(EventEnvelope { event: Some(EventVariant::PaymentForwarded(e)) }) = row?.entry else { continue };
+            let (Some(prev), Some(next), Some(fee)) = (e.prev_htlcs.first(), e.next_htlcs.first(), e.total_fee_earned_msat) else { continue };
+            if !crate::books::counted_by_ldk(e.prev_htlcs.len(), e.next_htlcs.len(), Some(fee)) {
+                continue;
+            }
+            let spent = waiting.entry(prev.channel_id.clone()).or_default();
+            spent.spent_msat = spent.spent_msat.saturating_add(e.outbound_amount_forwarded_msat.saturating_add(fee));
+            spent.spent_count += 1;
+            let received = waiting.entry(next.channel_id.clone()).or_default();
+            received.received_msat = received.received_msat.saturating_add(e.outbound_amount_forwarded_msat);
+            received.received_count += 1;
+        }
+        Ok(Some(waiting))
     }
 
     /// Saved events and their payload bytes, markers excluded.
@@ -243,6 +290,14 @@ impl Inbox {
             |row| Ok((row.get::<_, i64>(0)? as usize, row.get::<_, i64>(1)? as usize)),
         )
     }
+}
+
+/// A saved forward's payload starts with its envelope's field key, an empty forward's encoding less its zero length, so other events stay undecoded.
+fn forward_key() -> Vec<u8> {
+    use ldk_server_client::ldk_server_grpc::events::event_envelope::Event as EventVariant;
+    let mut key = prost::Message::encode_to_vec(&EventEnvelope { event: Some(EventVariant::PaymentForwarded(Default::default())) });
+    key.pop();
+    key
 }
 
 /// Once the inbox is empty, free its pages and cut the file and its journal back.
@@ -348,6 +403,23 @@ mod tests {
     }
 
     #[test]
+    fn a_row_besides_forwards_is_held_and_waits_until_its_handler_starts() {
+        let inbox = Inbox::in_memory();
+        assert!(!inbox.holds_besides_forwards(true).unwrap());
+        inbox.save(&[(forwarded(&["aa"], &["bb"], 1_000, Some(10)), 0)]).unwrap();
+        assert!(!inbox.holds_besides_forwards(true).unwrap(), "a forward is weighed where it waits");
+        let forward = inbox.oldest().unwrap().unwrap().id;
+        inbox.save(&[(event("pay-0"), 0)]).unwrap();
+        let id = forward + 1;
+        assert!(inbox.holds_besides_forwards(false).unwrap());
+        inbox.set_started(id, true).unwrap();
+        assert!(!inbox.holds_besides_forwards(false).unwrap(), "the row its handler is on");
+        assert!(inbox.holds_besides_forwards(true).unwrap(), "until it is handled");
+        inbox.save(&[(event("pay-1"), 0)]).unwrap();
+        assert!(inbox.holds_besides_forwards(false).unwrap(), "one saved behind it");
+    }
+
+    #[test]
     fn clearing_started_leaves_the_row_queued() {
         let inbox = Inbox::in_memory();
         inbox.save(&[(event("pay-0"), 0)]).unwrap();
@@ -437,6 +509,85 @@ mod tests {
         conn.execute("UPDATE events SET payload = x'ff' WHERE id = ?1", [id]).unwrap();
         let row = inbox.oldest().unwrap().unwrap();
         assert_eq!((row.id, row.entry, row.received_ms), (id, Entry::Unreadable, 7));
+    }
+
+    fn forwarded(prev: &[&str], next: &[&str], outbound: u64, fee: Option<u64>) -> Entry {
+        use ldk_server_client::ldk_server_grpc::events::PaymentForwarded;
+        use ldk_server_client::ldk_server_grpc::types::HtlcLocator;
+        let locators = |ids: &[&str]| ids.iter().map(|id| HtlcLocator { channel_id: (*id).to_owned(), ..Default::default() }).collect();
+        Entry::Event(EventEnvelope {
+            event: Some(EventVariant::PaymentForwarded(PaymentForwarded {
+                prev_htlcs: locators(prev),
+                next_htlcs: locators(next),
+                outbound_amount_forwarded_msat: outbound,
+                total_fee_earned_msat: fee,
+                ..Default::default()
+            })),
+        })
+    }
+
+    #[test]
+    fn queued_forwards_sums_waiting_forward_events_per_channel() {
+        let inbox = Inbox::in_memory();
+        inbox
+            .save(&[
+                (forwarded(&["aa"], &["cc"], 10_000, Some(100)), 0),
+                (forwarded(&["aa"], &["cc"], 5_000, Some(0)), 0),
+                (forwarded(&["dd"], &["bb"], 7_000, Some(0)), 0),
+            ])
+            .unwrap();
+        let totals = inbox.waiting_forwards(10).unwrap().unwrap();
+        let aa = &totals["aa"];
+        assert_eq!((aa.spent_msat, aa.spent_count, aa.received_msat, aa.received_count), (15_100, 2, 0, 0));
+        let bb = &totals["bb"];
+        assert_eq!((bb.spent_msat, bb.spent_count, bb.received_msat, bb.received_count), (0, 0, 7_000, 1));
+    }
+
+    #[test]
+    fn forwards_ldk_does_not_count_are_left_out_as_their_events_book_nothing() {
+        let inbox = Inbox::in_memory();
+        inbox
+            .save(&[
+                (forwarded(&["aa"], &["bb"], 1_000, Some(10)), 0),
+                (forwarded(&["aa", "ee"], &["bb"], 2_000, Some(10)), 0),
+                (forwarded(&["aa"], &["bb", "ff"], 4_000, Some(20)), 0),
+                (forwarded(&["aa"], &["bb"], 3_000, None), 0),
+            ])
+            .unwrap();
+        let waiting = inbox.waiting_forwards(10).unwrap().unwrap();
+        // Only the forward with one HTLC each way and a known fee is summed.
+        let aa = &waiting["aa"];
+        assert_eq!((aa.spent_msat, aa.spent_count, aa.received_msat, aa.received_count), (1_010, 1, 0, 0));
+        let bb = &waiting["bb"];
+        assert_eq!((bb.spent_msat, bb.spent_count, bb.received_msat, bb.received_count), (0, 0, 1_000, 1));
+        assert_eq!(waiting.len(), 2);
+    }
+
+    #[test]
+    fn a_backlog_of_any_rows_past_the_limit_is_not_read() {
+        let inbox = Inbox::in_memory();
+        let others: Vec<(Entry, i64)> = (0..5).map(|n| (Entry::Event(claimable(&format!("pay-{n}"))), 0)).collect();
+        inbox.save(&others).unwrap();
+        inbox.save(&[(forwarded(&["aa"], &["bb"], 1_000, Some(10)), 0), (forwarded(&["aa"], &["bb"], 2_000, Some(10)), 0)]).unwrap();
+        assert_eq!(inbox.waiting_forwards(7).unwrap().unwrap()["aa"].spent_count, 2);
+        // Other events count toward the limit too, since each is a row to read.
+        assert!(inbox.waiting_forwards(6).unwrap().is_none());
+    }
+
+    #[test]
+    fn started_and_uncounted_rows_are_left_out() {
+        let inbox = Inbox::in_memory();
+        inbox
+            .save(&[
+                (forwarded(&["aa"], &["bb"], 1_000, Some(10)), 0),
+                (forwarded(&["aa", "ee"], &["bb"], 2_000, Some(10)), 0),
+                (forwarded(&["aa"], &["bb", "ff"], 4_000, Some(10)), 0),
+                (forwarded(&["aa"], &["bb"], 3_000, None), 0),
+            ])
+            .unwrap();
+        let id = inbox.oldest().unwrap().unwrap().id;
+        inbox.set_started(id, true).unwrap();
+        assert!(inbox.waiting_forwards(10).unwrap().unwrap().is_empty());
     }
 
     #[test]
