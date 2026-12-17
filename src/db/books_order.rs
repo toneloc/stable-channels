@@ -766,6 +766,7 @@ mod tests {
             cursor: Some(*cursor),
             channel_value_sats: None,
             detail: serde_json::json!({ "spent_msat": spent, "received_msat": received }),
+            peer_channels: None,
         };
         db.book_catch_up(&change, sides_of(spent, received)).unwrap()
     }
@@ -781,6 +782,7 @@ mod tests {
             cursor: Some(*cursor),
             channel_value_sats: None,
             detail: serde_json::json!({}),
+            peer_channels: None,
         };
         assert!(matches!(db.book(&change).unwrap(), BookOutcome::Applied { .. }));
     }
@@ -901,6 +903,7 @@ mod tests {
             cursor: None,
             channel_value_sats: None,
             detail: serde_json::json!({}),
+            peer_channels: Some(1),
         };
         assert!(matches!(db.book(&fee).unwrap(), BookOutcome::Applied { .. }));
         catch_up(&db, UID, &mut cursor, 3_000_000, 0);
@@ -1435,6 +1438,7 @@ mod tests {
             cursor: Some(ForwardCursor { received_msat: 4_000_000, ..cursor }),
             channel_value_sats: None,
             detail: serde_json::json!({}),
+            peer_channels: None,
         };
         let error = db.book_catch_up(&change, sides_of(0, 4_000_000)).unwrap_err();
         assert!(error.to_string().contains("gone"));

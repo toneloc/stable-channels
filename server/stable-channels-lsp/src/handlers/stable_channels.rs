@@ -242,6 +242,7 @@ mod tests {
                 cursor: Some(cursor),
                 channel_value_sats: None,
                 detail: serde_json::json!({}),
+                peer_channels: None,
             };
             state.db.book_catch_up(&change, OrderSides { spent_msat, received_msat: 0 }).unwrap();
         };
@@ -295,6 +296,7 @@ mod tests {
                 accepted_backing_gap_msat: 0,
                 checked_at_ms: Some(1_764_200_060_000),
                 gap_kind: Some(GapKind::Backing),
+                booked_msat: Some(50_000_700),
             },
             closed_at: None,
             peer_channels: Some(1),

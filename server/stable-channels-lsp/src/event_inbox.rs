@@ -232,6 +232,16 @@ impl Inbox {
         self.lock().query_row("SELECT NOT EXISTS (SELECT 1 FROM events)", [], |row| row.get(0))
     }
 
+    /// Whether a row other than a forward is held, which may book a payment from the LSP once handled; with `started_too` false only rows no handler has started count, so a handler can ask while its own row is held.
+    pub(crate) fn holds_besides_forwards(&self, started_too: bool) -> rusqlite::Result<bool> {
+        let key = forward_key();
+        self.lock().query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE (?3 OR started = 0) AND NOT (kind = 'event' AND substr(payload, 1, ?1) = ?2))",
+            params![key.len() as i64, key, started_too],
+            |row| row.get(0),
+        )
+    }
+
     /// The rows whose handler was running when the daemon stopped, left in place until each is recorded.
     pub(crate) fn interrupted(&self) -> rusqlite::Result<Vec<Row>> {
         self.lock()
@@ -243,9 +253,7 @@ impl Inbox {
     /// Forwards LDK counts in its totals (`books::counted_by_ldk`) in events not yet started, per channel, in one read, each summed as the forward handler books it: out of its incoming channel with its fee, into its outgoing one; the handler books no other forward. None when more than `limit` rows of any kind are saved, so a backlog is never read whole.
     pub(crate) fn waiting_forwards(&self, limit: usize) -> rusqlite::Result<Option<WaitingForwards>> {
         use ldk_server_client::ldk_server_grpc::events::event_envelope::Event as EventVariant;
-        // A saved forward's payload starts with its envelope's field key, an empty forward's encoding less its zero length, so other events stay undecoded.
-        let mut key = prost::Message::encode_to_vec(&EventEnvelope { event: Some(EventVariant::PaymentForwarded(Default::default())) });
-        key.pop();
+        let key = forward_key();
         let conn = self.lock();
         // Counting stops one past the limit, so a backlog costs at most that many rows.
         let saved: i64 = conn.query_row("SELECT COUNT(*) FROM (SELECT 1 FROM events LIMIT ?1)", [limit.saturating_add(1) as i64], |row| row.get(0))?;
@@ -282,6 +290,14 @@ impl Inbox {
             |row| Ok((row.get::<_, i64>(0)? as usize, row.get::<_, i64>(1)? as usize)),
         )
     }
+}
+
+/// A saved forward's payload starts with its envelope's field key, an empty forward's encoding less its zero length, so other events stay undecoded.
+fn forward_key() -> Vec<u8> {
+    use ldk_server_client::ldk_server_grpc::events::event_envelope::Event as EventVariant;
+    let mut key = prost::Message::encode_to_vec(&EventEnvelope { event: Some(EventVariant::PaymentForwarded(Default::default())) });
+    key.pop();
+    key
 }
 
 /// Once the inbox is empty, free its pages and cut the file and its journal back.
@@ -384,6 +400,23 @@ mod tests {
         inbox.finish(second).unwrap();
         assert_eq!(inbox.oldest().unwrap().unwrap().entry, event("pay-2"));
         assert!(inbox.interrupted().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_row_besides_forwards_is_held_and_waits_until_its_handler_starts() {
+        let inbox = Inbox::in_memory();
+        assert!(!inbox.holds_besides_forwards(true).unwrap());
+        inbox.save(&[(forwarded(&["aa"], &["bb"], 1_000, Some(10)), 0)]).unwrap();
+        assert!(!inbox.holds_besides_forwards(true).unwrap(), "a forward is weighed where it waits");
+        let forward = inbox.oldest().unwrap().unwrap().id;
+        inbox.save(&[(event("pay-0"), 0)]).unwrap();
+        let id = forward + 1;
+        assert!(inbox.holds_besides_forwards(false).unwrap());
+        inbox.set_started(id, true).unwrap();
+        assert!(!inbox.holds_besides_forwards(false).unwrap(), "the row its handler is on");
+        assert!(inbox.holds_besides_forwards(true).unwrap(), "until it is handled");
+        inbox.save(&[(event("pay-1"), 0)]).unwrap();
+        assert!(inbox.holds_besides_forwards(false).unwrap(), "one saved behind it");
     }
 
     #[test]
