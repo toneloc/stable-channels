@@ -197,7 +197,6 @@ struct HomeView: View {
                 }
             )
             .opacity(appState.isOnline ? 1.0 : 0.85)
-            .padding(.horizontal, 24)
 
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 1) {
