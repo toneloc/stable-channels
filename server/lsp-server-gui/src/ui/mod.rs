@@ -1190,6 +1190,7 @@ mod tests {
 			books_gap_sats: state.map(|_| gap_sats),
 			books_gap_since_ms: (gap_sats > 0).then_some(DISAGREES_SINCE_MS),
 			books_gap_kind: kind.map(str::to_owned),
+			books_checked_at_ms: state.map(|_| chrono::Utc::now().timestamp_millis()),
 			..Default::default()
 		}
 	}
@@ -1241,7 +1242,18 @@ mod tests {
 		]);
 		assert!(html.contains(">Books OK</span>") && html.contains(">Checking</span>") && html.contains(">Disagrees</span>"));
 		assert_eq!(html.matches("Disagrees since").count(), 1, "only a lasting gap names its figures");
+		assert_eq!(html.matches("Books: 50,000 sats").count(), 3, "each badge names the books' figure");
 		assert!(!html.contains("Resolve"));
+	}
+
+	#[test]
+	fn books_no_pass_checks_any_more_read_as_not_checked_with_what_the_last_check_found() {
+		let mut stale = books_channel("61", Some("ok"), 0, None);
+		stale.books_checked_at_ms = Some(chrono::Utc::now().timestamp_millis() - 2 * 3_600_000);
+		let html = render_books(vec![stale, books_channel("62", Some("ok"), 0, None)]);
+		assert_eq!(html.matches(">Not checked</span>").count(), 1);
+		assert_eq!(html.matches(">Books OK</span>").count(), 1, "only the recent check reads as OK");
+		assert!(html.contains("Last checked 2 hours ago: Books OK"));
 	}
 
 	use sc_rest_client::ldk_server_grpc::permissions::{INVOICE_PERMISSIONS, READONLY_PERMISSIONS};

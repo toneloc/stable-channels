@@ -68,6 +68,9 @@ pub struct StableChannelInfo {
 	/// Which figure the gap is: balance (the user holds less than the books), backing (the stable part stands above them) or surplus (the user holds more than the books); None without one, or when the check did not record it.
 	#[prost(string, optional, tag = "16")]
 	pub books_gap_kind: ::core::option::Option<::prost::alloc::string::String>,
+	/// Unix milliseconds of the books' last check; a pass writes it again at least every ten minutes, so an older one means the books are no longer checked. None before the first check.
+	#[prost(int64, optional, tag = "17")]
+	pub books_checked_at_ms: ::core::option::Option<i64>,
 }
 
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -460,6 +463,7 @@ mod tests {
 			books_gap_sats: Some(20_000),
 			books_gap_since_ms: Some(1_764_200_000_000),
 			books_gap_kind: Some("backing".into()),
+			books_checked_at_ms: Some(1_764_200_060_000),
 			..Default::default()
 		};
 		assert_eq!(StableChannelInfo::decode(info.encode_to_vec().as_slice()).unwrap(), info);

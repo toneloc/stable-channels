@@ -1146,7 +1146,7 @@ async fn reconcile(
 }
 
 /// Run one event's handler under the manager lock, recording that it started only once the lock is held; also returns how long that record took.
-async fn dispatch<Marked>(
+pub(crate) async fn dispatch<Marked>(
     envelope: EventEnvelope,
     received_ms: Option<i64>,
     manager: &tokio::sync::Mutex<StableChannelManager>,
@@ -1311,7 +1311,7 @@ pub(crate) async fn dispatch_event(
                     }
                 }
                 // Safe to book directly: dispatch runs under lock_for_event, which has already saved any correction that would replace these books.
-                match mgr.settle_stability_top_up(ldk, payment_id, amount_msat, fee_paid_msat).await {
+                match mgr.settle_stability_top_up(payment_id, amount_msat, fee_paid_msat) {
                     Ok(crate::stable_manager::TopUpSettlement::NotOnTheWay) => {}
                     Ok(_) => settlement_handled = true,
                     Err(error) => {
@@ -1351,8 +1351,6 @@ pub(crate) async fn dispatch_event(
                         return DispatchOutcome::Reconcile;
                     },
                 }
-                // Raises the user's books by what arrived; a top-up was already booked by its claim above.
-                crate::stable_manager::StableChannelManager::book_lsp_payment(db, ldk, &mgr.books_reads, payment_id, amount_msat).await;
             }
             if !settlement_handled {
                 stable_channels::audit::audit_event(
@@ -1364,6 +1362,11 @@ pub(crate) async fn dispatch_event(
                         "direction": direction,
                     }),
                 );
+            }
+            // After main's writes and its record, the books keep what arrived with no LDK call, as the claim above kept a top-up, then book it with a listing made now; one undecided, or dropped while LDK answers, stays kept for the books pass.
+            if let Some(payment_id) = payment_id.as_deref() {
+                crate::stable_manager::StableChannelManager::keep_lsp_payment(db, payment_id, amount_msat);
+                mgr.book_kept_payment_now(ldk, payment_id).await;
             }
         },
         Some(EventVariant::PaymentFailed(e)) => {

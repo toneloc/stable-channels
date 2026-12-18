@@ -64,10 +64,10 @@ const SUCCESS_EVENTS: [&str; 6] = [
 	"PAYMENT_SUCCESSFUL",
 ];
 
-/// Routine housekeeping the owner does not need in a cross-channel feed (the Audit log still shows it).
 /// Books rows written for every booking or refusal, matching the daemon's `FEED_ROUTINE_EVENTS`; an older daemon still sends them, so they are filtered here too.
 const ROUTINE_BOOKS_EVENTS: &[&str] = &["BOOKED_BALANCE_ANCHORED", "BOOKED_BALANCE_CHANGED", "BOOKED_BALANCE_REFUSED", "BOOKED_BALANCE_CLOSED"];
 
+/// Routine housekeeping the owner does not need in a cross-channel feed (the Audit log still shows it).
 pub fn is_routine(entry: &HistoryEntry) -> bool {
 	// Healthy event-stream bookkeeping with no channel ref; a lossy or partial reconciliation stays visible.
 	let channel_less_infrastructure = |e: &ChannelLedgerEvent| {
@@ -422,7 +422,17 @@ fn describe(events: &[ChannelLedgerEvent], channel: &str, amount: Option<u64>, t
 		"SYNC_RETRY_BLOCKED" => (EntryKind::Sync, "Balance sync blocked: the channel cannot carry it".to_owned()),
 		"BOOKED_BALANCE_ANCHORED" => (EntryKind::Other, "Books started".to_owned()),
 		"BOOKED_BALANCE_CHANGED" => (EntryKind::Other, "Books updated".to_owned()),
-		"BOOKED_BALANCE_REFUSED" => (EntryKind::Other, "Payment kept off the books: the user had another channel".to_owned()),
+		"BOOKED_BALANCE_REFUSED" => {
+			let why = match detail(only)["refused"].as_str() {
+				Some("not_anchored") => ": it came before they started",
+				Some("books_closed") => ": it came after they closed",
+				Some("channel_ambiguous") => ": the user had another channel",
+				Some("channel_unlisted") => ": its channel was not listed",
+				Some("amount_unknown") => ": its amount is not known",
+				_ => "",
+			};
+			(EntryKind::Other, format!("Payment left off the books{why}"))
+		},
 		"BOOKED_BALANCE_CLOSED" => (EntryKind::Other, "Books closed".to_owned()),
 		"BOOKED_BALANCE_MISMATCH" => {
 			let d = detail(only);
@@ -548,7 +558,16 @@ mod tests {
 		let summary = |event: &str, detail: serde_json::Value| build_entries(&[ev(1, event, detail, &[("user_channel_id", "7")])], "7")[0].summary.clone();
 		assert_eq!(summary("BOOKED_BALANCE_ANCHORED", serde_json::json!({})), "Books started");
 		assert_eq!(summary("BOOKED_BALANCE_CHANGED", serde_json::json!({})), "Books updated");
-		assert_eq!(summary("BOOKED_BALANCE_REFUSED", serde_json::json!({})), "Payment kept off the books: the user had another channel");
+		for (refused, label) in [
+			("not_anchored", "Payment left off the books: it came before they started"),
+			("books_closed", "Payment left off the books: it came after they closed"),
+			("channel_ambiguous", "Payment left off the books: the user had another channel"),
+			("channel_unlisted", "Payment left off the books: its channel was not listed"),
+			("amount_unknown", "Payment left off the books: its amount is not known"),
+		] {
+			assert_eq!(summary("BOOKED_BALANCE_REFUSED", serde_json::json!({ "refused": refused })), label);
+		}
+		assert_eq!(summary("BOOKED_BALANCE_REFUSED", serde_json::json!({})), "Payment left off the books");
 		assert_eq!(summary("BOOKED_BALANCE_CLOSED", serde_json::json!({})), "Books closed");
 		assert_eq!(summary("BOOKED_BALANCE_MISMATCH", serde_json::json!({"effect": "log_only"})), "Balance below the books (logged only)");
 		assert_eq!(summary("BOOKED_BALANCE_MISMATCH", serde_json::json!({"effect": "log_only", "gap_kind": "balance"})), "Balance below the books (logged only)");

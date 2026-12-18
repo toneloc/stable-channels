@@ -261,7 +261,7 @@ pub async fn reconcile_event_history(
 /// dispatch resumes. This closes the fire-and-forget stream gap when SQLite rejected the original
 /// PaymentSuccessful write: a successful payment cannot remain reversible in our database.
 /// Top-ups booked on claim are not listed here; the manager resolves those with the cached books.
-async fn reconcile_pending_settlement_outcomes(
+pub(crate) async fn reconcile_pending_settlement_outcomes(
     ldk: &dyn LdkServerCalls,
     db: &Database,
 ) -> Result<(), String> {
@@ -293,6 +293,8 @@ async fn reconcile_pending_settlement_outcomes(
         } else {
             "inbound"
         };
+        // A payment to a user whose event was missed is kept for the books with no LDK call, before its row is marked, so books anchored meanwhile still wait on it; the next books pass books it before checking any channel.
+        crate::stable_manager::StableChannelManager::keep_lsp_payment(db, &payment_id, payment.amount_msat);
         db.mark_settlement_succeeded(
             &payment_id,
             payment.amount_msat,
@@ -302,15 +304,6 @@ async fn reconcile_pending_settlement_outcomes(
         .map_err(|error| {
             format!("failed to persist successful settlement {payment_id}: {error}")
         })?;
-        // A payment to a user whose event was missed reaches the books as its event would have booked it; without the manager, its listing has only its own budget.
-        crate::stable_manager::StableChannelManager::book_lsp_payment(
-            db,
-            ldk,
-            &crate::books::BooksReads::default(),
-            &payment_id,
-            payment.amount_msat,
-        )
-        .await;
     }
     Ok(())
 }

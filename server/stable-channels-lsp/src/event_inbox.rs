@@ -420,6 +420,16 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnect_or_a_drop_marker_is_held_too() {
+        // The reconcile each one runs can book a payment from the LSP.
+        for marker in [Entry::Connected, Entry::Dropped(3)] {
+            let inbox = Inbox::in_memory();
+            inbox.save(&[(marker.clone(), 0)]).unwrap();
+            assert!(inbox.holds_besides_forwards(false).unwrap() && inbox.holds_besides_forwards(true).unwrap(), "{marker:?}");
+        }
+    }
+
+    #[test]
     fn clearing_started_leaves_the_row_queued() {
         let inbox = Inbox::in_memory();
         inbox.save(&[(event("pay-0"), 0)]).unwrap();

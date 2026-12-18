@@ -19,7 +19,10 @@ const HELP_STABLE_USD: &str = "The USD value this channel is kept at.";
 const HELP_BACKING: &str = "Bitcoin that backs the USD target.";
 const HELP_ROLE: &str = "Whether this side is acting as the stable-value receiver or provider.";
 const HELP_NOTE: &str = "Your note for this channel. Don't put secrets here.";
-const HELP_BOOKS: &str = "How the LSP's books of the user's balance compare with the channel: Books OK when they agree, Checking while the user holds less than the books or the stable part is above them, Disagrees once a gap lasts, including money the books cannot name. The books only log; they change no payment.";
+const HELP_BOOKS: &str = "How the LSP's books of the user's balance compare with the channel: Books OK when they agree, Checking while the user holds less than the books or the stable part is above them, Disagrees once a gap lasts, including money the books cannot name, and Not checked when no check has been made for half an hour, with what the last one found. The books only log; they change no payment.";
+
+/// Books with no check for this long read as not checked; the daemon writes a check's time at least every ten minutes.
+const BOOKS_STALE_AFTER_MS: i64 = 30 * 60 * 1000;
 
 #[derive(Clone, PartialEq)]
 struct StableRow {
@@ -41,6 +44,8 @@ struct StableRow {
 	gap_sats: Option<u64>,
 	gap_since_ms: Option<i64>,
 	gap_kind: Option<String>,
+	/// When the books were last checked, in unix milliseconds; None before the first check, or from a daemon that does not say.
+	checked_at_ms: Option<i64>,
 }
 
 /// The Books column's badge and its tone; None until the books start.
@@ -51,6 +56,13 @@ fn books_badge(state: Option<&str>) -> Option<(&'static str, &'static str)> {
 		"paused" => Some(("Disagrees", "danger")),
 		_ => None,
 	}
+}
+
+/// What the last check found, once it is too old to stand for the books now; None while it is recent or its time is unknown.
+fn stale_line(state: Option<&str>, checked_at_ms: Option<i64>, now_ms: i64) -> Option<String> {
+	let checked_at_ms = checked_at_ms.filter(|at_ms| now_ms.saturating_sub(*at_ms) >= BOOKS_STALE_AFTER_MS)?;
+	let (found, _) = books_badge(state)?;
+	Some(format!("Last checked {}: {found}", crate::ledger::relative_timestamp(checked_at_ms)))
 }
 
 /// What a lasting gap is, and since when.
@@ -112,6 +124,7 @@ pub fn StableChannels() -> Element {
 				gap_sats: ch.books_gap_sats,
 				gap_since_ms: ch.books_gap_since_ms,
 				gap_kind: ch.books_gap_kind.clone(),
+				checked_at_ms: ch.books_checked_at_ms,
 			})
 			.collect()
 	});
@@ -217,6 +230,9 @@ fn StableRowView(row: StableRow) -> Element {
 	let drawer_id = row.user_channel_id.clone();
 	let edit_row = row.clone();
 	let paused_text = (row.books_state.as_deref() == Some("paused")).then(|| paused_line(row.gap_kind.as_deref(), row.gap_since_ms, row.gap_sats.unwrap_or(0)));
+	// Books no check has reached for a while show as such, with what the last check found.
+	let stale_text = stale_line(row.books_state.as_deref(), row.checked_at_ms, chrono::Utc::now().timestamp_millis());
+	let badge = books_badge(row.books_state.as_deref()).map(|badge| if stale_text.is_some() { ("Not checked", "muted") } else { badge });
 	rsx! {
 		tr { onclick: move |_| open_drawer(ctx, Drawer::Channel(drawer_id.clone())),
 			td { Peer { node_id: row.counterparty.clone() } }
@@ -252,10 +268,13 @@ fn StableRowView(row: StableRow) -> Element {
 				}
 			}
 			td {
-				match books_badge(row.books_state.as_deref()) {
+				match badge {
 					Some((text, tone)) => rsx! {
 						span { class: "amount", style: "align-items: flex-start;", title: row.booked_sats.map(|sats| format!("Books: {} sats", format_sats(sats))).unwrap_or_default(),
 							Pill { tone, "{text}" }
+							if let Some(line) = stale_text {
+								span { class: "amount-sub", style: "white-space: normal; max-width: 240px;", "{line}" }
+							}
 							if let Some(line) = paused_text {
 								span { class: "amount-sub", style: "white-space: normal; max-width: 240px;", "{line}" }
 							}
@@ -343,7 +362,18 @@ mod tests {
 			gap_sats: None,
 			gap_since_ms: None,
 			gap_kind: None,
+			checked_at_ms: None,
 		}
+	}
+
+	#[test]
+	fn books_read_as_not_checked_once_their_last_check_is_half_an_hour_old() {
+		let now_ms = 1_764_200_000_000;
+		assert_eq!(stale_line(Some("ok"), Some(now_ms - BOOKS_STALE_AFTER_MS + 1), now_ms), None, "a recent check stands");
+		assert_eq!(stale_line(Some("ok"), None, now_ms), None, "a time that is unknown is not taken as old");
+		let line = stale_line(Some("ok"), Some(now_ms - BOOKS_STALE_AFTER_MS), now_ms).unwrap();
+		assert!(line.starts_with("Last checked ") && line.ends_with(": Books OK"), "{line}");
+		assert_eq!(stale_line(None, Some(0), now_ms), None, "no books, nothing to show");
 	}
 
 	#[test]

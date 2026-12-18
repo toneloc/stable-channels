@@ -51,6 +51,18 @@ pub fn set_audit_ledger(database: Database) {
     *AUDIT_LEDGER.lock().unwrap() = Some(database);
 }
 
+#[cfg(test)]
+thread_local! {
+    // Ahead of the process-wide ledger, so a write a test leaves hung holds no other test.
+    static THREAD_LEDGER: std::cell::RefCell<Option<Database>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sends this thread's audit events to `database` alone.
+#[cfg(test)]
+pub(crate) fn set_thread_audit_ledger(database: Database) {
+    THREAD_LEDGER.with(|ledger| *ledger.borrow_mut() = Some(database));
+}
+
 /// Record one event: channel state changes go to the SQLite ledger and are then mirrored to
 /// JSONL; operational events go to JSONL only and come back with `event_id` 0, so a caller
 /// that needs a committed record can tell. A mirror error never changes the SQLite result.
@@ -66,6 +78,8 @@ pub fn record_event(event: &str, data: Value) -> rusqlite::Result<AppendOutcome>
     }
     let draft = LedgerEventDraft::from_audit_event(event, data.clone());
     let database = AUDIT_LEDGER.lock().unwrap().clone();
+    #[cfg(test)]
+    let database = THREAD_LEDGER.with(|ledger| ledger.borrow().clone()).or(database);
     let outcome = match database {
         Some(database) => match database.append_ledger_event(&draft) {
             Ok(outcome) => outcome,

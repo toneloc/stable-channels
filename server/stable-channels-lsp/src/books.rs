@@ -47,10 +47,15 @@ pub async fn forwarding_totals(
 /// The longest the books wait on LDK in one tick or one event, so a slow node holds up main's next work by no more than this.
 pub(crate) const BOOKS_READ_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The books-only LDK reads: each is cut off at its budget, and once one runs out the reads an event makes are skipped until a tick's read succeeds, whose catch-up books the counted forwards from the totals.
-#[derive(Default)]
+/// How old a saved check may grow before a check that changed nothing writes its time again, so readers can tell books that are no longer checked; the GUI shows books unchecked for three of these as not checked.
+pub(crate) const BOOKS_CHECK_REFRESH_MS: i64 = 10 * 60 * 1000;
+
+/// The books-only LDK reads, each made only after main's writes for the same step: each is cut off at its budget, and once one runs out the reads an event makes are skipped until a tick's read succeeds, whose catch-up books the counted forwards from the totals. A clone shares the same state.
+#[derive(Default, Clone)]
 pub(crate) struct BooksReads {
-    ran_out: std::sync::atomic::AtomicBool,
+    ran_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When each payment from the LSP was last asked about, by a count that only grows, so a pass that cannot ask them all asks those asked longest ago first.
+    asked: std::sync::Arc<std::sync::Mutex<(u64, std::collections::HashMap<String, u64>)>>,
 }
 
 impl BooksReads {
@@ -80,13 +85,32 @@ impl BooksReads {
     pub(crate) fn tick_read_succeeded(&self) {
         self.ran_out.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+
+    /// Notes that LDK is asked about payment `payment_id` now.
+    pub(crate) fn asking(&self, payment_id: &str) {
+        let mut asked = self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        asked.0 += 1;
+        let count = asked.0;
+        asked.1.insert(payment_id.to_owned(), count);
+    }
+
+    /// Forgets payment `payment_id`, which needs no more asking.
+    pub(crate) fn done_asking(&self, payment_id: &str) {
+        self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1.remove(payment_id);
+    }
+
+    /// Puts the payments never asked about first, then those asked longest ago, keeping their order otherwise.
+    pub(crate) fn oldest_asked_first(&self, payments: &mut [stable_channels::db::LspMoneyPayment]) {
+        let asked = self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        payments.sort_by_key(|payment| payment.payment_id.as_ref().and_then(|id| asked.1.get(id).copied()));
+    }
 }
 
 /// More rows than this saved in the inbox leave the books to a later tick, so a backlog is not read under the locks each tick.
 pub(crate) const BOOKS_INBOX_ROWS_LIMIT: usize = 10_000;
 
-/// Pay-backs still to be applied that the books add up at most, the page the stability retry applies each tick; with more, their sum is unknown.
-pub(crate) const PAY_BACKS_TO_APPLY_LIMIT: usize = 32;
+/// Pay-backs pending on one channel that the books add up at most, so a channel with many is not read in full under the lock; with more, their sum is unknown.
+pub(crate) const PAY_BACKS_TO_APPLY_LIMIT: usize = 64;
 
 pub(crate) const BOOKS_TOLERANCE_MSAT: u64 = 5_000;
 pub(crate) const BOOKS_SIGHTINGS_TO_PAUSE: u8 = 2;
@@ -186,11 +210,11 @@ pub(crate) struct Explained {
     pub above: bool,
 }
 
-/// Whether the books stand above the live balance, and whether the backing stands above both, each beyond what the operator kept of it: each is a gap below.
-pub(crate) fn gaps_below(booked_msat: u64, live: LiveUserBalance, accepted_gap_msat: u64, accepted_backing_gap_msat: u64, backing_msat: u64) -> (bool, bool) {
+/// Whether the books stand above the live balance, and whether the backing stands above both: each is a gap below.
+pub(crate) fn gaps_below(booked_msat: u64, live: LiveUserBalance, backing_msat: u64) -> (bool, bool) {
     let tol = BOOKS_TOLERANCE_MSAT;
-    let books_above_live = booked_msat.saturating_sub(accepted_gap_msat) > live.high_msat.saturating_add(tol);
-    let backing_above_books = backing_msat.saturating_sub(accepted_backing_gap_msat) > booked_msat.max(live.high_msat).saturating_add(tol);
+    let books_above_live = booked_msat > live.high_msat.saturating_add(tol);
+    let backing_above_books = backing_msat > booked_msat.max(live.high_msat).saturating_add(tol);
     (books_above_live, backing_above_books)
 }
 
@@ -204,7 +228,7 @@ pub(crate) fn check_books(
     now_ms: i64,
 ) -> (BooksCheck, Option<Transition>) {
     let tol = BOOKS_TOLERANCE_MSAT;
-    let (books_above_live, backing_above_books) = gaps_below(booked_msat, live, prev.accepted_gap_msat, prev.accepted_backing_gap_msat, backing_msat);
+    let (books_above_live, backing_above_books) = gaps_below(booked_msat, live, backing_msat);
     let below = books_above_live || backing_above_books;
     let above = !below && live.low_msat > booked_msat.saturating_add(tol);
     let direction = if below {
@@ -233,9 +257,6 @@ pub(crate) fn check_books(
         Some(_) if same => prev.sightings.saturating_add(1),
         Some(_) => 1,
     };
-    let accepted_gap_msat = if live.high_msat.saturating_add(tol) >= booked_msat { 0 } else { prev.accepted_gap_msat };
-    // A backing the books or balance hold, zero included, leaves nothing to keep.
-    let accepted_backing_gap_msat = if booked_msat.max(live.high_msat).saturating_add(tol) >= backing_msat { 0 } else { prev.accepted_backing_gap_msat };
     // A pause lasts while its gap keeps its direction, or one that cannot be read, whether or not a sighting counts.
     let still_paused = prev.state == CheckState::Paused && direction.is_some() && prev.direction.is_none_or(|prev| Some(prev) == direction);
 
@@ -274,8 +295,6 @@ pub(crate) fn check_books(
         gap_msat,
         first_seen_ms,
         sightings,
-        accepted_gap_msat,
-        accepted_backing_gap_msat,
         checked_at_ms: Some(now_ms),
         gap_kind,
         // The caller records the books' own figure, which `booked_msat` here may include queued forwards in.
@@ -367,7 +386,7 @@ pub(crate) fn user_side_rose_by(booked_before_msat: u64, live_user_msat: u64, de
     moved_by(live_user_msat.saturating_sub(booked_before_msat), delta_msat, on_the_way_msat)
 }
 
-/// Whether a change in channel value of `change_sats` is the LSP's queued splice-in of `queued_sats` alone. In both pins LDK adds that amount plus a drift: BDK's fee less LDK's own estimate (+2 sats in ldk-node's test), and change under its 294-sat P2WPKH dust limit plus that change's fee, which the splice allowance holds up to about 40 sat/vB.
+/// Whether a change in channel value of `change_sats` is the LSP's queued splice-in of `queued_sats` alone. In both pins LDK adds that amount plus a drift: BDK's fee less LDK's own estimate (+2 sats in ldk-node's test), and change under its 294-sat P2WPKH dust limit plus that change's fee, which the 1,660-sat splice allowance holds up to about 44 sat/vB: (1,660 - 293 - 2) sats over a 31-vB change output.
 pub(crate) fn lsp_splice_in_alone(change_sats: i64, queued_sats: u64) -> bool {
     let drift_sats = i128::from(change_sats) - i128::from(queued_sats);
     (0..=i128::from(SPLICE_ALLOWANCE_MSAT / 1000)).contains(&drift_sats)
@@ -559,6 +578,28 @@ mod tests {
     #[test]
     fn catch_up_never_moves_the_cursor_back() {
         assert!(catch_up(cur(6_000, 1, 0, 0), cur(10_000, 2, 0, 0), cur(5_000, 1, 0, 0)).is_none());
+        assert!(catch_up(cur(0, 0, 6_000, 1), cur(0, 0, 10_000, 2), cur(0, 0, 5_000, 1)).is_none());
+        // Totals whose counts trail the cursor's move its amounts on and keep its counts.
+        let caught = catch_up(cur(1_000, 3, 6_000, 4), cur(2_000, 2, 9_000, 3), ForwardCursor::default()).unwrap();
+        assert_eq!((caught.spent_msat, caught.received_msat, caught.cursor), (1_000, 3_000, cur(2_000, 3, 9_000, 4)));
+    }
+
+    #[test]
+    fn a_forward_moves_the_count_by_one_at_most_and_never_back() {
+        assert_eq!(book_forward_event(cur(1_000, 3, 0, 0), Some(cur(12_000, 5, 0, 0)), ForwardSide::OutOfUser, 10_500), (10_500, cur(11_500, 4, 0, 0)));
+        // Totals whose count has not moved, or trails the cursor's, keep the cursor's count.
+        assert_eq!(book_forward_event(cur(1_000, 3, 0, 0), Some(cur(12_000, 3, 0, 0)), ForwardSide::OutOfUser, 10_500).1.spent_count, 3);
+        assert_eq!(book_forward_event(cur(0, 0, 1_000, 3), Some(cur(0, 0, 12_000, 2)), ForwardSide::IntoUser, 10_500).1.received_count, 3);
+    }
+
+    #[test]
+    fn a_sighting_a_payment_explains_keeps_the_count_so_far() {
+        let l = live(40_000_000, 40_000_000);
+        let (c1, _) = check_books(50_000_000, l, 0, Explained::default(), &BooksCheck::default(), 1);
+        let (c2, t2) = check_books(50_000_000, l, 0, Explained { below: true, above: false }, &c1, 2);
+        assert_eq!((c2.state, c2.sightings, t2), (CheckState::Watching, 1, None));
+        let (c3, t3) = check_books(50_000_000, l, 0, Explained::default(), &c2, 3);
+        assert_eq!((c3.state, t3), (CheckState::Paused, Some(Transition::Paused)));
     }
 
     #[test]
@@ -627,16 +668,6 @@ mod tests {
         let (c, t) = check_books(50_000_000, live(70_000_000, 70_000_000), 0, Explained::default(), &prev, 9);
         assert_eq!((c.state, c.direction, c.sightings, t), (CheckState::Ok, Some(GapDirection::Above), 1, Some(Transition::Cleared)));
         assert_eq!(c.first_seen_ms, Some(9));
-    }
-
-    #[test]
-    fn an_accepted_gap_is_not_reported_until_it_grows() {
-        let prev = BooksCheck { accepted_gap_msat: 10_000_000, ..Default::default() };
-        let (c, t) = check_books(50_000_000, live(40_000_000, 40_000_000), 0, Explained::default(), &prev, 1);
-        assert_eq!((c.state, t), (CheckState::Ok, None));
-        assert_eq!(c.accepted_gap_msat, 10_000_000);
-        let (c, t) = check_books(52_000_000, live(40_000_000, 40_000_000), 0, Explained::default(), &prev, 1);
-        assert_eq!((c.state, t), (CheckState::Watching, Some(Transition::Watching)));
     }
 
     #[test]
@@ -897,7 +928,7 @@ mod tests {
         assert_eq!((c1.state, c1.direction, c1.gap_msat, t1), (CheckState::Watching, Some(GapDirection::Below), 20_000_000, Some(Transition::Watching)));
         let (c2, t2) = check_books(30_000_000, l, 50_000_000, Explained::default(), &c1, 2);
         assert_eq!((c2.state, t2), (CheckState::Paused, Some(Transition::Paused)));
-        assert_eq!(gaps_below(30_000_000, l, 0, 0, 50_000_000), (false, true));
+        assert_eq!(gaps_below(30_000_000, l, 50_000_000), (false, true));
         // A balance that holds the backing covers it: what the books lack is a surplus.
         let (c, _) = check_books(30_000_000, live(50_000_000, 50_000_000), 50_000_000, Explained::default(), &BooksCheck::default(), 1);
         assert_eq!(c.direction, Some(GapDirection::Above));
@@ -907,35 +938,6 @@ mod tests {
         // Backing within the tolerance of the books is no gap.
         let (c, _) = check_books(30_000_000, l, 30_005_000, Explained::default(), &BooksCheck::default(), 1);
         assert_eq!((c.state, c.direction), (CheckState::Ok, None));
-    }
-
-    #[test]
-    fn an_accepted_backing_gap_is_not_reported_until_it_grows() {
-        // The operator kept books of 30,000 sats that match the balance, under 50,000 sats of backing.
-        let l = live(30_000_000, 30_000_000);
-        let prev = BooksCheck { accepted_backing_gap_msat: 20_000_000, ..Default::default() };
-        assert_eq!(gaps_below(30_000_000, l, 0, 20_000_000, 50_000_000), (false, false));
-        let (c, t) = check_books(30_000_000, l, 50_000_000, Explained::default(), &prev, 1);
-        assert_eq!((c.state, c.direction, c.accepted_backing_gap_msat, t), (CheckState::Ok, None, 20_000_000, None));
-        let (c, _) = check_books(30_000_000, l, 50_005_000, Explained::default(), &prev, 1);
-        assert_eq!(c.state, CheckState::Ok, "within the tolerance of what was kept");
-        let (c, t) = check_books(30_000_000, l, 50_006_000, Explained::default(), &prev, 1);
-        assert_eq!((c.state, c.direction, c.gap_msat, t), (CheckState::Watching, Some(GapDirection::Below), 20_006_000, Some(Transition::Watching)));
-        // Once the balance holds the backing, nothing is left to keep.
-        let (c, _) = check_books(30_000_000, live(50_000_000, 50_000_000), 50_000_000, Explained::default(), &prev, 1);
-        assert_eq!(c.accepted_backing_gap_msat, 0);
-    }
-
-    #[test]
-    fn a_backing_that_drops_to_zero_clears_the_backing_gap_kept() {
-        // The operator kept books of 30,000 sats under 50,000 sats of backing, and the user then sells it all.
-        let l = live(30_000_000, 30_000_000);
-        let prev = BooksCheck { accepted_backing_gap_msat: 20_000_000, ..Default::default() };
-        let (c, t) = check_books(30_000_000, l, 0, Explained::default(), &prev, 1);
-        assert_eq!((c.state, c.accepted_backing_gap_msat, t), (CheckState::Ok, 0, None), "any balance holds no backing");
-        // A backing taken on later is held to the books in full.
-        let (c, _) = check_books(30_000_000, l, 50_000_000, Explained::default(), &c, 2);
-        assert_eq!((c.state, c.direction, c.gap_msat), (CheckState::Watching, Some(GapDirection::Below), 20_000_000));
     }
 
     #[test]
