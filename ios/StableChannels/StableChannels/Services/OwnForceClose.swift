@@ -301,7 +301,7 @@ actor OwnForceClose {
 
     /// ldk-node's channel monitors and their pending updates, read in one query.
     static func readMonitors(dataDir: URL) throws -> [StoredValue] {
-        let path = dataDir.appendingPathComponent("ldk_node_data.sqlite").path
+        let path = dataDir.appendingPathComponent(LdkDbMaintenance.databaseFilename).path
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
         guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
