@@ -40,7 +40,7 @@ image = { version = "0.24", optional = true }
 # backend HTTP API stack 
 anyhow = "1.0"
 axum  = { version = "0.8", features = ["json"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 once_cell = "1.19"
 
 # APNs push notifications

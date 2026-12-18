@@ -1136,6 +1136,8 @@ pub const OPERATIONAL_EVENTS: &[&str] = &[
     // Event-stream transport; EVENT_STREAM_GAP_STARTED, EVENT_STREAM_GAP_CLOSED and RECONCILIATION_RESULT are the durable records.
     "EVENT_STREAM_CONNECTED", "EVENT_STREAM_CONNECT_FAILED", "EVENT_STREAM_DISCONNECTED", "RECONCILIATION_STARTED",
     "EVENT_BUFFER_FULL",
+    // One row per pending settlement per pass while LDK Server cannot answer; RECONCILIATION_SCOPE_FAILED names the first and is the durable record.
+    "RECONCILIATION_SETTLEMENT_LOOKUP_FAILED",
     // Price-feed transport.
     "WEBSOCKET_DISCONNECTED",
     // Per-tick and per-attempt traces whose outcome is recorded elsewhere, transport, and UI.
