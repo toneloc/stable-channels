@@ -527,18 +527,19 @@ class AppState {
         ud?.removeObject(forKey: BalanceCacheKey.pendingTxids)
     }
 
-    var totalBalanceUSD: Double {
-        guard btcPrice > 0 else {
-            return stableUSD
-        }
-        let btcUSD = BitcoinUnits.usd(sats: totalBalanceSats, price: btcPrice)
-        if btcUSD > 0 {
-            return btcUSD
-        }
-        if stableChannel.stableReceiverBTC.sats > 0 {
-            return BitcoinUnits.usd(sats: stableChannel.stableReceiverBTC.sats, price: btcPrice)
-        }
-        return stableUSD
+    /// Home can show the saved channel balance before the node reports its balances.
+    var displayBalanceSats: UInt64 {
+        let total = totalBalanceSats
+        return total > 0 ? total : stableChannel.stableReceiverBTC.sats
+    }
+
+    /// Without a quote the dollar value of a nonzero BTC balance is unknown.
+    var totalBalanceUSD: Double? {
+        let sats = displayBalanceSats
+        guard sats > 0 else { return stableUSD }
+        let price = btcPrice
+        guard price.isFinite, price > 0 else { return nil }
+        return BitcoinUnits.usd(sats: sats, price: price)
     }
 
     var stableUSD: Double { stableChannel.expectedUSD.amount }

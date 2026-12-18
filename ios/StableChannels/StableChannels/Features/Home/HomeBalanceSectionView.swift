@@ -5,27 +5,22 @@ struct HomeBalanceSectionView: View {
     @Binding var showBTC: Bool
     let flashScale: CGFloat
 
-    private var displaySats: UInt64 {
-        appState.totalBalanceSats > 0
-            ? appState.totalBalanceSats
-            : appState.stableChannel.stableReceiverBTC.sats
-    }
-
-    private var displayUSD: Double {
-        if appState.totalBalanceUSD > 0 {
-            return appState.totalBalanceUSD
+    @ViewBuilder
+    private func usdLabel(_ amount: Double?, font: Font, color: Color) -> some View {
+        if let amount {
+            RollingDigitLabel(text: amount.usdFormatted, value: amount, font: font, baseColor: color)
+        } else {
+            Text(String(localized: "label_dash", defaultValue: "—"))
+                .font(font)
+                .foregroundStyle(.secondary)
         }
-        if appState.btcPrice > 0 && displaySats > 0 {
-            return BitcoinUnits.usd(sats: displaySats, price: appState.btcPrice)
-        }
-        return appState.stableUSD
-    }
-
-    private var hasBalance: Bool {
-        displayUSD > 0 || displaySats > 0
     }
 
     var body: some View {
+        let displaySats = appState.displayBalanceSats
+        let displayUSD = appState.totalBalanceUSD
+        let hasBalance = displaySats > 0 || (displayUSD ?? 0) > 0
+
         VStack(spacing: 4) {
             Text(String(localized: "label_total_balance", defaultValue: "Total Balance"))
                 .font(.caption)
@@ -52,19 +47,13 @@ struct HomeBalanceSectionView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                RollingDigitLabel(
-                    text: displayUSD.usdFormatted,
-                    value: displayUSD,
-                    font: .caption,
-                    baseColor: .secondary
-                )
+                usdLabel(displayUSD, font: .caption, color: .secondary)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    RollingDigitLabel(
-                        text: displayUSD.usdFormatted,
-                        value: displayUSD,
+                    usdLabel(
+                        displayUSD,
                         font: .system(size: 42, weight: .bold, design: .rounded),
-                        baseColor: appState.paymentFlash ? .green : .primary
+                        color: appState.paymentFlash ? .green : .primary
                     )
                     Text(String(localized: "label_usd", defaultValue: "USD"))
                         .font(.system(size: 18, weight: .semibold, design: .rounded))
