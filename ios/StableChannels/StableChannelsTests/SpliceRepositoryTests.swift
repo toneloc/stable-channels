@@ -104,7 +104,7 @@ final class SpliceRepositoryTests: XCTestCase {
     }
 
     func testNegotiationNeverStampsFailedRow() throws {
-        // A failed initiation row (native call threw) followed by a fresh
+        // A failed negotiation followed by a fresh
         // pending initiation row. The stamp must land on the pending row and
         // must never resurrect the failed one.
         try recordPendingSplice()
@@ -216,7 +216,7 @@ final class SpliceRepositoryTests: XCTestCase {
     }
 
     func testExplicitlyFailedRowIsNotRecoveredEvenAfterExpiryWindow() throws {
-        // Explicit failure (native throw / spliceNegotiationFailed) is
+        // An explicit spliceNegotiationFailed event is
         // terminal, unlike the passive expiry sweep: aging the row changes
         // nothing, and a late stamp must not resurrect it.
         try recordPendingSplice()
@@ -592,6 +592,57 @@ final class SpliceFailureRecoveryTests: XCTestCase {
 
     private func rowStatus(_ id: Int64) throws -> String? {
         try db.rawSQL.query("SELECT status FROM payments WHERE id = ?", params: [.integer(id)]).first?.string(0)
+    }
+
+    private func operationIds() throws -> [Int64] {
+        try db.rawSQL.query("SELECT payment_row_id FROM splice_operations ORDER BY payment_row_id").map { $0.int64(0) }
+    }
+
+    func testRejectedSpliceOutDiscardsOnlyItsOwnPaymentAndOperation() throws {
+        try app.beginSpliceOut(amountSats: 50_000, address: "bc1qtest", channel: channel)
+        let rejected = try XCTUnwrap(app.pendingSplice?.rowId)
+        let other = try recordLeftoverSpliceOut()
+
+        enum Rejection: Error { case offline }
+        XCTAssertThrowsError(try app.startLockedSplice { throw Rejection.offline })
+        XCTAssertFalse(app.isSweeping)
+        XCTAssertNil(app.pendingSplice)
+        XCTAssertNil(try rowStatus(rejected))
+        XCTAssertFalse(SpliceStartService(spliceRepo: db.spliceRepo).failed(rowId: nil))
+        XCTAssertEqual(try rowStatus(other), "pending")
+        XCTAssertEqual(try operationIds(), [other])
+    }
+
+    func testRejectedMoveDiscardsPaymentAndOperation() throws {
+        let start = SpliceStartService(spliceRepo: db.spliceRepo)
+        let id = try start.record(SpliceStartRequest(
+            paymentType: .spliceIn, amountSats: 50_000, price: 50_000, channel: channel
+        ))
+        XCTAssertTrue(start.failed(rowId: id))
+        XCTAssertNil(try rowStatus(id))
+        XCTAssertTrue(try operationIds().isEmpty)
+    }
+
+    func testRejectedStartPreservesTxidEventAndLspClaims() throws {
+        let held = try recordLeftoverSpliceOut()
+        try recordLspSplice()
+        let bound = try recordLeftoverSpliceOut()
+        try db.rawSQL.execute("UPDATE payments SET txid = 'bound' WHERE id = ?", params: [.integer(bound)])
+        let claimed = try recordLeftoverSpliceOut()
+        try db.rawSQL.execute(
+            """
+            INSERT INTO splice_events (event_key, event_type, user_channel_id, channel_id, payment_row_id)
+            VALUES ('receipt', 'ready', '7', 'channel', ?)
+            """,
+            params: [.integer(claimed)]
+        )
+
+        let start = SpliceStartService(spliceRepo: db.spliceRepo)
+        for id in [held, bound, claimed] {
+            XCTAssertFalse(start.failed(rowId: id))
+            XCTAssertEqual(try rowStatus(id), "pending")
+        }
+        XCTAssertEqual(try operationIds(), [held, bound, claimed])
     }
 
     func testAFailedNegotiationOfTheAppsOwnMoveStillFailsItsRow() throws {
