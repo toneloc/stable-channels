@@ -562,7 +562,7 @@ impl StableChannelManager {
             .position(|sc| sc.user_channel_id == uid)
         else {
             self.pending_book_updates.remove(&uid);
-            self.pending_splices.remove(&uid);
+            self.forget_waiting_splice(uid, pending.context);
             return true;
         };
         let sc = &pending.proposed;
@@ -591,7 +591,7 @@ impl StableChannelManager {
         }
         self.stable_channels[idx] = pending.proposed;
         self.pending_book_updates.remove(&uid);
-        self.pending_splices.remove(&uid);
+        self.forget_waiting_splice(uid, pending.context);
         // The backstop already left its check as the saved books need it.
         if pending.context != "backstop" {
             self.spend_debounce.remove(&uid);
@@ -603,6 +603,80 @@ impl StableChannelManager {
             self.startup_sync_pending.insert(uid);
         }
         true
+    }
+
+    /// Keeps a splice lock waiting until it is booked: in memory for the retries, and in sqlite so a
+    /// restart still books it. Each retry notes the lock again; only a new lock or funding is written.
+    /// A failed write is audited and the lock still waits in memory, as it did before it was saved.
+    fn note_waiting_splice(&mut self, uid: u128, funding_txo: Option<&str>) {
+        let funding_txo = funding_txo.map(str::to_owned);
+        if self
+            .pending_splices
+            .insert(uid, funding_txo.clone())
+            .as_ref()
+            == Some(&funding_txo)
+        {
+            return;
+        }
+        if let Err(error) = self.db.save_pending_splice_lock(
+            &uid.to_string(),
+            funding_txo.as_deref(),
+            Self::unix_time_secs(),
+        ) {
+            tracing::error!("[splice] waiting lock save failed for {}: {}", uid, error);
+            stable_channels::audit::audit_event(
+                "DB_WRITE_FAILED",
+                serde_json::json!({
+                    "op": "save_pending_splice_lock", "context": "handle_channel_ready_splice",
+                    "user_channel_id": uid.to_string(), "funding_txo": funding_txo, "error": error.to_string(),
+                }),
+            );
+        }
+    }
+
+    /// Drops a waiting splice lock that was booked or whose channel is gone, from memory and sqlite.
+    /// A row whose delete fails is audited; after a restart it is taken back and booked again under
+    /// the same dedup key, or dropped if its channel is no longer tracked.
+    fn forget_waiting_splice(&mut self, uid: u128, context: &str) {
+        if self.pending_splices.remove(&uid).is_none() {
+            return;
+        }
+        if let Err(error) = self.db.delete_pending_splice_lock(&uid.to_string()) {
+            tracing::error!("[splice] waiting lock delete failed for {}: {}", uid, error);
+            stable_channels::audit::audit_event(
+                "DB_WRITE_FAILED",
+                serde_json::json!({
+                    "op": "delete_pending_splice_lock", "context": context,
+                    "user_channel_id": uid.to_string(), "error": error.to_string(),
+                }),
+            );
+        }
+    }
+
+    /// At the first load after a restart, takes back the splice locks that were still waiting, so the
+    /// next retry books them as it would have without the restart. A lock on a channel no longer
+    /// tracked is dropped, as a close or a vanished channel would have dropped it.
+    fn take_back_waiting_splices(&mut self, waiting: Vec<(String, Option<String>)>) {
+        for (user_channel_id, funding_txo) in waiting {
+            let tracked = parse_user_channel_id(&user_channel_id).filter(|uid| {
+                self.stable_channels
+                    .iter()
+                    .any(|sc| sc.user_channel_id == *uid)
+            });
+            if let Some(uid) = tracked {
+                self.pending_splices.insert(uid, funding_txo);
+                continue;
+            }
+            if let Err(error) = self.db.delete_pending_splice_lock(&user_channel_id) {
+                stable_channels::audit::audit_event(
+                    "DB_WRITE_FAILED",
+                    serde_json::json!({
+                        "op": "delete_pending_splice_lock", "context": "reconcile",
+                        "user_channel_id": user_channel_id, "error": error.to_string(),
+                    }),
+                );
+            }
+        }
     }
 
     async fn retry_pending_reconciliations(
@@ -1629,7 +1703,7 @@ impl StableChannelManager {
                 },
             };
         if let Some(t) = target {
-            self.pending_splices.remove(&t);
+            self.forget_waiting_splice(t, "handle_channel_closed");
             self.pending_book_updates.remove(&t);
             self.stability_throttle.remove(&t);
             self.spend_debounce.remove(&t);
@@ -1746,6 +1820,26 @@ impl StableChannelManager {
                 return;
             }
         };
+        // The first load after a restart takes back the splice locks still waiting to be booked; a
+        // loaded list already holds them in memory. Unreadable, the list stays unloaded, as above.
+        let waiting_splices = if self.hydrated {
+            Vec::new()
+        } else {
+            match self.db.list_pending_splice_locks() {
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::error!(
+                        "[stable] reconcile: db.list_pending_splice_locks failed: {}",
+                        e
+                    );
+                    stable_channels::audit::audit_event(
+                        "DB_READ_FAILED",
+                        serde_json::json!({ "op": "list_pending_splice_locks", "context": "reconcile", "error": e.to_string() }),
+                    );
+                    return;
+                }
+            }
+        };
 
         // Rebuild the in-memory Vec from the persisted records joined with the live snapshot.
         let mut rebuilt: Vec<StableChannel> = Vec::new();
@@ -1841,6 +1935,8 @@ impl StableChannelManager {
         }
 
         self.stable_channels = rebuilt;
+        // Before the startup SYNCs below, so a channel whose splice still waits holds its SYNC as before the restart.
+        self.take_back_waiting_splices(waiting_splices);
         self.hydrated = true;
         self.reconcile_wanted = reconcile_wanted;
         info!(
@@ -3846,11 +3942,10 @@ impl StableChannelManager {
             .iter()
             .position(|sc| sc.user_channel_id == uid)
         else {
-            self.pending_splices.remove(&uid);
+            self.forget_waiting_splice(uid, "handle_channel_ready_splice");
             return;
         };
-        self.pending_splices
-            .insert(uid, funding_txo.map(str::to_owned));
+        self.note_waiting_splice(uid, funding_txo);
         if btc_price <= 0.0 {
             return;
         }
@@ -8757,6 +8852,291 @@ pub(crate) mod tests {
         );
         assert!(mgr.pending_splices.is_empty());
         assert!(mgr.stable_channels.is_empty());
+    }
+
+    const WAITING_SPLICE_TXO: &str = "waiting-splice:0";
+
+    /// A $50 channel backed by 50,000 sats at $100k, its records going to the manager's ledger.
+    async fn fifty_dollar_channel_on_record() -> (StableChannelManager, FakeLdkServer) {
+        let mut mgr = make_manager();
+        stable_channels::audit::set_audit_ledger((*mgr.db).clone());
+        let ldk = FakeLdkServer::new(vec![make_channel(
+            CHANNEL_ID_HEX,
+            USER_CHANNEL_ID_DECIMAL,
+            COUNTERPARTY_HEX,
+            100_000,
+            50_000_000,
+            true,
+        )]);
+        assert!(
+            mgr.edit_stable_channel(
+                CHANNEL_ID_HEX,
+                Some(50.0),
+                None,
+                &ldk as &dyn LdkServerCalls,
+                100_000.0
+            )
+            .await
+            .ok
+        );
+        (mgr, ldk)
+    }
+
+    /// The channel's splice locks while it cannot be booked yet: with no fresh price, or with the node not listing channels.
+    async fn lock_splice_unbooked(
+        mgr: &mut StableChannelManager,
+        ldk: &FakeLdkServer,
+        node_lists_channels: bool,
+    ) {
+        ldk.list_channels_fails
+            .store(!node_lists_channels, Ordering::SeqCst);
+        let price = if node_lists_channels { 0.0 } else { 100_000.0 };
+        mgr.handle_channel_ready(
+            CHANNEL_ID_HEX.to_owned(),
+            USER_CHANNEL_ID_DECIMAL.to_owned(),
+            Some(WAITING_SPLICE_TXO.to_owned()),
+            ldk,
+            price,
+        )
+        .await;
+        ldk.list_channels_fails.store(false, Ordering::SeqCst);
+        assert_eq!(mgr.pending_splices.len(), 1);
+    }
+
+    fn channel_ready_splices(events: &[(String, serde_json::Value)]) -> Vec<&serde_json::Value> {
+        events
+            .iter()
+            .filter(|(name, _)| name == "CHANNEL_READY_SPLICE")
+            .map(|(_, data)| data)
+            .collect()
+    }
+
+    fn event_names(events: &[(String, serde_json::Value)]) -> Vec<&str> {
+        events.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// The daemon restarts while the lock waits, then loads the list and ticks with a price: the lock is
+    /// booked once, and the channel's SYNC waits for it, as it would have without the restart.
+    async fn waiting_splice_lock_is_booked_after_a_restart(node_lists_channels: bool) {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let (mut mgr, ldk) = fifty_dollar_channel_on_record().await;
+        stable_channels::audit::enable_test_capture();
+        lock_splice_unbooked(&mut mgr, &ldk, node_lists_channels).await;
+        let syncs_before_restart = ldk.sends.lock().unwrap().len();
+
+        let mut mgr = restarted(&mgr);
+        mgr.reconcile_from_grpc(&ldk, 100_000.0).await;
+        let syncs_at_startup = ldk.sends.lock().unwrap().len() - syncs_before_restart;
+        mgr.run_tick(&ldk, &test_push(&mgr), 100_000.0).await;
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+
+        let ready = channel_ready_splices(&events);
+        assert_eq!(
+            ready.len(),
+            1,
+            "the waiting splice lock must be recorded after a restart, events: {:?}",
+            event_names(&events)
+        );
+        assert_eq!(ready[0]["funding_txo"], WAITING_SPLICE_TXO);
+        assert_eq!(
+            ready[0]["dedup_key"],
+            format!("lsp:channel-ready-splice:{USER_CHANNEL_ID_DECIMAL}:{WAITING_SPLICE_TXO}")
+        );
+        assert_eq!(
+            syncs_at_startup, 0,
+            "the waiting lock holds the channel's SYNC, as before the restart"
+        );
+        assert_eq!(
+            ldk.sends.lock().unwrap().len() - syncs_before_restart,
+            1,
+            "the SYNC goes once the lock is booked"
+        );
+        assert!(mgr.pending_splices.is_empty());
+        assert!(
+            mgr.db.list_pending_splice_locks().unwrap().is_empty(),
+            "booked, so no longer waiting"
+        );
+    }
+
+    #[tokio::test]
+    async fn splice_lock_waiting_for_a_price_is_booked_after_a_restart() {
+        waiting_splice_lock_is_booked_after_a_restart(true).await;
+    }
+
+    #[tokio::test]
+    async fn splice_lock_waiting_for_the_channel_list_is_booked_after_a_restart() {
+        waiting_splice_lock_is_booked_after_a_restart(false).await;
+    }
+
+    #[tokio::test]
+    async fn booked_splice_lock_is_not_booked_again_after_a_restart() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let (mut mgr, ldk) = fifty_dollar_channel_on_record().await;
+        stable_channels::audit::enable_test_capture();
+        lock_splice_unbooked(&mut mgr, &ldk, true).await;
+        assert_eq!(
+            mgr.db.list_pending_splice_locks().unwrap(),
+            vec![(
+                USER_CHANNEL_ID_DECIMAL.to_owned(),
+                Some(WAITING_SPLICE_TXO.to_owned())
+            )]
+        );
+        mgr.run_tick(&ldk, &test_push(&mgr), 100_000.0).await;
+        assert!(
+            mgr.db.list_pending_splice_locks().unwrap().is_empty(),
+            "booked, so no longer waiting"
+        );
+
+        let mut mgr = restarted(&mgr);
+        mgr.reconcile_from_grpc(&ldk, 100_000.0).await;
+        assert!(mgr.pending_splices.is_empty());
+        mgr.run_tick(&ldk, &test_push(&mgr), 100_000.0).await;
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert_eq!(
+            channel_ready_splices(&events).len(),
+            1,
+            "booked once, before the restart: {:?}",
+            event_names(&events)
+        );
+    }
+
+    #[tokio::test]
+    async fn splice_lock_on_a_channel_closed_while_waiting_is_not_taken_back_after_a_restart() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let (mut mgr, ldk) = fifty_dollar_channel_on_record().await;
+        lock_splice_unbooked(&mut mgr, &ldk, true).await;
+        mgr.handle_channel_closed(
+            CHANNEL_ID_HEX.to_owned(),
+            USER_CHANNEL_ID_DECIMAL.to_owned(),
+            None,
+            None,
+            0,
+            None,
+        );
+        assert!(mgr.pending_splices.is_empty());
+        assert!(
+            mgr.db.list_pending_splice_locks().unwrap().is_empty(),
+            "the close forgets the waiting lock"
+        );
+
+        ldk.channels.lock().unwrap().clear();
+        let mut mgr = restarted(&mgr);
+        stable_channels::audit::enable_test_capture();
+        mgr.reconcile_from_grpc(&ldk, 100_000.0).await;
+        mgr.run_tick(&ldk, &test_push(&mgr), 100_000.0).await;
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(mgr.hydrated);
+        assert!(mgr.pending_splices.is_empty());
+        assert!(
+            channel_ready_splices(&events).is_empty(),
+            "events: {:?}",
+            event_names(&events)
+        );
+    }
+
+    #[tokio::test]
+    async fn splice_lock_on_a_channel_gone_during_the_restart_is_dropped_at_startup() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let (mut mgr, ldk) = fifty_dollar_channel_on_record().await;
+        lock_splice_unbooked(&mut mgr, &ldk, true).await;
+        // The channel closed while the daemon was down, so no close event forgot the lock.
+        ldk.channels.lock().unwrap().clear();
+        let mut mgr = restarted(&mgr);
+        mgr.reconcile_from_grpc(&ldk, 100_000.0).await;
+        assert!(mgr.hydrated);
+        assert!(mgr.stable_channels.is_empty());
+        assert!(mgr.pending_splices.is_empty());
+        assert!(mgr.db.list_pending_splice_locks().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn splice_lock_whose_books_could_not_be_saved_is_booked_after_a_restart() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let (mut mgr, ldk) = fifty_dollar_channel_on_record().await;
+        let conn = save_test_connection(&mgr);
+        conn.execute_batch(
+            "CREATE TRIGGER reject_book_save BEFORE INSERT ON ledger_events
+             WHEN NEW.event_type = 'CHANNEL_ACCOUNTING_STATE_COMMITTED'
+             BEGIN SELECT RAISE(ABORT, 'forced ledger failure'); END;",
+        )
+        .unwrap();
+        // The user spliced 10,000 sats out, so the lock changes the books.
+        *ldk.channels.lock().unwrap() = vec![make_channel(
+            CHANNEL_ID_HEX,
+            USER_CHANNEL_ID_DECIMAL,
+            COUNTERPARTY_HEX,
+            100_000,
+            60_000_000,
+            true,
+        )];
+        stable_channels::audit::enable_test_capture();
+        mgr.handle_channel_ready(
+            CHANNEL_ID_HEX.to_owned(),
+            USER_CHANNEL_ID_DECIMAL.to_owned(),
+            Some(WAITING_SPLICE_TXO.to_owned()),
+            &ldk,
+            100_000.0,
+        )
+        .await;
+        assert_eq!(
+            mgr.pending_book_updates.len(),
+            1,
+            "the books could not be saved"
+        );
+        assert_eq!(
+            mgr.db.list_pending_splice_locks().unwrap().len(),
+            1,
+            "the lock still waits"
+        );
+        conn.execute_batch("DROP TRIGGER reject_book_save").unwrap();
+
+        let mut mgr = restarted(&mgr);
+        mgr.reconcile_from_grpc(&ldk, 100_000.0).await;
+        mgr.run_tick(&ldk, &test_push(&mgr), 100_000.0).await;
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let ready = channel_ready_splices(&events);
+        assert_eq!(ready.len(), 1, "events: {:?}", event_names(&events));
+        assert_eq!(ready[0]["funding_txo"], WAITING_SPLICE_TXO);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(name, _)| name == "SPLICE_OUT_STABLE_DEDUCTED")
+                .count(),
+            1
+        );
+        assert!(mgr.db.list_pending_splice_locks().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn splice_lock_that_cannot_be_saved_still_waits_in_memory() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let (mut mgr, ldk) = fifty_dollar_channel_on_record().await;
+        let conn = save_test_connection(&mgr);
+        conn.execute_batch(
+            "CREATE TRIGGER reject_splice_lock BEFORE INSERT ON pending_splice_locks
+             BEGIN SELECT RAISE(ABORT, 'forced splice lock failure'); END;",
+        )
+        .unwrap();
+        stable_channels::audit::enable_test_capture();
+        lock_splice_unbooked(&mut mgr, &ldk, true).await;
+        mgr.run_tick(&ldk, &test_push(&mgr), 100_000.0).await;
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(events
+            .iter()
+            .any(|(name, data)| name == "DB_WRITE_FAILED"
+                && data["op"] == "save_pending_splice_lock"));
+        assert_eq!(
+            channel_ready_splices(&events).len(),
+            1,
+            "events: {:?}",
+            event_names(&events)
+        );
+        assert!(mgr.pending_splices.is_empty());
     }
 
     fn assert_channel_books(mgr: &StableChannelManager, expected: f64, backing: u64) {

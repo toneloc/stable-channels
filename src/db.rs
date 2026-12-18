@@ -1075,6 +1075,16 @@ impl Database {
             );",
         )?;
 
+        // A splice lock the LSP has not booked yet (no fresh price, or the node did not list the channel):
+        // kept here until it is booked or the channel goes, so a restart still finishes it. One row per channel.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_splice_locks (
+                user_channel_id TEXT PRIMARY KEY,
+                funding_txo TEXT,
+                created_at INTEGER NOT NULL
+            );",
+        )?;
+
         // Append-only operator history. There is intentionally no pruning path.
         ledger::init_schema(&conn)?;
 
@@ -1465,6 +1475,41 @@ impl Database {
     pub fn clear_manual_splice(&self, user_channel_id: &str) -> SqliteResult<bool> {
         let conn = self.conn.lock().unwrap();
         Ok(conn.execute("DELETE FROM manual_splices WHERE user_channel_id = ?1", params![user_channel_id])? > 0)
+    }
+
+    /// Notes a splice lock on the channel that waits to be booked; a later lock on the channel replaces its funding and keeps when the first one was noted.
+    pub fn save_pending_splice_lock(
+        &self,
+        user_channel_id: &str,
+        funding_txo: Option<&str>,
+        now: i64,
+    ) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO pending_splice_locks (user_channel_id, funding_txo, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(user_channel_id) DO UPDATE SET funding_txo = excluded.funding_txo",
+            params![user_channel_id, funding_txo, now],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets the channel's waiting splice lock: it was booked, or the channel is gone. Whether there was one.
+    pub fn delete_pending_splice_lock(&self, user_channel_id: &str) -> SqliteResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "DELETE FROM pending_splice_locks WHERE user_channel_id = ?1",
+            params![user_channel_id],
+        )? > 0)
+    }
+
+    /// Every waiting splice lock as (user_channel_id, funding_txo), oldest first.
+    pub fn list_pending_splice_locks(&self) -> SqliteResult<Vec<(String, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT user_channel_id, funding_txo FROM pending_splice_locks ORDER BY created_at, user_channel_id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
     }
 
     /// Notes that the LSP's wallet is funding a splice-in made at `at`, on any channel, inside the write that lets the call go out. A later time never goes back, and a call the node then refuses keeps it: moving it back could hide a splice made meanwhile.
@@ -9190,6 +9235,46 @@ mod tests {
         assert!(db.clear_manual_splice("7").unwrap());
         assert!(db.load_manual_splice("7").unwrap().is_none());
         assert!(db.load_manual_splice("8").unwrap().is_some());
+    }
+
+    #[test]
+    fn pending_splice_lock_is_one_per_channel_until_it_is_deleted() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(db.list_pending_splice_locks().unwrap().is_empty());
+        assert!(
+            !db.delete_pending_splice_lock("7").unwrap(),
+            "nothing to delete"
+        );
+        db.save_pending_splice_lock("8", None, 100).unwrap();
+        db.save_pending_splice_lock("7", Some("aa:0"), 101).unwrap();
+        // A later lock on the same channel replaces its funding and keeps its place.
+        db.save_pending_splice_lock("8", Some("bb:1"), 102).unwrap();
+        assert_eq!(
+            db.list_pending_splice_locks().unwrap(),
+            vec![
+                ("8".to_owned(), Some("bb:1".to_owned())),
+                ("7".to_owned(), Some("aa:0".to_owned()))
+            ]
+        );
+        assert!(db.delete_pending_splice_lock("8").unwrap());
+        assert_eq!(
+            db.list_pending_splice_locks().unwrap(),
+            vec![("7".to_owned(), Some("aa:0".to_owned()))]
+        );
+    }
+
+    #[test]
+    fn pending_splice_locks_outlive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        Database::open(dir.path())
+            .unwrap()
+            .save_pending_splice_lock("7", None, 100)
+            .unwrap();
+        let reopened = Database::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.list_pending_splice_locks().unwrap(),
+            vec![("7".to_owned(), None)]
+        );
     }
 
     #[test]
