@@ -3289,6 +3289,28 @@ class DatabaseService(context: Context) :
             arrayOf(rowId.toString(), (nowEpochSecs - STALE_PENDING_ONCHAIN_SECS).toString()),
         ) > 0
 
+    /** Undo recordPendingSplice only if no event or LSP splice has claimed this start. */
+    fun discardSpliceStart(paymentRowId: Long): Boolean = writableDatabase.transaction {
+        val args = arrayOf(paymentRowId.toString())
+        val removed =
+            delete(
+                "payments",
+                """
+                id = ? AND payment_type IN ('splice_in','splice_out')
+                  AND status = 'pending' AND txid IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM splice_events WHERE payment_row_id = payments.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM lsp_splices WHERE move_row_id = payments.id AND status = 'negotiated'
+                  )
+                """
+                    .trimIndent(),
+                args,
+            )
+        if (removed == 0) return@transaction false
+        delete("splice_operations", "payment_row_id = ?", args)
+        true
+    }
+
     /** Marks one pre-negotiation splice failed. Failed rows are terminal. */
     fun failPendingSplice(
         paymentRowId: Long? = null,

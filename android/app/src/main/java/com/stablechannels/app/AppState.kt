@@ -3596,7 +3596,7 @@ class AppState(private val context: Context) : ViewModel() {
             val paymentRowId = pendingSplice?.paymentRowId
             isSweeping = false
             pendingSplice = null
-            databaseService?.failPendingSplice(paymentRowId)
+            if (paymentRowId != null) databaseService?.discardSpliceStart(paymentRowId)
             _statusMessage.value = ""
         }
     }
@@ -5695,23 +5695,23 @@ class AppState(private val context: Context) : ViewModel() {
 
         try {
             nodeService.spliceInWithAll(channel.userChannelId, channel.counterpartyNodeId)
-            sweepOnchainStart = spendable
-            _statusMessage.value = "Moving all onchain funds to channel..."
-            AuditService.log(
-                "SWEEP_TO_CHANNEL",
-                mapOf(
-                    "amount_sats" to sweepAmount,
-                    "mode" to "splice_in_with_all",
-                ),
-            )
         } catch (e: Exception) {
             isSweeping = false
             pendingSplice = null
-            db.failPendingSplice(paymentRowId)
+            db.discardSpliceStart(paymentRowId)
             _statusMessage.value = "Sweep failed: ${e.message}"
             AuditService.log("SWEEP_FAILED", mapOf("error" to (e.message ?: "")))
             return
         }
+        sweepOnchainStart = spendable
+        _statusMessage.value = "Moving all onchain funds to channel..."
+        AuditService.log(
+            "SWEEP_TO_CHANNEL",
+            mapOf(
+                "amount_sats" to sweepAmount,
+                "mode" to "splice_in_with_all",
+            ),
+        )
     }
 
     /**

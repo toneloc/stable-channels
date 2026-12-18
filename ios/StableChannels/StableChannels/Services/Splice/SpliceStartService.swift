@@ -43,9 +43,15 @@ struct SpliceStartService {
         }
     }
 
-    /// The native call failed: the saved row [rowId] (the latest one when unknown) is terminal.
+    /// A rejected start has no history. Never guess the row if its identity was lost.
     @discardableResult
     func failed(rowId: Int64?) -> Bool {
-        spliceRepo.failPendingSplice(rowId: rowId)
+        guard let rowId else { return false }
+        do {
+            return try spliceRepo.discardSpliceStart(rowId: rowId)
+        } catch {
+            AuditService.log("SPLICE_DISCARD_FAILED", data: ["error": error.localizedDescription])
+            return false
+        }
     }
 }
