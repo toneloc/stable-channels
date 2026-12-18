@@ -53,16 +53,7 @@ final class PriceChartService: PriceChartFetching, @unchecked Sendable {
 
             return candles.compactMap { candle -> (Int64, Double)? in
                 guard candle.count >= 5 else { return nil }
-                let ts: Int64
-                if let t = candle[0] as? Int64 {
-                    ts = t
-                } else if let t = candle[0] as? Int {
-                    ts = Int64(t)
-                } else if let t = candle[0] as? Double {
-                    ts = Int64(t)
-                } else {
-                    return nil
-                }
+                guard let ts = PriceCandlePolicy.timestamp(from: candle[0]) else { return nil }
 
                 let closeStr: String
                 if let s = candle[4] as? String {
@@ -70,7 +61,7 @@ final class PriceChartService: PriceChartFetching, @unchecked Sendable {
                 } else {
                     return nil
                 }
-                guard let close = Double(closeStr), ts > 0, close > 0 else { return nil }
+                guard let close = Double(closeStr), close > 0 else { return nil }
 
                 return (ts, close)
             }
@@ -120,16 +111,7 @@ final class PriceChartService: PriceChartFetching, @unchecked Sendable {
 
             return candles.compactMap { candle -> (String, Double, Double, Double, Double, Double?)? in
                 guard candle.count >= 5 else { return nil }
-                let ts: Int64
-                if let t = candle[0] as? Int64 {
-                    ts = t
-                } else if let t = candle[0] as? Int {
-                    ts = Int64(t)
-                } else if let t = candle[0] as? Double {
-                    ts = Int64(t)
-                } else {
-                    return nil
-                }
+                guard let ts = PriceCandlePolicy.timestamp(from: candle[0]) else { return nil }
 
                 let date = DailyPriceKey.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
 
@@ -147,7 +129,7 @@ final class PriceChartService: PriceChartFetching, @unchecked Sendable {
                       let high = parseDouble(2),
                       let low = parseDouble(3),
                       let close = parseDouble(4),
-                      ts > 0, open > 0, high > 0, low > 0, close > 0,
+                      open > 0, high > 0, low > 0, close > 0,
                       high >= low, open >= low, open <= high, close >= low, close <= high else {
                     return nil
                 }

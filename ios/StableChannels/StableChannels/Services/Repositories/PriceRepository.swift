@@ -30,6 +30,8 @@ final class PriceRepository {
 
     func backfillHourlyPrices(_ prices: [(timestamp: Int64, price: Double)]) throws -> Int {
         let window: Int64 = 1800
+        // Out-of-range stamps are dropped here too, so the window math below cannot overflow.
+        let prices = prices.filter { PriceCandlePolicy.isStorable($0.timestamp) }
         let stamps = prices.map(\.timestamp)
         guard let first = stamps.min(), let last = stamps.max() else { return 0 }
         return try rawSQL.inTransaction(mode: "DEFERRED") {
