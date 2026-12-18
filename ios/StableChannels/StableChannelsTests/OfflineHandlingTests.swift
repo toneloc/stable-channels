@@ -93,7 +93,46 @@ final class OfflineHandlingTests: XCTestCase {
         XCTAssertTrue(appState.isOfflineBlocked)
     }
 
-    func testCachedBalancesAndPricePreservedWhenOffline() {
+    private func walletWithoutQuote() -> AppState {
+        let app = AppState(networkMonitor: MockNetworkMonitor(initialStatus: .offline))
+        app.lightningBalanceSats = 0
+        app.onchainBalanceSats = 0
+        app.stableChannel = .default
+        app.priceService.currentPrice = 0
+        return app
+    }
+
+    func testHomeBalanceKeepsSatsUntilAQuoteArrives() {
+        let app = walletWithoutQuote()
+        app.onchainBalanceSats = 100_000
+
+        XCTAssertEqual(app.displayBalanceSats, 100_000)
+        XCTAssertNil(app.totalBalanceUSD)
+
+        app.priceService.currentPrice = 100_000
+        XCTAssertEqual(app.totalBalanceUSD, 100)
+        XCTAssertEqual(app.displayBalanceSats, 100_000)
+    }
+
+    func testHomeBalanceWithoutSatsKeepsKnownDollarAmountWithoutAQuote() {
+        let app = walletWithoutQuote()
+
+        XCTAssertEqual(app.totalBalanceUSD, 0)
+        app.stableChannel.expectedUSD = USD(amount: 25)
+        XCTAssertEqual(app.totalBalanceUSD, 25)
+    }
+
+    func testHomeBalanceUsesSavedReceiverSatsWhenNodeBalanceIsMissing() {
+        let app = walletWithoutQuote()
+        app.stableChannel.stableReceiverBTC = Bitcoin(sats: 50_000)
+
+        XCTAssertEqual(app.displayBalanceSats, 50_000)
+        XCTAssertNil(app.totalBalanceUSD)
+        app.priceService.currentPrice = 100_000
+        XCTAssertEqual(app.totalBalanceUSD, 50)
+    }
+
+    func testCachedBalancesAndPricePreservedWhenOffline() throws {
         let suite = Constants.appGroupIdentifier
         let ud = UserDefaults(suiteName: suite)
         ud?.set(Int64(10_000), forKey: "cached_lightning_sats")
@@ -109,7 +148,7 @@ final class OfflineHandlingTests: XCTestCase {
         XCTAssertTrue(appState.hasReadyChannel)
         XCTAssertEqual(appState.totalBalanceSats, 15_000)
         XCTAssertGreaterThan(appState.btcPrice, 0)
-        XCTAssertGreaterThan(appState.totalBalanceUSD, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(appState.totalBalanceUSD), 0)
     }
 
     func testBalanceBarAllocationRemainsValidWhenOffline() {
