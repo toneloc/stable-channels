@@ -798,6 +798,16 @@ final class DatabaseServiceTests: XCTestCase {
         XCTAssertEqual(history.first?.price, 60_000)
     }
 
+    func testBackfillDropsTimestampsThatWouldOverflowTheWindow() throws {
+        let valid: Int64 = 1_700_000_000
+        let candles: [(timestamp: Int64, price: Double)] = [
+            (timestamp: .max, price: 50000.0),
+            (timestamp: valid, price: 51000.0)
+        ]
+        XCTAssertEqual(try service.priceRepo.backfillHourlyPrices(candles), 1)
+        XCTAssertEqual(try service.priceRepo.getLatestPriceHistoryTimestamp(), valid)
+    }
+
     func testLatestPriceHistoryTimestampAndBackfillDeduplication() throws {
         XCTAssertNil(try service.priceRepo.getLatestPriceHistoryTimestamp())
 
