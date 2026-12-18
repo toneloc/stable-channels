@@ -3,10 +3,13 @@ package com.stablechannels.app.ui.transfer
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -26,6 +29,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.stablechannels.app.AppState
 import com.stablechannels.app.services.ChannelOpenMessages
+import com.stablechannels.app.services.OnboardingSwapError
+import com.stablechannels.app.services.SwapOptions
+import com.stablechannels.app.services.SwapState
 import com.stablechannels.app.services.WalletErrorMessages
 import com.stablechannels.app.ui.components.DoneToolbarButton
 import com.stablechannels.app.ui.components.InkButton
@@ -38,9 +44,11 @@ import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.InputSanitizer
 import com.stablechannels.app.util.btcSpacedFormatted
 import com.stablechannels.app.util.usdFormatted
+import java.util.Locale
 import kotlin.math.floor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.lightningdevkit.ldknode.ChannelDetails
 import org.lightningdevkit.ldknode.ChannelShutdownState
 
@@ -107,8 +115,9 @@ internal fun receiveLimitMessage(limitSats: Long, accountingPrice: Double): Stri
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
-    var amountUSD by remember { mutableStateOf("") }
-    var amountField by remember { mutableStateOf(TextFieldValue("")) }
+    var amountText by remember { mutableStateOf("") }
+    var amountUnit by remember { mutableStateOf(AmountUnit.USD) }
+    var chosenAsset by remember { mutableStateOf<ReceiveAsset>(ReceiveAsset.Lightning) }
     var invoice by remember { mutableStateOf<String?>(null) }
     var invoiceAmountSats by remember { mutableStateOf<Long?>(null) }
     var isGenerating by remember { mutableStateOf(false) }
@@ -131,8 +140,21 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
     val notReadyMessage = receiveNotReadyMessage(appState.nodeService.channels, isOpeningChannel)
     val channelNotReady = notReadyMessage != null
 
-    val enteredUSD = amountUSD.toDoubleOrNull() ?: 0.0
+    // offered only to wallets without a channel, when the LSP has it.
+    val swapSession by appState.onboardingSwap.collectAsState()
+    var swapOptions by remember { mutableStateOf<SwapOptions?>(null) }
+    LaunchedEffect(hasChannel) {
+        if (!hasChannel) {
+            swapOptions = withContext(Dispatchers.IO) { appState.loadOnboardingSwapOptions() }
+        }
+    }
+    val swapRails = if (hasChannel) emptyList() else swapOptions?.rails.orEmpty()
+    val asset = if (swapRails.isEmpty()) ReceiveAsset.Lightning else chosenAsset
+
+    // Amounts use the trusted price, so the invoice is for what the user typed.
+    val enteredUSD = typedUsd(amountText, amountUnit, asset, trustedPrice)
     val enteredSats = receiveInvoiceSats(enteredUSD, trustedPrice) ?: 0L
+    val range = if (hasChannel) null else rangeFor(asset, trustedPrice)
     // What the LSP's side of the channel can pay in; null when the first payment opens a channel.
     val receiveLimitSats = lightningReceiveLimitSats(appState.nodeService.channels)
     val lspSideEmpty = receiveLimitSats == 0L
@@ -140,11 +162,32 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
 
     // A fresh price clears the out-of-date message, so the user can just tap again.
     LaunchedEffect(priceUpdatedAt) { if (error == RECEIVE_PRICE_OUT_OF_DATE) error = null }
+    val rangeError: String? =
+        when {
+            hasChannel || enteredSats <= 0 -> null
+            // As upstream: not shown under the not-ready card, where the button is off anyway.
+            asset == ReceiveAsset.Lightning &&
+                !channelNotReady &&
+                enteredUSD > Constants.MAX_CHANNEL_USD ->
+                "Amount exceeds $${Constants.MAX_CHANNEL_USD.toInt()} channel limit"
+            asset is ReceiveAsset.Stablecoin && range == null ->
+                "Waiting for the bitcoin price to check this amount"
+            range != null && !range.contains(enteredUSD) ->
+                "${assetTitle(asset)} on ${assetNetwork(asset)} accepts ${range.label()}"
+            else -> null
+        }
 
     if (showOnChain) {
         FundWalletScreen(appState, onBack = { showOnChain = false })
         return
     }
+
+    // A stablecoin invoice stays on Receive until the exchange sees the deposit; from then on its
+    // progress is in History.
+    val swapAttempt = swapSession?.attempt
+    val showSwapInvoice =
+        swapSession != null &&
+            (swapAttempt == null || swapAttempt.state == SwapState.AWAITING_DEPOSIT)
 
     Column(
         modifier =
@@ -188,7 +231,27 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
 
-        if (invoice != null) {
+        if (showSwapInvoice) {
+            val session = swapSession!!
+            if (swapAttempt == null) {
+                Box(Modifier.height(300.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            } else {
+                StablecoinInvoiceView(
+                    attempt = swapAttempt,
+                    rail =
+                        session.rail
+                            ?: swapRails.firstOrNull { it.asset == swapAttempt.payInAsset },
+                    createdAtSecs = session.pending.createdAt,
+                    generatedRange = session.generatedRange,
+                    onNewInvoice = {
+                        val hash = session.pending.paymentHash
+                        scope.launch(Dispatchers.IO) { appState.forgetOnboardingSwap(hash) }
+                    },
+                )
+            }
+        } else if (invoice != null) {
             val inv = invoice!!
 
             // Amount summary
@@ -261,22 +324,12 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                 }
                 Spacer(Modifier.height(16.dp))
             } else if (!hasChannel) {
-                Card(
-                    colors =
-                        CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer
-                        ),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        ChannelOpenMessages.ACTIVATE,
-                        modifier = Modifier.padding(12.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
+                ReceiveAssetBanner(asset)
                 Spacer(Modifier.height(12.dp))
+                SwapInProgressNote(swapAttempt?.state, swapAttempt?.coin)
                 Text(
-                    "$${Constants.MAX_CHANNEL_USD.toInt()} Maximum",
+                    if (asset is ReceiveAsset.Stablecoin && range != null) range.label()
+                    else "$${Constants.MAX_CHANNEL_USD.toInt()} Maximum",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -301,65 +354,60 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
             }
 
             Text(
-                "Amount (USD)",
+                "Amount (${if (amountUnit == AmountUnit.USD) "USD" else asset.unit})",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(12.dp))
 
-            Row(
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("$", fontSize = 44.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.width(2.dp))
-                BasicTextField(
-                    value = InputSanitizer.fieldValue(amountUSD, amountField),
-                    onValueChange = {
-                        amountField = InputSanitizer.decimalEdit(it)
-                        amountUSD = amountField.text
-                    },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    textStyle =
-                        TextStyle(
-                            fontSize = 44.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            textAlign = TextAlign.Start,
-                        ),
-                    singleLine = true,
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    modifier = Modifier.width(IntrinsicSize.Min),
-                    decorationBox = { innerTextField ->
-                        Box(contentAlignment = Alignment.CenterStart) {
-                            if (amountUSD.isEmpty()) {
-                                Text(
-                                    text = "0.00",
-                                    style =
-                                        TextStyle(
-                                            fontSize = 44.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color =
-                                                MaterialTheme.colorScheme.onSurfaceVariant.copy(
-                                                    alpha = 0.5f
-                                                ),
-                                            textAlign = TextAlign.Start,
-                                        ),
-                                )
-                            }
-                            innerTextField()
-                        }
-                    },
-                )
-            }
+            AmountField(
+                text = amountText,
+                unit = amountUnit,
+                asset = asset,
+                onTextChange = {
+                    val text = InputSanitizer.decimal(it, maxDecimals(amountUnit, asset))
+                    amountText = text
+                    // Clearing the amount resets the choice to the default, BTC over Lightning.
+                    if (typedUsd(text, amountUnit, asset, trustedPrice) <= 0) {
+                        chosenAsset = ReceiveAsset.Lightning
+                    }
+                },
+            )
 
-            if (enteredSats > 0) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "${enteredSats.btcSpacedFormatted()} BTC",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            // Under the amount, never beside it, so long BTC amounts can't collide with it: the
+            // value in the other unit, tap to type in that unit instead.
+            Spacer(Modifier.height(8.dp))
+            UnitSwitchPill(
+                text =
+                    if (enteredSats > 0) conversionText(enteredUSD, enteredSats, amountUnit, asset)
+                    else if (amountUnit == AmountUnit.USD) "Enter in ${asset.unit}"
+                    else "Enter in USD",
+                contentDescription =
+                    if (amountUnit == AmountUnit.USD) "Enter amount in ${asset.unit}"
+                    else "Enter amount in USD",
+                onClick = {
+                    val next =
+                        if (amountUnit == AmountUnit.USD) AmountUnit.NATIVE else AmountUnit.USD
+                    amountText = formatForField(enteredUSD, next, asset, trustedPrice)
+                    amountUnit = next
+                },
+            )
+
+            if (swapRails.isNotEmpty()) {
+                Spacer(Modifier.height(16.dp))
+                ReceiveAssetSelector(
+                    selected = asset,
+                    rails = swapRails,
+                    usd = enteredUSD,
+                    btcPrice = trustedPrice,
+                    onSelect = { next ->
+                        // Keep the amount's meaning when the unit is the asset's own.
+                        if (amountUnit == AmountUnit.NATIVE) {
+                            amountText = formatForField(enteredUSD, amountUnit, next, trustedPrice)
+                        }
+                        chosenAsset = next
+                        error = null
+                    },
                 )
             }
 
@@ -373,15 +421,6 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                 )
             }
 
-            if (!hasChannel && !channelNotReady && enteredUSD > Constants.MAX_CHANNEL_USD) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Amount exceeds $${Constants.MAX_CHANNEL_USD.toInt()} channel limit",
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-
             if (receiveLimitSats != null && receiveLimitSats > 0L && !fitsReceiveLimit) {
                 Spacer(Modifier.height(4.dp))
                 Text(
@@ -391,12 +430,13 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                 )
             }
 
-            error?.let {
+            (rangeError ?: error)?.let {
                 Spacer(Modifier.height(8.dp))
                 Text(
                     it,
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center,
                 )
             }
 
@@ -416,22 +456,32 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                     }
                     isGenerating = true
                     error = null
+                    val stablecoin = asset as? ReceiveAsset.Stablecoin
+                    val rangeLabel = range?.label()
                     scope.launch(Dispatchers.IO) {
                         try {
-                            val inv =
-                                if (!hasChannel) {
-                                    appState.nodeService
-                                        .receiveViaJitChannel(sats * 1000, "Stable Channels")
-                                        .also { appState.noteFirstPaymentInvoice() }
-                                } else {
-                                    appState.nodeService.receivePayment(
-                                        sats * 1000,
-                                        "Stable Channels",
-                                    )
-                                }
-                            invoiceAmountSats = sats
-                            invoice = inv.toString()
-                            appState.isWaitingForPayment = true
+                            if (stablecoin != null) {
+                                appState.startOnboardingSwap(sats, stablecoin.rail, rangeLabel)
+                                // Its JIT invoice can open a channel just like a Lightning one.
+                                appState.noteFirstPaymentInvoice()
+                            } else {
+                                val inv =
+                                    if (!hasChannel) {
+                                        appState.nodeService
+                                            .receiveViaJitChannel(sats * 1000, "Stable Channels")
+                                            .also { appState.noteFirstPaymentInvoice() }
+                                    } else {
+                                        appState.nodeService.receivePayment(
+                                            sats * 1000,
+                                            "Stable Channels",
+                                        )
+                                    }
+                                invoiceAmountSats = sats
+                                invoice = inv.toString()
+                                appState.isWaitingForPayment = true
+                            }
+                        } catch (e: OnboardingSwapError) {
+                            error = e.message
                         } catch (e: Exception) {
                             error =
                                 WalletErrorMessages.operation(
@@ -446,7 +496,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                     !isGenerating &&
                         !channelNotReady &&
                         enteredSats > 0 &&
-                        (hasChannel || enteredUSD <= Constants.MAX_CHANNEL_USD) &&
+                        rangeError == null &&
                         fitsReceiveLimit,
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -485,4 +535,117 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
             }
         }
     }
+}
+
+/** The big amount entry: "$" before dollars, the unit after BTC / USDT / USDC. */
+@Composable
+private fun AmountField(
+    text: String,
+    unit: AmountUnit,
+    asset: ReceiveAsset,
+    onTextChange: (String) -> Unit,
+) {
+    // As #622: keep the cursor where the user put it, and after "0." when "." is typed.
+    var field by remember { mutableStateOf(TextFieldValue(text)) }
+    val big =
+        TextStyle(
+            fontSize = 44.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.Start,
+        )
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (unit == AmountUnit.USD) {
+            Text("$", fontSize = 44.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(2.dp))
+        }
+        BasicTextField(
+            value = InputSanitizer.fieldValue(text, field),
+            onValueChange = {
+                field = InputSanitizer.decimalEdit(it, maxDecimals(unit, asset))
+                onTextChange(field.text)
+            },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            textStyle = big,
+            singleLine = true,
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            modifier = Modifier.width(IntrinsicSize.Min),
+            decorationBox = { innerTextField ->
+                Box(contentAlignment = Alignment.CenterStart) {
+                    if (text.isEmpty()) {
+                        Text(
+                            text =
+                                if (unit == AmountUnit.USD || asset !is ReceiveAsset.Lightning)
+                                    "0.00"
+                                else "0",
+                            style =
+                                big.copy(
+                                    color =
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                            alpha = 0.5f
+                                        )
+                                ),
+                        )
+                    }
+                    innerTextField()
+                }
+            },
+        )
+        if (unit == AmountUnit.NATIVE) {
+            Spacer(Modifier.width(6.dp))
+            Text(
+                asset.unit,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** Small pill under the amount: swap icon + the value in the other unit. */
+@Composable
+private fun UnitSwitchPill(text: String, contentDescription: String, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = pillColor(),
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 10.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Rounded.SwapVert,
+                contentDescription = contentDescription,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(text, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/** The small line under the amount: the same value in the other unit. */
+private fun conversionText(usd: Double, sats: Long, unit: AmountUnit, asset: ReceiveAsset): String =
+    when {
+        unit == AmountUnit.NATIVE -> "≈ ${usd.usdFormatted()}"
+        asset == ReceiveAsset.Lightning -> "${sats.btcSpacedFormatted()} BTC"
+        else -> "≈ ${String.format(Locale.US, "%.2f", usd)} ${asset.unit}"
+    }
+
+/** After the exchange has the deposit, Receive points to History instead of repeating status. */
+@Composable
+private fun SwapInProgressNote(state: SwapState?, coin: String?) {
+    val text =
+        when (state) {
+            SwapState.CONFIRMING,
+            SwapState.EXCHANGING,
+            SwapState.PAYING_INVOICE -> "Your $coin payment is on its way. Follow it in History."
+            SwapState.REFUND_REQUIRED -> "Your $coin payment needs a refund. Open it in History."
+            else -> null
+        } ?: return
+    InfoNote(text)
+    Spacer(Modifier.height(12.dp))
 }

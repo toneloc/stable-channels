@@ -42,6 +42,8 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 
 # HMAC + TLS
 bitcoin_hashes   = "0.14"
+# Keccak-256 for EIP-55 refund-address checksums (onboarding swaps).
+sha3             = "0.10"
 # rustls for our own REST TLS; the root crate turns on reqwest's default-tls, so ldk-server-client's link to LDK Server runs on native-tls (OpenSSL) and trusts the OS roots as well as LDK Server's cert.
 tokio-rustls     = { version = "0.26", features = ["ring"] }
 ring             = "0.17"

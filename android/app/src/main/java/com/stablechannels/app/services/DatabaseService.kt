@@ -75,6 +75,20 @@ private data class BookedStabilityDebit(
     val backingAfter: Long?,
 )
 
+/**
+ * A stablecoin onboarding swap the wallet started and has not yet seen settle (#391): the JIT
+ * invoice it asked the swap provider to pay. Only public data; the provider token never reaches the
+ * app.
+ */
+data class PendingOnboardingSwap(
+    val paymentHash: String,
+    val bolt11: String,
+    val payInAsset: String,
+    val amountSats: Long,
+    val createdAt: Long,
+    val lastState: String?,
+)
+
 class DatabaseService(context: Context) :
     SQLiteOpenHelper(
         context,
@@ -89,7 +103,7 @@ class DatabaseService(context: Context) :
                 "AND c.sync_version <= a.sync_version)"
 
         private const val DB_FILENAME = "stablechannels.db"
-        internal const val DB_VERSION = 4
+        internal const val DB_VERSION = 5
         internal const val PENDING_SPLICE_WITHOUT_TXID_TIMEOUT_SECS = 10 * 60L
 
         /**
@@ -322,6 +336,7 @@ class DatabaseService(context: Context) :
 
         createPendingStabilitySendTable(db)
         createStabilitySettlementsTable(db)
+        createPendingOnboardingSwapTable(db)
 
         db.execSQL(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_price_history_ts ON price_history(timestamp)"
@@ -380,6 +395,9 @@ class DatabaseService(context: Context) :
             db.execSQL(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_price_history_ts ON price_history(timestamp)"
             )
+        }
+        if (oldVersion < 5) {
+            createPendingOnboardingSwapTable(db)
         }
     }
 
@@ -658,6 +676,21 @@ class DatabaseService(context: Context) :
             while (!found && c.moveToNext()) found = c.getString(1) == "old_backing_sats"
             found
         }
+
+    private fun createPendingOnboardingSwapTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS pending_onboarding_swap (
+                payment_hash TEXT PRIMARY KEY,
+                bolt11 TEXT NOT NULL,
+                pay_in_asset TEXT NOT NULL,
+                amount_sats INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                last_state TEXT
+            )
+        """
+        )
+    }
 
     /**
      * Applied inbound STABILITY_PAYMENT_V1 settlement ids — replay guard so a signed settlement can
@@ -2372,6 +2405,57 @@ class DatabaseService(context: Context) :
             "id = 1 AND (payment_id = ? OR planned_payment_id = ?)",
             arrayOf(paymentId, paymentId),
         ) > 0
+
+    fun savePendingOnboardingSwap(swap: PendingOnboardingSwap) {
+        writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO pending_onboarding_swap (payment_hash, bolt11, pay_in_asset, amount_sats, created_at, last_state) VALUES (?, ?, ?, ?, ?, ?)",
+            arrayOf<Any?>(
+                swap.paymentHash,
+                swap.bolt11,
+                swap.payInAsset,
+                swap.amountSats,
+                swap.createdAt,
+                swap.lastState,
+            ),
+        )
+    }
+
+    /**
+     * The most recent pending swap; a wallet onboards once, so there is at most one in practice.
+     */
+    fun loadPendingOnboardingSwap(): PendingOnboardingSwap? {
+        val cursor =
+            readableDatabase.rawQuery(
+                "SELECT payment_hash, bolt11, pay_in_asset, amount_sats, created_at, last_state FROM pending_onboarding_swap ORDER BY created_at DESC LIMIT 1",
+                null,
+            )
+        return cursor.use {
+            if (it.moveToFirst()) {
+                PendingOnboardingSwap(
+                    paymentHash = it.getString(0),
+                    bolt11 = it.getString(1),
+                    payInAsset = it.getString(2),
+                    amountSats = it.getLong(3),
+                    createdAt = it.getLong(4),
+                    lastState = if (it.isNull(5)) null else it.getString(5),
+                )
+            } else null
+        }
+    }
+
+    fun updatePendingOnboardingSwapState(paymentHash: String, state: String) {
+        writableDatabase.execSQL(
+            "UPDATE pending_onboarding_swap SET last_state = ? WHERE payment_hash = ?",
+            arrayOf(state, paymentHash),
+        )
+    }
+
+    fun clearPendingOnboardingSwap(paymentHash: String) {
+        writableDatabase.execSQL(
+            "DELETE FROM pending_onboarding_swap WHERE payment_hash = ?",
+            arrayOf(paymentHash),
+        )
+    }
 
     fun getRecentPayments(limit: Int = 50): List<PaymentRecord> {
         val cursor =

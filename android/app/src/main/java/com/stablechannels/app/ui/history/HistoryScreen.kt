@@ -75,6 +75,10 @@ fun HistoryScreen(appState: AppState, modifier: Modifier = Modifier) {
     var payments by remember { mutableStateOf<List<PaymentRecord>>(emptyList()) }
     var selectedTrade by remember { mutableStateOf<TradeRecord?>(null) }
     var selectedPayment by remember { mutableStateOf<PaymentRecord?>(null) }
+    // A stablecoin onboarding swap (#391) shows its status here, above the payments.
+    val onboardingSwap by appState.onboardingSwap.collectAsState()
+    val swapAttempt = onboardingSwap?.attempt
+    var showSwapDetail by remember { mutableStateOf(false) }
     val currentPrice by appState.priceService.currentPrice.collectAsState()
     val confirmationUpdateEpoch by appState.confirmationUpdateEpoch.collectAsState()
     val confirmationPollUpdate by appState.confirmationPollUpdate.collectAsState()
@@ -251,7 +255,7 @@ fun HistoryScreen(appState: AppState, modifier: Modifier = Modifier) {
                             description = "Convert BTC to see orders here.",
                         )
                     }
-                } else if (selectedSegment == 1 && payments.isEmpty()) {
+                } else if (selectedSegment == 1 && payments.isEmpty() && swapAttempt == null) {
                     item {
                         EmptyStateView(
                             icon = Icons.Default.ElectricBolt,
@@ -271,6 +275,24 @@ fun HistoryScreen(appState: AppState, modifier: Modifier = Modifier) {
                         }
                     }
                 } else {
+                    if (swapAttempt != null) {
+                        item(key = "onboarding-swap") {
+                            StablecoinSwapRow(
+                                swapAttempt,
+                                createdAtSecs = onboardingSwap?.pending?.createdAt ?: 0L,
+                                btcPrice = currentPrice,
+                            ) {
+                                showSwapDetail = true
+                            }
+                            if (payments.isNotEmpty()) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(start = 68.dp),
+                                    color = MaterialTheme.colorScheme.outlineVariant,
+                                    thickness = 0.5.dp,
+                                )
+                            }
+                        }
+                    }
                     itemsIndexed(payments, key = { _, payment -> payment.id }) { index, payment ->
                         PaymentRow(payment, currentPrice) { selectedPayment = payment }
                         if (index < payments.lastIndex) {
@@ -294,6 +316,9 @@ fun HistoryScreen(appState: AppState, modifier: Modifier = Modifier) {
     }
     selectedPayment?.let { payment ->
         PaymentDetailBottomSheet(payment, currentPrice) { selectedPayment = null }
+    }
+    if (showSwapDetail && swapAttempt != null) {
+        StablecoinSwapDetailSheet(appState) { showSwapDetail = false }
     }
 }
 

@@ -44,7 +44,22 @@ android {
         }
     }
 
+    // The LSP's HTTP API (push registration, channel-exists, stablecoin onboarding swaps #391),
+    // exposed as BuildConfig.LSP_API_BASE_URL and BuildConfig.ONBOARDING_SWAP_BASE_URL.
+    val lspApiProductionUrl = "https://stablechannels.com/api"
+
     buildTypes {
+        debug {
+            // Debug only: point every LSP API call at your own LSP (set the same LSP in
+            // Settings → LSP so its channel and invoices go through it)
+            //   ./gradlew installDebug -PlspApiBaseUrl=https://my-lsp.example/api
+            // or only the onboarding swap API at a local LSP, e.g. from an emulator
+            //   ./gradlew installDebug -PonboardingSwapUrl=http://10.0.2.2:3002/api/onboarding-swap
+            val api = (findProperty("lspApiBaseUrl") as String?)?.trimEnd('/') ?: lspApiProductionUrl
+            val swap = (findProperty("onboardingSwapUrl") as String?) ?: "$api/onboarding-swap"
+            buildConfigField("String", "LSP_API_BASE_URL", "\"$api\"")
+            buildConfigField("String", "ONBOARDING_SWAP_BASE_URL", "\"$swap\"")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -53,6 +68,13 @@ android {
                 "proguard-rules.pro",
             )
             signingConfig = signingConfigs.findByName("upload")
+            // Release never takes an override.
+            buildConfigField("String", "LSP_API_BASE_URL", "\"$lspApiProductionUrl\"")
+            buildConfigField(
+                "String",
+                "ONBOARDING_SWAP_BASE_URL",
+                "\"$lspApiProductionUrl/onboarding-swap\"",
+            )
         }
     }
 

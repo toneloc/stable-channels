@@ -285,6 +285,7 @@ pub fn offline_state_before_logins(dir: &Path, fake: &Arc<FakeLdk>) -> AppState 
         ldk_log_file: None,
         last_event_before_start_ms: None,
         funding_outpoints: Arc::default(),
+        onboarding_swaps: None,
     }
 }
 
