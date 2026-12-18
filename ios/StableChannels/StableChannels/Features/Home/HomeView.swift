@@ -168,19 +168,10 @@ struct HomeView: View {
 
     // MARK: - Balance Bar (Stable / Native)
 
-    private var allocation: ChannelAllocation {
-        ChannelAllocation(
-            stableUSD: appState.stableUSD,
-            lightningBalanceSats: appState.lightningBalanceSats,
-            btcPrice: appState.btcPrice,
-            backingSatsOverride: appState.stableChannel.backingSats
-        )
-    }
-
     private var balanceBarSection: some View {
         VStack(spacing: 6) {
             BalanceBarView(
-                allocation: allocation,
+                allocation: appState.channelAllocation,
                 maxSellUSD: Double(appState.tradeService?.maxSellCents(
                     sc: appState.stableChannel,
                     price: appState.effectiveTradePrice
@@ -197,8 +188,18 @@ struct HomeView: View {
                 }
             )
             .opacity(appState.isOnline ? 1.0 : 0.85)
+            .padding(.horizontal, 24)
 
-            HomeBalanceLabels(allocation: allocation, showBTC: $showBTC)
+            // USD and BTC line up with the bar ends; the gauge sits in the left margin, so the toggle never moves it.
+            HomeBalanceLabels(allocation: appState.channelAllocation, showBTC: $showBTC)
+                .padding(.horizontal, 24)
+                .overlay(alignment: .leading) {
+                    if let status = appState.lspCollateralStatus {
+                        HomeCollateralBadge(status: status)
+                            // Center the 24 pt ring in the margin; its 44 pt tap area is wider.
+                            .offset(x: -14)
+                    }
+                }
 
             if appState.lspLiquidity.showsUnfundedNote(
                 stabilityShown: StabilitySurface.current.showsStablePosition,

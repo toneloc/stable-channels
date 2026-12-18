@@ -17,29 +17,16 @@ struct HomeBalanceLabels: View {
                         .font(.caption.bold())
                 }
                 .foregroundStyle(.green)
-                // Sized to the wider of the two values, so switching USD to BTC never moves the gauge.
-                ZStack(alignment: .leading) {
-                    Text("\(allocation.stableSats.btcSpacedFormatted) BTC").font(.caption).hidden()
-                    Text(appState.stableUSD.usdFormatted).font(.caption).hidden()
-                    RollingDigitLabel(
-                        text: showBTC ? "\(allocation.stableSats.btcSpacedFormatted) BTC" : appState.stableUSD
-                            .usdFormatted,
-                        value: showBTC ? Double(allocation.stableSats) : appState.stableUSD,
-                        font: .caption,
-                        baseColor: .primary
-                    )
-                }
+                RollingDigitLabel(
+                    text: showBTC ? "\(allocation.stableSats.btcSpacedFormatted) BTC" : appState.stableUSD
+                        .usdFormatted,
+                    value: showBTC ? Double(allocation.stableSats) : appState.stableUSD,
+                    font: .caption,
+                    baseColor: .primary
+                )
             }
             .contentShape(Rectangle())
             .onTapGesture(perform: toggleCurrencyDisplay)
-
-            // Right of USD: the gauge is about the stable balance, not the slider.
-            if let status = appState.lspCollateralStatus {
-                HomeCollateralBadge(status: status)
-                    .layoutPriority(1)
-                    // The 44 pt tap area is wider than the ring; keep the ring 8 pt from USD.
-                    .padding(.leading, -10)
-            }
 
             Spacer(minLength: 4)
 

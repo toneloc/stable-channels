@@ -352,6 +352,16 @@ class AppState {
         LspLiquidity(channels: channelSnapshots, stableChannelId: stableChannel.userChannelId)
     }
 
+    /// One split of the channel for Home and Stable Position, so both show the same numbers.
+    var channelAllocation: ChannelAllocation {
+        ChannelAllocation(
+            stableUSD: stableUSD,
+            lightningBalanceSats: lightningBalanceSats,
+            btcPrice: btcPrice,
+            backingSatsOverride: stableChannel.backingSats
+        )
+    }
+
     var lspCollateralStatus: LspCollateralStatus? {
         let price = spotOrBookedPrice
         return LspCollateralPolicy.evaluate(sides: lspLiquidity.stableSides, stabilizedUSD: stableUSD, price: price)
@@ -547,7 +557,6 @@ class AppState {
     }
 
     var stableUSD: Double { stableChannel.expectedUSD.amount }
-    var nativeBTC: Bitcoin { stableChannel.nativeChannelBTC }
 
     // MARK: - Internal
 
