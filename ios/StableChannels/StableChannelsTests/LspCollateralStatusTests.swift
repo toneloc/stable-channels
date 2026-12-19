@@ -155,4 +155,24 @@ final class LspCollateralStatusTests: XCTestCase {
         XCTAssertEqual(appState.channelAllocation.stableSats, 0)
         XCTAssertEqual(appState.channelAllocation.nativeSats, 100_000)
     }
+
+    /// With no live spot price the ring falls back to the channel's booked price instead of going blank.
+    @MainActor
+    func testAppStateCollateralStatusFallsBackToTheBookedPriceWithoutASpotPrice() throws {
+        let appState = AppState()
+        appState.priceService.setPriceForTesting(0)
+        appState.stableChannel = StableChannel.default
+        appState.stableChannel.userChannelId = "stable-1"
+        appState.stableChannel.expectedUSD = USD(amount: 40)
+        appState.stableChannel.latestPrice = 50_000
+        appState.concreteNodeService.channelsOverride = [
+            ChannelDetailsFixture.channel(id: "stable-1", outboundSats: 60_000, inboundSats: 40_000)
+        ]
+
+        // 40,000 sats at the booked $50,000 is $20 against $40 stabilized.
+        let status = try XCTUnwrap(appState.lspCollateralStatus)
+        XCTAssertEqual(status.providerUSD, 20, accuracy: 0.0001)
+        XCTAssertEqual(status.collateralPercent, 50)
+        XCTAssertEqual(status.health, .caution)
+    }
 }

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The USD and BTC labels under the balance bar, with the provider collateral badge right of USD.
+/// The USD and BTC labels under the balance bar. Tapping anywhere on the row switches USD and BTC.
 struct HomeBalanceLabels: View {
     let allocation: ChannelAllocation
     @Binding var showBTC: Bool
@@ -8,6 +8,13 @@ struct HomeBalanceLabels: View {
     @Environment(AppState.self) private var appState
 
     var body: some View {
+        let stable = BalanceLabelContent.stable(
+            allocation: allocation,
+            stableUSD: appState.stableUSD,
+            showBTC: showBTC
+        )
+        let native = BalanceLabelContent.native(allocation: allocation, showBTC: showBTC)
+
         HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
@@ -18,15 +25,12 @@ struct HomeBalanceLabels: View {
                 }
                 .foregroundStyle(.green)
                 RollingDigitLabel(
-                    text: showBTC ? "\(allocation.stableSats.btcSpacedFormatted) BTC" : appState.stableUSD
-                        .usdFormatted,
-                    value: showBTC ? Double(allocation.stableSats) : appState.stableUSD,
+                    text: stable.text,
+                    value: stable.value,
                     font: .caption,
                     baseColor: .primary
                 )
             }
-            .contentShape(Rectangle())
-            .onTapGesture(perform: toggleCurrencyDisplay)
 
             Spacer(minLength: 4)
 
@@ -39,27 +43,26 @@ struct HomeBalanceLabels: View {
                 }
                 .foregroundStyle(.orange)
                 RollingDigitLabel(
-                    text: showBTC ? "\(allocation.nativeSats.btcSpacedFormatted) BTC" : allocation.nativeUSD
-                        .usdFormatted,
-                    value: showBTC ? Double(allocation.nativeSats) : allocation.nativeUSD,
+                    text: native.text,
+                    value: native.value,
                     font: .caption,
                     baseColor: .primary
                 )
             }
-            .contentShape(Rectangle())
-            .onTapGesture(perform: toggleCurrencyDisplay)
         }
+        .contentShape(Rectangle())
+        .onTapGesture(perform: toggleCurrencyDisplay)
     }
 
-    private func toggleCurrencyDisplay() {
+    func toggleCurrencyDisplay() {
         withAnimation(.easeInOut(duration: 0.2)) {
             showBTC.toggle()
         }
     }
 }
 
-/// The ring with its percent under it, linking to Stable Position.
-/// The percent sits under the ring so the tier never reads from colour alone.
+/// The small ring beside USD, linking to Stable Position.
+/// It shows an i instead of the percent; VoiceOver reads the percent and tier, and Stable Position shows both.
 struct HomeCollateralBadge: View {
     let status: LspCollateralStatus
 
@@ -82,57 +85,4 @@ struct HomeCollateralBadge: View {
             defaultValue: "Opens Stable Position"
         ))
     }
-}
-
-// MARK: - Previews
-
-/// $1,000 stabilized at $100,000/BTC; provider sats set the tier (1,000,000 sats = $1,000 = 100%).
-private func previewStatus(providerSats: UInt64) -> LspCollateralStatus? {
-    LspCollateralPolicy.evaluate(
-        stabilizedUSD: 1000,
-        providerSats: providerSats,
-        price: 100_000
-    )
-}
-
-private struct HomeCollateralBadgePreviewRow: View {
-    let title: String
-    let providerSats: UInt64
-
-    var body: some View {
-        HStack {
-            Text(verbatim: title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Spacer()
-            if let status = previewStatus(providerSats: providerSats) {
-                HomeCollateralBadge(status: status)
-            }
-        }
-    }
-}
-
-private struct HomeCollateralBadgePreviews: View {
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 16) {
-                HomeCollateralBadgePreviewRow(title: "Healthy 150%", providerSats: 1_500_000)
-                HomeCollateralBadgePreviewRow(title: "Healthy 100%", providerSats: 1_000_000)
-                HomeCollateralBadgePreviewRow(title: "Caution 50%", providerSats: 500_000)
-                HomeCollateralBadgePreviewRow(title: "Low 15%", providerSats: 150_000)
-            }
-            .padding(24)
-        }
-        .environment(AppState())
-    }
-}
-
-#Preview("Collateral badge (Light)") {
-    HomeCollateralBadgePreviews()
-        .preferredColorScheme(.light)
-}
-
-#Preview("Collateral badge (Dark)") {
-    HomeCollateralBadgePreviews()
-        .preferredColorScheme(.dark)
 }

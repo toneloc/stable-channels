@@ -107,6 +107,12 @@
 		495CB4003017724E00560837 /* ProcessedTxStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 495CB3FD3017724E00560837 /* ProcessedTxStore.swift */; };
 		495CB4023017918000560837 /* SPVHeaderChainService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 495CB4033017918000560837 /* SPVHeaderChainService.swift */; };
 		4962F9A830340E8A00852B66 /* PriceChartService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4962F9A730340E8A00852B66 /* PriceChartService.swift */; };
+		4964B08830D65FD300290C14 /* CollateralRingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4964B08630D65FD300290C14 /* CollateralRingView.swift */; };
+		4964B08930D65FD300290C14 /* ChannelLiquidityBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4964B08430D65FD300290C14 /* ChannelLiquidityBar.swift */; };
+		4964B08A30D65FD300290C14 /* CollateralPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4964B08530D65FD300290C14 /* CollateralPreviews.swift */; };
+		4964B08E30D65FE000290C14 /* LspCollateralStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4964B08C30D65FE000290C14 /* LspCollateralStatus.swift */; };
+		4964B08F30D65FE000290C14 /* CollateralPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4964B08B30D65FE000290C14 /* CollateralPresentation.swift */; };
+		4964B09130D65FF300290C14 /* CollateralPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4964B09030D65FF300290C14 /* CollateralPresentationTests.swift */; };
 		496A44432FCD4F75005AF12F /* QRInputToolbar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496A44422FCD4F75005AF12F /* QRInputToolbar.swift */; };
 		496A44442FCD4F75005AF12F /* QRCodeExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496A44412FCD4F75005AF12F /* QRCodeExtractor.swift */; };
 		496A44462FCD5845005AF12F /* InputSanitizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496A44452FCD5845005AF12F /* InputSanitizer.swift */; };
@@ -219,10 +225,8 @@
 		499F1E573009F03E00936944 /* PaymentProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499F1E563009F03E00936944 /* PaymentProgress.swift */; };
 		49A0F0023029000000000001 /* PriceOracle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49A0F0013029000000000001 /* PriceOracle.swift */; };
 		49A0F0033029000000000001 /* PriceOracle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49A0F0013029000000000001 /* PriceOracle.swift */; };
-		49A1C00130D10001009D89F5 /* LspCollateralStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49A1C00230D10001009D89F5 /* LspCollateralStatus.swift */; };
 		49A1C00330D10001009D89F5 /* LspCollateralStatusTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49A1C00430D10001009D89F5 /* LspCollateralStatusTests.swift */; };
 		49A1C00530D10001009D89F5 /* LSPServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49A1C00630D10001009D89F5 /* LSPServiceTests.swift */; };
-		49A1C00730D10001009D89F5 /* CollateralRingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49A1C00830D10001009D89F5 /* CollateralRingView.swift */; };
 		49A3297B300CC81D003EC383 /* WalletErrorMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49A3297A300CC81D003EC383 /* WalletErrorMessages.swift */; };
 		49A3297D300CC81D003EC383 /* WalletErrorMessagesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49A3297C300CC81D003EC383 /* WalletErrorMessagesTests.swift */; };
 		49A368E3309B7975009FF99E /* HeaderChainPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49A368E2309B7975009FF99E /* HeaderChainPolicy.swift */; };
@@ -270,7 +274,6 @@
 		49D2846130D1412D0027A836 /* SpliceFailureHandling.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D2846030D1412D0027A836 /* SpliceFailureHandling.swift */; };
 		49D2846230D1412D0027A836 /* AppStateSpliceHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D2845E30D1412D0027A836 /* AppStateSpliceHost.swift */; };
 		49D2846330D1412D0027A836 /* LiveSpliceStoreAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D2845F30D1412D0027A836 /* LiveSpliceStoreAdapter.swift */; };
-		49D2846530D278B50027A836 /* ChannelLiquidityBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D2846430D278B50027A836 /* ChannelLiquidityBar.swift */; };
 		49D2846730D278C30027A836 /* HomeBalanceLabels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D2846630D278C30027A836 /* HomeBalanceLabels.swift */; };
 		49D4DB062FD02F400074ACD2 /* CloseTxidResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D4DB052FD02F400074ACD2 /* CloseTxidResolver.swift */; };
 		49D4DB092FD02F4E0074ACD2 /* CloseTxidResolverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D4DB072FD02F4E0074ACD2 /* CloseTxidResolverTests.swift */; };
@@ -557,6 +560,12 @@
 		495CB3FE3017724E00560837 /* ReconnectionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReconnectionManager.swift; sourceTree = "<group>"; };
 		495CB4033017918000560837 /* SPVHeaderChainService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SPVHeaderChainService.swift; sourceTree = "<group>"; };
 		4962F9A730340E8A00852B66 /* PriceChartService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceChartService.swift; sourceTree = "<group>"; };
+		4964B08430D65FD300290C14 /* ChannelLiquidityBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelLiquidityBar.swift; sourceTree = "<group>"; };
+		4964B08530D65FD300290C14 /* CollateralPreviews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollateralPreviews.swift; sourceTree = "<group>"; };
+		4964B08630D65FD300290C14 /* CollateralRingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollateralRingView.swift; sourceTree = "<group>"; };
+		4964B08B30D65FE000290C14 /* CollateralPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollateralPresentation.swift; sourceTree = "<group>"; };
+		4964B08C30D65FE000290C14 /* LspCollateralStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LspCollateralStatus.swift; sourceTree = "<group>"; };
+		4964B09030D65FF300290C14 /* CollateralPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollateralPresentationTests.swift; sourceTree = "<group>"; };
 		496A44412FCD4F75005AF12F /* QRCodeExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRCodeExtractor.swift; sourceTree = "<group>"; };
 		496A44422FCD4F75005AF12F /* QRInputToolbar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRInputToolbar.swift; sourceTree = "<group>"; };
 		496A44452FCD5845005AF12F /* InputSanitizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputSanitizer.swift; sourceTree = "<group>"; };
@@ -661,10 +670,8 @@
 		499F1E4F3009F02300936944 /* TxConfirmationProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TxConfirmationProvider.swift; sourceTree = "<group>"; };
 		499F1E563009F03E00936944 /* PaymentProgress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaymentProgress.swift; sourceTree = "<group>"; };
 		49A0F0013029000000000001 /* PriceOracle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceOracle.swift; sourceTree = "<group>"; };
-		49A1C00230D10001009D89F5 /* LspCollateralStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LspCollateralStatus.swift; sourceTree = "<group>"; };
 		49A1C00430D10001009D89F5 /* LspCollateralStatusTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LspCollateralStatusTests.swift; sourceTree = "<group>"; };
 		49A1C00630D10001009D89F5 /* LSPServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LSPServiceTests.swift; sourceTree = "<group>"; };
-		49A1C00830D10001009D89F5 /* CollateralRingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollateralRingView.swift; sourceTree = "<group>"; };
 		49A3297A300CC81D003EC383 /* WalletErrorMessages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalletErrorMessages.swift; sourceTree = "<group>"; };
 		49A3297C300CC81D003EC383 /* WalletErrorMessagesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalletErrorMessagesTests.swift; sourceTree = "<group>"; };
 		49A368E2309B7975009FF99E /* HeaderChainPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeaderChainPolicy.swift; sourceTree = "<group>"; };
@@ -710,7 +717,6 @@
 		49D2845E30D1412D0027A836 /* AppStateSpliceHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStateSpliceHost.swift; sourceTree = "<group>"; };
 		49D2845F30D1412D0027A836 /* LiveSpliceStoreAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveSpliceStoreAdapter.swift; sourceTree = "<group>"; };
 		49D2846030D1412D0027A836 /* SpliceFailureHandling.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceFailureHandling.swift; sourceTree = "<group>"; };
-		49D2846430D278B50027A836 /* ChannelLiquidityBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelLiquidityBar.swift; sourceTree = "<group>"; };
 		49D2846630D278C30027A836 /* HomeBalanceLabels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeBalanceLabels.swift; sourceTree = "<group>"; };
 		49D2E016357DA1F64326A795 /* HomeActionButtonsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeActionButtonsView.swift; sourceTree = "<group>"; };
 		49D4DB052FD02F400074ACD2 /* CloseTxidResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloseTxidResolver.swift; sourceTree = "<group>"; };
@@ -927,7 +933,6 @@
 				49A368E2309B7975009FF99E /* HeaderChainPolicy.swift */,
 				49E6F92930C8554200E2F83A /* LogThrottle.swift */,
 				498CE37A30B5EACE009D89F5 /* LspBackingPolicy.swift */,
-				49A1C00230D10001009D89F5 /* LspCollateralStatus.swift */,
 				379669F5815ECD9926C3A5D2 /* LSPConfig.swift */,
 				E5DDDD1C556BFD22DE6F5E59 /* MissedReceiveRecovery.swift */,
 				49780D8630C96B9D0083EF95 /* OnboardingIntro.swift */,
@@ -945,6 +950,7 @@
 				6DDD82B198645873A6F492F2 /* StableChannel.swift */,
 				45B3E864653E657FB0FCA3D2 /* Trade.swift */,
 				1D180A0E509630CCEBB288A7 /* TradeOutcome.swift */,
+				4964B08D30D65FE000290C14 /* Collateral */,
 				49D9974B3074F5F00024B3A7 /* Network */,
 				D20000000000000000000001 /* Send */,
 				499531D930CFFE320095AB7C /* Splice */,
@@ -1063,6 +1069,25 @@
 				492B54AC300CC81D003EC383 /* TxConfirmationResolver.swift */,
 			);
 			path = Confirmation;
+			sourceTree = "<group>";
+		};
+		4964B08730D65FD300290C14 /* Collateral */ = {
+			isa = PBXGroup;
+			children = (
+				4964B08430D65FD300290C14 /* ChannelLiquidityBar.swift */,
+				4964B08530D65FD300290C14 /* CollateralPreviews.swift */,
+				4964B08630D65FD300290C14 /* CollateralRingView.swift */,
+			);
+			path = Collateral;
+			sourceTree = "<group>";
+		};
+		4964B08D30D65FE000290C14 /* Collateral */ = {
+			isa = PBXGroup;
+			children = (
+				4964B08B30D65FE000290C14 /* CollateralPresentation.swift */,
+				4964B08C30D65FE000290C14 /* LspCollateralStatus.swift */,
+			);
+			path = Collateral;
 			sourceTree = "<group>";
 		};
 		49780D9530C96C6C0083EF95 /* Onboarding */ = {
@@ -1314,8 +1339,6 @@
 			isa = PBXGroup;
 			children = (
 				4904A08B3055544100582069 /* BalanceScaleKinematics.swift */,
-				49D2846430D278B50027A836 /* ChannelLiquidityBar.swift */,
-				49A1C00830D10001009D89F5 /* CollateralRingView.swift */,
 				49BB390B0000000000000001 /* CurveProgressIndicator.swift */,
 				49E4567F2FCC596F00B0CA85 /* FullscreenQRZoomView.swift */,
 				49206DF63073A8D100217838 /* LemniscateBloomIcon.swift */,
@@ -1326,6 +1349,7 @@
 				4983BC9A2FCCA2B800E3B378 /* ShareableQRGenerator.swift */,
 				4980E2872FCD0EB5009B5A3E /* ShareSheetPresenter.swift */,
 				4904A08F3055544100582069 /* UnifiedBalanceLaunchView.swift */,
+				4964B08730D65FD300290C14 /* Collateral */,
 			);
 			path = Components;
 			sourceTree = "<group>";
@@ -1587,6 +1611,7 @@
 				DF83E9374F720B69A8635A4F /* ChannelSweepTests.swift */,
 				49F363020000000000000A /* ClosedChannelFundsTests.swift */,
 				49D4DB072FD02F4E0074ACD2 /* CloseTxidResolverTests.swift */,
+				4964B09030D65FF300290C14 /* CollateralPresentationTests.swift */,
 				49206DF83073A90200217838 /* CurveGeometryTests.swift */,
 				49D4DB082FD02F4E0074ACD2 /* DatabaseServiceTests.swift */,
 				494A935B3095F87700CC0FF5 /* EmailSettingsTests.swift */,
@@ -1815,6 +1840,7 @@
 				4991306130B75CD30092EEA7 /* PaymentTypeLabelTests.swift in Sources */,
 				D2000000000000000000004D /* PaymentFeeEstimatorTests.swift in Sources */,
 				49D4DB092FD02F4E0074ACD2 /* CloseTxidResolverTests.swift in Sources */,
+				4964B09130D65FF300290C14 /* CollateralPresentationTests.swift in Sources */,
 				490A1339304F147D005CDA39 /* SpliceBroadcastCheckerTests.swift in Sources */,
 				49E6F92C30C87A7800E2F83A /* BackupImportServiceTests.swift in Sources */,
 				49F363020000000000000B /* ClosedChannelFundsTests.swift in Sources */,
@@ -1931,7 +1957,6 @@
 				49D2846230D1412D0027A836 /* AppStateSpliceHost.swift in Sources */,
 				49D2846330D1412D0027A836 /* LiveSpliceStoreAdapter.swift in Sources */,
 				498CE37B30B5EACE009D89F5 /* LspBackingPolicy.swift in Sources */,
-				49A1C00130D10001009D89F5 /* LspCollateralStatus.swift in Sources */,
 				49DDD0123054000100B5A146 /* StabilityRepairProtocols.swift in Sources */,
 				494A93673095FD9F00CC0FF5 /* EmailCapture.swift in Sources */,
 				49DDD0143054000100B5A146 /* RepairBooksUseCase.swift in Sources */,
@@ -2021,6 +2046,9 @@
 				494445793053DB2400B5A146 /* PriceChartFetching.swift in Sources */,
 				49D2846730D278C30027A836 /* HomeBalanceLabels.swift in Sources */,
 				88769D82377C43BCF549A52C /* HistoryView.swift in Sources */,
+				4964B08830D65FD300290C14 /* CollateralRingView.swift in Sources */,
+				4964B08930D65FD300290C14 /* ChannelLiquidityBar.swift in Sources */,
+				4964B08A30D65FD300290C14 /* CollateralPreviews.swift in Sources */,
 				1A54F909B027D90A0AADD1AF /* HomeView.swift in Sources */,
 				49D1E98B36290E1046BCBD0C /* ActionButton.swift in Sources */,
 				49D113F42257E24445B49506 /* HomeActionButtonsView.swift in Sources */,
@@ -2115,7 +2143,6 @@
 				496A44432FCD4F75005AF12F /* QRInputToolbar.swift in Sources */,
 				496A44442FCD4F75005AF12F /* QRCodeExtractor.swift in Sources */,
 				49BB390B0000000000000002 /* CurveProgressIndicator.swift in Sources */,
-				49A1C00730D10001009D89F5 /* CollateralRingView.swift in Sources */,
 				49E456822FCC596F00B0CA85 /* FullscreenQRZoomView.swift in Sources */,
 				49F0B0E42FC0EF3A003A3B89 /* StablePositionView.swift in Sources */,
 				49F0B0E52FC0EF3A003A3B89 /* AboutSettingsView.swift in Sources */,
@@ -2128,7 +2155,6 @@
 				49D7BFED30795EAA0089BF1C /* PaymentSettlementObserver.swift in Sources */,
 				49E3081130080F3C009B0014 /* TxidResolutionService.swift in Sources */,
 				CF42CAD5BA55B3F759B62E22 /* Trade.swift in Sources */,
-				49D2846530D278B50027A836 /* ChannelLiquidityBar.swift in Sources */,
 				49E4D8A32FED84B7002AF338 /* BackupServiceProtocol.swift in Sources */,
 				55681ED47BE9198B5635346A /* TradeDetailView.swift in Sources */,
 				499F1E573009F03E00936944 /* PaymentProgress.swift in Sources */,
@@ -2155,6 +2181,8 @@
 				49A368E5309B907D009FF99E /* SharedNodeSyncConstants.swift in Sources */,
 				FE2F09CF9E95112AC80D178F /* BackupPromptView.swift in Sources */,
 				C6695312119E768D5A04925A /* RestoreBackupSheet.swift in Sources */,
+				4964B08E30D65FE000290C14 /* LspCollateralStatus.swift in Sources */,
+				4964B08F30D65FE000290C14 /* CollateralPresentation.swift in Sources */,
 				495CB3FC3013F15600560837 /* MempoolWebSocketProtocol.swift in Sources */,
 				49D997533074F6490024B3A7 /* OfflineNoticeSheet.swift in Sources */,
 				494A93603095FACC00CC0FF5 /* EmailPromptSheet.swift in Sources */,

@@ -16,19 +16,19 @@ struct CollateralRingView: View {
         colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
     }
 
-    private var innerFraction: CGFloat {
-        showsPercent ? 0.54 : 0.44
+    private var content: CollateralRingContent {
+        CollateralRingContent(status: status, showsPercent: showsPercent, animatesIn: animatesIn)
     }
 
     var body: some View {
         ZStack {
-            RadialPetalsShape(innerFraction: innerFraction)
+            RadialPetalsShape(innerFraction: content.innerFraction)
                 .fill(trackColor)
 
             if let status {
-                RadialPetalsShape(innerFraction: innerFraction)
+                RadialPetalsShape(innerFraction: content.innerFraction)
                     .fill(status.health.color)
-                    .clipShape(ClockwiseSectorShape(progress: animatesIn && !hasAppeared ? 0 : status.ringProgress))
+                    .clipShape(ClockwiseSectorShape(progress: content.fillProgress(hasAppeared: hasAppeared)))
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: status.ringProgress)
             }
 
@@ -40,7 +40,7 @@ struct CollateralRingView: View {
             }
 
             if showsPercent {
-                Text(status.map { "\($0.collateralPercent)%" } ?? "\u{2014}")
+                Text(content.centerText)
                     .font(.system(size: size * 0.19, weight: .medium))
                     .monospacedDigit()
                     .lineLimit(1)
@@ -59,10 +59,7 @@ struct CollateralRingView: View {
             localized: "a11y_collateral_ring_label",
             defaultValue: "Provider collateral"
         ))
-        .accessibilityValue(
-            status?.accessibilityValue
-                ?? String(localized: "a11y_collateral_ring_inactive", defaultValue: "Not active")
-        )
+        .accessibilityValue(content.accessibilityValue)
     }
 }
 
@@ -75,55 +72,9 @@ extension LspCollateralHealth {
         case .low: return .red
         }
     }
-
-    var label: String {
-        switch self {
-        case .healthy: return String(localized: "collateral_health_healthy", defaultValue: "Healthy")
-        case .caution: return String(localized: "collateral_health_caution", defaultValue: "Caution")
-        case .low: return String(localized: "collateral_health_low", defaultValue: "Low")
-        }
-    }
 }
 
-extension LspCollateralStatus {
-    var coverageText: String {
-        let provider = USD(amount: providerUSD).formatted
-        let stabilized = USD(amount: stabilizedUSD).formatted
-        return String(
-            localized: "collateral_coverage",
-            defaultValue: "\(provider) provider backing for \(stabilized) stabilized"
-        )
-    }
-
-    var guidanceText: String {
-        switch health {
-        case .healthy:
-            return String(
-                localized: "collateral_guidance_healthy",
-                defaultValue: "Provider liquidity covers your stabilized balance at the current price."
-            )
-        case .caution:
-            return String(
-                localized: "collateral_guidance_caution",
-                defaultValue: "Provider liquidity is moderate. Sharp price drops could test the reserve limit."
-            )
-        case .low:
-            return String(
-                localized: "collateral_guidance_low",
-                defaultValue: "Provider liquidity is low. Sharp price drops may hit the reserve limit."
-            )
-        }
-    }
-
-    var accessibilityValue: String {
-        String(
-            localized: "a11y_collateral_ring_value",
-            defaultValue: "\(collateralPercent) percent, \(health.label)"
-        )
-    }
-}
-
-private struct RadialPetalsShape: Shape {
+struct RadialPetalsShape: Shape {
     let innerFraction: CGFloat
 
     private let petalCount = 8
@@ -186,7 +137,7 @@ private struct RadialPetalsShape: Shape {
     }
 }
 
-private struct ClockwiseSectorShape: Shape {
+struct ClockwiseSectorShape: Shape {
     var progress: Double
 
     var animatableData: Double {
@@ -210,56 +161,5 @@ private struct ClockwiseSectorShape: Shape {
         path.addArc(center: center, radius: radius, startAngle: start, endAngle: end, clockwise: false)
         path.closeSubpath()
         return path
-    }
-}
-
-#Preview("Collateral Health Tiers (Light)") {
-    CollateralHealthPreviewGallery()
-        .preferredColorScheme(.light)
-}
-
-#Preview("Collateral Health Tiers (Dark)") {
-    CollateralHealthPreviewGallery()
-        .preferredColorScheme(.dark)
-}
-
-private struct CollateralHealthPreviewGallery: View {
-    private let samples: [LspCollateralStatus] = [
-        LspCollateralPolicy.evaluate(
-            stabilizedUSD: 1_000,
-            providerSats: 1_000_000,
-            price: 100_000
-        )!,
-        LspCollateralPolicy.evaluate(
-            stabilizedUSD: 1_000,
-            providerSats: 500_000,
-            price: 100_000
-        )!,
-        LspCollateralPolicy.evaluate(
-            stabilizedUSD: 1_000,
-            providerSats: 150_000,
-            price: 100_000
-        )!
-    ]
-
-    var body: some View {
-        VStack(spacing: 24) {
-            HStack(spacing: 20) {
-                ForEach(samples, id: \.collateralPercent) { status in
-                    VStack(spacing: 8) {
-                        CollateralRingView(status: status, size: 104, showsPercent: true)
-                        Text(status.health.label)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            HStack(spacing: 24) {
-                ForEach(samples, id: \.collateralPercent) { status in
-                    CollateralRingView(status: status, size: 30, showsPercent: false)
-                }
-            }
-        }
-        .padding(24)
     }
 }

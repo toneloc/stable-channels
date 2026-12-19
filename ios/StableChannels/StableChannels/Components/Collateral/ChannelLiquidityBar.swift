@@ -18,21 +18,18 @@ struct ChannelLiquidityBar: View {
 
         VStack(spacing: 8) {
             GeometryReader { proxy in
-                let gap: CGFloat = userShare > 0 && userShare < 1 ? 2 : 0
-                let usableWidth = max(proxy.size.width - gap, 0)
-                let leftWidth = usableWidth * userShare
-                let rightWidth = max(usableWidth - leftWidth, 0)
+                let layout = ChannelLiquidityLayout(totalWidth: proxy.size.width, userShare: userShare)
 
                 // Each side grows from its own edge and they meet at the split.
                 ZStack {
                     Rectangle()
                         .fill(Color.stablePrimary)
-                        .frame(width: leftWidth)
+                        .frame(width: layout.userWidth)
                         .scaleEffect(x: isRevealed ? 1 : 0, anchor: .leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Rectangle()
                         .fill(providerFill)
-                        .frame(width: rightWidth)
+                        .frame(width: layout.providerWidth)
                         .scaleEffect(x: isRevealed ? 1 : 0, anchor: .trailing)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
@@ -92,8 +89,8 @@ private struct LiquiditySideSummary: View {
             Text("\(sats.btcSpacedFormatted) BTC")
                 .font(.caption.weight(.medium))
                 .monospacedDigit()
-            if price > 0 {
-                Text(USD(amount: BitcoinUnits.usd(sats: sats, price: price)).formatted)
+            if let usd = ChannelLiquidityLayout.usdText(sats: sats, price: price) {
+                Text(usd)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()

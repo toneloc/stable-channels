@@ -18,7 +18,7 @@ struct StablePositionView: View {
     }
 }
 
-private struct StablePositionContentView: View {
+struct StablePositionContentView: View {
     let collateralStatus: LspCollateralStatus?
     let expectedUSD: USD
     let backingSats: UInt64
@@ -28,6 +28,10 @@ private struct StablePositionContentView: View {
     let price: Double
     let counterparty: String
 
+    private var coverage: CollateralCoverage {
+        CollateralCoverage(status: collateralStatus, stabilizedUSD: expectedUSD.amount)
+    }
+
     var body: some View {
         List {
             Section {
@@ -35,23 +39,17 @@ private struct StablePositionContentView: View {
                     CollateralRingView(status: collateralStatus, size: 96, showsPercent: true, animatesIn: true)
                         .padding(.top, 4)
 
-                    if let status = collateralStatus {
-                        VStack(spacing: 4) {
-                            Text(status.health.label)
-                                .font(.subheadline.weight(.medium))
-                            Text(status.coverageText)
+                    VStack(spacing: 4) {
+                        Text(coverage.headline)
+                            .font(coverage.status == nil ? .subheadline : .subheadline.weight(.medium))
+                            .foregroundStyle(coverage.status == nil ? .secondary : .primary)
+                        if let detail = coverage.detail {
+                            Text(detail)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                    } else {
-                        Text(String(
-                            localized: "empty_collateral_status",
-                            defaultValue: "No stabilized USD balance yet"
-                        ))
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
                     }
 
                     if let channelSides, let userShare = channelSides.userShare {
@@ -64,13 +62,7 @@ private struct StablePositionContentView: View {
             } header: {
                 Text(String(localized: "section_provider_coverage", defaultValue: "Provider coverage"))
             } footer: {
-                Text(
-                    collateralStatus?.guidanceText
-                        ?? String(
-                            localized: "footer_collateral_inactive",
-                            defaultValue: "Stabilize part of your channel balance to track provider collateral."
-                        )
-                )
+                Text(coverage.footer)
             }
 
             Section {
@@ -106,11 +98,9 @@ private struct StablePositionContentView: View {
                             Circle()
                                 .fill(peg.action.pegColor)
                                 .frame(width: 8, height: 8)
-                            Text(
-                                "\(peg.action.pegLabel) \u{00B7} \(String(format: "%.2f%%", peg.percentFromPar))"
-                            )
-                            .fontWeight(.medium)
-                            .monospacedDigit()
+                            Text(peg.pegText)
+                                .fontWeight(.medium)
+                                .monospacedDigit()
                         }
                     }
                 }
@@ -131,19 +121,6 @@ private struct StablePositionContentView: View {
 }
 
 extension StabilityService.StabilityAction {
-    var pegLabel: String {
-        switch self {
-        case .stable:
-            return String(localized: "peg_status_on_peg", defaultValue: "On peg")
-        case .pay:
-            return String(localized: "peg_status_settling", defaultValue: "Settling")
-        case .checkOnly:
-            return String(localized: "peg_status_checking", defaultValue: "Checking")
-        case .highRiskNoAction:
-            return String(localized: "peg_status_paused", defaultValue: "Paused")
-        }
-    }
-
     var pegColor: Color {
         switch self {
         case .stable: return .green
@@ -159,19 +136,15 @@ struct CopyableIDRow: View {
     let label: String
     let value: String
 
+    static let copiedDuration: TimeInterval = 2
+
     @State private var copied = false
 
     var body: some View {
         HStack {
             Text(label)
             Spacer()
-            Button {
-                UIPasteboard.general.string = value
-                withAnimation(.easeOut(duration: 0.2)) { copied = true }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                    withAnimation(.easeOut(duration: 0.2)) { copied = false }
-                }
-            } label: {
+            Button(action: copy) {
                 if copied {
                     Label(String(localized: "button_copied", defaultValue: "Copied"), systemImage: "checkmark")
                         .font(.caption)
@@ -190,45 +163,12 @@ struct CopyableIDRow: View {
             .sensoryFeedback(.success, trigger: copied)
         }
     }
-}
 
-private func positionPreview(
-    providerSats: UInt64,
-    stabilized: Double = 1_000,
-    peg: (action: StabilityService.StabilityAction, percentFromPar: Double)?
-) -> some View {
-    let status = LspCollateralPolicy.evaluate(stabilizedUSD: stabilized, providerSats: providerSats, price: 100_000)
-    return NavigationStack {
-        StablePositionContentView(
-            collateralStatus: status,
-            expectedUSD: USD(amount: stabilized),
-            backingSats: status == nil ? 0 : 1_000_000,
-            nativeSats: 200_000,
-            pegStatus: peg.map {
-                StabilityService.StabilityCheckResult(
-                    action: $0.action, percentFromPar: $0.percentFromPar,
-                    stableUSDValue: stabilized, targetUSD: stabilized, dollarsFromPar: 0
-                )
-            },
-            channelSides: ChannelSides(userSats: 1_200_000, providerSats: providerSats),
-            price: 100_000,
-            counterparty: "039cbce63839c4b5aabbccdd11223344556677889900aabbccddeeff00112233"
-        )
+    func copy() {
+        UIPasteboard.general.string = value
+        withAnimation(.easeOut(duration: 0.2)) { copied = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.copiedDuration) {
+            withAnimation(.easeOut(duration: 0.2)) { copied = false }
+        }
     }
-}
-
-#Preview("Healthy (Light)") {
-    positionPreview(providerSats: 1_000_000, peg: (.stable, 0.04)).preferredColorScheme(.light)
-}
-
-#Preview("Caution (Dark)") {
-    positionPreview(providerSats: 500_000, peg: (.pay, 0.42)).preferredColorScheme(.dark)
-}
-
-#Preview("Low (Light)") {
-    positionPreview(providerSats: 150_000, peg: (.highRiskNoAction, 1.85)).preferredColorScheme(.light)
-}
-
-#Preview("Empty / Unstabilized") {
-    positionPreview(providerSats: 500_000, stabilized: 0, peg: nil)
 }
