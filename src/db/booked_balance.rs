@@ -463,6 +463,21 @@ fn key_prefix(uid: &str, reason: BookReason) -> String {
     format!("booked:{uid}:{}:", reason.as_str())
 }
 
+/// Whether a pass listed at `keyed_since_ms` still reads payment `payment` from the LSP to channel `uid`, by the rule `LSP_MONEY_PAYMENTS_SQL` applies to a row in the books' decimal form.
+pub(super) fn lsp_money_payment_read(conn: &Connection, uid: u128, payment: &super::LspMoneyPayment, keyed_since_ms: i64) -> SqliteResult<bool> {
+    let keyed_at = match &payment.payment_id {
+        Some(id) => {
+            let key = format!("{}{id}", key_prefix(&uid.to_string(), BookReason::LspPayment));
+            conn.prepare_cached("SELECT occurred_at_ms FROM ledger_events WHERE dedup_key = ?1")?.query_row(params![key], |row| row.get::<_, i64>(0)).optional()?
+        },
+        None => None,
+    };
+    Ok(match keyed_at {
+        Some(at) => at >= keyed_since_ms,
+        None => !payment.found_final && (payment.trade_payment_id.is_some() || payment.outcome.as_deref() == Some("pending")),
+    })
+}
+
 /// A channel's pending pay-backs, each with whether the books took it under a signed or inferred key; a refusal holds the key as well, but the books never took its pay-back.
 const PAY_BACKS_UNBOOKED_SQL: &str = "SELECT s.amount_msat,
         EXISTS(SELECT 1 FROM ledger_events e WHERE e.dedup_key IN (?2 || s.payment_id, ?3 || s.payment_id) AND e.event_type = ?4)

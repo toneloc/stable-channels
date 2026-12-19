@@ -143,7 +143,7 @@ fn offset_pending_top_up(conn: &Connection, user_channel_id: &str, sats: u64) ->
 /// The most payments of money from the LSP the books read for one channel in a pass; a channel with more waits until the oldest are decided.
 const LSP_MONEY_PAYMENTS_PER_CHANNEL: usize = 100;
 
-/// Refund claims and top-ups an older daemon added to backing that may still land without the books, the payments of money from the LSP the books ask LDK about, oldest first, at most ?3 a channel. Left out is any whose books key was written before ?1 (unix ms), and, with no key, a refund LDK was found final under, one claimed with no id at or before ?2 (unix seconds), and a top-up whose outcome is in; a channel id not in the books' decimal form keeps every row, as its key is not found here. Every refund claim is read, as a refund of any age can land, in order through an index narrower than its table; the top-ups are found by their own index, and each key by the ledger's.
+/// Refund claims and top-ups an older daemon added to backing that may still land without the books, the payments of money from the LSP the books ask LDK about, oldest first, at most ?3 a channel. Left out is any whose books key was written before ?1 (unix ms), and, with no key, a refund LDK was found final under, one claimed with no id at or before ?2 (unix seconds), and a top-up whose outcome is in; a channel id not in the books' decimal form keeps every row, past the limit too, as its key is not found here, and the read sifts it by the same rule. Every refund claim is read, as a refund of any age can land, in order through an index narrower than its table; the top-ups are found by their own index, and each key by the ledger's.
 const LSP_MONEY_PAYMENTS_SQL: &str = "SELECT user_channel_id, payment_id, trade_payment_id, outcome, since, found_final FROM (
          SELECT *, ROW_NUMBER() OVER (PARTITION BY user_channel_id ORDER BY since, payment_id) AS nth FROM (
              SELECT d.user_channel_id AS user_channel_id, r.refund_payment_id AS payment_id, r.trade_payment_id AS trade_payment_id, s.outcome AS outcome,
@@ -161,7 +161,7 @@ const LSP_MONEY_PAYMENTS_SQL: &str = "SELECT user_channel_id, payment_id, trade_
             OR COALESCE((SELECT e.occurred_at_ms >= ?1 FROM ledger_events e WHERE e.dedup_key = 'booked:' || user_channel_id || ':lsp_payment:' || payment_id),
                    NOT found_final AND (trade_payment_id IS NOT NULL OR outcome = 'pending'))
      )
-     WHERE nth <= ?3 ORDER BY since, payment_id";
+     WHERE nth <= ?3 OR user_channel_id GLOB '*[^0-9]*' OR user_channel_id GLOB '0?*' ORDER BY since, payment_id";
 
 /// The channels with a payment from the LSP whose outcome is still to come, each part read through an index; a trade response's next attempt is set when it is sent, to that time plus its backoff, so it dates the send.
 const LSP_PAYMENTS_AWAITED_SQL: &str = "SELECT user_channel_id FROM settlement_payments
@@ -6033,6 +6033,10 @@ impl Database {
             let (user_channel_id, payment) = row?;
             // A row keyed in either notation of the id is the channel's.
             if let Some(uid) = user_channel_id_value(&user_channel_id) {
+                // A row in another notation comes unsifted and uncapped, so a channel's old settled rows can't fill its limit for good.
+                if user_channel_id != uid.to_string() && !booked_balance::lsp_money_payment_read(&conn, uid, &payment, keyed_since_ms)? {
+                    continue;
+                }
                 let channel = payments.entry(uid).or_default();
                 if channel.payments.len() < LSP_MONEY_PAYMENTS_PER_CHANNEL {
                     channel.payments.push(payment);
@@ -9517,12 +9521,51 @@ mod tests {
         claim(limit + 2, &quiet.to_string(), unknown_until, None);
         assert_eq!(db.lsp_money_payments(quiet, i64::MAX, unknown_until).unwrap(), LspMoneyPayments::default());
         assert_eq!(db.lsp_money_payments(quiet, i64::MAX, unknown_until - 1).unwrap().payments.len(), 1);
-        // A channel id not in the books' decimal form keeps every row, as its key is not found by the read.
+        // A channel id not in the books' decimal form is read by the same rule, its key found under the decimal id.
         claim(limit + 3, &format!("0{quiet}"), now - 300, Some(&id(2_001)));
+        let read = |since| db.lsp_money_payments(quiet, since, unknown_until).unwrap().payments.into_iter().map(|payment| payment.payment_id).collect::<Vec<_>>();
+        assert!(read(i64::MAX).contains(&Some(id(2_001))), "a refund with no key is read");
+        db.note_lsp_payment_final(&id(2_001), now - 300, false, "unknown").unwrap();
+        assert!(!read(i64::MAX).contains(&Some(id(2_001))), "unless it was found final");
         let refused = BookChange { evidence: id(2_001), ..refused };
         assert_eq!(db.book(&refused).unwrap(), BookOutcome::NotAnchored);
-        let read = db.lsp_money_payments(quiet, i64::MAX, unknown_until).unwrap().payments;
-        assert_eq!(read.iter().map(|payment| payment.payment_id.clone()).collect::<Vec<_>>(), [Some(id(2_001))]);
+        let keyed_at = db.books_key_written_at(quiet, BookReason::LspPayment, &id(2_001)).unwrap().unwrap();
+        assert!(read(keyed_at).contains(&Some(id(2_001))));
+        assert!(!read(keyed_at + 1).contains(&Some(id(2_001))));
+    }
+
+    #[test]
+    fn old_settled_payments_under_a_hex_id_leave_room_and_a_pending_one_is_still_read() {
+        let db = Database::open_in_memory().unwrap();
+        let uid: u128 = 143_906_552_817_330_284_619_075_442_918_603_771_205;
+        let hex = format!("{uid:032x}");
+        db.save_channel("physical", &uid.to_string(), 10.0, 10_000, 5_000, None).unwrap();
+        let id = |n: u64| (0..4).map(|k| format!("{:016x}", (n * 4 + k + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))).collect::<String>();
+        // More top-ups than a read takes, sent the old way under the hex id and landed, then a newer one still pending.
+        let limit = LSP_MONEY_PAYMENTS_PER_CHANNEL as u64;
+        let pending = id(limit + 1);
+        for n in 0..=limit + 1 {
+            assert!(db
+                .record_stability_settlement_with_rollback(&id(n), &hex, "physical", 10_000, 12_500, 5_000, 10.0, 0, 2_500_000, "lsp_to_user", "02ab", None)
+                .unwrap());
+        }
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE settlement_payments SET outcome = 'succeeded', recorded_at = recorded_at - 1000 WHERE payment_id <> ?1", params![pending])
+            .unwrap();
+        let read = db.lsp_money_payments(uid, i64::MIN, i64::MIN).unwrap();
+        assert_eq!((read.payments.len(), read.more, read.payments[0].payment_id.as_deref()), (1, false, Some(pending.as_str())), "landed ones with no key are left out");
+        // A landed one the books keyed is read by a pass listed at or before its key, as in the decimal form.
+        let landed = BookChange {
+            user_channel_id: uid, delta_msat: 2_500_000, reason: BookReason::LspPayment, evidence: id(0),
+            cursor: None, channel_value_sats: None, detail: serde_json::json!({}), peer_channels: None,
+        };
+        assert_eq!(db.book(&landed).unwrap(), BookOutcome::NotAnchored);
+        let keyed_at = db.books_key_written_at(uid, BookReason::LspPayment, &id(0)).unwrap().unwrap();
+        let read = |since| db.lsp_money_payments(uid, since, i64::MIN).unwrap().payments.into_iter().map(|payment| payment.payment_id.unwrap()).collect::<Vec<_>>();
+        assert_eq!(read(keyed_at), [id(0), pending.clone()]);
+        assert_eq!(read(keyed_at + 1), [pending]);
     }
 
     #[test]
