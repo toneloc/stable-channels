@@ -619,18 +619,26 @@ pub async fn rebuild(store: &RevenueStore, ldk: &dyn LdkServerCalls, db: &Arc<Da
 
 /// Rebuilds every minute, or sooner when a refund asks for it.
 pub fn spawn(state: AppState) {
-    tokio::spawn(async move {
-        loop {
-            let ldk: &dyn LdkServerCalls = state.ldk_server.as_ref();
-            if let Err(error) = rebuild(&state.revenue, ldk, &state.db, now_secs()).await {
-                warn!("[revenue] rebuild failed; keeping the previous snapshot: {}", error);
-            }
+    tokio::spawn(rebuild_until_the_stop(state));
+}
+
+async fn rebuild_until_the_stop(state: AppState) {
+    loop {
+        let ldk: &dyn LdkServerCalls = state.ldk_server.as_ref();
+        if let Err(error) = rebuild(&state.revenue, ldk, &state.db, now_secs()).await {
+            warn!("[revenue] rebuild failed; keeping the previous snapshot: {}", error);
+        }
+        // It only reads and records, so a stop ends it here without being waited for.
+        let wait = async {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(REBUILD_INTERVAL_SECS)) => {},
                 _ = state.revenue.wake.notified() => {},
             }
+        };
+        if state.shutdown.idle(wait).await.is_none() {
+            return;
         }
-    });
+    }
 }
 
 /// Why a refund was not sent.
@@ -747,6 +755,14 @@ pub async fn refund_trade_fee(
 mod tests {
     use super::*;
     use ldk_server_client::ldk_server_grpc::types::{Onchain, PaymentKind, Spontaneous};
+
+    #[tokio::test]
+    async fn the_rebuild_loop_ends_at_the_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::access::testing::offline_state_before_logins(dir.path(), &crate::access::testing::FakeLdk::new());
+        state.shutdown.begin();
+        crate::shutdown::tests::within_real_time(Duration::from_secs(10), rebuild_until_the_stop(state)).await;
+    }
 
     pub(crate) fn pay(id: &str, inbound: bool, status: PaymentStatus, amount: Option<u64>, fee: Option<u64>, at: u64, txid: Option<&str>) -> Payment {
         let kind = match txid {

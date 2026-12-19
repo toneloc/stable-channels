@@ -34,8 +34,8 @@ async fn run(state: AppState) {
     let mut peer_first_run = true;
     let mut shutdown_prev: HashMap<String, String> = HashMap::new();
     let mut onchain_pending = pending_onchain_payment_ids(&state.db);
-    loop {
-        tick.tick().await;
+    // It only reads and records, so a stop ends it at its next interval without being waited for.
+    while state.shutdown.idle(tick.tick()).await.is_some() {
         poll_sweeps(&state, &mut sweep_prev).await;
         let ldk: &dyn LdkServerCalls = state.ldk_server.as_ref();
         let channels = match ldk.list_channels(ListChannelsRequest {}).await {
@@ -45,9 +45,11 @@ async fn run(state: AppState) {
         let (peer_changes, cp_uids) = poll_peers(&state, &channels, &mut peer_prev, &mut peer_first_run).await;
         let (shutdowns, next) = shutdown_audit_data(&shutdown_prev, &channels);
         shutdown_prev = next;
-        // Decided under the manager lock and written after it is released.
-        let records = keep_observed_records(&mut *state.stable_manager.lock().await, peer_changes, shutdowns, crate::revenue::now_secs());
+        // Decided and written under the manager lock, so a stop that takes it waits for the records.
+        let mut mgr = state.stable_manager.lock().await;
+        let records = keep_observed_records(&mut mgr, peer_changes, shutdowns, crate::revenue::now_secs());
         write_observed_records(records, &cp_uids);
+        drop(mgr);
         record_onchain_channel_txs(ldk, &state.db, &channels, &mut onchain_pending).await;
     }
 }
@@ -406,6 +408,14 @@ async fn poll_peers(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn the_poll_ends_at_the_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::access::testing::offline_state_before_logins(dir.path(), &crate::access::testing::FakeLdk::new());
+        state.shutdown.begin();
+        crate::shutdown::tests::within_real_time(Duration::from_secs(10), run(state)).await;
+    }
 
     const USABLE: &str = "02465ed5be53d04fde66c9418ff14a5f2267723810176c9212b722e542dc1afb1b";
     const UNUSABLE: &str = "0380ba01cf1f8232298198ce1c6da12a7bd159656e79cbc22a5dfbea62ab1aef4b";
