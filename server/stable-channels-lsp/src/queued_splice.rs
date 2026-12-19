@@ -154,17 +154,18 @@ fn phone_was_away(row: &QueuedSplice) -> bool {
 /// Bound on the splice-in call itself; the node selects coins and builds the funding template before it answers.
 const SPLICE_IN_TIMEOUT_SECS: u64 = 30;
 
-pub fn spawn(state: AppState) {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(JOB_INTERVAL_SECS));
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        info!("[queued_splice] running every {}s while a splice is queued", JOB_INTERVAL_SECS);
-        loop {
-            ticker.tick().await;
-            let ldk = state.ldk_server.as_ref() as &dyn LdkServerCalls;
-            run_once(&state.db, ldk, &state.push, &crate::revenue::now_secs).await;
-        }
-    });
+pub fn spawn(state: AppState, workers: &mut tokio::task::JoinSet<()>) {
+    workers.spawn(async move { passes(&state, state.ldk_server.as_ref(), &crate::revenue::now_secs).await });
+}
+
+/// One pass every interval until the daemon stops; once it does, no further row gets a push or a splice-in call.
+pub(crate) async fn passes(state: &AppState, ldk: &dyn LdkServerCalls, clock: &(dyn Fn() -> i64 + Sync)) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(JOB_INTERVAL_SECS));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    info!("[queued_splice] running every {}s while a splice is queued", JOB_INTERVAL_SECS);
+    while state.shutdown.idle(ticker.tick()).await.is_some() {
+        run_once(&state.db, ldk, &state.push, clock, &state.shutdown).await;
+    }
 }
 
 fn rpc_timeout() -> Duration {
@@ -577,6 +578,7 @@ pub(crate) async fn run_once(
     ldk: &dyn LdkServerCalls,
     push: &Arc<Mutex<PushService>>,
     clock: &(dyn Fn() -> i64 + Sync),
+    stop: &crate::shutdown::Shutdown,
 ) {
     let _lookups = LookupWatch::begin();
     let rows = match db.list_open_queued_splices() {
@@ -604,6 +606,10 @@ pub(crate) async fn run_once(
         }
     };
     for row in rows {
+        // The row in hand finishes; once a stop is asked for no further row gets a push or a splice-in call.
+        if stop.is_stopping() {
+            return;
+        }
         // A pass can spend a provider timeout and a splice-in call on earlier rows.
         let now = clock();
         let channel = channels.iter().find(|c| {
@@ -1423,7 +1429,7 @@ mod tests {
     }
 
     async fn pass(db: &Database, ldk: &FakeLdkServer, push: &Arc<Mutex<PushService>>, now: i64) {
-        run_once(db, ldk, push, &move || now).await;
+        run_once(db, ldk, push, &move || now, &crate::shutdown::Shutdown::default()).await;
     }
 
     /// A call made at `now` with no push possible (no token), so the row is splicing afterwards.
@@ -1431,6 +1437,52 @@ mod tests {
         queued(db, now);
         pass(db, ldk, push, now).await;
         assert_eq!((row(db).status.as_str(), row(db).pending_on_node), ("splicing", true));
+    }
+
+    #[tokio::test]
+    async fn a_pass_after_a_stop_makes_no_splice_in_call() {
+        let _guard = guard();
+        let db = database();
+        let ldk = node(true);
+        let dir = tempfile::tempdir().unwrap();
+        let push = service(FakeSender::new(true), dir.path(), &[COUNTERPARTY_HEX]);
+        queued(&db, 100);
+        pass(&db, &ldk, &push, 100).await;
+        let stop = crate::shutdown::Shutdown::default();
+        stop.begin();
+        tokio::time::timeout(std::time::Duration::from_secs(10), run_once(&db, &ldk, &push, &|| 100 + WAKE_GRACE_SECS, &stop)).await.expect("the pass ends");
+        assert!(ldk.splice_ins.lock().unwrap().is_empty(), "no splice-in starts once a stop is asked for");
+        assert_eq!(row(&db).status.as_str(), "waking");
+        pass(&db, &ldk, &push, 100 + WAKE_GRACE_SECS).await;
+        assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1, "the pass after the restart makes the call");
+    }
+
+    #[tokio::test]
+    async fn the_queued_splice_worker_calls_no_further_row_once_a_stop_is_asked_for() {
+        let _guard = guard();
+        const OTHER_USER_CHANNEL_ID_DECIMAL: &str = "274877906944000000000000000000000000017";
+        const OTHER_COUNTERPARTY_HEX: &str = "03a5c4f1d1ea9e8b2b3c6e0d9f7a1c2e4b5d6f708192a3b4c5d6e7f8091a2b3c4d";
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::access::testing::offline_state_before_logins(dir.path(), &crate::access::testing::FakeLdk::new());
+        state.db = Arc::new(database());
+        // No phone can be pushed for, so each row's first pass makes its splice-in call.
+        state.push = service(FakeSender::new(true), dir.path(), &[]);
+        let mut other = make_channel(&"ab".repeat(32), OTHER_USER_CHANNEL_ID_DECIMAL, OTHER_COUNTERPARTY_HEX, LSP_SATS + USER_SATS, LSP_SATS * 1_000, true);
+        other.funding_txo = Some(OutPoint { txid: TX_B.into(), vout: 0 });
+        let ldk = FakeLdkServer::new(vec![channel(true, TX_A, 0), other]);
+        ldk.spendable_onchain_sats.store(FUNDED_SATS, Ordering::SeqCst);
+        queued(&state.db, 100);
+        match state.db.queue_splice_in(OTHER_USER_CHANNEL_ID_DECIMAL, OTHER_COUNTERPARTY_HEX, AMOUNT_SATS, 100, REVIVE_WINDOW_SECS, NEGOTIATION_FAILED_ERROR, None).unwrap() {
+            QueueSpliceOutcome::Queued(_) => {},
+            other => panic!("not queued: {other:?}"),
+        }
+        // The daemon's stop comes while the first row's call is on its way.
+        let stopping = state.shutdown.clone();
+        *ldk.splice_in_hook.lock().unwrap() = Some(Box::new(move || stopping.begin()));
+        crate::shutdown::tests::within_real_time(std::time::Duration::from_secs(30), passes(&state, &ldk, &|| 100)).await;
+        assert_eq!(ldk.splice_ins.lock().unwrap().len(), 1, "the row in hand is called, and no other once the stop came");
+        pass(&state.db, &ldk, &state.push, 100).await;
+        assert_eq!(ldk.splice_ins.lock().unwrap().len(), 2, "the pass after the restart calls the other row");
     }
 
     #[tokio::test]
@@ -2953,7 +3005,7 @@ mod tests {
         // A clock that moves a second per reading: the pass reads it once for the row, and once more when the provider has answered.
         let readings = AtomicI64::new(100);
         let clock = move || readings.fetch_add(1, Ordering::SeqCst);
-        run_once(&db, &ldk, &push, &clock).await;
+        run_once(&db, &ldk, &push, &clock, &crate::shutdown::Shutdown::default()).await;
         let woken = row(&db);
         assert_eq!((woken.status.as_str(), woken.wake_sent_at), ("waking", Some(101)));
 
@@ -2964,7 +3016,7 @@ mod tests {
         let due = next_pending_push_at(request_id, 103, Some(101));
         let readings = AtomicI64::new(due + 7);
         let clock = move || readings.fetch_add(1, Ordering::SeqCst);
-        run_once(&db, &ldk, &push, &clock).await;
+        run_once(&db, &ldk, &push, &clock, &crate::shutdown::Shutdown::default()).await;
         assert_eq!((row(&db).status.as_str(), row(&db).wake_sent_at), ("splicing", Some(due + 8)));
     }
 

@@ -9,6 +9,7 @@ use ldk_server_client::ldk_server_grpc::events::event_envelope::Event as EventVa
 use ldk_server_client::ldk_server_grpc::events::{ChannelState, EventEnvelope};
 
 use crate::event_inbox::{payload_size, Entry, Inbox, Row};
+use crate::shutdown::Shutdown;
 use crate::stable_manager::{LdkServerCalls, StableChannelManager};
 use crate::state::AppState;
 
@@ -23,6 +24,34 @@ pub(crate) trait EventSource: Send + 'static {
 impl EventSource for ldk_server_client::client::EventStream {
     async fn next_event(&mut self) -> Option<EventItem> {
         self.next_message().await
+    }
+}
+
+/// A subscription that ends once the daemon stops and its REST server has drained, so events are still read while requests finish; its reader then saves what it read and ends.
+pub(crate) struct UntilStopped<S> {
+    pub(crate) source: S,
+    pub(crate) stop: Shutdown,
+}
+
+#[async_trait::async_trait]
+impl<S: EventSource> EventSource for UntilStopped<S> {
+    async fn next_event(&mut self) -> Option<EventItem> {
+        tokio::select! {
+            biased;
+            () = self.stop.reading_ends() => None,
+            item = self.source.next_event() => item,
+        }
+    }
+}
+
+/// Wait for a stopped subscription's reader to save every event it read; a reader that panicked panics the event loop too, so the stop is not counted as clean.
+pub(crate) async fn finish_reading(reader: &mut tokio::task::JoinSet<()>) {
+    while let Some(ended) = reader.join_next().await {
+        if let Err(error) = ended {
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+        }
     }
 }
 
@@ -490,8 +519,7 @@ fn now_millis() -> u128 {
         .as_millis()
 }
 
-/// No per-event heartbeat writes. A delayed handler skips missed ticks rather than generating a
-/// burst of checkpoint writes, and the timer shares a fair select with live event dispatch.
+/// No per-event heartbeat writes: a delayed handler skips missed ticks rather than bursting checkpoint writes; the timer is polled after the stop and saved rows, and no checkpoint passes while rows wait.
 const STREAM_HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 
 struct StreamHealth {
@@ -559,14 +587,17 @@ fn checkpoint_failed(op: &str, error: &rusqlite::Error) {
     );
 }
 
-async fn begin_gap_with_retry(db: &stable_channels::db::Database) -> (i64, String) {
+/// Persist the start of a stream gap, retrying a failed write; None once a stop is asked for, which leaves the gap to the restart, as a crash before the write would.
+async fn begin_gap_with_retry(db: &stable_channels::db::Database, stop: &Shutdown) -> Option<(i64, String)> {
     let mut backoff = Duration::from_secs(1);
     loop {
         match db.begin_event_stream_gap(now_millis() as i64) {
-            Ok(gap) => return gap,
+            Ok(gap) => return Some(gap),
             Err(error) => checkpoint_failed("begin_event_stream_gap", &error),
         }
-        tokio::time::sleep(backoff).await;
+        if !stop.sleep(backoff).await {
+            return None;
+        }
         backoff = std::cmp::min(backoff * 2, Duration::from_secs(60));
     }
 }
@@ -576,11 +607,16 @@ async fn checkpoint_if_ready(
     db: &stable_channels::db::Database,
     active: &AtomicBool,
     events: &EventBuffer,
+    stop: &Shutdown,
 ) {
     // Sample BEFORE checking liveness/drainage, so racing new arrivals are after this boundary.
     let now_ms = now_millis() as i64;
     let reader_active = active.load(Ordering::Acquire);
     let queue_empty = events.is_empty().await;
+    // Once a stop is asked for the reader may drop events it has not read, so no checkpoint may pass them; checked after the last wait, right before the write.
+    if stop.is_stopping() {
+        return;
+    }
     if let Err(error) = health.checkpoint(db, now_ms, reader_active, queue_empty) {
         checkpoint_failed("checkpoint_event_stream_health", &error);
     }
@@ -595,6 +631,10 @@ pub(crate) enum DispatchOutcome {
     Reconcile,
     /// LDK Server didn't answer a read this event needs: handle it again after a pause, keeping the stream.
     Retry,
+    /// The daemon is stopping: the handler did not start and the row is not marked, so the restart handles it.
+    Stopping,
+    /// The daemon is stopping and work this handler left still isn't saved: the row stays marked, so the restart records it as interrupted, as after a crash.
+    Interrupted,
 }
 
 /// Build the audit `data` for a claimable (unclaimed inbound) payment; no user_channel_id exists yet.
@@ -643,27 +683,32 @@ fn connected_audit_data(correlation_id: Option<&str>, ldk_server_version: Option
     })
 }
 
-pub fn spawn(state: AppState) {
-    tokio::spawn(async move { run(state).await });
+pub fn spawn(state: AppState, workers: &mut tokio::task::JoinSet<()>) {
+    workers.spawn(async move { run(state).await });
 }
 
-/// Open the inbox and report the rows a stop interrupted, before anything is handled.
+/// Open the inbox and report the rows a stop interrupted, before anything is handled; None once a stop is asked for, which leaves both to the restart.
+async fn start_inbox_unless_stopping(dir: &std::path::Path, stop: &Shutdown) -> Option<Arc<Inbox>> {
+    let inbox = open_inbox_with_retry(dir, stop).await?;
+    report_interrupted(&inbox, stop).await.then(|| Arc::new(inbox))
+}
+
+/// As `start_inbox_unless_stopping`, never stopped.
+#[cfg(test)]
 async fn start_inbox(dir: &std::path::Path) -> Arc<Inbox> {
-    let inbox = open_inbox_with_retry(dir).await;
-    report_interrupted(&inbox).await;
-    Arc::new(inbox)
+    start_inbox_unless_stopping(dir, &Shutdown::default()).await.expect("never stopped")
 }
 
 /// Opens in a row that find the file damaged before it is set aside: one bad read is tried again, a file that stays bad is not waited on.
 const SET_ASIDE_AFTER: u32 = 3;
 
-/// Open the inbox, retrying a failure that may pass; a file that stays damaged is set aside and a new one started, since nothing would ever be handled otherwise.
-async fn open_inbox_with_retry(dir: &std::path::Path) -> Inbox {
+/// Open the inbox, retrying a failure that may pass; a file that stays damaged is set aside and a new one started, since nothing would ever be handled otherwise. None once a stop is asked for, as nothing is read yet.
+async fn open_inbox_with_retry(dir: &std::path::Path, stop: &Shutdown) -> Option<Inbox> {
     let mut backoff = Duration::from_secs(1);
     let mut damaged = 0;
     loop {
         match Inbox::open(dir) {
-            Ok(inbox) => return inbox,
+            Ok(inbox) => return Some(inbox),
             Err(error) => {
                 inbox_unavailable("open", &error, backoff);
                 damaged = if crate::event_inbox::is_unreadable(&error) { damaged + 1 } else { 0 };
@@ -673,7 +718,9 @@ async fn open_inbox_with_retry(dir: &std::path::Path) -> Inbox {
                 }
             },
         }
-        tokio::time::sleep(backoff).await;
+        if !stop.sleep(backoff).await {
+            return None;
+        }
         backoff = std::cmp::min(backoff * 2, MAX_RETRY_WAIT);
     }
 }
@@ -712,38 +759,53 @@ fn utc_day() -> u128 {
     now_millis() / 86_400_000
 }
 
-/// A row still marked started was being handled when the daemon stopped. Each is recorded before it changes, so a stop in between records it again instead of losing it. A correlated trade request is then handled again; anything else may be partly applied, so it is dropped.
-async fn report_interrupted(inbox: &Inbox) {
+/// A row still marked started was being handled when the daemon stopped. Each is recorded before it changes, so a stop in between records it again instead of losing it. A correlated trade request is then handled again; anything else may be partly applied, so it is dropped. False when a stop ended a write's retry, which leaves the rows not yet changed to the restart.
+async fn report_interrupted(inbox: &Inbox, stop: &Shutdown) -> bool {
     let mut backoff = Duration::from_secs(1);
     let rows = loop {
         match inbox.interrupted() {
             Ok(rows) => break rows,
             Err(error) => inbox_unavailable("read", &error, backoff),
         }
-        tokio::time::sleep(backoff).await;
+        if !stop.sleep(backoff).await {
+            return false;
+        }
         backoff = std::cmp::min(backoff * 2, MAX_RETRY_WAIT);
     };
     for row in &rows {
-        let requeued_before = handled_again(row) && requeued_before(inbox, row.id).await;
-        let again = handled_again(row) && !requeued_before;
-        record_interrupted(row, again, requeued_before).await;
-        if again {
-            until_done("requeue_interrupted_event", row.id, || inbox.requeue(row.id)).await;
+        let requeued_before = if handled_again(row) {
+            let Some(requeued) = requeued_before(inbox, row.id, stop).await else { return false };
+            requeued
         } else {
-            until_done("drop_interrupted_event", row.id, || inbox.finish(row.id)).await;
+            false
+        };
+        let again = handled_again(row) && !requeued_before;
+        if !record_interrupted(row, again, requeued_before, Some(stop)).await {
+            return false;
+        }
+        let changed = if again {
+            until_done("requeue_interrupted_event", row.id, || std::future::ready(inbox.requeue(row.id)), Some(stop)).await
+        } else {
+            until_done("drop_interrupted_event", row.id, || std::future::ready(inbox.finish(row.id)), Some(stop)).await
+        };
+        if !changed {
+            return false;
         }
     }
+    true
 }
 
-/// A row interrupted again after it was queued again is dropped, so a handler that stops the daemon can't do so at every start.
-async fn requeued_before(inbox: &Inbox, id: i64) -> bool {
+/// A row interrupted again after it was queued again is dropped, so a handler that stops the daemon can't do so at every start; None once a stop is asked for.
+async fn requeued_before(inbox: &Inbox, id: i64, stop: &Shutdown) -> Option<bool> {
     let mut backoff = Duration::from_secs(1);
     loop {
         match inbox.requeued_before(id) {
-            Ok(requeued) => return requeued,
+            Ok(requeued) => return Some(requeued),
             Err(error) => inbox_unavailable("read", &error, backoff),
         }
-        tokio::time::sleep(backoff).await;
+        if !stop.sleep(backoff).await {
+            return None;
+        }
         backoff = std::cmp::min(backoff * 2, MAX_RETRY_WAIT);
     }
 }
@@ -758,18 +820,23 @@ fn handled_again(row: &Row) -> bool {
     }
 }
 
-/// Try an inbox write until it takes effect, backing off; nothing is handled before it does.
-async fn until_done<T>(op: &str, row_id: i64, mut write: impl FnMut() -> rusqlite::Result<T>) {
+/// Try an inbox write until it takes effect, backing off; nothing is handled before it does. With `stop`, false once a stop is asked for; without, it keeps trying until the budget ends the process.
+async fn until_done<T, W: std::future::Future<Output = rusqlite::Result<T>>>(op: &str, row_id: i64, mut write: impl FnMut() -> W, stop: Option<&Shutdown>) -> bool {
     let mut backoff = Duration::from_secs(1);
-    while let Err(error) = write() {
+    while let Err(error) = write().await {
         inbox_write_failed(op, Some(row_id), &error);
-        tokio::time::sleep(backoff).await;
+        match stop {
+            Some(stop) if !stop.sleep(backoff).await => return false,
+            Some(_) => {},
+            None => tokio::time::sleep(backoff).await,
+        }
         backoff = std::cmp::min(backoff * 2, MAX_RETRY_WAIT);
     }
+    true
 }
 
-/// Save the ledger record of a row whose handler started, trying until it is written; keyed by the row, so recording it again after a stop adds nothing.
-async fn record_interrupted(row: &Row, handled_again: bool, requeued_before: bool) {
+/// Save the ledger record of a row whose handler started, trying until it is written; keyed by the row, so recording it again after a stop adds nothing. False once `stop` is asked for before it is written.
+async fn record_interrupted(row: &Row, handled_again: bool, requeued_before: bool, stop: Option<&Shutdown>) -> bool {
     let (event, payment_id) = match &row.entry {
         Entry::Event(envelope) => (event_name(envelope), payment_of(envelope)),
         Entry::Connected => ("connected", None),
@@ -790,17 +857,22 @@ async fn record_interrupted(row: &Row, handled_again: bool, requeued_before: boo
         "requeued_before": requeued_before,
         "dedup_key": format!("lsp:event-interrupted:{}:{}{}", row.id, row.received_ms, if requeued_before { ":again" } else { "" }),
     });
-    until_recorded(row.id, || stable_channels::audit::record_event("EVENT_INTERRUPTED", record.clone())).await;
+    until_recorded(row.id, || stable_channels::audit::record_event("EVENT_INTERRUPTED", record.clone()), stop).await
 }
 
-/// Try a ledger record about a saved row until it is written, before the row changes; its dedup key makes writing it again after a stop add nothing.
-async fn until_recorded<T>(row_id: i64, mut record: impl FnMut() -> rusqlite::Result<T>) {
+/// Try a ledger record about a saved row until it is written, before the row changes; its dedup key makes writing it again after a stop add nothing, so with `stop` it gives up, false, once one is asked for.
+async fn until_recorded<T>(row_id: i64, mut record: impl FnMut() -> rusqlite::Result<T>, stop: Option<&Shutdown>) -> bool {
     let mut backoff = Duration::from_secs(1);
     while let Err(error) = record() {
         warn!("[event_loop] couldn't record saved event {}: {}; trying again in {:?}", row_id, error, backoff);
-        tokio::time::sleep(backoff).await;
+        match stop {
+            Some(stop) if !stop.sleep(backoff).await => return false,
+            Some(_) => {},
+            None => tokio::time::sleep(backoff).await,
+        }
         backoff = std::cmp::min(backoff * 2, MAX_RETRY_WAIT);
     }
+    true
 }
 
 /// Longest the first rows wait at startup for a price, so a trade saved before a restart isn't rejected for want of one.
@@ -832,17 +904,35 @@ fn resubscribe_delay(read_an_event: bool, lived: Duration, backoff: &mut Duratio
     Some(delay)
 }
 
+/// The stream's health from a persisted gap start; None once a stop is asked for, which leaves the gap to the restart.
+async fn health_from_a_new_gap(state: &AppState) -> Option<StreamHealth> {
+    begin_gap_with_retry(state.db.as_ref(), &state.shutdown).await.map(StreamHealth::new)
+}
+
 async fn run(state: AppState) {
+    let ldk = state.ldk_server.as_ref();
+    run_with(&state, ldk, || ldk.subscribe_events(), stable_channels::price_feeds::get_fresh_cached_price_no_fetch).await;
+}
+
+/// The event loop, given how to subscribe, what to ask and where the price comes from, so tests can drive it.
+async fn run_with<S, E, Fut>(state: &AppState, ldk: &dyn LdkServerCalls, mut subscribe: impl FnMut() -> Fut, price: fn() -> f64)
+where
+    S: EventSource,
+    E: std::fmt::Display,
+    Fut: std::future::Future<Output = Result<S, E>>,
+{
     let mut backoff = Duration::from_secs(1);
-    let inbox = start_inbox(&state.data_dir).await;
+    let Some(inbox) = start_inbox_unless_stopping(&state.data_dir, &state.shutdown).await else { return };
     // Reload the durable boundary, including unresolved gaps surviving earlier processes. The
     // compatibility AppState timestamp is never used as a substitute for a failed database read.
-    let mut health = StreamHealth::new(begin_gap_with_retry(state.db.as_ref()).await);
+    let Some(mut health) = health_from_a_new_gap(state).await else { return };
     let mut first = true;
     loop {
         // Nothing writes the inbox between subscriptions, so counting it first lets the reader start the moment the stream opens.
         let saved = count_saved(&inbox);
-        let stream = match state.ldk_server.subscribe_events().await {
+        let stop = &state.shutdown;
+        let Some(subscribed) = stop.idle(subscribe()).await else { return };
+        let stream = match subscribed {
             // The backoff starts over only once a subscription delivers or lasts.
             Ok(s) => s,
             Err(e) => {
@@ -859,18 +949,17 @@ async fn run(state: AppState) {
                     "[event_loop] subscribe_events failed: {}; retry in {:?}",
                     e, backoff
                 );
-                tokio::time::sleep(backoff).await;
+                if !stop.sleep(backoff).await {
+                    return;
+                }
                 backoff = std::cmp::min(backoff * 2, Duration::from_secs(60));
                 continue;
             },
         };
         let subscribed_at = tokio::time::Instant::now();
-        let (_reader, mut events, active) = start_reader(stream, Arc::clone(&inbox), saved, LIMITS);
+        let (mut reader, mut events, active) = start_reader(UntilStopped { source: stream, stop: stop.clone() }, Arc::clone(&inbox), saved, LIMITS);
         info!("[event_loop] subscribed");
-        let node_info = state
-            .ldk_server
-            .get_node_info(ldk_server_client::ldk_server_grpc::api::GetNodeInfoRequest {})
-            .await;
+        let node_info = ldk.get_node_info(ldk_server_client::ldk_server_grpc::api::GetNodeInfoRequest {}).await;
         if let Ok(info) = &node_info {
             state.funding_outpoints.remember_lsp_node_id(&info.node_id);
         }
@@ -896,28 +985,55 @@ async fn run(state: AppState) {
         );
         if std::mem::take(&mut first) {
             // The price task starts with the daemon; the reader keeps saving meanwhile.
-            wait_for_price(stable_channels::price_feeds::get_fresh_cached_price_no_fetch, STARTUP_PRICE_WAIT).await;
+            stop.idle(wait_for_price(price, STARTUP_PRICE_WAIT)).await;
         }
-        serve(&mut events, &active, &state.stable_manager, state.db.as_ref(), state.ldk_server.as_ref(), &mut health).await;
+        if serve_subscription(&mut reader, &mut events, &active, &state.stable_manager, state.db.as_ref(), ldk, &mut health, stop).await {
+            info!("[event_loop] stopped; every event read is saved");
+            return;
+        }
         warn!("[event_loop] stream ended; reconnecting");
         // Persist before announcing the transition or attempting another subscription. If this
         // write fails, the prior durable health still bounds a crash/restart conservatively.
-        health = StreamHealth::new(begin_gap_with_retry(state.db.as_ref()).await);
+        let Some(next) = health_from_a_new_gap(state).await else { return };
+        health = next;
         stable_channels::audit::audit_event(
             "EVENT_STREAM_DISCONNECTED",
             serde_json::json!({ "correlation_id": health.gap.as_ref().map(|gap| gap.1.as_str()) }),
         );
         if let Some(delay) = resubscribe_delay(events.read_an_event(), subscribed_at.elapsed(), &mut backoff) {
             warn!("[event_loop] the subscription ended at once without an event; subscribing again in {:?}", delay);
-            tokio::time::sleep(delay).await;
+            if !stop.sleep(delay).await {
+                return;
+            }
         }
     }
+}
+
+/// Serve one subscription until its reader ends or the daemon stops; true when a stop ended it, once the reader has saved every event it read.
+#[allow(clippy::too_many_arguments)]
+async fn serve_subscription(
+    reader: &mut tokio::task::JoinSet<()>,
+    events: &mut EventBuffer,
+    active: &AtomicBool,
+    manager: &tokio::sync::Mutex<StableChannelManager>,
+    db: &stable_channels::db::Database,
+    ldk: &dyn LdkServerCalls,
+    health: &mut StreamHealth,
+    stop: &Shutdown,
+) -> bool {
+    serve(events, active, manager, db, ldk, health, stop).await;
+    if !stop.is_stopping() {
+        return false;
+    }
+    finish_reading(reader).await;
+    true
 }
 
 /// Longest wait between reconciliation passes while terminal settlement outcomes can't be applied, and between tries of an event LDK Server didn't answer for.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
-/// Handle saved rows oldest first, each deleted once handled, until the reader ends; rows left then wait for the next subscription.
+/// Handle saved rows oldest first, each deleted once handled, until the reader ends or the daemon stops; rows left then wait for the next subscription.
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     events: &mut EventBuffer,
     active: &AtomicBool,
@@ -925,38 +1041,61 @@ async fn serve(
     db: &stable_channels::db::Database,
     ldk: &dyn LdkServerCalls,
     health: &mut StreamHealth,
+    stop: &Shutdown,
 ) {
     let mut heartbeat = health_interval(STREAM_HEALTH_INTERVAL);
     let mut connect_reconciled = false;
     loop {
         tokio::select! {
+            biased;
+            // Checked first, so a stop is seen before a row that is also ready.
+            () = stop.stopped() => return,
             row = events.recv() => {
                 let Some(row) = row else {
                     // A subscription that ended before a connected row was reached still reconciles its gap now, as on main. One pass, so resubscribing isn't held up; the row stays saved, and the next subscription reconciles until safe. `run` replaces this health next.
-                    if !connect_reconciled && health.gap.is_some() {
+                    if !connect_reconciled && health.gap.is_some() && !stop.is_stopping() {
                         let mut ended = StreamHealth { gap: health.gap.clone(), reconciled: None };
-                        reconcile(manager, db, ldk, &mut ended, "stream_connected").await;
+                        reconcile(manager, db, ldk, &mut ended, "stream_connected", stop).await;
                     }
                     return;
                 };
+                // A row read as the stop came is left saved for the restart.
+                if stop.is_stopping() {
+                    return;
+                }
                 // Within one run only a delete that didn't take effect leaves a row marked, and its handler already ran.
                 if row.started {
-                    record_interrupted(&row, false, false).await;
+                    // Recorded again with the same key after a restart, so a stop ends the retry and leaves the row.
+                    if !record_interrupted(&row, false, false, Some(stop)).await {
+                        return;
+                    }
                     events.finish(row.id).await;
                     continue;
                 }
                 let connected = row.entry == Entry::Connected;
                 match row.entry {
-                    Entry::Event(envelope) => handle(row.id, (row.received_ms > 0).then_some(row.received_ms), envelope, events.inbox(), manager, db, ldk, health).await,
+                    Entry::Event(envelope) => {
+                        // An event whose handler never started is left saved, unmarked, for the restart.
+                        if !handle(row.id, (row.received_ms > 0).then_some(row.received_ms), envelope, events.inbox(), manager, db, ldk, health, stop).await {
+                            return;
+                        }
+                    },
                     Entry::Connected => {
                         // Rows saved before this subscription started are handled first, then its gap is reconciled; a start right behind it reconciles the same open gap later.
                         let id = row.id;
                         if !off_worker(events.inbox(), move |inbox| inbox.next_is_connected(id)).await.unwrap_or(false) {
-                            reconcile_until_safe(manager, db, ldk, health, "stream_connected").await;
+                            // A reconcile a stop cut off leaves its row saved, so the restart reconciles it again.
+                            if !reconcile_until_safe(manager, db, ldk, health, "stream_connected", stop).await {
+                                return;
+                            }
                             connect_reconciled = true;
                         }
                     },
-                    Entry::Dropped(_) => reconcile_in_place(manager, db, ldk, health, "events_dropped").await,
+                    Entry::Dropped(_) => {
+                        if !reconcile_in_place(manager, db, ldk, health, "events_dropped", stop).await {
+                            return;
+                        }
+                    },
                     Entry::Unreadable => {
                         warn!("[event_loop] saved event {} can't be read; skipping it", row.id);
                         let record = serde_json::json!({
@@ -964,18 +1103,23 @@ async fn serve(
                             "received_ms": row.received_ms,
                             "dedup_key": format!("lsp:event-unreadable:{}:{}", row.id, row.received_ms),
                         });
-                        until_recorded(row.id, || stable_channels::audit::record_event("EVENT_UNREADABLE", record.clone())).await;
+                        // Recorded again with the same key after a restart, so a stop ends the retry and leaves the row.
+                        if !until_recorded(row.id, || stable_channels::audit::record_event("EVENT_UNREADABLE", record.clone()), Some(stop)).await {
+                            return;
+                        }
                         // Its event is lost as a hole's are, so reconcile as for a hole before any checkpoint can pass it.
-                        reconcile_in_place(manager, db, ldk, health, "event_unreadable").await;
+                        if !reconcile_in_place(manager, db, ldk, health, "event_unreadable", stop).await {
+                            return;
+                        }
                     },
                 }
                 events.finish(row.id).await;
                 if connected {
-                    checkpoint_if_ready(health, db, active, events).await;
+                    checkpoint_if_ready(health, db, active, events, stop).await;
                 }
             },
             _ = heartbeat.tick() => {
-                checkpoint_if_ready(health, db, active, events).await;
+                checkpoint_if_ready(health, db, active, events, stop).await;
             },
         }
     }
@@ -984,7 +1128,8 @@ async fn serve(
 /// Longest an event waits for LDK Server: as long as a wallet waits for a trade's result.
 const MAX_EVENT_RETRY: Duration = Duration::from_secs(stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS);
 
-/// Handle one saved event, received at `received_ms`, trying again while LDK Server doesn't answer for it; its row is marked started only while its handler can change something.
+/// Handle one saved event, received at `received_ms`, trying again while LDK Server doesn't answer for it; its row is marked started only while its handler can change something. False when a stop left it unhandled and unmarked; a handler that started always runs to its end.
+#[allow(clippy::too_many_arguments)]
 async fn handle(
     id: i64,
     received_ms: Option<i64>,
@@ -994,25 +1139,29 @@ async fn handle(
     db: &stable_channels::db::Database,
     ldk: &dyn LdkServerCalls,
     health: &mut StreamHealth,
-) {
+    stop: &Shutdown,
+) -> bool {
     let mut started = tokio::time::Instant::now();
     let mut retry = Duration::from_secs(1);
     let mut unmarked = Duration::from_secs(1);
     loop {
         let attempt = tokio::time::Instant::now();
-        let (outcome, marking) = dispatch(envelope.clone(), received_ms, manager, db, ldk, || off_worker(inbox, move |inbox| inbox.set_started(id, true))).await;
+        let (outcome, marking) = dispatch(envelope.clone(), received_ms, manager, db, ldk, stop, || off_worker(inbox, move |inbox| inbox.set_started(id, true))).await;
         match outcome {
-            DispatchOutcome::Continue => return,
+            DispatchOutcome::Continue => return true,
+            DispatchOutcome::Stopping | DispatchOutcome::Interrupted => return false,
             DispatchOutcome::NotMarked => {
                 warn!("[event_loop] couldn't mark saved event {} started; trying again in {:?}", id, unmarked);
-                tokio::time::sleep(unmarked).await;
+                if !stop.sleep(unmarked).await {
+                    return false;
+                }
                 unmarked = std::cmp::min(unmarked * 2, MAX_RETRY_WAIT);
                 // A try that couldn't be marked never reached LDK Server, so its time doesn't count toward giving up on it.
                 started += attempt.elapsed();
             },
             DispatchOutcome::Reconcile => {
-                reconcile_in_place(manager, db, ldk, health, "dispatch_write_failed").await;
-                return;
+                // A reconcile a stop cuts off leaves the row marked, so the restart records it as interrupted and reconciles the open gap.
+                return reconcile_in_place(manager, db, ldk, health, "dispatch_write_failed", stop).await;
             },
             DispatchOutcome::Retry => {
                 // Writes to the inbox, however slow, aren't waits for LDK Server, so they don't count toward giving up on it either.
@@ -1023,16 +1172,27 @@ async fn handle(
                         "EVENT_RETRY_ABANDONED",
                         serde_json::json!({ "payment_id": payment_of(&envelope), "waited_secs": started.elapsed().as_secs() }),
                     );
-                    return;
+                    return true;
                 }
                 let clearing = tokio::time::Instant::now();
                 // Nothing of it was applied, so a crash while it waits replays it.
-                if let Err(error) = off_worker(inbox, move |inbox| inbox.set_started(id, false)).await {
-                    inbox_write_failed("clear_event_started", Some(id), &error);
-                }
+                let cleared = match off_worker(inbox, move |inbox| inbox.set_started(id, false)).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        inbox_write_failed("clear_event_started", Some(id), &error);
+                        false
+                    },
+                };
                 started += clearing.elapsed();
                 warn!("[event_loop] LDK Server didn't answer for an event; trying it again in {:?}", retry);
-                tokio::time::sleep(retry).await;
+                // An idle wait with nothing applied, so a stop ends it and the restart handles the row.
+                if !stop.sleep(retry).await {
+                    // A row left marked would be dropped at the restart, so the clear is tried until it saves, within the stop's budget.
+                    if !cleared {
+                        until_done("clear_event_started", id, || off_worker(inbox, move |inbox| inbox.set_started(id, false)), None).await;
+                    }
+                    return false;
+                }
                 retry = std::cmp::min(retry * 2, MAX_RETRY_WAIT);
             },
         }
@@ -1073,28 +1233,37 @@ async fn reconcile_in_place(
     ldk: &dyn LdkServerCalls,
     health: &mut StreamHealth,
     trigger: &str,
-) {
-    *health = StreamHealth::new(begin_gap_with_retry(db).await);
-    reconcile_until_safe(manager, db, ldk, health, trigger).await;
+    stop: &Shutdown,
+) -> bool {
+    let Some(gap) = begin_gap_with_retry(db, stop).await else { return false };
+    *health = StreamHealth::new(gap);
+    reconcile_until_safe(manager, db, ldk, health, trigger, stop).await
 }
 
-/// Reconcile until every terminal settlement outcome is applied, waiting up to a minute between passes; the subscription keeps reading meanwhile.
+/// Reconcile until every terminal settlement outcome is applied, waiting up to a minute between passes; the subscription keeps reading meanwhile. False when a stop ended the wait between passes, leaving the gap open for the restart.
 async fn reconcile_until_safe(
     manager: &tokio::sync::Mutex<StableChannelManager>,
     db: &stable_channels::db::Database,
     ldk: &dyn LdkServerCalls,
     health: &mut StreamHealth,
     trigger: &str,
-) {
+    stop: &Shutdown,
+) -> bool {
     let mut retry = Duration::from_secs(1);
-    while !reconcile(manager, db, ldk, health, trigger).await {
+    while !reconcile(manager, db, ldk, health, trigger, stop).await {
+        if stop.is_stopping() {
+            return false;
+        }
         warn!(
             "[event_loop] terminal settlement reconciliation incomplete; retrying in {:?} before live dispatch",
             retry
         );
-        tokio::time::sleep(retry).await;
+        if !stop.sleep(retry).await {
+            return false;
+        }
         retry = std::cmp::min(retry * 2, MAX_RETRY_WAIT);
     }
+    true
 }
 
 /// One pass over LDK Server's records for the current gap; true when every terminal settlement outcome was applied.
@@ -1104,6 +1273,7 @@ async fn reconcile(
     ldk: &dyn LdkServerCalls,
     health: &mut StreamHealth,
     trigger: &str,
+    stop: &Shutdown,
 ) -> bool {
     stable_channels::audit::audit_event(
         "RECONCILIATION_STARTED",
@@ -1114,7 +1284,11 @@ async fn reconcile(
         }),
     );
     // Finish failed accounting writes before hydration or backfill can change the same books; the stream keeps reading meanwhile.
-    let mut mgr = StableChannelManager::lock_for_event_with_top_ups_resolved(manager, ldk).await;
+    let mut mgr = StableChannelManager::lock_for_event_with_top_ups_resolved_unless_stopping(manager, ldk, stop).await;
+    // A reload can send a startup SYNC, so a pass that a stop reaches starts nothing and the gap stays open for the restart.
+    if stop.is_stopping() {
+        return false;
+    }
     // The books need no price, so the list is reloaded whatever the price cache holds.
     let btc_price = stable_channels::price_feeds::get_fresh_cached_price_no_fetch();
     mgr.reconcile_from_grpc(ldk, btc_price).await;
@@ -1142,20 +1316,30 @@ async fn reconcile(
     counts.settlement_outcomes_safe
 }
 
-/// Run one event's handler under the manager lock, recording that it started only once the lock is held; also returns how long that record took.
+/// Run one event's handler under the manager lock, recording that it started only once the lock is held; also returns how long that record took. A stop is checked only before the handler starts; a handler that started is never cut short.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch<Marked>(
     envelope: EventEnvelope,
     received_ms: Option<i64>,
     manager: &tokio::sync::Mutex<StableChannelManager>,
     db: &stable_channels::db::Database,
     ldk: &dyn LdkServerCalls,
+    stop: &Shutdown,
     mark_started: impl FnOnce() -> Marked,
 ) -> (DispatchOutcome, Duration)
 where
     Marked: std::future::Future<Output = rusqlite::Result<()>>,
 {
+    if stop.is_stopping() {
+        return (DispatchOutcome::Stopping, Duration::ZERO);
+    }
     // Waiting here applies nothing, so the row isn't marked yet and a crash meanwhile replays it.
-    let mut mgr = StableChannelManager::lock_for_event_with_top_ups_resolved(manager, ldk).await;
+    let mut mgr = StableChannelManager::lock_for_event_with_top_ups_resolved_unless_stopping(manager, ldk, stop).await;
+    // A stop that came while this waited for the lock starts no handler; the row stays unmarked.
+    if stop.is_stopping() {
+        drop(mgr);
+        return (DispatchOutcome::Stopping, Duration::ZERO);
+    }
     let marking = tokio::time::Instant::now();
     let marked = mark_started().await;
     let marking = marking.elapsed();
@@ -1167,11 +1351,17 @@ where
     }
     let btc_price = stable_channels::price_feeds::get_fresh_cached_price_no_fetch();
     let outcome = dispatch_event(envelope.event, &mut mgr, db, ldk, btc_price, received_ms).await;
+    // None were waiting when the handler started, so these are the ones it left; a tick's added later are not this event's.
+    let left = mgr.unsaved_book_updates();
     drop(mgr);
     if outcome == DispatchOutcome::Continue {
         // The last event may itself have queued a failed accounting correction. Finish that
         // existing retry barrier before idle health can pass it, even if no next event arrives.
-        drop(StableChannelManager::lock_for_event(manager, ldk).await);
+        let mgr = StableChannelManager::lock_for_event_unless_stopping(manager, ldk, stop).await;
+        // At a stop the correction gets one more try; one still unsaved keeps the row marked rather than being dropped unrecorded.
+        if stop.is_stopping() && left.iter().any(|uid| mgr.unsaved_book_updates().contains(uid)) {
+            return (DispatchOutcome::Interrupted, marking);
+        }
     }
     (outcome, marking)
 }
@@ -1468,6 +1658,12 @@ pub(crate) async fn dispatch_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop never asked for, for tests of a daemon that keeps running; one for the whole test process, as nothing ever asks it.
+    fn never_stops() -> &'static Shutdown {
+        static NEVER: std::sync::OnceLock<Shutdown> = std::sync::OnceLock::new();
+        NEVER.get_or_init(Shutdown::default)
+    }
 
     fn complete_counts() -> crate::backfill::ReconstructedCounts {
         crate::backfill::ReconstructedCounts {
@@ -2048,7 +2244,7 @@ mod tests {
             drop(sender);
         };
         let (served, ()) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(3_600), serve(&mut events, &active, &manager, &db, &ldk, &mut health)),
+            tokio::time::timeout(Duration::from_secs(3_600), serve(&mut events, &active, &manager, &db, &ldk, &mut health, never_stops())),
             end,
         );
         served.expect("serve returns once the subscription ends");
@@ -2094,7 +2290,7 @@ mod tests {
             drop(sender);
         };
         let (served, ()) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(3_600), serve(&mut events, &active, &manager, &db, &ldk, &mut health)),
+            tokio::time::timeout(Duration::from_secs(3_600), serve(&mut events, &active, &manager, &db, &ldk, &mut health, never_stops())),
             feed,
         );
         served.expect("serve returns once the subscription ends");
@@ -2135,14 +2331,22 @@ mod tests {
         health: &mut StreamHealth,
     ) -> tokio::time::Instant {
         let watch = events.watcher();
+        let serving = AtomicBool::new(true);
+        let serving = &serving;
+        // Waiting ends early if serve returns first, so a serve that stops early fails the test rather than hanging it.
         let end = async move {
-            while asks.load(Ordering::SeqCst) <= count || !watch.is_empty().await {
+            while serving.load(Ordering::SeqCst) && (asks.load(Ordering::SeqCst) <= count || !watch.is_empty().await) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             drop(sender);
             tokio::time::Instant::now()
         };
-        let (served, handled) = tokio::join!(tokio::time::timeout(Duration::from_secs(3_600), serve(events, active, manager, db, ldk, health)), end);
+        let served = async {
+            let served = tokio::time::timeout(Duration::from_secs(3_600), serve(events, active, manager, db, ldk, health, never_stops())).await;
+            serving.store(false, Ordering::SeqCst);
+            served
+        };
+        let (served, handled) = tokio::join!(served, end);
         served.expect("serve returns once the subscription ends");
         handled
     }
@@ -2199,7 +2403,7 @@ mod tests {
         let (mut reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
         stable_channels::audit::enable_test_capture();
         let held = manager.lock().await;
-        let serving = serve(&mut events, &active, &manager, &db, &ldk, &mut health);
+        let serving = serve(&mut events, &active, &manager, &db, &ldk, &mut health, never_stops());
         tokio::pin!(serving);
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut serving).await.is_err(), "handling waits for the manager");
         saved(&inbox, 3).await;
@@ -2288,7 +2492,7 @@ mod tests {
         drop(sender);
         reader_ended(&mut reader).await;
         stable_channels::audit::enable_test_capture();
-        tokio::time::timeout(Duration::from_secs(60), serve(&mut events, &active, &manager, &db, &ldk, &mut health))
+        tokio::time::timeout(Duration::from_secs(60), serve(&mut events, &active, &manager, &db, &ldk, &mut health, never_stops()))
             .await
             .expect("serve returns once the subscription has ended");
         let rows = stable_channels::audit::drain_test_capture();
@@ -2337,7 +2541,7 @@ mod tests {
         drop(sender);
         reader_ended(&mut reader).await;
         stable_channels::audit::enable_test_capture();
-        let served = tokio::time::timeout(Duration::from_secs(600), serve(&mut events, &active, &manager, &db, &ldk, &mut health)).await;
+        let served = tokio::time::timeout(Duration::from_secs(600), serve(&mut events, &active, &manager, &db, &ldk, &mut health, never_stops())).await;
         let rows = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
         let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
@@ -2432,7 +2636,7 @@ mod tests {
         let inbox = Arc::new(Inbox::in_memory());
         let id = save_only(&inbox, &claimable("pay-0"));
         let (release, holder) = hold_inbox(&inbox);
-        assert!(waits_off_the_worker(handle(id, None, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health)).await);
+        assert!(waits_off_the_worker(handle(id, None, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health, never_stops())).await);
         release.send(()).unwrap();
         holder.join().unwrap();
     }
@@ -2460,7 +2664,7 @@ mod tests {
         let id = save_only(&inbox, &claimable("pay-0"));
         stable_channels::audit::enable_test_capture();
         let held = manager.lock().await;
-        let handling = handle(id, None, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health);
+        let handling = handle(id, None, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health, never_stops());
         tokio::pin!(handling);
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut handling).await.is_err(), "it waits for the manager");
         assert!(!inbox.oldest().unwrap().unwrap().started, "not marked while it waits");
@@ -2489,7 +2693,10 @@ mod tests {
             assert!(!inbox.oldest().unwrap().unwrap().started, "not marked while it waits to try again");
             ldk.list_channels_fails.store(false, Ordering::SeqCst);
         };
-        tokio::join!(handle(id, None, envelope.clone(), &inbox, &manager, &db, &ldk, &mut health), check);
+        let handled = tokio::time::timeout(Duration::from_secs(3_600), async {
+            tokio::join!(handle(id, None, envelope.clone(), &inbox, &manager, &db, &ldk, &mut health, never_stops()), check)
+        });
+        handled.await.expect("handled within the limit");
         assert!(db.trade_decision_by_payment(&payment_id).unwrap().is_some(), "decided once LDK Server answered");
         StableChannelManager::retry_pending_trade_responses(&db, &ldk).await;
         assert_eq!(trade_responses(&ldk), 1, "and answered once");
@@ -2512,7 +2719,7 @@ mod tests {
             assert!(rows.iter().any(|(name, data)| name == "DB_WRITE_FAILED" && data["op"] == "mark_event_started"), "{rows:?}");
             conn.execute_batch("DROP TRIGGER fail_start").unwrap();
         };
-        tokio::join!(handle(id, None, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health), fix);
+        tokio::join!(handle(id, None, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health, never_stops()), fix);
         let rows = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
         assert_eq!(claimed(&rows), ["pay-0"], "handled once, after its start was recorded");
@@ -2547,9 +2754,13 @@ mod tests {
             ldk.payment_lookup_failures.store(1, Ordering::SeqCst);
             conn.execute_batch("DROP TRIGGER fail_start").unwrap();
         };
-        tokio::join!(handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health), outage);
+        let handled = tokio::time::timeout(Duration::from_secs(3_600), async {
+            tokio::join!(handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health, never_stops()), outage)
+        });
+        let ended = handled.await;
         let rows = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
+        ended.expect("handled within the limit");
         (rows, db.trade_decision_by_payment(&payment_id).unwrap().is_some())
     }
 
@@ -2624,7 +2835,11 @@ mod tests {
             release.send(()).unwrap();
             holder.join().unwrap();
         };
-        tokio::join!(handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health), stall);
+        // Real time, as a wait above that spins holds the paused clock still.
+        crate::shutdown::tests::within_real_time(Duration::from_secs(60), async {
+            tokio::join!(handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health, never_stops()), stall)
+        })
+        .await;
         let rows = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
         (rows, db.trade_decision_by_payment(&payment_id).unwrap().is_some())
@@ -2696,7 +2911,7 @@ mod tests {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let asks = Arc::new(AtomicUsize::new(0));
         let (_reader, mut events, active) = buffer_events_with_health(CountingSource(receiver, Arc::clone(&asks)), Arc::clone(&inbox), LIMITS);
-        let served = tokio::time::timeout(Duration::from_secs(120), serve(&mut events, &active, &manager, &db, &ldk, &mut health)).await;
+        let served = tokio::time::timeout(Duration::from_secs(120), serve(&mut events, &active, &manager, &db, &ldk, &mut health, never_stops())).await;
         assert!(served.is_err(), "still trying to record it");
         assert_eq!(inbox.oldest().unwrap().unwrap().id, bad, "kept until its record is saved");
         ledger.execute_batch("DROP TRIGGER fail_unreadable").unwrap();
@@ -2745,7 +2960,7 @@ mod tests {
         let asks = Arc::new(AtomicUsize::new(0));
         let (_reader, mut events, active) = buffer_events_with_health(CountingSource(receiver, Arc::clone(&asks)), Arc::clone(&inbox), LIMITS);
         stable_channels::audit::enable_test_capture();
-        let served = tokio::time::timeout(Duration::from_secs(600), serve(&mut events, &active, &manager, &db, &ldk, &mut health)).await;
+        let served = tokio::time::timeout(Duration::from_secs(600), serve(&mut events, &active, &manager, &db, &ldk, &mut health, never_stops())).await;
         let rows = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
         assert!(served.is_err());
@@ -2769,7 +2984,7 @@ mod tests {
         drop(inbox);
         // A stop after the record and before the requeue still handles it again.
         let stopped = Inbox::open(dir.path()).unwrap();
-        record_interrupted(&stopped.interrupted().unwrap()[0], true, false).await;
+        record_interrupted(&stopped.interrupted().unwrap()[0], true, false, None).await;
         drop(stopped);
         stable_channels::audit::enable_test_capture();
         let inbox = start_inbox(dir.path()).await;
@@ -2801,14 +3016,131 @@ mod tests {
         let (_reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
         assert_eq!(events.take().await, Some(Entry::Connected));
         let id = save_only(&inbox, &claimable("pay-0"));
-        checkpoint_if_ready(&mut health, &db, &active, &events).await;
+        checkpoint_if_ready(&mut health, &db, &active, &events, never_stops()).await;
         assert_eq!(db.begin_event_stream_gap(2_000).unwrap(), gap, "a saved row holds the gap open");
         inbox.set_started(id, true).unwrap();
-        checkpoint_if_ready(&mut health, &db, &active, &events).await;
+        checkpoint_if_ready(&mut health, &db, &active, &events, never_stops()).await;
         assert_eq!(db.begin_event_stream_gap(3_000).unwrap(), gap, "so does one being handled");
         events.finish(id).await;
-        checkpoint_if_ready(&mut health, &db, &active, &events).await;
+        checkpoint_if_ready(&mut health, &db, &active, &events, never_stops()).await;
         assert!(health.gap.is_none(), "it closes once every row is handled");
+        drop(sender);
+    }
+
+    #[tokio::test]
+    async fn no_checkpoint_passes_once_a_stop_is_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = stable_channels::db::Database::open(dir.path()).unwrap();
+        let gap = db.begin_event_stream_gap(1_000).unwrap();
+        let mut health = StreamHealth::new(gap.clone());
+        health.reconciliation_finished(&complete_counts(), completed_result(), true);
+        let inbox = Arc::new(Inbox::in_memory());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        assert_eq!(events.take().await, Some(Entry::Connected));
+        // The reader has not seen the stop yet, so it still counts as reading.
+        let stop = Shutdown::default();
+        stop.begin();
+        checkpoint_if_ready(&mut health, &db, &active, &events, &stop).await;
+        assert_eq!(db.begin_event_stream_gap(2_000).unwrap(), gap, "the gap stays open for the restart");
+        checkpoint_if_ready(&mut health, &db, &active, &events, never_stops()).await;
+        assert!(health.gap.is_none(), "without the stop it would have closed");
+        drop(sender);
+    }
+
+    #[tokio::test]
+    async fn no_checkpoint_passes_when_the_stop_comes_while_it_counts_the_waiting_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = stable_channels::db::Database::open(dir.path()).unwrap();
+        let gap = db.begin_event_stream_gap(1_000).unwrap();
+        let mut health = StreamHealth::new(gap.clone());
+        health.reconciliation_finished(&complete_counts(), completed_result(), true);
+        let inbox = Arc::new(Inbox::in_memory());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        assert_eq!(events.take().await, Some(Entry::Connected));
+        let stop = Shutdown::default();
+        // The inbox is busy, so the count of waiting rows is still being read when the stop comes.
+        let (release, holder) = hold_inbox(&inbox);
+        let stopping = stop.clone();
+        let ((), ()) = tokio::join!(
+            crate::shutdown::tests::within_real_time(Duration::from_secs(10), checkpoint_if_ready(&mut health, &db, &active, &events, &stop)),
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                stopping.begin();
+                release.send(()).unwrap();
+            },
+        );
+        holder.join().unwrap();
+        assert_eq!(db.begin_event_stream_gap(2_000).unwrap(), gap, "the gap stays open for the restart");
+        drop(sender);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_checkpoint_the_stop_comes_during_writes_nothing() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        let gap = db.begin_event_stream_gap(1_000).unwrap();
+        let mut health = StreamHealth::new(gap.clone());
+        health.reconciliation_finished(&complete_counts(), completed_result(), true);
+        let inbox = Arc::new(Inbox::in_memory());
+        // A reader that doesn't end at the stop, so it still counts as reading and only the stop keeps the heartbeat from closing the gap.
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        assert_eq!(events.take().await, Some(Entry::Connected));
+        let stop = Shutdown::default();
+        let stopping = stop.clone();
+        let ((), (stopper, holder)) = tokio::join!(
+            crate::shutdown::tests::within_real_time(Duration::from_secs(10), serve(&mut events, &active, &manager, &db, &ldk, &mut health, &stop)),
+            async {
+                // Just before the heartbeat a save holds the inbox, so the heartbeat's count of waiting rows waits, and the stop comes during that wait.
+                tokio::time::sleep(STREAM_HEALTH_INTERVAL - Duration::from_millis(1)).await;
+                let (release, holder) = hold_inbox(&inbox);
+                let stopper = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    stopping.begin();
+                    let _ = release.send(());
+                });
+                (stopper, holder)
+            },
+        );
+        stopper.join().unwrap();
+        holder.join().unwrap();
+        assert_eq!(db.begin_event_stream_gap(2_000).unwrap(), gap, "the gap stays open for the restart");
+        drop(sender);
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_panicked_fails_the_event_loop_at_the_stop() {
+        struct Panics;
+        #[async_trait::async_trait]
+        impl EventSource for Panics {
+            async fn next_event(&mut self) -> Option<EventItem> {
+                panic!("a bug in the reader");
+            }
+        }
+        let (mut reader, _events) = buffer_events(Panics);
+        // Events it read may not be saved, so the event loop must not end as if they were.
+        let finishing = tokio::spawn(async move { finish_reading(&mut reader).await });
+        let ended = tokio::time::timeout(Duration::from_secs(10), finishing).await.expect("the reader ended");
+        assert!(ended.is_err_and(|error| error.is_panic()), "the event loop ends with the reader's panic, so the stop is not clean");
+    }
+
+    #[tokio::test]
+    async fn serve_ends_at_the_stop_while_its_reader_still_reads() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let inbox = Arc::new(Inbox::in_memory());
+        // A reader that doesn't end at the stop, so only serve's own wait for the stop can end it.
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        assert_eq!(events.take().await, Some(Entry::Connected));
+        let stop = Shutdown::default();
+        stop.begin();
+        crate::shutdown::tests::within_real_time(Duration::from_secs(10), serve(&mut events, &active, &manager, &db, &ldk, &mut health, &stop)).await;
         drop(sender);
     }
 
@@ -2974,7 +3306,7 @@ mod tests {
             .expect("both rows are handled");
             drop(sender);
         };
-        tokio::join!(serve(&mut events, &active, &manager, &db, &ldk, &mut health), restart);
+        tokio::join!(serve(&mut events, &active, &manager, &db, &ldk, &mut health, never_stops()), restart);
         reader_ended(&mut reader).await;
         let store = crate::revenue::RevenueStore::default();
         crate::revenue::rebuild(&store, &ldk, &Arc::new(db.clone()), crate::revenue::now_secs()).await.unwrap();
@@ -3032,7 +3364,7 @@ mod tests {
         ledger.execute_batch("DROP TRIGGER fail_interrupted").unwrap();
         // A stop after the record is saved and before the row is deleted records it again at the next start.
         let stopped = Inbox::open(dir.path()).unwrap();
-        record_interrupted(&stopped.interrupted().unwrap()[0], false, false).await;
+        record_interrupted(&stopped.interrupted().unwrap()[0], false, false, None).await;
         drop(stopped);
         let inbox = start_inbox(dir.path()).await;
         assert_eq!(inbox.oldest().unwrap(), None, "dropped once recorded");
@@ -3081,7 +3413,7 @@ mod tests {
         let inbox = Arc::new(Inbox::open(dir.path()).unwrap());
         let id = save_only(&inbox, &envelope);
         let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
-        handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health).await;
+        handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health, never_stops()).await;
         let decided = db.trade_decision_summary(&payment_id).unwrap().expect("decided");
         // Its answer is sent and reaches the wallet, so only the replay can send it again.
         StableChannelManager::retry_pending_trade_responses(&db, &ldk).await;
@@ -3116,7 +3448,7 @@ mod tests {
         let id = save_only(&inbox, &envelope);
         let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
         // The daemon stops 2 s in, while the request waits to be tried again.
-        let crashed = tokio::time::timeout(Duration::from_secs(2), handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health)).await;
+        let crashed = tokio::time::timeout(Duration::from_secs(2), handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health, never_stops())).await;
         assert!(crashed.is_err(), "still waiting for LDK Server");
         drop(inbox);
         stable_channels::audit::enable_test_capture();
@@ -3243,7 +3575,7 @@ mod tests {
         let envelope = paid_request(&payment_id, &request, fee);
         let inbox = Arc::new(Inbox::in_memory());
         let id = save_only(&inbox, &envelope);
-        tokio::join!(handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health), recover);
+        tokio::join!(handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health, never_stops()), recover);
         let waited = tokio::time::Instant::now() - started;
         let rows = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
@@ -3267,7 +3599,7 @@ mod tests {
         let inbox = Arc::new(Inbox::in_memory());
         let id = save_only(&inbox, &envelope);
         let started = tokio::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(3_600), handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health))
+        tokio::time::timeout(Duration::from_secs(3_600), handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health, never_stops()))
             .await
             .expect("handling gives up");
         let waited = tokio::time::Instant::now() - started;
@@ -3461,5 +3793,1048 @@ mod tests {
         let d = claimable_audit_data(None, None, true);
         assert_eq!(d["has_custom_records"], true);
         assert!(d.get("payment_id").is_none());
+    }
+
+    /// A forward out of the fixture's stable channel.
+    fn stable_forward(msat: u64) -> EventEnvelope {
+        use crate::stable_manager::tests::{CHANNEL_ID_HEX, COUNTERPARTY_HEX, USER_CHANNEL_ID_DECIMAL};
+        use ldk_server_client::ldk_server_grpc::events::PaymentForwarded;
+        use ldk_server_client::ldk_server_grpc::types::HtlcLocator;
+        let locator = |channel: &str, uid: &str, node: &str| HtlcLocator {
+            channel_id: channel.into(),
+            user_channel_id: Some(uid.into()),
+            node_id: Some(node.into()),
+            ..Default::default()
+        };
+        EventEnvelope {
+            event: Some(EventVariant::PaymentForwarded(PaymentForwarded {
+                prev_htlcs: vec![locator(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX)],
+                next_htlcs: vec![locator("next-channel", "20", "next-node")],
+                outbound_amount_forwarded_msat: msat,
+                total_fee_earned_msat: Some(0),
+                ..Default::default()
+            })),
+        }
+    }
+
+    /// Serve saved events on a worker until a stop, then wait for the reader to save what it read, as `run` does.
+    #[allow(clippy::too_many_arguments)]
+    fn serve_on_worker(
+        workers: &mut tokio::task::JoinSet<()>,
+        mut reader: tokio::task::JoinSet<()>,
+        mut events: EventBuffer,
+        active: Arc<AtomicBool>,
+        manager: Arc<tokio::sync::Mutex<StableChannelManager>>,
+        db: stable_channels::db::Database,
+        ldk: Arc<crate::stable_manager::tests::FakeLdkServer>,
+        mut health: StreamHealth,
+        stop: Shutdown,
+    ) {
+        workers.spawn(async move {
+            serve_subscription(&mut reader, &mut events, &active, &manager, &db, ldk.as_ref(), &mut health, &stop).await;
+        });
+    }
+
+    /// A tracked channel's splice locking in.
+    fn splice_ready() -> EventEnvelope {
+        use crate::stable_manager::tests::{CHANNEL_ID_HEX, COUNTERPARTY_HEX, USER_CHANNEL_ID_DECIMAL};
+        use ldk_server_client::ldk_server_grpc::events::ChannelStateChanged;
+        EventEnvelope {
+            event: Some(EventVariant::ChannelStateChanged(ChannelStateChanged {
+                channel_id: CHANNEL_ID_HEX.to_owned(),
+                user_channel_id: USER_CHANNEL_ID_DECIMAL.to_owned(),
+                counterparty_node_id: Some(COUNTERPARTY_HEX.to_owned()),
+                state: ChannelState::Ready as i32,
+                funding_txo: Some(format!("{}:0", "cd".repeat(32))),
+                ..Default::default()
+            })),
+        }
+    }
+
+    /// Serve one saved event until the stop, then report whether its row is left marked, what the restart records, and what it still holds.
+    async fn serve_one_until_the_stop(
+        manager: Arc<tokio::sync::Mutex<StableChannelManager>>,
+        db: &stable_channels::db::Database,
+        ldk: Arc<crate::stable_manager::tests::FakeLdkServer>,
+        stop: &Shutdown,
+        envelope: EventEnvelope,
+    ) -> (bool, Vec<(String, serde_json::Value)>, usize) {
+        let (left, rows, held) = serve_saved_until_the_stop(manager, db, ldk, stop, |inbox, _| inbox.save(&[(Entry::Event(envelope), 0)]).unwrap()).await;
+        (left.is_some_and(|row| row.started), rows, held)
+    }
+
+    /// Serve the rows `save` leaves in the inbox, given the inbox and a connection to its file, until the stop; then report the oldest row left, what the restart records, and the events it still holds.
+    async fn serve_saved_until_the_stop(
+        manager: Arc<tokio::sync::Mutex<StableChannelManager>>,
+        db: &stable_channels::db::Database,
+        ldk: Arc<crate::stable_manager::tests::FakeLdkServer>,
+        stop: &Shutdown,
+        save: impl FnOnce(&Inbox, &rusqlite::Connection),
+    ) -> (Option<Row>, Vec<(String, serde_json::Value)>, usize) {
+        let (dir, inbox, conn) = inbox_on_disk();
+        save(&inbox, &conn);
+        let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (reader, events, active) =
+            buffer_events_with_health(UntilStopped { source: TestSource(receiver), stop: stop.clone() }, Arc::clone(&inbox), LIMITS);
+        let health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let mut workers = tokio::task::JoinSet::new();
+        serve_on_worker(&mut workers, reader, events, active, Arc::clone(&manager), db.clone(), ldk, health, stop.clone());
+        tokio::time::timeout(Duration::from_secs(30), stop.stopped()).await.expect("nothing asked for the stop");
+        let deadline = tokio::time::Instant::now() + crate::shutdown::SHUTDOWN_BUDGET;
+        let http = axum_server::Handle::new();
+        let draining = crate::shutdown::drain(deadline, &http, &stop, async { true }, &mut workers, &manager);
+        let (outcome, held) = crate::shutdown::tests::within_real_time(Duration::from_secs(60), draining).await;
+        assert_eq!(outcome, crate::shutdown::Stop::Clean);
+        drop(held);
+        drop(conn);
+        let left = inbox.oldest().unwrap();
+        drop(inbox);
+        stable_channels::audit::enable_test_capture();
+        let inbox = start_inbox(dir.path()).await;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        (left, rows, inbox.held().unwrap().0)
+    }
+
+    /// What a splice whose book save fails, always or only its first time, left when the stop came during its handler: the serve-and-restart report, the corrections still unsaved, the book saves made after the failure, and the sends.
+    struct SpliceAtTheStop {
+        marked: bool,
+        rows: Vec<(String, serde_json::Value)>,
+        held: usize,
+        unsaved: usize,
+        saved_after: i64,
+        failed_saves: i64,
+        sends: usize,
+    }
+
+    fn splice_at_the_stop_with_book_saves_failing(test: &str, only_once: bool) -> Option<SpliceAtTheStop> {
+        // The splice correction needs a live price, which the whole process shares, so this runs in its own.
+        if !crate::shutdown::tests::in_own_process(test) {
+            return None;
+        }
+        Some(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            use crate::stable_manager::tests::{make_channel, make_manager, save_test_connection, seed_persisted_save_test_channel, FakeLdkServer, CHANNEL_ID_HEX, COUNTERPARTY_HEX, USER_CHANNEL_ID_DECIMAL};
+            stable_channels::price_feeds::set_cached_price(100_000.0);
+            let mut mgr = make_manager();
+            seed_persisted_save_test_channel(&mut mgr, 10.0);
+            let conn = save_test_connection(&mgr);
+            let count = |event_type: &str| -> i64 {
+                conn.query_row("SELECT COUNT(*) FROM ledger_events WHERE event_type = ?1", [event_type], |row| row.get(0)).unwrap()
+            };
+            let saved_before = count("CHANNEL_ACCOUNTING_STATE_COMMITTED");
+            // The books can't be saved, always or until the failure is recorded, which happens outside the save's own transaction.
+            let until = if only_once { "AND NOT EXISTS (SELECT 1 FROM ledger_events WHERE event_type = 'DB_WRITE_FAILED')" } else { "" };
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER reject_book_save BEFORE INSERT ON ledger_events
+                 WHEN NEW.event_type = 'CHANNEL_ACCOUNTING_STATE_COMMITTED' {until}
+                 BEGIN SELECT RAISE(ABORT, 'forced ledger failure'); END;"
+            )).unwrap();
+            let db = stable_channels::db::Database::open(mgr.data_dir()).unwrap();
+            stable_channels::audit::set_audit_ledger(db.clone());
+            let ldk = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 95_000_000, true)]);
+            // The stop comes while the splice's handler reads the channel.
+            let stop = Shutdown::default();
+            let stopping = stop.clone();
+            *ldk.list_channels_hook.lock().unwrap() = Some(Box::new(move || stopping.begin()));
+            let ldk = Arc::new(ldk);
+            let manager = Arc::new(tokio::sync::Mutex::new(mgr));
+            let (marked, rows, held) = serve_one_until_the_stop(Arc::clone(&manager), &db, Arc::clone(&ldk), &stop, splice_ready()).await;
+            let unsaved = manager.lock().await.unsaved_book_updates().len();
+            let sends = ldk.sends.lock().unwrap().len();
+            SpliceAtTheStop { marked, rows, held, unsaved, saved_after: count("CHANNEL_ACCOUNTING_STATE_COMMITTED") - saved_before, failed_saves: count("DB_WRITE_FAILED"), sends }
+        }))
+    }
+
+    #[test]
+    fn a_book_correction_still_unsaved_at_the_stop_is_recorded_as_interrupted_at_the_restart() {
+        let Some(end) = splice_at_the_stop_with_book_saves_failing("event_loop::tests::a_book_correction_still_unsaved_at_the_stop_is_recorded_as_interrupted_at_the_restart", false) else { return };
+        assert_eq!(end.unsaved, 1, "the correction was tried at the stop and still failed");
+        assert!(end.marked, "the row stays marked rather than being finished with the correction unsaved");
+        assert_eq!(end.rows.iter().filter(|(name, _)| name == "EVENT_INTERRUPTED").count(), 1, "{:?}", end.rows);
+        assert_eq!(end.held, 0);
+        assert_eq!(end.sends, 0);
+    }
+
+    #[test]
+    fn a_book_correction_that_saves_at_its_try_at_the_stop_finishes_the_event() {
+        let Some(end) = splice_at_the_stop_with_book_saves_failing("event_loop::tests::a_book_correction_that_saves_at_its_try_at_the_stop_finishes_the_event", true) else { return };
+        assert!(end.failed_saves >= 1, "the handler's own save failed");
+        assert_eq!((end.unsaved, end.saved_after), (0, 1), "the try at the stop saved the correction");
+        assert!(!end.marked, "the row is finished");
+        assert!(!end.rows.iter().any(|(name, _)| name == "EVENT_INTERRUPTED"), "{:?}", end.rows);
+        assert_eq!(end.held, 0);
+        assert_eq!(end.sends, 0);
+    }
+
+    #[tokio::test]
+    async fn a_correction_another_task_leaves_after_the_handler_does_not_mark_the_event_interrupted() {
+        use crate::stable_manager::tests::{leave_unsaved_correction, make_channel, make_manager, save_test_connection, seed_persisted_save_test_channel, FakeLdkServer, CHANNEL_ID_HEX, COUNTERPARTY_HEX, USER_CHANNEL_ID_DECIMAL, AUDIT_TEST_GUARD};
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        seed_persisted_save_test_channel(&mut mgr, 10.0);
+        let db = stable_channels::db::Database::open(mgr.data_dir()).unwrap();
+        stable_channels::audit::set_audit_ledger(db.clone());
+        let ldk = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 95_000_000, true)]);
+        let manager = tokio::sync::Mutex::new(mgr);
+        let stop = Shutdown::default();
+        // The lock is fair and these are polled in order: the event queues for it first, then a tick, so the tick runs between the handler and the event's last check.
+        let holder = manager.lock().await;
+        let event = dispatch(claimable("pay-0"), None, &manager, &db, &ldk, &stop, || async { Ok(()) });
+        let tick = async {
+            let mut mgr = manager.lock().await;
+            // The tick's own correction can't be saved, and the stop comes while it holds the lock.
+            save_test_connection(&mgr).execute_batch(
+                "CREATE TRIGGER reject_book_save BEFORE INSERT ON ledger_events
+                 WHEN NEW.event_type = 'CHANNEL_ACCOUNTING_STATE_COMMITTED'
+                 BEGIN SELECT RAISE(ABORT, 'forced ledger failure'); END;",
+            ).unwrap();
+            leave_unsaved_correction(&mut mgr);
+            stop.begin();
+        };
+        let release = async {
+            tokio::task::yield_now().await;
+            drop(holder);
+        };
+        let ((outcome, _), (), ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(event, tick, release) }).await.expect("both ran");
+        assert_eq!(manager.lock().await.unsaved_book_updates().len(), 1, "the tick's correction was tried at the stop and is still unsaved");
+        assert_eq!(outcome, DispatchOutcome::Continue, "the event left no correction, so it is finished, not marked interrupted");
+    }
+
+    #[tokio::test]
+    async fn a_reconcile_a_stop_cuts_short_leaves_its_row_marked_for_the_restart() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        // The failed SYNC can't be booked, so its handler asks for a reconcile in place.
+        db.record_settlement("sync-1", "sync").unwrap();
+        fail_settlement_outcomes(&manager).await;
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        // LDK Server can't say how the SYNC ended either, so the reconcile isn't finished when the stop comes during its pass.
+        ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
+        let stop = Shutdown::default();
+        let stopping = stop.clone();
+        *ldk.list_channels_hook.lock().unwrap() = Some(Box::new(move || stopping.begin()));
+        let (marked, rows, held) = serve_one_until_the_stop(Arc::new(manager), &db, Arc::new(ldk), &stop, failed_payment("sync-1")).await;
+        assert!(marked, "a reconcile the stop cut short leaves the row marked");
+        assert_eq!(rows.iter().filter(|(name, _)| name == "EVENT_INTERRUPTED").count(), 1, "{rows:?}");
+        assert_eq!(held, 0);
+    }
+
+    #[tokio::test]
+    async fn a_subscription_start_hole_or_unreadable_row_whose_reconcile_the_stop_cuts_short_stays_saved() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The reader saves its own subscription start, behind any row saved before it, so the start needs no row of the test's.
+        let saves: [(Entry, fn(&Inbox, &rusqlite::Connection)); 3] = [
+            (Entry::Connected, |_, _| {}),
+            (Entry::Dropped(3), |inbox, _| inbox.save(&[(Entry::Dropped(3), 0)]).unwrap()),
+            (Entry::Unreadable, |inbox, conn| {
+                let id = save_only(inbox, &claimable("bad"));
+                conn.execute("UPDATE events SET payload = x'ff' WHERE id = ?1", [id]).unwrap();
+            }),
+        ];
+        for (kind, save) in saves {
+            let (manager, db) = serving_fixture();
+            // A SYNC whose outcome can't be booked, nor looked up, so the reconcile isn't finished when the stop comes during its pass.
+            db.record_settlement("sync-1", "sync").unwrap();
+            fail_settlement_outcomes(&manager).await;
+            let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+            ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
+            let stop = Shutdown::default();
+            let stopping = stop.clone();
+            *ldk.list_channels_hook.lock().unwrap() = Some(Box::new(move || stopping.begin()));
+            let (left, rows, _) = serve_saved_until_the_stop(Arc::new(manager), &db, Arc::new(ldk), &stop, save).await;
+            // The row left first must be the one whose reconcile the stop cut short.
+            assert_eq!(left.map(|row| (row.entry, row.started)), Some((kind.clone(), false)), "the row stays saved, unmarked, so the restart reconciles again from it");
+            assert!(!rows.iter().any(|(name, _)| name == "EVENT_INTERRUPTED"), "{kind:?}: {rows:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconcile_waiting_for_the_lock_when_the_stop_comes_reloads_nothing() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A restarted daemon whose list isn't loaded, so a pass would reload it and could send a startup SYNC.
+        let (mgr, ldk) = crate::stable_manager::tests::fifty_dollars_then_restart().await;
+        let db = stable_channels::db::Database::open(mgr.data_dir()).unwrap();
+        stable_channels::audit::set_audit_ledger(db.clone());
+        let manager = tokio::sync::Mutex::new(mgr);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let stop = Shutdown::default();
+        let listed = ldk.list_channels_calls.load(Ordering::SeqCst);
+        // A tick holds the lock as the stop comes.
+        let holder = manager.lock().await;
+        let stopping = stop.clone();
+        let (finished, ()) = tokio::join!(
+            crate::shutdown::tests::within_real_time(Duration::from_secs(30), reconcile_in_place(&manager, &db, &ldk, &mut health, "test", &stop)),
+            async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                stopping.begin();
+                drop(holder);
+            },
+        );
+        assert!(!finished);
+        assert_eq!(ldk.list_channels_calls.load(Ordering::SeqCst), listed, "LDK Server isn't asked");
+        assert!(!manager.lock().await.is_hydrated());
+        assert!(health.gap.is_some(), "the gap stays open for the restart");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_subscription_that_ended_reconciles_nothing_once_a_stop_comes_while_it_waits_for_the_lock() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let ldk = complete_history();
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(now_millis() as i64 - 2_000).unwrap());
+        let inbox = Arc::new(Inbox::in_memory());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (mut reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        // It ends at once, as while LDK Server shuts down, so its gap would be reconciled now.
+        drop(sender);
+        reader_ended(&mut reader).await;
+        let stop = Shutdown::default();
+        // A tick holds the lock as the stop comes.
+        let holder = manager.lock().await;
+        let stopping = stop.clone();
+        let ((), ()) = tokio::join!(
+            crate::shutdown::tests::within_real_time(Duration::from_secs(30), serve(&mut events, &active, &manager, &db, &ldk, &mut health, &stop)),
+            async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                stopping.begin();
+                drop(holder);
+            },
+        );
+        assert_eq!(ldk.list_channels_calls.load(Ordering::SeqCst), 0, "no pass reloads the list once a stop is asked for");
+        assert!(health.reconciled.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_after_a_reconcile_the_stop_came_during_is_not_written() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let ldk = complete_history();
+        let gap = db.begin_event_stream_gap(now_millis() as i64 - 2_000).unwrap();
+        let mut health = StreamHealth::new(gap.clone());
+        let inbox = Arc::new(Inbox::in_memory());
+        // The reader has not seen the stop yet, so it still counts as reading.
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        // The stop comes during the subscription's reconcile, which still finishes.
+        let stop = Shutdown::default();
+        let stopping = stop.clone();
+        *ldk.list_channels_hook.lock().unwrap() = Some(Box::new(move || stopping.begin()));
+        crate::shutdown::tests::within_real_time(Duration::from_secs(30), serve(&mut events, &active, &manager, &db, &ldk, &mut health, &stop)).await;
+        assert!(stop.is_stopping() && health.reconciled.is_some(), "the reconcile finished after the stop came");
+        assert_eq!(db.begin_event_stream_gap(now_millis() as i64).unwrap(), gap, "no checkpoint closed the gap after the stop");
+        drop(sender);
+    }
+
+    #[tokio::test]
+    async fn a_reconcile_the_stop_reaches_reloads_nothing_and_records_no_result() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A restarted daemon whose list isn't loaded, so a pass would reload it and could send a startup SYNC.
+        let (mgr, ldk) = crate::stable_manager::tests::fifty_dollars_then_restart().await;
+        let db = stable_channels::db::Database::open(mgr.data_dir()).unwrap();
+        stable_channels::audit::set_audit_ledger(db.clone());
+        let manager = tokio::sync::Mutex::new(mgr);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let stop = Shutdown::default();
+        stop.begin();
+        let listed = ldk.list_channels_calls.load(Ordering::SeqCst);
+        stable_channels::audit::enable_test_capture();
+        let finished = tokio::time::timeout(Duration::from_secs(10), reconcile(&manager, &db, &ldk, &mut health, "test", &stop)).await.expect("the pass ends at the stop");
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(!finished);
+        assert_eq!(ldk.list_channels_calls.load(Ordering::SeqCst), listed, "neither the reload nor the backfill asks LDK Server");
+        assert!(!manager.lock().await.is_hydrated());
+        assert!(!rows.iter().any(|(name, _)| name == "RECONCILIATION_RESULT"), "{rows:?}");
+        assert!(health.gap.is_some(), "the gap stays open for the restart");
+        assert!(ldk.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_subscription_saves_every_event_its_reader_read() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        let inbox = Arc::new(Inbox::in_memory());
+        let stop = Shutdown::default();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (mut reader, mut events, active) =
+            buffer_events_with_health(UntilStopped { source: TestSource(receiver), stop: stop.clone() }, Arc::clone(&inbox), LIMITS);
+        // The inbox is busy, so what the reader reads waits in memory when the stop comes.
+        let (release, holder) = hold_inbox(&inbox);
+        sender.send(Ok(claimable("pay-0"))).unwrap();
+        sender.send(Ok(claimable("pay-1"))).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let stopping = stop.clone();
+        let (stopped, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(10), serve_subscription(&mut reader, &mut events, &active, &manager, &db, &ldk, &mut health, &stop)),
+            async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                stopping.begin();
+                release.send(()).unwrap();
+            },
+        );
+        let stopped = stopped.expect("the subscription and its reader end at the stop");
+        // As `run` returns once it is stopped, which drops the reader.
+        drop(reader);
+        holder.join().unwrap();
+        assert!(stopped);
+        assert_eq!(inbox.held().unwrap().0, 2, "nothing read is lost when the reader is dropped");
+        drop(sender);
+    }
+
+    #[test]
+    fn a_forward_running_when_the_stop_comes_finishes_its_cut_and_sync_and_is_not_replayed() {
+        // The cut needs a live price, which the whole process shares, so this runs in its own.
+        if !crate::shutdown::tests::in_own_process("event_loop::tests::a_forward_running_when_the_stop_comes_finishes_its_cut_and_sync_and_is_not_replayed") {
+            return;
+        }
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            use crate::stable_manager::tests::{settled_forwards_fixture, USER_CHANNEL_ID_DECIMAL};
+            stable_channels::price_feeds::set_cached_price(100_000.0);
+            // The books hold $50 on 50,000 sats; a 10,000-sat forward has left 40,000 live.
+            let (mgr, ldk) = settled_forwards_fixture(0, 40_000);
+            let db = stable_channels::db::Database::open(mgr.data_dir()).unwrap();
+            stable_channels::audit::set_audit_ledger(db.clone());
+            let manager = Arc::new(tokio::sync::Mutex::new(mgr));
+            let stop = Shutdown::default();
+            // The stop comes while the cut's SYNC is on its way.
+            let stopping = stop.clone();
+            *ldk.send_hook.lock().unwrap() = Some(Box::new(move || stopping.begin()));
+            *ldk.send_delay.lock().unwrap() = Some(Duration::from_millis(300));
+            let ldk = Arc::new(ldk);
+            let dir = tempfile::tempdir().unwrap();
+            let inbox = Arc::new(Inbox::open(dir.path()).unwrap());
+            inbox.save(&[(Entry::Event(stable_forward(10_000_000)), 0), (Entry::Event(stable_forward(5_000_000)), 0)]).unwrap();
+            let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (reader, events, active) =
+                buffer_events_with_health(UntilStopped { source: TestSource(receiver), stop: stop.clone() }, Arc::clone(&inbox), LIMITS);
+            let health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+            let mut workers = tokio::task::JoinSet::new();
+            serve_on_worker(&mut workers, reader, events, active, Arc::clone(&manager), db.clone(), Arc::clone(&ldk), health, stop.clone());
+            tokio::time::timeout(Duration::from_secs(30), stop.stopped()).await.expect("the forward's SYNC send never started, so nothing asked for the stop");
+            let deadline = tokio::time::Instant::now() + crate::shutdown::SHUTDOWN_BUDGET;
+            let (outcome, held) = crate::shutdown::drain(deadline, &axum_server::Handle::new(), &stop, async { true }, &mut workers, &manager).await;
+            assert_eq!(outcome, crate::shutdown::Stop::Clean);
+            drop(held);
+            // The handler ran to its end: the books are cut once and the wallet got them.
+            let saved = db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+            assert_eq!((saved.expected_usd, saved.backing_sats), (40.0, 40_000));
+            let sends = ldk.sends.lock().unwrap().clone();
+            assert_eq!(sends.len(), 1, "one SYNC, sent in full");
+            let envelope: serde_json::Value = serde_json::from_slice(&sends[0].custom_tlvs[0].value).unwrap();
+            let payload: serde_json::Value = serde_json::from_str(envelope["payload"].as_str().unwrap()).unwrap();
+            assert_eq!((payload["type"].as_str(), payload["expected_usd"].as_f64(), payload["backing_sats"].as_u64()), (Some("SYNC_V1"), Some(40.0), Some(40_000)));
+            // Its row is finished; the next event's handler never started, so that row waits unmarked.
+            let left = inbox.oldest().unwrap().unwrap();
+            assert_eq!(left.entry, Entry::Event(stable_forward(5_000_000)));
+            assert!(!left.started);
+            drop(inbox);
+            stable_channels::audit::enable_test_capture();
+            let inbox = start_inbox(dir.path()).await;
+            let rows = stable_channels::audit::drain_test_capture();
+            stable_channels::audit::disable_test_capture();
+            assert!(!rows.iter().any(|(name, _)| name == "EVENT_INTERRUPTED"), "{rows:?}");
+            assert_eq!(inbox.held().unwrap().0, 1, "only the event that never started is handled after the restart");
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_a_retry_wait_ends_the_wait_and_the_restart_decides_the_trade_once() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let (ldk, request, fee) = crate::stable_manager::tests::trade_request(&mut *manager.lock().await);
+        ldk.list_channels_fails.store(true, Ordering::SeqCst);
+        let payment_id = "c".repeat(64);
+        let envelope = paid_request(&payment_id, &request, fee);
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Arc::new(Inbox::open(dir.path()).unwrap());
+        let id = save_only(&inbox, &envelope);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let stop = Shutdown::default();
+        let started = tokio::time::Instant::now();
+        // The first try finds LDK Server down and waits a second to try again; the stop comes half-way through.
+        let handling = async {
+            let handled = tokio::time::timeout(Duration::from_secs(3_600), handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health, &stop)).await;
+            (handled.expect("handle ends at the stop"), started.elapsed())
+        };
+        let ((handled, took), ()) = tokio::join!(handling, async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stop.begin();
+        });
+        assert!(!handled, "left for the restart");
+        assert_eq!(took, Duration::from_millis(500), "the wait ends when the stop comes");
+        let row = inbox.oldest().unwrap().unwrap();
+        assert_eq!(row.id, id);
+        assert!(!row.started, "nothing of it was applied, so it isn't marked");
+        drop(inbox);
+        stable_channels::audit::enable_test_capture();
+        let inbox = start_inbox(dir.path()).await;
+        ldk.list_channels_fails.store(false, Ordering::SeqCst);
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let asks = Arc::new(AtomicUsize::new(0));
+        let (_reader, mut events, active) = buffer_events_with_health(CountingSource(receiver, Arc::clone(&asks)), Arc::clone(&inbox), LIMITS);
+        serve_until_handled(&mut events, &active, &asks, 0, sender, &manager, &db, &ldk, &mut health).await;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(!rows.iter().any(|(name, _)| name == "EVENT_INTERRUPTED"), "{rows:?}");
+        assert!(db.trade_decision_by_payment(&payment_id).unwrap().is_some(), "decided after the restart");
+        StableChannelManager::retry_pending_trade_responses(&db, &ldk).await;
+        assert_eq!(trade_responses(&ldk), 1, "and answered once");
+    }
+
+    #[tokio::test]
+    async fn a_failed_clear_of_a_retrying_events_start_is_tried_again_at_the_stop() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let (ldk, request, fee) = crate::stable_manager::tests::trade_request(&mut *manager.lock().await);
+        ldk.list_channels_fails.store(true, Ordering::SeqCst);
+        let envelope = paid_request(&"c".repeat(64), &request, fee);
+        let (_dir, inbox, conn) = inbox_on_disk();
+        let id = save_only(&inbox, &envelope);
+        // The first try finds LDK Server down, and the clear of its start then fails, as on a full disk.
+        conn.execute_batch("CREATE TRIGGER fail_clear BEFORE UPDATE OF started ON events WHEN NEW.started = 0 BEGIN SELECT RAISE(FAIL, 'disk full'); END;").unwrap();
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let stop = Shutdown::default();
+        let stopping = stop.clone();
+        stable_channels::audit::enable_test_capture();
+        let (handled, asked) = tokio::join!(
+            crate::shutdown::tests::within_real_time(Duration::from_secs(30), handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health, &stop)),
+            async {
+                // The failed clear is recorded right before the wait to try again begins, with no await between.
+                let cleared_and_failed = async {
+                    while !stable_channels::audit::drain_test_capture().iter().any(|(name, data)| name == "DB_WRITE_FAILED" && data["op"] == "clear_event_started") {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                crate::shutdown::tests::within_real_time(Duration::from_secs(30), cleared_and_failed).await;
+                let asked = ldk.list_channels_calls.load(Ordering::SeqCst);
+                assert!(inbox.oldest().unwrap().unwrap().started, "the clear failed, so the row is still marked");
+                // The disk has room again by the time the stop comes during the wait to try again, but a save holds the inbox.
+                conn.execute_batch("DROP TRIGGER fail_clear").unwrap();
+                let (release, holder) = hold_inbox(&inbox);
+                stopping.begin();
+                let started = std::time::Instant::now();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(started.elapsed() < Duration::from_secs(1), "the clear at the stop waits off the runtime's worker");
+                release.send(()).unwrap();
+                holder.join().unwrap();
+                asked
+            },
+        );
+        stable_channels::audit::disable_test_capture();
+        assert_eq!(ldk.list_channels_calls.load(Ordering::SeqCst), asked, "the stop came during the first wait to try again, so no second try reached LDK Server");
+        assert!(!handled, "left for the restart");
+        let row = inbox.oldest().unwrap().unwrap();
+        assert_eq!(row.id, id);
+        assert!(!row.started, "the clear was tried again at the stop, so the restart handles it rather than dropping it as interrupted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_event_waiting_for_the_lock_when_the_stop_comes_starts_no_load() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A restarted daemon whose list isn't loaded, so the catch-up before the event would load it and could send a startup SYNC.
+        let (mgr, ldk) = crate::stable_manager::tests::fifty_dollars_then_restart().await;
+        let db = stable_channels::db::Database::open(mgr.data_dir()).unwrap();
+        let manager = tokio::sync::Mutex::new(mgr);
+        let stop = Shutdown::default();
+        let listed = ldk.list_channels_calls.load(Ordering::SeqCst);
+        // A tick holds the lock as the stop comes.
+        let holder = manager.lock().await;
+        let stopping = stop.clone();
+        let dispatched = dispatch(claimable("pay-0"), None, &manager, &db, &ldk, &stop, || async { panic!("not marked once a stop is asked for") });
+        let ((outcome, _), ()) = tokio::join!(crate::shutdown::tests::within_real_time(Duration::from_secs(30), dispatched), async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            stopping.begin();
+            drop(holder);
+        });
+        assert_eq!(outcome, DispatchOutcome::Stopping);
+        assert_eq!(ldk.list_channels_calls.load(Ordering::SeqCst), listed, "LDK Server isn't asked");
+        assert!(!manager.lock().await.is_hydrated());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_event_waiting_for_the_lock_when_the_stop_comes_is_left_unmarked_for_the_restart() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Arc::new(Inbox::open(dir.path()).unwrap());
+        let id = save_only(&inbox, &claimable("pay-0"));
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let stop = Shutdown::default();
+        stable_channels::audit::enable_test_capture();
+        // The event waits behind a tick that holds the lock; the stop comes, then the tick ends.
+        let tick = manager.lock().await;
+        let stopping = stop.clone();
+        let handling = tokio::time::timeout(Duration::from_secs(3_600), handle(id, None, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health, &stop));
+        let (handled, ()) = tokio::join!(handling, async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            stopping.begin();
+            drop(tick);
+        });
+        let rows = stable_channels::audit::drain_test_capture();
+        assert!(!handled.expect("handle ends at the stop"));
+        assert!(claimed(&rows).is_empty(), "its handler never started: {rows:?}");
+        assert!(!inbox.oldest().unwrap().unwrap().started);
+        drop(inbox);
+        let inbox = start_inbox(dir.path()).await;
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let asks = Arc::new(AtomicUsize::new(0));
+        let (_reader, mut events, active) = buffer_events_with_health(CountingSource(receiver, Arc::clone(&asks)), Arc::clone(&inbox), LIMITS);
+        serve_until_handled(&mut events, &active, &asks, 0, sender, &manager, &db, &ldk, &mut health).await;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(!rows.iter().any(|(name, _)| name == "EVENT_INTERRUPTED"), "{rows:?}");
+        assert_eq!(claimed(&rows), vec!["pay-0".to_string()], "handled once after the restart");
+    }
+
+    #[tokio::test]
+    async fn events_read_before_a_stop_are_saved_before_the_reader_ends() {
+        let inbox = Arc::new(Inbox::in_memory());
+        let stop = Shutdown::default();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (mut reader, _events, _active) =
+            buffer_events_with_health(UntilStopped { source: TestSource(receiver), stop: stop.clone() }, Arc::clone(&inbox), LIMITS);
+        // The inbox is busy, so what the reader reads waits in memory when the stop comes.
+        let (release, holder) = hold_inbox(&inbox);
+        sender.send(Ok(claimable("pay-0"))).unwrap();
+        sender.send(Ok(claimable("pay-1"))).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.begin();
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        // The stream is still open, so only the stop ends the reader.
+        reader_ended(&mut reader).await;
+        assert_eq!(inbox.held().unwrap().0, 2);
+        drop(sender);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handler_still_running_when_the_budget_runs_out_is_recorded_and_not_replayed() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, ldk) = crate::stable_manager::tests::settled_forwards_fixture(0, 40_000);
+        let db = stable_channels::db::Database::open(mgr.data_dir()).unwrap();
+        stable_channels::audit::set_audit_ledger(db.clone());
+        let manager = Arc::new(tokio::sync::Mutex::new(mgr));
+        // LDK Server stops answering once the forward is recorded, so its handler outlives the budget.
+        ldk.list_channels_hangs.store(true, Ordering::SeqCst);
+        let ldk = Arc::new(ldk);
+        let stop = Shutdown::default();
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Arc::new(Inbox::open(dir.path()).unwrap());
+        inbox.save(&[(Entry::Event(stable_forward(10_000_000)), 0)]).unwrap();
+        let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (reader, events, active) =
+            buffer_events_with_health(UntilStopped { source: TestSource(receiver), stop: stop.clone() }, Arc::clone(&inbox), LIMITS);
+        let health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let mut workers = tokio::task::JoinSet::new();
+        serve_on_worker(&mut workers, reader, events, active, Arc::clone(&manager), db.clone(), Arc::clone(&ldk), health, stop.clone());
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !inbox.oldest().unwrap().unwrap().started {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the handler starts");
+        stop.begin();
+        let start = tokio::time::Instant::now();
+        let http = axum_server::Handle::new();
+        let draining = crate::shutdown::drain(start + crate::shutdown::SHUTDOWN_BUDGET, &http, &stop, async { true }, &mut workers, &manager);
+        let (outcome, held) = crate::shutdown::tests::within_real_time(Duration::from_secs(30), draining).await;
+        assert_eq!(outcome, crate::shutdown::Stop::BudgetExceeded(vec!["workers", "manager lock"]), "the handler still holds the lock");
+        assert_eq!(start.elapsed(), crate::shutdown::SHUTDOWN_BUDGET);
+        assert!(held.is_none());
+        // The daemon exits here, part-way through the handler.
+        workers.shutdown().await;
+        drop(inbox);
+        stable_channels::audit::enable_test_capture();
+        let inbox = start_inbox(dir.path()).await;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let interrupted: Vec<_> = rows.iter().filter(|(name, _)| name == "EVENT_INTERRUPTED").collect();
+        assert_eq!(interrupted.len(), 1, "{rows:?}");
+        assert_eq!(interrupted[0].1["event"], "payment_forwarded");
+        assert_eq!(inbox.held().unwrap().0, 0, "it is recorded, not handled again");
+    }
+
+    /// Run the event loop against a fake node with the stop asked for at 500 ms; how long it ran, and the audit rows it left.
+    async fn run_until_a_stop_at_half_a_second<S, E, Fut>(subscribe: impl FnMut() -> Fut, price: fn() -> f64) -> (Duration, Vec<(String, serde_json::Value)>)
+    where
+        S: EventSource,
+        E: std::fmt::Display,
+        Fut: std::future::Future<Output = Result<S, E>>,
+    {
+        run_prepared_until_a_stop_at_half_a_second(|_| {}, subscribe, price).await
+    }
+
+    /// As `run_until_a_stop_at_half_a_second`, with `prepare` given the daemon's data directory first.
+    async fn run_prepared_until_a_stop_at_half_a_second<S, E, Fut>(prepare: impl FnOnce(&std::path::Path), subscribe: impl FnMut() -> Fut, price: fn() -> f64) -> (Duration, Vec<(String, serde_json::Value)>)
+    where
+        S: EventSource,
+        E: std::fmt::Display,
+        Fut: std::future::Future<Output = Result<S, E>>,
+    {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::access::testing::offline_state_before_logins(dir.path(), &crate::access::testing::FakeLdk::new());
+        prepare(dir.path());
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        let stopping = state.shutdown.clone();
+        let start = tokio::time::Instant::now();
+        // The loop's own time, so one that ends before the stop is seen too.
+        let running = async {
+            tokio::time::timeout(Duration::from_secs(3_600), run_with(&state, &ldk, subscribe, price)).await.expect("the event loop ends at the stop");
+            start.elapsed()
+        };
+        stable_channels::audit::enable_test_capture();
+        let (ran, ()) = tokio::join!(running, async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stopping.begin();
+        });
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        (ran, rows)
+    }
+
+    /// A subscription that stays open with no events until the stop; a second subscription is a test failure.
+    fn open_once() -> (tokio::sync::mpsc::UnboundedSender<EventItem>, impl FnMut() -> std::future::Ready<Result<TestSource, &'static str>>) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut source = Some(TestSource(receiver));
+        (sender, move || std::future::ready(source.take().ok_or("subscribed again")))
+    }
+
+    #[tokio::test]
+    async fn a_subscription_is_read_after_the_stop_until_the_rest_server_has_drained() {
+        let stop = Shutdown::default();
+        stop.serving_http();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut source = UntilStopped { source: TestSource(receiver), stop: stop.clone() };
+        stop.begin();
+        sender.send(Ok(forwarded())).unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), source.next_event()).await.expect("not waiting");
+        assert!(matches!(read, Some(Ok(_))), "read while requests finish");
+        stop.http_drained();
+        let ended = tokio::time::timeout(Duration::from_secs(5), source.next_event()).await.expect("ends once the server has drained");
+        assert!(ended.is_none());
+    }
+
+    /// A subscribe the test must never reach.
+    fn never_subscribe() -> std::future::Ready<Result<TestSource, &'static str>> {
+        panic!("subscribed before the startup writes were saved");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_event_loop_ends_at_the_stop_while_its_inbox_cannot_open() {
+        // A directory in the file's place can't be opened; nothing is read yet, so the restart just tries again.
+        let blocked = |dir: &std::path::Path| std::fs::create_dir(dir.join(crate::event_inbox::INBOX_FILENAME)).unwrap();
+        let (ran, rows) = run_prepared_until_a_stop_at_half_a_second(blocked, never_subscribe, || 90_000.0).await;
+        assert_eq!(ran, Duration::from_millis(500));
+        assert!(rows.iter().any(|(event, data)| event == "EVENT_INBOX_UNAVAILABLE" && data["op"] == "open"), "{rows:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_event_loop_ends_at_the_stop_while_its_gap_start_cannot_be_saved() {
+        // The restart starts the gap again from the same durable boundary, as after a crash before the write.
+        let failing = |dir: &std::path::Path| {
+            rusqlite::Connection::open(dir.join(stable_channels::db::DB_FILENAME)).unwrap().execute_batch(
+                "CREATE TRIGGER fail_gap_start BEFORE INSERT ON ledger_events WHEN NEW.event_type = 'EVENT_STREAM_GAP_STARTED'
+                 BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+            ).unwrap()
+        };
+        let (ran, rows) = run_prepared_until_a_stop_at_half_a_second(failing, never_subscribe, || 90_000.0).await;
+        assert_eq!(ran, Duration::from_millis(500));
+        assert!(rows.iter().any(|(event, data)| event == "DB_WRITE_FAILED" && data["op"] == "begin_event_stream_gap"), "{rows:?}");
+    }
+
+    /// Run `work` with `stop` asked for 10 ms in; what it gave and when it ended. It takes milliseconds, so a broken stop fails it within 10 s of real time.
+    async fn with_a_stop_at_10_ms<T>(stop: &Shutdown, work: impl std::future::Future<Output = T>) -> (T, Duration) {
+        let start = tokio::time::Instant::now();
+        let stopping = stop.clone();
+        let working = async {
+            let ended = work.await;
+            (ended, start.elapsed())
+        };
+        let (ended, ()) = tokio::join!(crate::shutdown::tests::within_real_time(Duration::from_secs(10), working), async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            stopping.begin();
+        });
+        ended
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_startup_report_of_interrupted_rows_and_leaves_them_for_the_restart() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, _db) = serving_fixture();
+        let ledger = rusqlite::Connection::open(manager.lock().await.data_dir().join(stable_channels::db::DB_FILENAME)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::open(dir.path()).unwrap();
+        inbox.save(&[(Entry::Event(forwarded()), 41)]).unwrap();
+        let id = inbox.oldest().unwrap().unwrap().id;
+        inbox.set_started(id, true).unwrap();
+        drop(inbox);
+        // Its record can't be saved, and the stop comes during the wait to try again.
+        ledger.execute_batch(
+            "CREATE TRIGGER fail_interrupted BEFORE INSERT ON ledger_events WHEN NEW.event_type = 'EVENT_INTERRUPTED'
+             BEGIN SELECT RAISE(FAIL, 'injected ledger failure'); END;",
+        ).unwrap();
+        let stop = Shutdown::default();
+        let (started, ran) = with_a_stop_at_10_ms(&stop, start_inbox_unless_stopping(dir.path(), &stop)).await;
+        assert!(started.is_none(), "nothing is handled at the stop");
+        assert_eq!(ran, Duration::from_millis(10), "the wait to try again ends at the stop");
+        assert_eq!(Inbox::open(dir.path()).unwrap().interrupted().unwrap().len(), 1, "the row is left for the restart");
+        // Its record saves, but dropping the row fails, and the stop comes again.
+        ledger.execute_batch("DROP TRIGGER fail_interrupted").unwrap();
+        let rows = rusqlite::Connection::open(dir.path().join(crate::event_inbox::INBOX_FILENAME)).unwrap();
+        rows.execute_batch("CREATE TRIGGER fail_drop BEFORE DELETE ON events BEGIN SELECT RAISE(FAIL, 'disk full'); END;").unwrap();
+        let stop = Shutdown::default();
+        let (started, ran) = with_a_stop_at_10_ms(&stop, start_inbox_unless_stopping(dir.path(), &stop)).await;
+        assert!(started.is_none());
+        assert_eq!(ran, Duration::from_millis(10));
+        assert_eq!(Inbox::open(dir.path()).unwrap().interrupted().unwrap().len(), 1, "still left for the restart");
+        // The restart records it once and drops it.
+        rows.execute_batch("DROP TRIGGER fail_drop").unwrap();
+        let inbox = start_inbox(dir.path()).await;
+        assert_eq!(inbox.oldest().unwrap(), None);
+        let recorded: i64 = ledger.query_row("SELECT COUNT(*) FROM ledger_events WHERE event_type = 'EVENT_INTERRUPTED'", [], |row| row.get(0)).unwrap();
+        assert_eq!(recorded, 1, "recorded once, though written twice");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_requeue_of_an_interrupted_trade_request_and_leaves_it_for_the_restart() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, _db) = serving_fixture();
+        let (_ldk, request, fee) = crate::stable_manager::tests::trade_request(&mut *manager.lock().await);
+        let (dir, inbox, conn) = inbox_on_disk();
+        let id = save_only(&inbox, &paid_request(&"c".repeat(64), &request, fee));
+        inbox.set_started(id, true).unwrap();
+        drop(inbox);
+        // Its record saves, but queueing it again fails, and the stop comes during the wait to try again.
+        conn.execute_batch("CREATE TRIGGER fail_requeue BEFORE INSERT ON reruns BEGIN SELECT RAISE(FAIL, 'disk full'); END;").unwrap();
+        let stop = Shutdown::default();
+        let (started, ran) = with_a_stop_at_10_ms(&stop, start_inbox_unless_stopping(dir.path(), &stop)).await;
+        assert!(started.is_none(), "nothing is handled at the stop");
+        assert_eq!(ran, Duration::from_millis(10), "the wait to try again ends at the stop");
+        assert_eq!(Inbox::open(dir.path()).unwrap().interrupted().unwrap().len(), 1, "still marked, so the restart queues it again");
+        conn.execute_batch("DROP TRIGGER fail_requeue").unwrap();
+        let inbox = start_inbox(dir.path()).await;
+        let row = inbox.oldest().unwrap().unwrap();
+        assert_eq!(row.id, id);
+        assert!(!row.started, "queued again at the restart, to be decided once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_startup_reads_of_interrupted_rows_and_leaves_them_for_the_restart() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, _db) = serving_fixture();
+        let ledger = rusqlite::Connection::open(manager.lock().await.data_dir().join(stable_channels::db::DB_FILENAME)).unwrap();
+        let (_ldk, request, fee) = crate::stable_manager::tests::trade_request(&mut *manager.lock().await);
+        let (dir, inbox, conn) = inbox_on_disk();
+        let id = save_only(&inbox, &paid_request(&"c".repeat(64), &request, fee));
+        inbox.set_started(id, true).unwrap();
+        let recorded = || ledger.query_row("SELECT COUNT(*) FROM ledger_events WHERE event_type = 'EVENT_INTERRUPTED'", [], |row| row.get::<_, i64>(0)).unwrap();
+        // The marked rows can't be read, and the stop comes during the wait to read them again.
+        conn.execute_batch("ALTER TABLE events RENAME TO events_aside").unwrap();
+        let stop = Shutdown::default();
+        let (reported, ran) = with_a_stop_at_10_ms(&stop, report_interrupted(&inbox, &stop)).await;
+        assert!(!reported);
+        assert_eq!(ran, Duration::from_millis(10), "the wait to read again ends at the stop");
+        conn.execute_batch("ALTER TABLE events_aside RENAME TO events").unwrap();
+        // Then whether the trade request was queued again before can't be read.
+        conn.execute_batch("ALTER TABLE reruns RENAME TO reruns_aside").unwrap();
+        let stop = Shutdown::default();
+        let (reported, ran) = with_a_stop_at_10_ms(&stop, report_interrupted(&inbox, &stop)).await;
+        assert!(!reported);
+        assert_eq!(ran, Duration::from_millis(10));
+        assert_eq!(recorded(), 0, "nothing recorded before both reads");
+        assert!(inbox.oldest().unwrap().unwrap().started, "still marked for the restart");
+        conn.execute_batch("ALTER TABLE reruns_aside RENAME TO reruns").unwrap();
+        drop(inbox);
+        let inbox = start_inbox(dir.path()).await;
+        assert!(!inbox.oldest().unwrap().unwrap().started, "queued again at the restart");
+        assert_eq!(recorded(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_record_of_an_unreadable_row_and_leaves_it_for_the_restart() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let ledger = rusqlite::Connection::open(manager.lock().await.data_dir().join(stable_channels::db::DB_FILENAME)).unwrap();
+        ledger.execute_batch(
+            "CREATE TRIGGER fail_unreadable BEFORE INSERT ON ledger_events WHEN NEW.event_type = 'EVENT_UNREADABLE'
+             BEGIN SELECT RAISE(FAIL, 'injected ledger failure'); END;",
+        ).unwrap();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let (_dir, inbox, conn) = inbox_on_disk();
+        let bad = save_only(&inbox, &claimable("bad"));
+        conn.execute("UPDATE events SET payload = x'ff' WHERE id = ?1", [bad]).unwrap();
+        let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        let stop = Shutdown::default();
+        let ((), ran) = with_a_stop_at_10_ms(&stop, serve(&mut events, &active, &manager, &db, &ldk, &mut health, &stop)).await;
+        assert_eq!(ran, Duration::from_millis(10), "the wait to try the record again ends at the stop");
+        assert_eq!(inbox.oldest().unwrap().unwrap().id, bad, "kept, and recorded with the same key after the restart");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_record_of_a_row_left_marked_and_leaves_it_for_the_restart() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let ledger = rusqlite::Connection::open(manager.lock().await.data_dir().join(stable_channels::db::DB_FILENAME)).unwrap();
+        ledger.execute_batch(
+            "CREATE TRIGGER fail_interrupted BEFORE INSERT ON ledger_events WHEN NEW.event_type = 'EVENT_INTERRUPTED'
+             BEGIN SELECT RAISE(FAIL, 'injected ledger failure'); END;",
+        ).unwrap();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        // Within one run a row is left marked only by a delete that didn't take effect after its handler ran.
+        let (_dir, inbox, _conn) = inbox_on_disk();
+        let marked = save_only(&inbox, &forwarded());
+        inbox.set_started(marked, true).unwrap();
+        let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        let stop = Shutdown::default();
+        let ((), ran) = with_a_stop_at_10_ms(&stop, serve(&mut events, &active, &manager, &db, &ldk, &mut health, &stop)).await;
+        assert_eq!(ran, Duration::from_millis(10), "the wait to try the record again ends at the stop");
+        let row = inbox.oldest().unwrap().unwrap();
+        assert_eq!(row.id, marked);
+        assert!(row.started, "still marked, so the restart records it with the same key and drops it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_gap_start_before_an_in_place_reconcile_and_leaves_the_row() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let ledger = rusqlite::Connection::open(manager.lock().await.data_dir().join(stable_channels::db::DB_FILENAME)).unwrap();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        // A healthy stream, so an unreadable row opens a new gap before its reconcile.
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        health.reconciliation_finished(&complete_counts(), completed_result(), true);
+        assert!(health.checkpoint(&db, 2_000, true, true).unwrap());
+        ledger.execute_batch(
+            "CREATE TRIGGER fail_gap_start BEFORE INSERT ON ledger_events WHEN NEW.event_type = 'EVENT_STREAM_GAP_STARTED'
+             BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+        ).unwrap();
+        let (_dir, inbox, conn) = inbox_on_disk();
+        let bad = save_only(&inbox, &claimable("bad"));
+        conn.execute("UPDATE events SET payload = x'ff' WHERE id = ?1", [bad]).unwrap();
+        let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_reader, mut events, active) = buffer_events_with_health(TestSource(receiver), Arc::clone(&inbox), LIMITS);
+        let stop = Shutdown::default();
+        stable_channels::audit::enable_test_capture();
+        let ((), ran) = with_a_stop_at_10_ms(&stop, serve(&mut events, &active, &manager, &db, &ldk, &mut health, &stop)).await;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(rows.iter().any(|(event, data)| event == "DB_WRITE_FAILED" && data["op"] == "begin_event_stream_gap"), "{rows:?}");
+        assert_eq!(ran, Duration::from_millis(10), "the wait to try the gap start again ends at the stop");
+        assert_eq!(inbox.oldest().unwrap().unwrap().id, bad, "kept for the restart, whose own gap covers it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_event_loop_ends_at_the_stop_while_it_waits_to_subscribe() {
+        let (ran, _) = run_until_a_stop_at_half_a_second(std::future::pending::<Result<TestSource, &str>>, || 90_000.0).await;
+        assert_eq!(ran, Duration::from_millis(500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_event_loop_ends_at_the_stop_while_it_waits_to_subscribe_again() {
+        // Each try is refused, so the next waits a second.
+        let (ran, _) = run_until_a_stop_at_half_a_second(|| std::future::ready(Err::<TestSource, _>("refused")), || 90_000.0).await;
+        assert_eq!(ran, Duration::from_millis(500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_event_loop_ends_at_the_stop_while_it_waits_for_a_price() {
+        let (sender, subscribe) = open_once();
+        let (ran, _) = run_until_a_stop_at_half_a_second(subscribe, || 0.0).await;
+        assert_eq!(ran, Duration::from_millis(500), "not after the {STARTUP_PRICE_WAIT:?} price wait");
+        drop(sender);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_event_loop_and_its_reader_end_at_the_stop_while_the_subscription_stays_open() {
+        let (sender, subscribe) = open_once();
+        let (ran, rows) = run_until_a_stop_at_half_a_second(subscribe, || 90_000.0).await;
+        assert_eq!(ran, Duration::from_millis(500), "the open subscription doesn't hold the stop");
+        assert!(!rows.iter().any(|(name, _)| name == "EVENT_STREAM_DISCONNECTED"), "the stop is not taken for the stream ending: {rows:?}");
+        drop(sender);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_event_loop_ends_at_the_stop_while_it_waits_to_subscribe_after_a_stream_that_ended_at_once() {
+        // Every subscription ends at once with no event, so the next waits a second.
+        let subscribe = || std::future::ready(Ok::<_, &str>(TestSource(tokio::sync::mpsc::unbounded_channel().1)));
+        let (ran, _) = run_until_a_stop_at_half_a_second(subscribe, || 90_000.0).await;
+        assert_eq!(ran, Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn an_event_dispatched_after_the_stop_does_not_wait_for_the_lock() {
+        let (manager, db) = serving_fixture();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        let stop = Shutdown::default();
+        stop.begin();
+        // A long tick holds the lock.
+        let _tick = manager.lock().await;
+        let dispatched = dispatch(claimable("pay-0"), None, &manager, &db, &ldk, &stop, || async { panic!("not marked once a stop is asked for") });
+        let (outcome, _) = tokio::time::timeout(Duration::from_secs(10), dispatched).await.expect("it doesn't wait for the lock");
+        assert_eq!(outcome, DispatchOutcome::Stopping);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_wait_to_mark_an_event_started_again_leaves_it_for_the_restart() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let (_dir, inbox, conn) = inbox_on_disk();
+        let id = save_only(&inbox, &claimable("pay-0"));
+        // The start can't be recorded, so the next try waits a second.
+        conn.execute_batch("CREATE TRIGGER fail_start BEFORE UPDATE OF started ON events BEGIN SELECT RAISE(FAIL, 'disk full'); END;").unwrap();
+        let stop = Shutdown::default();
+        let stopping = stop.clone();
+        stable_channels::audit::enable_test_capture();
+        let start = tokio::time::Instant::now();
+        let handling = async {
+            let handled = tokio::time::timeout(Duration::from_secs(3_600), handle(id, None, claimable("pay-0"), &inbox, &manager, &db, &ldk, &mut health, &stop)).await;
+            (handled, start.elapsed())
+        };
+        let ((handled, took), ()) = tokio::join!(handling, async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stopping.begin();
+        });
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(!handled.expect("handle ends at the stop"), "left for the restart");
+        assert_eq!(took, Duration::from_millis(500), "the wait ends when the stop comes");
+        assert!(claimed(&rows).is_empty(), "{rows:?}");
+        assert!(!inbox.oldest().unwrap().unwrap().started);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_wait_to_reconcile_again_ends_it() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        // A SYNC whose outcome can't be booked, and LDK Server can't say how it ended, so each pass is unfinished and the next waits a second.
+        db.record_settlement("sync-1", "sync").unwrap();
+        fail_settlement_outcomes(&manager).await;
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let stop = Shutdown::default();
+        let stopping = stop.clone();
+        let start = tokio::time::Instant::now();
+        let reconciling = async {
+            let safe = tokio::time::timeout(Duration::from_secs(3_600), reconcile_until_safe(&manager, &db, &ldk, &mut health, "test", &stop)).await;
+            (safe.expect("the reconcile ends at the stop"), start.elapsed())
+        };
+        let ((safe, took), ()) = tokio::join!(reconciling, async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stopping.begin();
+        });
+        assert!(!safe);
+        assert_eq!(took, Duration::from_millis(500), "the wait ends when the stop comes");
+        assert!(health.gap.is_some(), "the gap stays open for the restart");
     }
 }

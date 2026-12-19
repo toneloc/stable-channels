@@ -48,4 +48,6 @@ pub struct AppState {
     /// activity. The event loop reloads the authoritative checkpoint (fixtures may leave None).
     #[allow(dead_code)]
     pub last_event_before_start_ms: Option<i64>,
+    /// Set on SIGTERM or SIGINT; loops end at their next idle wait and start no new event, tick or send.
+    pub shutdown: crate::shutdown::Shutdown,
 }
