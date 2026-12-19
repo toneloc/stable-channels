@@ -143,6 +143,30 @@ final class LSPServiceTests: XCTestCase {
         XCTAssertEqual(json["platform"], "ios")
     }
 
+    /// At launch the node may not exist yet; the token still goes out, with an empty node ID.
+    func testRegisterPushTokenSendsTheTokenEvenBeforeTheNodeHasAnID() async throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/push-register"))
+        MockLspURLProtocol.handler = { _ in
+            (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        await LSPService.registerPushToken("apns-token-456", nodeId: "", url: url, session: makeSession())
+
+        let body = try XCTUnwrap(MockLspURLProtocol.lastRequestBody)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: String])
+        XCTAssertEqual(json["device_token"], "apns-token-456")
+        XCTAssertEqual(json["node_id"], "")
+        XCTAssertEqual(json["environment"], "sandbox")
+    }
+
+    /// A failed request is logged and dropped; it must not throw into app launch.
+    func testRegisterPushTokenSurvivesANetworkError() async throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/push-register"))
+        MockLspURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+
+        await LSPService.registerPushToken("apns-token-789", nodeId: "02ab", url: url, session: makeSession())
+    }
+
     func testSwitchLSPRejectsWithActiveChannelOrOffline() async {
         let service = LSPService(initialConfig: .default)
         let other = LSPConfig(alias: "other-lsp", pubkey: "02ab", address: "127.0.0.1:9735", token: nil)

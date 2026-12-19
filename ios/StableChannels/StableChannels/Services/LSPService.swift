@@ -125,34 +125,37 @@ final class LSPService {
               !nodeId.isEmpty,
               let url = URL(string: urlString) else { return }
 
-        Task {
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        Task { await Self.registerPushToken(token, nodeId: nodeId, url: url, session: session) }
+    }
 
-            #if DEBUG
-                let apnsEnvironment = "sandbox"
-            #else
-                let apnsEnvironment = "production"
-            #endif
+    /// Sends the APNs token to the LSP. At launch the node ID can still be empty.
+    static func registerPushToken(_ token: String, nodeId: String, url: URL, session: URLSession = .shared) async {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-            let body: [String: String] = [
-                "device_token": token,
-                "platform": "ios",
-                "node_id": nodeId,
-                "environment": apnsEnvironment
-            ]
-            guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else { return }
-            request.httpBody = httpBody
+        #if DEBUG
+            let apnsEnvironment = "sandbox"
+        #else
+            let apnsEnvironment = "production"
+        #endif
 
-            do {
-                let (_, response) = try await session.data(for: request)
-                if response is HTTPURLResponse {
-                    print("[Push] Re-registered with node_id: \(nodeId.prefix(16))...")
-                }
-            } catch {
-                print("[Push] Re-registration failed: \(error.localizedDescription)")
+        let body: [String: String] = [
+            "device_token": token,
+            "platform": "ios",
+            "node_id": nodeId,
+            "environment": apnsEnvironment
+        ]
+        guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else { return }
+        request.httpBody = httpBody
+
+        do {
+            let (_, response) = try await session.data(for: request)
+            if response is HTTPURLResponse {
+                print("[Push] Re-registered with node_id: \(nodeId.prefix(16))...")
             }
+        } catch {
+            print("[Push] Re-registration failed: \(error.localizedDescription)")
         }
     }
 
