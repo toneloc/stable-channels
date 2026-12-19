@@ -128,6 +128,8 @@
 		497A42503067156C003B908A /* PriceChartGraphView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 497A424E3067156C003B908A /* PriceChartGraphView.swift */; };
 		497A42513067156C003B908A /* PriceChartPeriodSelectorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 497A424F3067156C003B908A /* PriceChartPeriodSelectorView.swift */; };
 		497A42533067156C003B908A /* LivePriceLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 497A42523067156C003B908A /* LivePriceLabel.swift */; };
+		497AB32B30D507FB003734F6 /* PriceCandlePolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 497AB32A30D507FB003734F6 /* PriceCandlePolicyTests.swift */; };
+		497AB32D30D50822003734F6 /* PriceCandlePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 497AB32C30D50822003734F6 /* PriceCandlePolicy.swift */; };
 		4980E2882FCD0EB5009B5A3E /* ShareSheetPresenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4980E2872FCD0EB5009B5A3E /* ShareSheetPresenter.swift */; };
 		4981EF12309A6DC1000A1062 /* ChainURLStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4981EF11309A6DC1000A1062 /* ChainURLStore.swift */; };
 		4981EF13309A6DC1000A1062 /* ChainURLStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4981EF11309A6DC1000A1062 /* ChainURLStore.swift */; };
@@ -571,6 +573,8 @@
 		497A424E3067156C003B908A /* PriceChartGraphView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceChartGraphView.swift; sourceTree = "<group>"; };
 		497A424F3067156C003B908A /* PriceChartPeriodSelectorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceChartPeriodSelectorView.swift; sourceTree = "<group>"; };
 		497A42523067156C003B908A /* LivePriceLabel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePriceLabel.swift; sourceTree = "<group>"; };
+		497AB32A30D507FB003734F6 /* PriceCandlePolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceCandlePolicyTests.swift; sourceTree = "<group>"; };
+		497AB32C30D50822003734F6 /* PriceCandlePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceCandlePolicy.swift; sourceTree = "<group>"; };
 		4980E2872FCD0EB5009B5A3E /* ShareSheetPresenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareSheetPresenter.swift; sourceTree = "<group>"; };
 		4981EF11309A6DC1000A1062 /* ChainURLStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChainURLStore.swift; sourceTree = "<group>"; };
 		4981EF14309A7424000A1062 /* ChainSourceProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChainSourceProbe.swift; sourceTree = "<group>"; };
@@ -921,6 +925,7 @@
 				F147B3819ACA1C8E11C59C72 /* PaymentResultControls.swift */,
 				4991305C30B75CBF0092EEA7 /* PaymentTypeLabel.swift */,
 				4926055130C5B09700559A5C /* PendingChannelOpen.swift */,
+				497AB32C30D50822003734F6 /* PriceCandlePolicy.swift */,
 				49DDD0033054000100B5A146 /* PriceHistoryProviding.swift */,
 				498CE37330B5DC6E009D89F5 /* ReceiveRoutePolicy.swift */,
 				49B22AA83098837C00447D17 /* SeedAccessPolicy.swift */,
@@ -1598,6 +1603,7 @@
 				6FA41502F36EBA3E200AFAFB /* PaymentResultControlsTests.swift */,
 				4991305E30B75CD30092EEA7 /* PaymentTypeLabelTests.swift */,
 				499B40AB2F9D46C70004CB73 /* PendingPushPaymentTests.swift */,
+				497AB32A30D507FB003734F6 /* PriceCandlePolicyTests.swift */,
 				4944457F3053DB5000B5A146 /* PriceChartAlgorithmsTests.swift */,
 				490224CB302F90A500DF84AA /* PriceServiceTests.swift */,
 				495895DC3051824D002CF62A /* QRCodeExtractorTests.swift */,
@@ -1779,6 +1785,7 @@
 				4993591830712D1500D6B50E /* AddressVisualChunkerTests.swift in Sources */,
 				4993591930712D1500D6B50E /* Base58CheckTests.swift in Sources */,
 				4917BDF430CAFE1200C90718 /* ChannelOpenGateTests.swift in Sources */,
+				497AB32B30D507FB003734F6 /* PriceCandlePolicyTests.swift in Sources */,
 				D20000000000000000000037 /* Bech32Tests.swift in Sources */,
 				D20000000000000000000043 /* LNURLServiceTests.swift in Sources */,
 				49206E233073C2F200217838 /* SendMultiStepViewTests.swift in Sources */,
@@ -2012,6 +2019,7 @@
 				4993590C307003E600D6B50E /* BalanceBarHeaderView.swift in Sources */,
 				4993590D307003E600D6B50E /* BalanceBarAnimationCoordinator.swift in Sources */,
 				4993590E307003E600D6B50E /* BalanceBarView.swift in Sources */,
+				497AB32D30D50822003734F6 /* PriceCandlePolicy.swift in Sources */,
 				4993590F307003E600D6B50E /* BalanceBarModels.swift in Sources */,
 				49935910307003E600D6B50E /* BalanceBarTrackView.swift in Sources */,
 				49935911307003E600D6B50E /* SliderConversionMetrics.swift in Sources */,

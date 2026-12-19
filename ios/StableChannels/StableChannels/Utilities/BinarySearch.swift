@@ -110,15 +110,15 @@ extension RandomAccessCollection {
         binarySearchNearest(target: target, keySelector: keySelector) { abs($0 - $1) }
     }
 
-    /// Convenience overload for BinaryInteger keys (e.g. Int, Int64, UInt64 timestamps, block heights, or counts).
-    /// Distance is calculated directly in integer space (a >= b ? a - b : b - a) without floating-point conversions.
-    /// Note: Assumes values reside within a non-overflowing difference range. For arbitrary wide opposite-signed
-    /// domains,
-    /// callers should provide a custom distance or widening closure.
-    func binarySearchNearest<K: BinaryInteger>(
+    /// Convenience overload for fixed-width integer keys (Int, Int64, UInt64 timestamps, block heights, counts).
+    /// Distance stays in integer space, so values above 2^53 keep unit precision.
+    func binarySearchNearest<K: FixedWidthInteger>(
         target: K,
         keySelector: (Element) -> K
     ) -> Element? {
-        binarySearchNearest(target: target, keySelector: keySelector) { $0 >= $1 ? $0 - $1 : $1 - $0 }
+        // Wrapping subtraction read as Magnitude is the exact gap, even past K.max (0 - Int64.min is 2^63).
+        binarySearchNearest(target: target, keySelector: keySelector) { a, b in
+            a >= b ? K.Magnitude(truncatingIfNeeded: a &- b) : K.Magnitude(truncatingIfNeeded: b &- a)
+        }
     }
 }
