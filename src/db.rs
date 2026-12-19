@@ -349,7 +349,13 @@ pub struct TradeFeeRefund {
     pub amount_msat: u64,
     pub counterparty: String,
     pub created_at: i64,
+    /// Its refund payment's settlement row is marked failed: when last checked, LDK held none of it in flight.
+    pub settlement_failed: bool,
 }
+
+/// A refund claim's columns, read by trade_fee_refund_row from `trade_fee_refunds r`.
+const TRADE_FEE_REFUND_COLUMNS: &str = "r.trade_payment_id, r.refund_payment_id, r.amount_msat, r.counterparty, r.created_at,
+     EXISTS (SELECT 1 FROM settlement_payments s WHERE s.payment_id = r.refund_payment_id AND s.kind = 'refund' AND s.outcome = 'failed')";
 
 /// A ledger row the revenue snapshot reads: forward fees and channel funding events.
 #[derive(Debug, Clone, PartialEq)]
@@ -409,6 +415,7 @@ fn trade_fee_refund_row(row: &rusqlite::Row<'_>) -> SqliteResult<TradeFeeRefund>
         amount_msat: row.get::<_, i64>(2)? as u64,
         counterparty: row.get(3)?,
         created_at: row.get(4)?,
+        settlement_failed: row.get(5)?,
     })
 }
 
@@ -1296,8 +1303,7 @@ impl Database {
             return Ok(None);
         }
         let existing = tx.query_row(
-            "SELECT trade_payment_id, refund_payment_id, amount_msat, counterparty, created_at
-             FROM trade_fee_refunds WHERE trade_payment_id = ?1",
+            &format!("SELECT {TRADE_FEE_REFUND_COLUMNS} FROM trade_fee_refunds r WHERE r.trade_payment_id = ?1"),
             params![trade_payment_id],
             trade_fee_refund_row,
         )?;
@@ -1790,9 +1796,7 @@ impl Database {
 
     pub fn list_trade_fee_refunds(&self) -> SqliteResult<Vec<TradeFeeRefund>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT trade_payment_id, refund_payment_id, amount_msat, counterparty, created_at FROM trade_fee_refunds",
-        )?;
+        let mut stmt = conn.prepare(&format!("SELECT {TRADE_FEE_REFUND_COLUMNS} FROM trade_fee_refunds r"))?;
         let rows = stmt.query_map([], trade_fee_refund_row)?;
         rows.collect()
     }

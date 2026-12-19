@@ -169,6 +169,8 @@ fn refund_status(refund: &TradeFeeRefund, status_of: &HashMap<&str, i32>) -> &'s
         Some(id) => match status_of.get(id).copied() {
             Some(status) if status == PaymentStatus::Succeeded as i32 => "succeeded",
             Some(status) if status == PaymentStatus::Failed as i32 => "failed",
+            // LDK lists none under the id a retry resends, and its last check found none in flight, so a retry is offered.
+            None if refund.settlement_failed && id == stable_channels::trade::trade_fee_refund_preimage(&refund.trade_payment_id).1 => "failed",
             _ => "pending",
         },
     }
@@ -827,7 +829,7 @@ mod tests {
             TradeDecisionSummary { inbound_payment_id: "trade-ok".into(), outcome: "accepted".into(), counterparty: "02aa".into(), user_channel_id: "7".into(), response_payment_id: Some("reply".into()) },
             TradeDecisionSummary { inbound_payment_id: "trade-rej".into(), outcome: "rejected".into(), counterparty: "02aa".into(), user_channel_id: "7".into(), response_payment_id: None },
         ];
-        let refunds = vec![TradeFeeRefund { trade_payment_id: "trade-rej".into(), refund_payment_id: Some("refund".into()), amount_msat: 2_000_000, counterparty: "02aa".into(), created_at: 16 }];
+        let refunds = vec![TradeFeeRefund { trade_payment_id: "trade-rej".into(), refund_payment_id: Some("refund".into()), amount_msat: 2_000_000, counterparty: "02aa".into(), created_at: 16, settlement_failed: false }];
         let channels = vec![Channel { user_channel_id: "7".into(), counterparty_node_id: "02aa".into(), ..Default::default() }];
         let mut ledger = LedgerFacts::default();
         ledger.funding_txids.insert("aa".into());
@@ -902,21 +904,28 @@ mod tests {
 
     #[test]
     fn refund_status_follows_the_refund_payment() {
-        let refunds = |id: Option<&str>| vec![TradeFeeRefund { trade_payment_id: "t".into(), refund_payment_id: id.map(Into::into), amount_msat: 1, counterparty: "02aa".into(), created_at: 1 }];
+        let refunds = |id: Option<&str>, failed: bool| vec![TradeFeeRefund { trade_payment_id: "t".into(), refund_payment_id: id.map(Into::into), amount_msat: 1, counterparty: "02aa".into(), created_at: 1, settlement_failed: failed }];
         let decisions = vec![TradeDecisionSummary { inbound_payment_id: "t".into(), outcome: "rejected".into(), counterparty: "02aa".into(), user_channel_id: "7".into(), response_payment_id: None }];
         let labels = vec![label("t", "trade", None)];
         let ledger = LedgerFacts::default();
-        let status = |extra: Option<Payment>, id: Option<&str>| {
+        let status_marked = |extra: Option<Payment>, id: Option<&str>, failed: bool| {
             let mut payments = vec![pay("t", true, PaymentStatus::Succeeded, Some(1), None, 1, None)];
             payments.extend(extra);
-            let r = refunds(id);
+            let r = refunds(id, failed);
             let (items, _) = classify(&Sources { payments: &payments, labels: &labels, decisions: &decisions, refunds: &r, channels: &[], ledger: &ledger });
             by_key(&items, "t").refund_status.clone()
         };
+        let status = |extra: Option<Payment>, id: Option<&str>| status_marked(extra, id, false);
         assert_eq!(status(None, None), "unknown");
         assert_eq!(status(Some(pay("r", false, PaymentStatus::Failed, Some(1), None, 2, None)), Some("r")), "failed");
         assert_eq!(status(Some(pay("r", false, PaymentStatus::Succeeded, Some(1), None, 2, None)), Some("r")), "succeeded");
         assert_eq!(status(Some(pay("r", false, PaymentStatus::Pending, Some(1), None, 2, None)), Some("r")), "pending");
+        let (_, retry) = stable_channels::trade::trade_fee_refund_preimage("t");
+        assert_eq!(status_marked(None, Some(&retry), true), "failed", "LDK holds none under the id a retry resends and none was in flight when checked");
+        assert_eq!(status_marked(None, Some(&retry), false), "pending", "not yet checked");
+        assert_eq!(status_marked(None, Some("r"), true), "pending", "a retry would not resend under another id");
+        assert_eq!(status_marked(Some(pay(&retry, false, PaymentStatus::Pending, Some(1), None, 2, None)), Some(&retry), true), "pending", "LDK's own answer comes first");
+        assert_eq!(status_marked(Some(pay(&retry, false, PaymentStatus::Succeeded, Some(1), None, 2, None)), Some(&retry), true), "succeeded");
     }
 
     #[test]
@@ -1476,6 +1485,30 @@ mod tests {
         assert_eq!(refund_trade_fee(&db, &fake, "t1", 11).await.unwrap(), ("refund-1".to_owned(), 5_000));
         assert_eq!(fake.sends.lock().unwrap().len(), 1);
         assert_eq!(refund_outcome(&dir, &refund).as_deref(), Some("pending"), "the resend re-armed the row");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_ldk_cannot_be_asked_about_is_offered_again_once_the_backfill_finds_nothing_left() {
+        let (dir, db) = temp_db();
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("t1");
+        let ldk = Fake { send_fails: true, details_fail_for: StdMutex::new(Some(refund.clone())), ..Default::default() };
+        rejected_trade(&db, &ldk, "t1", 5_000);
+        let console = || {
+            let payments = ldk.payments.lock().unwrap().clone();
+            let (decisions, refunds) = (db.list_trade_decision_summaries().unwrap(), db.list_trade_fee_refunds().unwrap());
+            let ledger = LedgerFacts::default();
+            let (items, _) = classify(&Sources { payments: &payments, labels: &[label("t1", "trade", None)], decisions: &decisions, refunds: &refunds, channels: &[], ledger: &ledger });
+            by_key(&items, "t1").refund_status.clone()
+        };
+        assert!(matches!(refund_trade_fee(&db, &ldk, "t1", 10).await, Err(RefundError::Send(_))));
+        assert_eq!(console(), "pending", "the refusal may be a duplicate until LDK is asked again");
+        *ldk.details_fail_for.lock().unwrap() = None;
+        crate::backfill::reconcile_pending_settlement_outcomes(&ldk, &db).await.unwrap();
+        assert_eq!(refund_outcome(&dir, &refund).as_deref(), Some("failed"));
+        assert_eq!(console(), "failed", "LDK holds nothing under the id, so the console offers the refund again");
+        let ldk = Fake { payments: StdMutex::new(ldk.payments.lock().unwrap().clone()), ..Default::default() };
+        assert_eq!(refund_trade_fee(&db, &ldk, "t1", 11).await.unwrap(), ("refund-1".to_owned(), 5_000));
+        assert_eq!(ldk.sends.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
