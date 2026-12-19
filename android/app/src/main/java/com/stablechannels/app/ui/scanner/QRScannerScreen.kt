@@ -50,11 +50,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Full-screen QR code scanner using CameraX and ML Kit barcode detection.
  *
- * @param onResult Called with the decoded and cleaned payment string on successful scan
+ * @param onResult Called with the decoded payment string on successful scan
+ * @param preserveRequest Keep explicit URI amounts visible when a draft already has an amount.
  * @param onCancel Called when the user taps cancel, or after a QR code the wallet can't pay
  */
 @Composable
 fun QRScannerScreen(
+    preserveRequest: Boolean = false,
     onResult: (String) -> Unit,
     onCancel: () -> Unit,
 ) {
@@ -118,7 +120,7 @@ fun QRScannerScreen(
                         // Trigger haptic feedback
                         view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
 
-                        onResult(cleaned)
+                        onResult(if (preserveRequest) rawValue else cleaned)
                     },
                 )
 

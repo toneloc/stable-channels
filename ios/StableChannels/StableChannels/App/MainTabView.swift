@@ -13,7 +13,7 @@ struct MainTabView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            HomeView()
+            HomeView(selectTab: { selectedTab = $0 })
                 .tabItem {
                     Label(String(localized: "tab_home", defaultValue: "Home"), systemImage: "house.fill")
                 }

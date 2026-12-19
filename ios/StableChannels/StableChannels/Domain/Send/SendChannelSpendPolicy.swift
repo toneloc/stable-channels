@@ -14,14 +14,9 @@ enum SendChannelSpendPolicy {
         isSweeping: Bool
     ) -> UInt64 {
         guard let destination else { return totalBalanceSats }
-        let readyChannels = channels.filter(\.isChannelReady)
         switch destination {
         case .bolt11, .bolt12, .lightningAddress, .lnurlPay:
-            if !readyChannels.isEmpty {
-                let channelOutbound = readyChannels.map(\.outboundCapacityMsat).reduce(0, +) / 1000
-                return min(channelOutbound, lightningBalanceSats)
-            }
-            return lightningBalanceSats
+            return availableLightningSats(channels: channels, lightningBalanceSats: lightningBalanceSats)
         case .onchain:
             return availableOnchainSpendableSats(
                 channels: channels,
@@ -30,6 +25,13 @@ enum SendChannelSpendPolicy {
                 isSweeping: isSweeping
             )
         }
+    }
+
+    static func availableLightningSats(channels: [ChannelDetails], lightningBalanceSats: UInt64) -> UInt64 {
+        let readyChannels = channels.filter(\.isChannelReady)
+        guard !readyChannels.isEmpty else { return lightningBalanceSats }
+        let channelOutbound = readyChannels.map(\.outboundCapacityMsat).reduce(0, +) / 1000
+        return min(channelOutbound, lightningBalanceSats)
     }
 
     /// What an on-chain send can spend. A splice-out is executed against a single specific channel,

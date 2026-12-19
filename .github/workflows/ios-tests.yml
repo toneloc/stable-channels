@@ -5,6 +5,8 @@ on:
     paths:
       - "ios/**"
       - "mobile/force-close/**"
+      - "mobile/stan/**"
+      - ".github/actions/stan-setup/**"
       - "Cargo.lock"
       - ".github/workflows/ios-tests.yml"
       - ".github/actions/ios-setup/**"
@@ -13,6 +15,8 @@ on:
     paths:
       - "ios/**"
       - "mobile/force-close/**"
+      - "mobile/stan/**"
+      - ".github/actions/stan-setup/**"
       - "Cargo.lock"
       - ".github/workflows/ios-tests.yml"
       - ".github/actions/ios-setup/**"

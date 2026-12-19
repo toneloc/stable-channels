@@ -35,6 +35,7 @@ import com.stablechannels.app.AppState
 import com.stablechannels.app.domain.EmailPromptPolicy
 import com.stablechannels.app.domain.EmailPromptStoring
 import com.stablechannels.app.domain.balance.ChannelAllocation
+import com.stablechannels.app.domain.onboarding.BuildFeatures
 import com.stablechannels.app.models.PaymentRecord
 import com.stablechannels.app.models.TradeRecord
 import com.stablechannels.app.services.ChannelOpenMessages
@@ -42,7 +43,9 @@ import com.stablechannels.app.services.ChannelOpenOffer
 import com.stablechannels.app.services.EmailPromptStore
 import com.stablechannels.app.services.SellLimit
 import com.stablechannels.app.services.StabilizationPolicy
+import com.stablechannels.app.services.StanStore
 import com.stablechannels.app.ui.ConfirmationLabels
+import com.stablechannels.app.ui.Tab
 import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.components.StatusCapsule
 import com.stablechannels.app.ui.email.rememberEmailSettingsModel
@@ -50,6 +53,10 @@ import com.stablechannels.app.ui.history.OrderDetailBottomSheet
 import com.stablechannels.app.ui.history.PaymentDetailBottomSheet
 import com.stablechannels.app.ui.home.balancebar.BalanceBar
 import com.stablechannels.app.ui.home.balancebar.TradeDirection
+import com.stablechannels.app.ui.stan.StanBar
+import com.stablechannels.app.ui.stan.StanReply
+import com.stablechannels.app.ui.stan.StanSession
+import com.stablechannels.app.ui.stan.StanSheet
 import com.stablechannels.app.ui.theme.LocalDarkTheme
 import com.stablechannels.app.ui.trade.BuyScreen
 import com.stablechannels.app.ui.trade.SellScreen
@@ -66,6 +73,7 @@ import kotlinx.coroutines.withContext
 fun HomeScreen(
     appState: AppState,
     modifier: Modifier = Modifier,
+    onSelectTab: (Tab) -> Unit,
     emailPromptStore: EmailPromptStoring = EmailPromptStore.get(LocalContext.current),
 ) {
     val totalSats by appState.totalBalanceSats.collectAsState()
@@ -92,6 +100,8 @@ fun HomeScreen(
     val closedChannelFunds by appState.closedChannelFunds.collectAsState()
     val ownForceClose by appState.ownForceCloseState.collectAsState()
 
+    var showStan by remember { mutableStateOf(false) }
+    var draft by remember { mutableStateOf<StanReply?>(null) }
     var showSend by remember { mutableStateOf(false) }
     var selectedTrade by remember { mutableStateOf<TradeRecord?>(null) }
     var selectedPayment by remember { mutableStateOf<PaymentRecord?>(null) }
@@ -143,7 +153,8 @@ fun HomeScreen(
         kotlinx.coroutines.delay(Constants.EMAIL_PROMPT_SHOW_DELAY_MS)
         // Read after the wait, right before opening, so a sheet opened meanwhile holds it back.
         val otherSheetShowing =
-            showSend ||
+            showStan ||
+                showSend ||
                 showReceive ||
                 showBuy ||
                 showSell ||
@@ -207,6 +218,11 @@ fun HomeScreen(
             ?: SellLimit(0L, false)
     val isDark = LocalDarkTheme.current
     val scope = rememberCoroutineScope()
+    val stan =
+        remember(appState) {
+            val store = StanStore(context)
+            if (store.enabled) StanSession(appState, store, scope) else null
+        }
 
     var isRefreshing by remember { mutableStateOf(false) }
     val pullRefreshState = rememberPullToRefreshState()
@@ -814,6 +830,7 @@ fun HomeScreen(
                 onBuy = { showBuy = true },
                 onSell = { showSell = true },
             )
+            if (stan != null) StanBar { showStan = true }
             // Status capsule
             if (statusMessage.isNotEmpty()) {
                 StatusCapsule(
@@ -856,6 +873,42 @@ fun HomeScreen(
         }
     }
 
+    if (showStan && stan != null) {
+        StanSheet(
+            session = stan,
+            online = isOnline,
+            canBuy = BuildFeatures.STABILITY && hasReadyChannel,
+            canSell = BuildFeatures.STABILITY && hasReadyChannel && !sellLimit.waitingForLsp,
+            onDismiss = { showStan = false },
+            onAction = { reply ->
+                stan.openedAction()
+                showStan = false
+                when (reply.action) {
+                    "settings" -> onSelectTab(Tab.SETTINGS)
+                    "history" -> onSelectTab(Tab.HISTORY)
+                    "send" -> {
+                        draft = reply
+                        showSend = true
+                    }
+                    "receive",
+                    "address",
+                    "anyInvoice" -> {
+                        draft = reply
+                        showReceive = true
+                    }
+                    "buy",
+                    "sell" -> {
+                        prefillTradeAmount = reply.amount.toDoubleOrNull() ?: 0.0
+                        if (reply.action == "buy") showBuy = true else showSell = true
+                    }
+                }
+            },
+        )
+    }
+    LaunchedEffect(showSend, showReceive) {
+        if (!showSend && !showReceive) draft = null
+    }
+
     // Bottom sheets
     if (showSend) {
         ModalBottomSheet(
@@ -865,7 +918,13 @@ fun HomeScreen(
             contentWindowInsets = @Composable { WindowInsets(0, 0, 0, 0) },
         ) {
             Box(modifier = Modifier.fillMaxHeight(0.9f)) {
-                SendScreen(appState) { showSend = false }
+                SendScreen(
+                    appState,
+                    initialDestination = draft?.destination.orEmpty(),
+                    initialAmount = draft?.amount.orEmpty(),
+                ) {
+                    showSend = false
+                }
             }
         }
     }
@@ -877,13 +936,23 @@ fun HomeScreen(
             contentWindowInsets = @Composable { WindowInsets(0, 0, 0, 0) },
         ) {
             Box(modifier = Modifier.fillMaxHeight(0.9f)) {
-                ReceiveScreen(appState) { showReceive = false }
+                ReceiveScreen(
+                    appState,
+                    initialAmount = draft?.amount.orEmpty(),
+                    startOnchain = draft?.action == "address",
+                    anyAmount = draft?.action == "anyInvoice",
+                ) {
+                    showReceive = false
+                }
             }
         }
     }
     if (showBuy) {
         ModalBottomSheet(
-            onDismissRequest = { showBuy = false },
+            onDismissRequest = {
+                showBuy = false
+                prefillTradeAmount = 0.0
+            },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = if (isDark) Color.Black else Color.White,
             contentWindowInsets = @Composable { WindowInsets(0, 0, 0, 0) },
@@ -898,7 +967,10 @@ fun HomeScreen(
     }
     if (showSell) {
         ModalBottomSheet(
-            onDismissRequest = { showSell = false },
+            onDismissRequest = {
+                showSell = false
+                prefillTradeAmount = 0.0
+            },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = if (isDark) Color.Black else Color.White,
             contentWindowInsets = @Composable { WindowInsets(0, 0, 0, 0) },

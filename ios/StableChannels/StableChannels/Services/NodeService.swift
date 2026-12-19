@@ -922,7 +922,8 @@ class NodeService: AppNodeService {
             "seed_phrase",
             "ldk_node_data.sqlite",
             "ldk_node_data.sqlite-wal",
-            "ldk_node_data.sqlite-shm"
+            "ldk_node_data.sqlite-shm",
+            StanProfile.filename
         ]
         for file in filesToDelete {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(file))

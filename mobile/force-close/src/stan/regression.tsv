@@ -1,0 +1,180 @@
+address	Get me a fresh receiving address for a transfer from an exchange.
+address	I need a Bitcoin receiving address to give to my exchange
+address	I need the BTC address I can copy into an exchange withdrawal form.
+address	Show the Bitcoin address I can give someone to pay me.
+address	Where's my on-chain deposit QR code?
+address	Where's my on-chain deposit address?
+address	Where’s my on-chain deposit address?
+address	show me my bitcoin receiving QR
+address	show me my btc address so i can copy it
+balance	How much is in here right now?
+balance	Show the combined value of my funds.
+balance	Show the current split between my stable dollars and bitcoin
+balance	Show the total value of my wallet in dollars.
+balance	What do I have in my wallet right now?
+balance	What's my total balance across Lightning and on chain?
+balance	What’s my whole wallet worth right now?
+balance	how many sats do i have left
+balance	what's my split between stable funds and bitcoin today
+connectivity	Do I have to leave the app running all night for this to work?
+connectivity	Do I need to leave this app running overnight for it to work?
+connectivity	Does the app have to be running in the foreground for my dollars to stay stable?
+connectivity	If I go a few hours without cell service, do adjustments catch up later?
+connectivity	What happens to settlements if I have no signal for a few days?
+connectivity	Will my dollar target keep up while my phone is in airplane mode?
+connectivity	Will this still work if my phone has no signal overnight?
+connectivity	am i supposed to keep my phone connected 24/7
+connectivity	will my dollar balance stay stable in airplane mode
+counterparty	Can anyone be a stable provider or is it always your company?
+counterparty	How does the other party benefit from taking on the price swings?
+counterparty	Which provider am I making this agreement with?
+counterparty	Who takes on the extra bitcoin exposure when I want less of it?
+counterparty	Who takes on the price swings I give up?
+counterparty	Who's on the other end of my stable channel?
+counterparty	Whose node is at the other end of my channel?
+counterparty	what's the provider's role in all this
+counterparty	who's on the other end of my channel
+custody	Am I giving up custody by using the stable side?
+custody	Can the company move my coins without my signature?
+custody	Do I have to give the service custody of my coins?
+custody	Is this wallet self custody even with a dollar target?
+custody	Who has control of my bitcoin while it's in the channel?
+custody	Who has the keys to the bitcoin I put here?
+custody	Who has the keys to the bitcoin in my channel?
+custody	can anyone at Stable Channels spend my funds without me
+custody	does the company get a copy of my keys
+exit	Can I still close out if my provider stops responding?
+exit	Can I undo stabilization and go back to holding plain bitcoin?
+exit	Can I unwind the whole arrangement without waiting for the other person to agree?
+exit	I'm done with this channel. How can I get my funds back on chain?
+exit	If I stop using this app, how do I get my coins back on chain?
+exit	Is there a lockup period before I can switch back to plain BTC?
+exit	What's the process for leaving Stable Channels with all my funds?
+exit	how do i stop targeting dollars altogether
+exit	how would i unwind my dollar position entirely
+fees	Add up my network charges for December.
+fees	Add up my wallet fees for last month.
+fees	Add up the fees I've paid since the start of the year
+fees	How much did I pay in fees last week?
+fees	How much have I paid in network fees since Monday?
+fees	How much have I personally spent on transaction charges?
+fees	What did fees cost me this year?
+fees	what did fees cost me last month
+fees	what have my trades cost me in fees this year
+funding	Can I open my first channel using a regular bitcoin deposit?
+funding	Can I start with bitcoin from an on-chain wallet or do I need Lightning already?
+funding	How do I fund my first Lightning channel?
+funding	I'm starting with an empty wallet. How do I get money into it?
+funding	Just installed this. How do I get some money into it for the first time?
+funding	Just installed this. How do I put money in for the first time?
+funding	What activates a brand new account?
+funding	what's the most I can start with on lightning
+funding	where do i start if all my bitcoin is on an exchange
+price	Give me the latest BTC quote.
+price	How many dollars is a sat worth right now?
+price	How many dollars would one full bitcoin be right now?
+price	What does one whole bitcoin go for today in USD?
+price	What's a sat worth at the moment?
+price	What's one bitcoin worth in dollars right now?
+price	Where's bitcoin trading today?
+price	btc spot price please
+price	btc usd quote please
+pricing	How is the reference price chosen if two markets disagree?
+pricing	If two exchanges show different BTC quotes, how do you pick one?
+pricing	Is the bitcoin price pulled from one exchange or several?
+pricing	What feeds do you use for your price quotes?
+pricing	Where do the exchange rates used for my adjustments come from?
+pricing	Where does the app pull its BTC dollar rate from?
+pricing	Which market does the app use to value my bitcoin?
+pricing	Who decides the BTC to dollar exchange rate shown here?
+pricing	which exchanges do you look at for the quote
+productCost	Any monthly charge for keeping a stable balance?
+productCost	How much does it cost to turn bitcoin into dollars in the app?
+productCost	How much does it cost to use Stable Channels?
+productCost	Is there a charge every time the app tops up the stable side?
+productCost	Is there a charge every time the system adjusts my balance?
+productCost	What fees should a new user expect with this wallet?
+productCost	What percentage do you take when I move the slider from BTC to dollars?
+productCost	how much does switching from btc to dollars cost
+productCost	what fees do you take when i use this wallet
+receive	Can you bring up a QR for someone to pay me over Lightning?
+receive	Can you bring up a QR so someone can pay me any amount over Lightning?
+receive	Could you generate a $7.50 invoice for me?
+receive	I need an invoice where the sender picks the amount.
+receive	Make a Lightning request for $32 so my friend can pay me.
+receive	Make me a Lightning invoice for $37.
+receive	Make me a Lightning invoice for $8.50
+receive	i need a payment request for my customer
+receive	let me request money without specifying the amount
+resources	Could you point me to the source code for this project?
+resources	Got a link to the source code for Stable Channels?
+resources	Is there a community chat for people using this wallet?
+resources	Is there a community chat where I can ask other users questions?
+resources	Is there a guide I can read outside the app?
+resources	Where can I find the project docs?
+resources	Where could I read a deeper explanation of this project?
+resources	i'd like to read the source code, where is the repo
+resources	where can i chat with other stable channels users
+risk	Can the stable portion ever fall below the amount I chose?
+risk	Could a really bad crash wipe out the protection on the stable side?
+risk	Is my dollar target guaranteed if the provider runs out of bitcoin?
+risk	Is my dollar target guaranteed through a big drop in BTC?
+risk	What are the main risks of keeping my savings here?
+risk	What caps the amount I can keep stable in one channel?
+risk	What could go wrong if I put most of my balance in stable USD?
+risk	can the channel run out of room in a crash
+risk	is there a ceiling on how much i can stabilize
+send	Can I pay alex@example.com $8?
+send	Get a $17 payment ready for me
+send	Help me send $42.50 to a Bitcoin address.
+send	Help me transfer twenty dollars to a Bitcoin address.
+send	I want to pay a $12.50 invoice.
+send	I want to pay a Lightning invoice from a screenshot
+send	I'd like to pay a Lightning invoice for $18.
+send	send $8 to Mia please
+send	send thirty dollars to Sam please
+settlementTiming	Are adjustments made once a day or every few minutes?
+settlementTiming	Does the stable part get rebalanced once a day or more often?
+settlementTiming	How big a change in value triggers an adjustment?
+settlementTiming	How big does the difference get before a stability payment kicks in?
+settlementTiming	How long is the gap between automatic adjustments?
+settlementTiming	Is there a schedule for settling up with the other node?
+settlementTiming	Is there a waiting period between automatic stability payments?
+settlementTiming	how often do the two sides square up
+settlementTiming	what triggers a rebalance and how often do you check
+spent	Can you total my outgoing payments for March?
+spent	How much did I spend over the last 30 days?
+spent	How much money went out of this wallet in November?
+spent	How much money went out of this wallet last week?
+spent	How much went out of my wallet in the last 30 days?
+spent	What did I spend between March 1 and March 31 this year?
+spent	What's the total I paid out this week?
+spent	add up everything i sent yesterday
+spent	total payments i sent yesterday
+stableInfo	Can you walk me through how my $50 stays worth fifty bucks?
+stableInfo	Can you walk me through what a small dip in BTC does to the part I stabilized?
+stableInfo	How can my sats change while the dollar amount stays roughly the same?
+stableInfo	How do you keep the dollar part steady when BTC goes up and down?
+stableInfo	How does the wallet keep the dollar part steady if the bitcoin underneath it keeps changing in value?
+stableInfo	If I put half on the dollar side, which half benefits when bitcoin rallies?
+stableInfo	If I stabilize half, which half still benefits from a rally?
+stableInfo	what's the trick to stabilizing sats here
+stableInfo	why does my sat count change to keep the same USD value
+stablecoin	Am I actually holding US dollars here?
+stablecoin	Do those dollars on the left mean I'm holding Tether?
+stablecoin	Does choosing USD mint some kind of token in my wallet?
+stablecoin	Does converting to dollars actually give me a stablecoin?
+stablecoin	Does switching to stable create a new token in my wallet?
+stablecoin	Is the USD here actual cash in a bank account?
+stablecoin	Is the dollar side backed by USDC or Tether?
+stablecoin	Which token am I holding when I see USD in this app?
+stablecoin	is the dollar side USDC or something else?
+trouble	I have Wi-Fi but the wallet says it's offline. What's wrong?
+trouble	Is my wallet connected and up to date right now?
+trouble	Is my wallet connected at the moment?
+trouble	My payment's been pending for ages. What's going on?
+trouble	My wallet still says syncing after I reopened it. What should I check?
+trouble	Why does the app say my Lightning channel isn't ready?
+trouble	Why is the app still trying to sync?
+trouble	am i connected right now
+trouble	why is my channel still opening

@@ -1,0 +1,9 @@
+Stan on-device language model
+
+SmolLM2-135M-Instruct by Hugging Face, Apache License 2.0 (Apache-2.0.txt).
+https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct
+GGUF Q4_0 quantization by bartowski, distributed unchanged.
+https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF
+
+Inference uses llama.cpp b5046, MIT License (llama-MIT.txt).
+https://github.com/ggml-org/llama.cpp/tree/b5046

@@ -36,6 +36,14 @@ use lightning::util::persist::{KVStoreSync, MonitorUpdatingPersister};
 
 uniffi::setup_scaffolding!();
 
+mod stan;
+
+/// Shared mobile assistant. Pass a local wallet snapshot, get a proposed action back.
+#[uniffi::export]
+pub fn stan_reply(request: String) -> String {
+    stan::reply(&request)
+}
+
 /// One row of ldk-node's store: the `ldk_node_data` table of `ldk_node_data.sqlite`.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct StoredValue {

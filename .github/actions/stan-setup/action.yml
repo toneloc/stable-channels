@@ -1,0 +1,46 @@
+name: Stan mobile setup
+description: Verify the on-device model and prepare mobile native build dependencies.
+
+inputs:
+  build-native:
+    description: Set to false when restoring a complete iOS framework.
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Restore Stan model and notices
+      uses: actions/cache@v6
+      with:
+        path: mobile/stan/resources
+        key: stan-resources-${{ hashFiles('mobile/stan/prepare.py', 'mobile/stan/notices/**') }}
+
+    # The iOS framework cache does not contain application resources.
+    - name: Verify or fetch Stan resources
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: python3 mobile/stan/prepare.py resources
+
+    - name: Set up mobile native toolchain
+      if: inputs.build-native == 'true'
+      shell: bash
+      run: |
+        # Keep the per-target CMake trees in target/stan outside the Rust cache.
+        echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target/cargo" >> "$GITHUB_ENV"
+        # Reuse compatible runner tools, with a pinned fallback for older images.
+        if command -v ninja && command -v cmake; then
+          version=$(cmake --version | awk 'NR==1 {print $3}')
+          IFS=. read -r major minor rest <<< "$version"
+          if (( major > 3 || (major == 3 && minor >= 20) )); then
+            exit 0
+          fi
+        fi
+        tools="$RUNNER_TEMP/stan-tools"
+        python3 -m venv "$tools"
+        "$tools/bin/python" -m pip install --only-binary=:all: cmake==3.31.6 ninja==1.11.1.4
+        echo "$tools/bin" >> "$GITHUB_PATH"
+
+    - uses: Swatinem/rust-cache@v2
+      if: inputs.build-native == 'true'
+      with:
+        workspaces: . -> target/cargo

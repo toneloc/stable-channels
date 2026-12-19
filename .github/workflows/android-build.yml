@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 40
 
     env:
+      NDK_VERSION: "29.0.14206865"
       GRADLE_OPTS: "-Xmx3g -XX:+UseG1GC"
 
     defaults:
@@ -41,16 +42,16 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools'
+          packages: 'platform-tools ndk;${{ env.NDK_VERSION }}'
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/stan-setup
 
       - name: Build sc-force-close (native library and Kotlin bindings)
         working-directory: .
-        run: mobile/force-close/build-android.sh
+        run: ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$NDK_VERSION" mobile/force-close/build-android.sh
 
       # Debug APK: auto-signed with the debug keystore so it installs directly.
       # (release build type has no signingConfig -> assembleRelease is unsigned.)

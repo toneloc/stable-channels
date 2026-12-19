@@ -6,6 +6,9 @@ struct HomeView: View {
     @Environment(PaymentDetailCoordinator.self) private var paymentCoordinator
     @Environment(\.scenePhase) private var scenePhase
 
+    @AppStorage(StanSession.enabledKey) private var stanEnabled = true
+    @State private var showStan = false
+    private let selectTab: (MainTabView.Tab) -> Void
     @State private var showSendSheet = false
     @State private var showReceiveSheet = false
     @State private var showBuySheet = false
@@ -15,7 +18,11 @@ struct HomeView: View {
     @State private var emailPrompt: EmailSettingsModel?
     private let emailPromptStore: EmailPromptStoring & SavedEmailStoring
 
-    init(emailPromptStore: EmailPromptStoring & SavedEmailStoring = EmailPromptStore.shared) {
+    init(
+        emailPromptStore: EmailPromptStoring & SavedEmailStoring = EmailPromptStore.shared,
+        selectTab: @escaping (MainTabView.Tab) -> Void = { _ in }
+    ) {
+        self.selectTab = selectTab
         self.emailPromptStore = emailPromptStore
     }
 
@@ -86,6 +93,10 @@ struct HomeView: View {
                         onSell: StabilitySurface.current.tradeAction { showSellSheet = true }
                     )
 
+                    if stanEnabled {
+                        StanHomeButton { showStan = true }
+                    }
+
                     HomeSyncStatusSectionView(onOpenPaymentDetail: { openPaymentDetail() })
                 }
                 .animation(.easeInOut(duration: 0.3), value: appState.statusMessage)
@@ -116,6 +127,15 @@ struct HomeView: View {
                 Task { await appState.channelOpenService.refreshFee(balanceSats: appState.spendableOnchainSats) }
             }
         }
+        .sheet(isPresented: $showStan) {
+            StanView { tab in
+                showStan = false
+                selectTab(tab)
+            }
+        }
+        .onChange(of: appState.isAppLocked || !stanEnabled) {
+            if appState.isAppLocked || !stanEnabled { showStan = false }
+        }
         .sheet(isPresented: $showSendSheet) { SendView() }
         .sheet(item: $emailPrompt) { EmailPromptSheet(model: $0) }
         .sheet(isPresented: $showReceiveSheet) { ReceiveView() }
@@ -141,7 +161,7 @@ struct HomeView: View {
     // MARK: - Email Prompt
 
     private var isShowingAnySheet: Bool {
-        showSendSheet || showReceiveSheet || showBuySheet || showSellSheet || tradeRequest != nil
+        showStan || showSendSheet || showReceiveSheet || showBuySheet || showSellSheet || tradeRequest != nil
             || paymentCoordinator.paymentId != nil
     }
 

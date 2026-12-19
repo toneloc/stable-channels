@@ -30,6 +30,7 @@ export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 # Also applies to host proc-macro dylibs; keep them loadable on macOS 27.
 export CARGO_PROFILE_RELEASE_STRIP=none
 
+ANDROID_NDK_ROOT="$NDK" python3 mobile/stan/prepare.py android
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 for abi_target in \
     arm64-v8a:aarch64-linux-android:aarch64-linux-android26-clang \
@@ -37,13 +38,16 @@ for abi_target in \
     x86_64:x86_64-linux-android:x86_64-linux-android26-clang; do
     IFS=: read -r abi target clang <<<"$abi_target"
     target_var=$(echo "$target" | tr 'a-z-' 'A-Z_')
-    env "CARGO_TARGET_${target_var}_LINKER=$CLANG_DIR/$clang" \
+    env "STAN_LLAMA_LIB_DIR=$PWD/target/stan/$target/lib" "CARGO_TARGET_${target_var}_LINKER=$CLANG_DIR/$clang" \
         "CARGO_TARGET_${target_var}_RUSTFLAGS=-C link-args=-Wl,-z,max-page-size=16384,-z,common-page-size=16384" \
         "CC_${target//-/_}=$CLANG_DIR/$clang" \
         "AR_${target//-/_}=$CLANG_DIR/llvm-ar" \
         cargo build -p sc-force-close --release --target "$target" --locked
     mkdir -p "$APP/jniLibs/$abi"
-    cp "$TARGET_DIR/$target/release/libsc_force_close.so" "$APP/jniLibs/$abi/"
+    # Keep the original with symbols for debugging. The NDK embeds DWARF
+    # even in release CMake archives, so strip only the copy shipped to users.
+    "$CLANG_DIR/llvm-strip" --strip-unneeded -o "$APP/jniLibs/$abi/libsc_force_close.so" \
+        "$TARGET_DIR/$target/release/libsc_force_close.so"
 done
 
 # The bindings come from a host build, which keeps the metadata the release builds strip.

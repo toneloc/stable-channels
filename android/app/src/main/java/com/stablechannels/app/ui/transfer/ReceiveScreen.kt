@@ -106,15 +106,21 @@ internal fun receiveLimitMessage(limitSats: Long, accountingPrice: Double): Stri
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
-    var amountUSD by remember { mutableStateOf("") }
+fun ReceiveScreen(
+    appState: AppState,
+    initialAmount: String = "",
+    startOnchain: Boolean = false,
+    anyAmount: Boolean = false,
+    onDismiss: () -> Unit,
+) {
+    var amountUSD by remember { mutableStateOf(initialAmount) }
     var amountField by remember { mutableStateOf(TextFieldValue("")) }
     var invoice by remember { mutableStateOf<String?>(null) }
     var invoiceAmountSats by remember { mutableStateOf<Long?>(null) }
     var isGenerating by remember { mutableStateOf(false) }
     var isCopied by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var showOnChain by remember { mutableStateOf(false) }
+    var showOnChain by remember { mutableStateOf(startOnchain) }
     val scope = rememberCoroutineScope()
     val clipboardManager = LocalClipboardManager.current
     val btcPrice by appState.priceService.currentPrice.collectAsState()
@@ -140,6 +146,31 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
 
     // A fresh price clears the out-of-date message, so the user can just tap again.
     LaunchedEffect(priceUpdatedAt) { if (error == RECEIVE_PRICE_OUT_OF_DATE) error = null }
+
+    fun generateAnyAmount() {
+        isGenerating = true
+        error = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                val inv = appState.nodeService.receiveVariablePayment("Stable Channels")
+                invoiceAmountSats = null
+                invoice = inv.toString()
+                appState.isWaitingForPayment = true
+            } catch (e: Exception) {
+                error =
+                    WalletErrorMessages.operation(
+                        e,
+                        "The invoice could not be created. Try again later.",
+                    )
+            }
+            isGenerating = false
+        }
+    }
+
+    // Only the explicit "Create any-amount invoice" action requests an invoice at entry.
+    LaunchedEffect(Unit) {
+        if (anyAmount && hasChannel && !lspSideEmpty && isOnline) generateAnyAmount()
+    }
 
     if (showOnChain) {
         FundWalletScreen(appState, onBack = { showOnChain = false })
@@ -457,26 +488,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
             if (hasChannel) {
                 Spacer(Modifier.height(8.dp))
                 NeutralOutlinedButton(
-                    onClick = {
-                        isGenerating = true
-                        error = null
-                        scope.launch(Dispatchers.IO) {
-                            try {
-                                val inv =
-                                    appState.nodeService.receiveVariablePayment("Stable Channels")
-                                invoiceAmountSats = null
-                                invoice = inv.toString()
-                                appState.isWaitingForPayment = true
-                            } catch (e: Exception) {
-                                error =
-                                    WalletErrorMessages.operation(
-                                        e,
-                                        "The invoice could not be created. Try again later.",
-                                    )
-                            }
-                            isGenerating = false
-                        }
-                    },
+                    onClick = ::generateAnyAmount,
                     enabled = !isGenerating && !lspSideEmpty,
                     modifier = Modifier.fillMaxWidth(),
                 ) {

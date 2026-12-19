@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.stablechannels.app.AppState
+import com.stablechannels.app.ui.stan.StanPreferences
 import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.emailSupport
 import com.stablechannels.app.util.openInAppBrowser
@@ -86,6 +87,8 @@ fun SettingsHub(appState: AppState, navController: NavController) {
             label = "Notifications",
             onClick = { navController.navigate(SettingsRoute.Notifications.route) },
         )
+
+        StanPreferences()
 
         // Node & Network section
         SettingsSectionHeader(title = "Node & Network", color = Color(0xFF3B82F6))

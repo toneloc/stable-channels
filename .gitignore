@@ -227,3 +227,6 @@ sc-config.toml
 .agents/
 seed_phrase_backup.txt
 
+
+# Pinned model and notices staged by mobile/stan/prepare.py
+/mobile/stan/resources/

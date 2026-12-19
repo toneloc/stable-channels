@@ -487,6 +487,7 @@ class NodeService(private val context: Context) {
         fun isValidMnemonic(phrase: String): Boolean = MnemonicInput.isValidBIP39(phrase)
 
         fun wipeWalletData(context: Context) {
+            StanStore(context).clearData()
             val dir = Constants.userDataDir(context)
             listOf(
                     "keys_seed",

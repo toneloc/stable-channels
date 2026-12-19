@@ -15,6 +15,13 @@ struct ReceiveView: View {
     @State private var showFullscreenQR = false
     @State private var copyResetTask: Task<Void, Never>?
 
+    @State private var requestAnyAmount: Bool
+
+    init(prefillUSD: String = "", anyAmount: Bool = false) {
+        _amountUSD = State(initialValue: prefillUSD)
+        _requestAnyAmount = State(initialValue: anyAmount)
+    }
+
     private var enteredUSDValue: Double {
         Double(amountUSD) ?? 0
     }
@@ -98,6 +105,12 @@ struct ReceiveView: View {
                 if let invoice, let qrImage = QRCodeUtility.generate(from: invoice) {
                     FullscreenQRZoomView(qrImage: qrImage, isPresented: $showFullscreenQR)
                 }
+            }
+        }
+        .onAppear {
+            if requestAnyAmount {
+                requestAnyAmount = false
+                createVariableInvoice()
             }
         }
         .onDisappear { copyResetTask?.cancel() }

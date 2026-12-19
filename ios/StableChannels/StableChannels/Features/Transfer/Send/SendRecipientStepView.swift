@@ -5,6 +5,7 @@ struct SendRecipientStepView: View {
     @Bindable var model: SendFlowModel
     @Environment(AppState.self) private var appState
     @FocusState private var isInputFocused: Bool
+    @State private var reviewFixedAmount = false
 
     var body: some View {
         VStack(spacing: 16) {
@@ -119,7 +120,11 @@ struct SendRecipientStepView: View {
     private var continueButton: some View {
         Button {
             isInputFocused = false
-            model.startProceedFromRecipient(appState: appState)
+            if model.fixedAmountNotice(price: appState.accountingBTCPrice) != nil {
+                reviewFixedAmount = true
+            } else {
+                model.startProceedFromRecipient(appState: appState)
+            }
         } label: {
             Text(String(localized: "button_continue", defaultValue: "Continue"))
                 .font(.headline)
@@ -129,6 +134,12 @@ struct SendRecipientStepView: View {
         .controlSize(.large)
         .tint(Color.blue)
         .disabled(model.destination == nil || model.isFetchingLNURL)
+        .alert("Use the payment request amount?", isPresented: $reviewFixedAmount) {
+            Button("Review amount") { model.startProceedFromRecipient(appState: appState) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(model.fixedAmountNotice(price: appState.accountingBTCPrice) ?? "")
+        }
         .padding(.bottom, 16)
     }
 }

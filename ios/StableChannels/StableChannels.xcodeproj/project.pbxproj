@@ -16,6 +16,8 @@
 		10B6FDC89D0F405959F39079 /* SeedWordGridView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88F8D724F5E6F0624E67D488 /* SeedWordGridView.swift */; };
 		18A5F88928A70DB2D5609BBC /* OnchainReceiveRecoveryService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 98EC8E4FB3EBA286AE3941A7 /* OnchainReceiveRecoveryService.swift */; };
 		1A54F909B027D90A0AADD1AF /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95055FDBC76859CB74803660 /* HomeView.swift */; };
+		57A000000000000000000010 /* StanProfileViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57A000000000000000000011 /* StanProfileViews.swift */; };
+		57A000000000000000000000 /* StanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57A000000000000000000001 /* StanView.swift */; };
 		1A972F89DB503A5171D1525C /* KeychainService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AFFF3730F0DCCB9662892DE /* KeychainService.swift */; };
 		1B87226F9DC3AC6D3362D0CB /* StabilityServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8ABF9700FAF2E4B9C85D8CB7 /* StabilityServiceTests.swift */; };
 		1EE2FB13550F4FC24229A920 /* PaymentResultControlsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FA41502F36EBA3E200AFAFB /* PaymentResultControlsTests.swift */; };
@@ -44,6 +46,7 @@
 		49206DF73073A8D100217838 /* LemniscateBloomIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49206DF63073A8D100217838 /* LemniscateBloomIcon.swift */; };
 		49206DFC3073A90200217838 /* SlideToSendButtonTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49206DFB3073A90200217838 /* SlideToSendButtonTests.swift */; };
 		49206DFD3073A90200217838 /* SendFlowModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49206DFA3073A90200217838 /* SendFlowModelTests.swift */; };
+		57A000000000000000000031 /* StanTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57A000000000000000000030 /* StanTests.swift */; };
 		49206DFE3073A90200217838 /* CurveGeometryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49206DF83073A90200217838 /* CurveGeometryTests.swift */; };
 		49206DFF3073A90200217838 /* SendAmountCalculatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49206DF93073A90200217838 /* SendAmountCalculatorTests.swift */; };
 		49206E053073A92D00217838 /* SendPaymentExecutor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49206E033073A92D00217838 /* SendPaymentExecutor.swift */; };
@@ -243,6 +246,7 @@
 		49B22AA130983AF200447D17 /* SpliceCompletionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B22A9E30983AF200447D17 /* SpliceCompletionService.swift */; };
 		49B22AA230983AF200447D17 /* SpliceStartService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B22A9F30983AF200447D17 /* SpliceStartService.swift */; };
 		49B22AA330983AF200447D17 /* PaymentQueries.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B22A9D30983AF200447D17 /* PaymentQueries.swift */; };
+		57A000000000000000000021 /* StanService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57A000000000000000000020 /* StanService.swift */; };
 		49B22AA530983B0400447D17 /* TradeFormModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B22AA430983B0400447D17 /* TradeFormModel.swift */; };
 		49B22AA730983B1700447D17 /* TradeFormModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B22AA630983B1700447D17 /* TradeFormModelTests.swift */; };
 		49B22AA93098837C00447D17 /* SeedAccessPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B22AA83098837C00447D17 /* SeedAccessPolicy.swift */; };
@@ -373,6 +377,10 @@
 		7015C73934B1CDBCEF48751A /* LSPService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E0D4B3FBC893E4863B95AB9 /* LSPService.swift */; };
 		70CCF0022F9D46C70004CB73 /* OnChainConfirmationPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CCF0012F9D46C70004CB73 /* OnChainConfirmationPolicyTests.swift */; };
 		742685EC8E3DF3469AB13F42 /* SpliceEventRecorderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 407FF957B8C27164D619752C /* SpliceEventRecorderTests.swift */; };
+		57A000000000000000000041 /* stan.gguf in Resources */ = {isa = PBXBuildFile; fileRef = 57A000000000000000000040 /* stan.gguf */; };
+		57A000000000000000000043 /* Apache-2.0.txt in Resources */ = {isa = PBXBuildFile; fileRef = 57A000000000000000000042 /* Apache-2.0.txt */; };
+		57A000000000000000000045 /* Attribution.txt in Resources */ = {isa = PBXBuildFile; fileRef = 57A000000000000000000044 /* Attribution.txt */; };
+		57A000000000000000000047 /* llama-MIT.txt in Resources */ = {isa = PBXBuildFile; fileRef = 57A000000000000000000046 /* llama-MIT.txt */; };
 		76D934F4495402F7B4944BE3 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8811E90D4B2B5C5C51093A95 /* Assets.xcassets */; };
 		7719B8EC3611239A6CEDCA0E /* LspSplicePushTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D5A8AABEAEFEE7241CECC1F /* LspSplicePushTests.swift */; };
 		77C4A0020FE831C371A5B32D /* SpliceEventRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BFB106CCF56DFD45F8E3AC5 /* SpliceEventRecorder.swift */; };
@@ -492,6 +500,7 @@
 		49206DF83073A90200217838 /* CurveGeometryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CurveGeometryTests.swift; sourceTree = "<group>"; };
 		49206DF93073A90200217838 /* SendAmountCalculatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendAmountCalculatorTests.swift; sourceTree = "<group>"; };
 		49206DFA3073A90200217838 /* SendFlowModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendFlowModelTests.swift; sourceTree = "<group>"; };
+		57A000000000000000000030 /* StanTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StanTests.swift; sourceTree = "<group>"; };
 		49206DFB3073A90200217838 /* SlideToSendButtonTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SlideToSendButtonTests.swift; sourceTree = "<group>"; };
 		49206E013073A92D00217838 /* SendFlowModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendFlowModel.swift; sourceTree = "<group>"; };
 		49206E023073A92D00217838 /* SendFlowStep.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendFlowStep.swift; sourceTree = "<group>"; };
@@ -678,6 +687,7 @@
 		49AD1B662FEE82000015A7D0 /* RevealQuizLearnMoreSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RevealQuizLearnMoreSheet.swift; sourceTree = "<group>"; };
 		49B22A9C30983AF200447D17 /* EsploraTransaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EsploraTransaction.swift; sourceTree = "<group>"; };
 		49B22A9D30983AF200447D17 /* PaymentQueries.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaymentQueries.swift; sourceTree = "<group>"; };
+		57A000000000000000000020 /* StanService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StanService.swift; sourceTree = "<group>"; };
 		49B22A9E30983AF200447D17 /* SpliceCompletionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceCompletionService.swift; sourceTree = "<group>"; };
 		49B22A9F30983AF200447D17 /* SpliceStartService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceStartService.swift; sourceTree = "<group>"; };
 		49B22AA430983B0400447D17 /* TradeFormModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TradeFormModel.swift; sourceTree = "<group>"; };
@@ -815,11 +825,17 @@
 		82EFF29BD58A394274F50B96 /* MnemonicUtils.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MnemonicUtils.swift; sourceTree = "<group>"; };
 		840E14EF06B6DF0135F2BE70 /* FundWalletView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FundWalletView.swift; sourceTree = "<group>"; };
 		861685AA8D77ADBA9D77D399 /* LSPSpliceInHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LSPSpliceInHandler.swift; sourceTree = "<group>"; };
+		57A000000000000000000040 /* stan.gguf */ = {isa = PBXFileReference; lastKnownFileType = file; name = "stan.gguf"; path = "../../mobile/stan/resources/stan.gguf"; sourceTree = SOURCE_ROOT; };
+		57A000000000000000000042 /* Apache-2.0.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = "Apache-2.0.txt"; path = "../../mobile/stan/resources/Apache-2.0.txt"; sourceTree = SOURCE_ROOT; };
+		57A000000000000000000044 /* Attribution.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = "Attribution.txt"; path = "../../mobile/stan/resources/Attribution.txt"; sourceTree = SOURCE_ROOT; };
+		57A000000000000000000046 /* llama-MIT.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = "llama-MIT.txt"; path = "../../mobile/stan/resources/llama-MIT.txt"; sourceTree = SOURCE_ROOT; };
 		8811E90D4B2B5C5C51093A95 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		88F8D724F5E6F0624E67D488 /* SeedWordGridView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SeedWordGridView.swift; sourceTree = "<group>"; };
 		8ABF9700FAF2E4B9C85D8CB7 /* StabilityServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityServiceTests.swift; sourceTree = "<group>"; };
 		8CB09BEF8197120AA1080190 /* SpliceCompletionPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceCompletionPolicy.swift; sourceTree = "<group>"; };
 		95055FDBC76859CB74803660 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
+		57A000000000000000000011 /* StanProfileViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StanProfileViews.swift; sourceTree = "<group>"; };
+		57A000000000000000000001 /* StanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StanView.swift; sourceTree = "<group>"; };
 		955C6E8D6DB076A3B20A6F46 /* SellView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SellView.swift; sourceTree = "<group>"; };
 		98EC8E4FB3EBA286AE3941A7 /* OnchainReceiveRecoveryService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnchainReceiveRecoveryService.swift; sourceTree = "<group>"; };
 		A20400000000000000000001 /* TradeProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TradeProtocol.swift; sourceTree = "<group>"; };
@@ -1323,6 +1339,10 @@
 			isa = PBXGroup;
 			children = (
 				3B46630309755AE15EF291D4 /* HistoricalPrices.swift */,
+				57A000000000000000000040 /* stan.gguf */,
+				57A000000000000000000042 /* Apache-2.0.txt */,
+				57A000000000000000000044 /* Attribution.txt */,
+				57A000000000000000000046 /* llama-MIT.txt */,
 				49FC3EEE2FDC8C160054CD38 /* Themes */,
 			);
 			path = Resources;
@@ -1382,6 +1402,7 @@
 				499DBE6D2FD2DACF003E89F9 /* OnchainTxidResolver.swift */,
 				49F36456000000000000A001 /* OwnForceClose.swift */,
 				49B22A9D30983AF200447D17 /* PaymentQueries.swift */,
+				57A000000000000000000020 /* StanService.swift */,
 				C253FF2C845BE12BC212FDB8 /* RateLimitService.swift */,
 				49DDD0133054000100B5A146 /* RepairBooksUseCase.swift */,
 				499DBE6E2FD2DACF003E89F9 /* ResilientEsploraClient.swift */,
@@ -1548,6 +1569,8 @@
 				49D213CA84EA308A42C9AB71 /* HomeSavingsSectionView.swift */,
 				49DDD00B3054000100B5A146 /* HomeSyncStatusSectionView.swift */,
 				95055FDBC76859CB74803660 /* HomeView.swift */,
+				57A000000000000000000011 /* StanProfileViews.swift */,
+				57A000000000000000000001 /* StanView.swift */,
 				49DDD0073054000100B5A146 /* TactileCardButtonStyle.swift */,
 				49BB000030E900144C6D1943 /* BalanceBar */,
 				497DA314306716B900B0D7C5 /* PriceChart */,
@@ -1617,6 +1640,7 @@
 				49D7BFE830795E8C0089BF1C /* SendChannelSpendPolicyTests.swift */,
 				49107190307CF1B6005314F1 /* SendDomainPolicyTests.swift */,
 				49206DFA3073A90200217838 /* SendFlowModelTests.swift */,
+				57A000000000000000000030 /* StanTests.swift */,
 				49206E223073C2F200217838 /* SendMultiStepViewTests.swift */,
 				49DDD01F3054000100B5A146 /* SliderConversionMetricsTests.swift */,
 				49206DFB3073A90200217838 /* SlideToSendButtonTests.swift */,
@@ -1770,6 +1794,10 @@
 			files = (
 				49948C312FBB9DF900327290 /* Localizable.xcstrings in Resources */,
 				76D934F4495402F7B4944BE3 /* Assets.xcassets in Resources */,
+				57A000000000000000000041 /* stan.gguf in Resources */,
+				57A000000000000000000043 /* Apache-2.0.txt in Resources */,
+				57A000000000000000000045 /* Attribution.txt in Resources */,
+				57A000000000000000000047 /* llama-MIT.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1839,6 +1867,7 @@
 				49A3297D300CC81D003EC383 /* WalletErrorMessagesTests.swift in Sources */,
 				49206DFC3073A90200217838 /* SlideToSendButtonTests.swift in Sources */,
 				49206DFD3073A90200217838 /* SendFlowModelTests.swift in Sources */,
+				57A000000000000000000031 /* StanTests.swift in Sources */,
 				49206DFE3073A90200217838 /* CurveGeometryTests.swift in Sources */,
 				49206DFF3073A90200217838 /* SendAmountCalculatorTests.swift in Sources */,
 				49780D9E30C96C870083EF95 /* IsolatedTestStorage.swift in Sources */,
@@ -2004,6 +2033,8 @@
 				494445793053DB2400B5A146 /* PriceChartFetching.swift in Sources */,
 				88769D82377C43BCF549A52C /* HistoryView.swift in Sources */,
 				1A54F909B027D90A0AADD1AF /* HomeView.swift in Sources */,
+				57A000000000000000000010 /* StanProfileViews.swift in Sources */,
+				57A000000000000000000000 /* StanView.swift in Sources */,
 				49D1E98B36290E1046BCBD0C /* ActionButton.swift in Sources */,
 				49D113F42257E24445B49506 /* HomeActionButtonsView.swift in Sources */,
 				4926055230C5B09700559A5C /* PendingChannelOpen.swift in Sources */,
@@ -2090,6 +2121,7 @@
 				49B22AA130983AF200447D17 /* SpliceCompletionService.swift in Sources */,
 				49B22AA230983AF200447D17 /* SpliceStartService.swift in Sources */,
 				49B22AA330983AF200447D17 /* PaymentQueries.swift in Sources */,
+				57A000000000000000000021 /* StanService.swift in Sources */,
 				49206E183073C27600217838 /* SendLoadingView.swift in Sources */,
 				49206E193073C27600217838 /* SendSuccessStepView.swift in Sources */,
 				4991305A30B75C840092EEA7 /* StabilityNotificationCopy.swift in Sources */,

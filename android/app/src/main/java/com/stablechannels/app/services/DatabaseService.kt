@@ -1035,7 +1035,7 @@ class DatabaseService(context: Context) :
     fun getRecentTrades(limit: Int = 50): List<TradeRecord> {
         val cursor =
             readableDatabase.rawQuery(
-                "SELECT id, channel_id, action, amount_usd, amount_btc, btc_price, fee_usd, payment_id, status, created_at, reason_code FROM trades ORDER BY created_at DESC LIMIT ?",
+                "SELECT id, channel_id, action, amount_usd, amount_btc, btc_price, fee_usd, payment_id, status, created_at, reason_code, fee_msat FROM trades ORDER BY created_at DESC LIMIT ?",
                 arrayOf(limit.toString()),
             )
         return cursor.use { c ->
@@ -1054,6 +1054,7 @@ class DatabaseService(context: Context) :
                         status = c.getString(8),
                         createdAt = c.getLong(9),
                         reasonCode = c.getStringOrNull(10),
+                        feeMsat = c.getLong(11),
                     )
                 )
             }

@@ -11,6 +11,10 @@ final class SendFlowModel {
 
     var step: SendFlowStep = .recipient {
         didSet {
+            // A user edit to the draft takes precedence when returning to choose another recipient.
+            if oldValue == .amount, step == .recipient, !prefillUSD.isEmpty {
+                prefillUSD = amountUnit == .usd && !isMaxAmount ? amountInputText : ""
+            }
             // A quote belongs to one visit of the confirm step.
             if oldValue == .confirm, step != .confirm { invalidateLNURLQuote() }
         }
@@ -27,6 +31,24 @@ final class SendFlowModel {
     var classification: PaymentDestinationClassification = .empty
     var amountUnit: SendAmountUnit = .usd
     var amountInputText: String = ""
+    /// Applies to a recipient entered by hand, paste or QR as well as a prefilled address.
+    var prefillUSD = ""
+
+    func fixedAmountNotice(price: Double) -> String? {
+        guard !prefillUSD.isEmpty, let destination, !destination.requiresManualAmount else { return nil }
+        let sats: Decimal
+        switch destination {
+        case .bolt11(_, _, let msat?):
+            sats = Decimal(msat) / 1000
+        case .onchain(_, let requested?):
+            sats = Decimal(requested)
+        default:
+            return nil
+        }
+        let usd = NSDecimalNumber(decimal: sats).doubleValue * price / Double(Constants.satsInBTC)
+        let estimate = price > 0 ? " (≈ \(usd.usdFormatted))" : ""
+        return "You asked for $\(prefillUSD). This request specifies \(sats) sats\(estimate). Continue to review that amount?"
+    }
 
     var lnurlParams: LNURLPayParams? {
         didSet { payeeAvatar = lnurlParams?.avatarImageData.flatMap(LNURLAvatar.thumbnail(from:)) }
@@ -149,6 +171,9 @@ final class SendFlowModel {
                 } else if case .bolt11(_, _, let msat) = target, let msat, msat > 0 {
                     amountUnit = .sats
                     amountInputText = "\(msat / 1000)"
+                } else if !prefillUSD.isEmpty {
+                    amountUnit = .usd
+                    amountInputText = prefillUSD
                 } else {
                     amountInputText = ""
                 }
@@ -484,6 +509,7 @@ final class SendFlowModel {
         recipientTask = nil
         invalidateLNURLQuote()
         step = .recipient
+        prefillUSD = ""
         inputText = ""
         destination = nil
         classification = .empty

@@ -85,6 +85,11 @@ struct SettingsView: View {
                         )
                     }
                     NavigationLink {
+                        StanSettingsView()
+                    } label: {
+                        rowLabel(icon: "bubble.left.fill", color: .stablePrimary, text: "Stan")
+                    }
+                    NavigationLink {
                         NotificationsSettingsView(notificationsEnabled: $notificationsEnabled)
                     } label: {
                         rowLabel(

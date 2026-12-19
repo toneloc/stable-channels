@@ -26,9 +26,10 @@ export CARGO_PROFILE_RELEASE_STRIP=none
 export IPHONEOS_DEPLOYMENT_TARGET=$MIN_IOS
 
 TARGETS="aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios"
+python3 mobile/stan/prepare.py ios
 rustup target add $TARGETS
 for target in $TARGETS; do
-    cargo build -p sc-force-close --release --target "$target" --locked
+    STAN_LLAMA_LIB_DIR="$PWD/target/stan/$target/lib" cargo build -p sc-force-close --release --target "$target" --locked
 done
 
 # The bindings come from a host build, which keeps the metadata the release builds strip.

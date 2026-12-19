@@ -44,6 +44,7 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import com.stablechannels.app.AppState
+import com.stablechannels.app.domain.send.Bip21Parser
 import com.stablechannels.app.domain.send.BitcoinNetwork
 import com.stablechannels.app.domain.send.PaymentDestinationClassifier
 import com.stablechannels.app.services.AppAccessPreferencesManager
@@ -140,8 +141,15 @@ internal fun accountingMsatFromUSD(usd: Double, accountingPrice: Double): Long? 
 private const val UNTRUSTED_PRICE_MESSAGE = "A trusted BTC/USD price is required"
 
 @Composable
-fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
-    var input by remember { mutableStateOf("") }
+fun SendScreen(
+    appState: AppState,
+    initialDestination: String = "",
+    initialAmount: String = "",
+    onDismiss: () -> Unit,
+) {
+    var input by remember { mutableStateOf(initialDestination) }
+    var pendingAmount by remember { mutableStateOf(initialAmount) }
+    val hasRequestedAmount = initialAmount.isNotBlank()
     var amountUSDStr by remember { mutableStateOf("") }
     var amountField by remember { mutableStateOf(TextFieldValue("")) }
     var isSendMax by remember { mutableStateOf(false) }
@@ -205,16 +213,27 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
     val walletNetwork = appState.nodeService.activeNetwork?.toDomain() ?: BitcoinNetwork.BITCOIN
     val inputState =
         remember(input, walletNetwork) { sendInputState(input, walletNetwork, classifier) }
+    // The USD-only on-chain editor normally drops URI parameters. If the request supplies
+    // its own amount, require manual entry so a draft can never silently replace that amount.
+    val uriAmount =
+        remember(input) {
+            if (hasRequestedAmount) Bip21Parser.parse(input.trim())?.amountSats else null
+        }
     val inputType = (inputState as? SendInputState.Recognised)?.type ?: InputType.UNKNOWN
 
     // The amount belongs to the destination it was typed for.
     var amountOwnerKey by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(inputState) {
+    LaunchedEffect(inputState, uriAmount) {
         val owner = amountOwnerAfter(amountOwnerKey, inputState)
         amountOwnerKey = owner.key
-        if (owner.clearAmount) {
+        if (owner.clearAmount || uriAmount != null) {
             amountUSDStr = ""
             isSendMax = false
+        }
+        // Bind a requested amount once, even when the user supplies the destination later by QR.
+        if (pendingAmount.isNotEmpty() && inputState is SendInputState.Recognised) {
+            if (uriAmount == null) amountUSDStr = pendingAmount
+            pendingAmount = ""
         }
     }
 
@@ -236,6 +255,10 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
     val manualAmountMsat: Long = accountingMsatFromUSD(enteredUSD, accountingBtcPrice) ?: 0L
     val manualAmountSats = manualAmountMsat / 1000
 
+    // A fixed invoice controls the payment. Never silently substitute its value for a request.
+    val fixedInvoiceWithRequest = (parsedBolt11Msat ?: 0) > 0 && hasRequestedAmount
+    val ownsAmount = inputState is SendInputState.Recognised && amountOwnerKey == inputState.key
+    var acceptedInvoice by remember(input) { mutableStateOf(false) }
     val needsAmount =
         when {
             inputType == InputType.BOLT11 && !isAmountlessBolt11 -> false
@@ -371,13 +394,15 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
 
                     val rawValues = barcodes.mapNotNull { it.rawValue }.filter { it.isNotBlank() }
                     // Find first valid payment string
-                    val validPayload =
-                        rawValues
-                            .map { QRCodeUtils.stripUriPrefix(it) }
-                            .firstOrNull { QRCodeUtils.isValidPaymentString(it) }
+                    val validPayload = rawValues.firstOrNull {
+                        QRCodeUtils.isValidPaymentString(QRCodeUtils.stripUriPrefix(it))
+                    }
 
                     when {
-                        validPayload != null -> input = validPayload
+                        validPayload != null ->
+                            input =
+                                if (hasRequestedAmount) validPayload
+                                else QRCodeUtils.stripUriPrefix(validPayload)
                         // A bitcoin: URI with a req- condition the wallet can't meet.
                         rawValues.any { QRCodeUtils.stripUriPrefix(it).isEmpty() } ->
                             showToast("This wallet can't pay this QR code")
@@ -399,6 +424,7 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
     // Show full-screen scanner overlay (Task 7.5)
     if (showScanner) {
         QRScannerScreen(
+            preserveRequest = hasRequestedAmount,
             onResult = { decoded ->
                 setInputFromUser(decoded)
                 showScanner = false
@@ -617,6 +643,19 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
             // Bolt11 with amount — show USD and BTC
             if (inputType == InputType.BOLT11 && (parsedBolt11Msat ?: 0) > 0) {
                 Spacer(Modifier.height(8.dp))
+                if (fixedInvoiceWithRequest) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(acceptedInvoice, onCheckedChange = { acceptedInvoice = it })
+                        val exactSats =
+                            java.math.BigDecimal.valueOf(checkNotNull(parsedBolt11Msat), 3)
+                                .stripTrailingZeros()
+                                .toPlainString()
+                        Text(
+                            "You asked for $$initialAmount. Use the invoice amount of $exactSats sats?",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
                 displayUSD?.let {
                     Text(
                         it.usdFormatted(),
@@ -634,6 +673,13 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
                     lightningFeeText,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (inputType == InputType.ONCHAIN && uriAmount != null) {
+                Text(
+                    "The Bitcoin request specifies $uriAmount sats. You asked for $$initialAmount. Enter the USD amount and check the resulting BTC before sending.",
+                    style = MaterialTheme.typography.bodyMedium,
                 )
             }
 
@@ -942,7 +988,11 @@ fun SendScreen(appState: AppState, onDismiss: () -> Unit) {
                 },
                 // Wait for a photo import, so the field can't change right after the tap.
                 enabled =
-                    !isSending && !isExtractingQR && inputType != InputType.UNKNOWN && !needsAmount,
+                    !isSending &&
+                        !isExtractingQR &&
+                        ownsAmount &&
+                        !needsAmount &&
+                        (!fixedInvoiceWithRequest || acceptedInvoice),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 if (isSending) CircularProgressIndicator(Modifier.size(20.dp)) else Text("Send")

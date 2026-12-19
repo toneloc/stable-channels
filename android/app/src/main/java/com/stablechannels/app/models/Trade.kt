@@ -65,6 +65,7 @@ data class TradeRecord(
     val status: String,
     val createdAt: Long,
     val reasonCode: String? = null,
+    val feeMsat: Long = 0,
 ) {
     val date: Date
         get() = Date(createdAt * 1000)

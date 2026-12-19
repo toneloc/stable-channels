@@ -22,8 +22,16 @@ public final class NWPathNetworkMonitor: NetworkMonitoring, @unchecked Sendable 
         currentStatus.isConnected
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+        // Exercise the existing offline wallet UI without changing the Mac's connectivity.
+        private static let simulateOffline = CommandLine.arguments.contains("-SimulateOffline")
+    #endif
+
     public init(monitor: NWPathMonitor = NWPathMonitor()) {
         self.monitor = monitor
+        #if DEBUG && targetEnvironment(simulator)
+            if Self.simulateOffline { internalStatus = .offline }
+        #endif
     }
 
     deinit {
@@ -31,6 +39,9 @@ public final class NWPathNetworkMonitor: NetworkMonitoring, @unchecked Sendable 
     }
 
     public func start() {
+        #if DEBUG && targetEnvironment(simulator)
+            if Self.simulateOffline { return }
+        #endif
         lock.lock()
         guard !isStarted else {
             lock.unlock()

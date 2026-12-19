@@ -31,6 +31,8 @@ class AppState {
 
     var phase: Phase = .loading
 
+    let stan = StanSession()
+
     // MARK: - Authentication
 
     /// Injected biometric authenticator — defaults to `BiometricService.shared`.
@@ -54,6 +56,7 @@ class AppState {
 
     func lock() {
         isUnlocked = false
+        if isAppLocked { stan.clear() }
         authError = nil
     }
 
@@ -978,6 +981,7 @@ class AppState {
     }
 
     func resetInMemoryWalletState() {
+        stan.clear()
         stableChannel = .default
         statusMessage = ""
         paymentFlash = false

@@ -46,7 +46,7 @@ fun MainTabView(appState: AppState) {
 
     Box(modifier = Modifier.fillMaxSize().padding(systemBarsPadding)) {
         when (selectedTab) {
-            Tab.HOME -> HomeScreen(appState)
+            Tab.HOME -> HomeScreen(appState, onSelectTab = { selectedTab = it })
             Tab.HISTORY -> HistoryScreen(appState)
             Tab.SETTINGS -> SettingsNavHost(appState, onShowBottomBar = { showBottomBar = it })
         }

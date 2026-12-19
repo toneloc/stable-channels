@@ -7416,7 +7416,10 @@ dependencies = [
 name = "sc-force-close"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "lightning",
+ "serde",
+ "serde_json",
  "uniffi",
 ]
 

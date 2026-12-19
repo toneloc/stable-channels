@@ -7,8 +7,9 @@ struct SendView: View {
 
     @State private var model: SendFlowModel
 
-    init(initialInput: String? = nil, model: SendFlowModel? = nil) {
+    init(initialInput: String? = nil, prefillUSD: String = "", model: SendFlowModel? = nil) {
         let initialModel = model ?? SendFlowModel()
+        if !prefillUSD.isEmpty { initialModel.prefillUSD = prefillUSD }
         if let initialInput, !initialInput.isEmpty {
             initialModel.inputText = initialInput
         }

@@ -14,6 +14,10 @@ android {
     namespace = "com.stablechannels.app"
     compileSdk = 36
 
+    // Shared offline model and third-party notices. Keep the model streamable from the APK.
+    sourceSets["main"].assets.srcDir(rootProject.file("../mobile/stan/resources"))
+    androidResources { noCompress += "gguf" }
+
     defaultConfig {
         applicationId = "com.stablechannels.app"
         minSdk = 26

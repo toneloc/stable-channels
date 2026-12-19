@@ -34,6 +34,14 @@ targets:
     platform: iOS
     sources:
       - path: StableChannels
+      - path: ../../mobile/stan/resources/stan.gguf
+        buildPhase: resources
+      - path: ../../mobile/stan/resources/Apache-2.0.txt
+        buildPhase: resources
+      - path: ../../mobile/stan/resources/Attribution.txt
+        buildPhase: resources
+      - path: ../../mobile/stan/resources/llama-MIT.txt
+        buildPhase: resources
       - path: NotificationService/Services/TradeProtocol.swift
       - path: NotificationService/Services/StabilityNotificationCopy.swift
       - path: NotificationService/Services/LogFile.swift
