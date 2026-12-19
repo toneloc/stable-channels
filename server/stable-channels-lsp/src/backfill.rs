@@ -268,42 +268,80 @@ async fn reconcile_pending_settlement_outcomes(
     let pending = db
         .list_pending_settlements()
         .map_err(|error| format!("failed to list pending settlements: {error}"))?;
+    // One row LDK cannot answer for must not leave the rows after it waiting; the pass still reports the first error.
+    let mut first_error = None;
     for (payment_id, kind) in pending {
-        let response = ldk
-            .get_payment_details(GetPaymentDetailsRequest {
-                payment_id: payment_id.clone(),
-            })
-            .await
-            .map_err(|error| {
-                format!("failed to query pending settlement {payment_id}: {error}")
-            })?;
-        let Some(payment) = response.payment else {
-            continue;
-        };
-        if kind == "sync" && payment.status == PaymentStatus::Failed as i32 {
-            db.mark_sync_payment_failed(&payment_id)
-                .map_err(|error| format!("failed to persist failed SYNC {payment_id}: {error}"))?;
-            continue;
+        if let Err(error) = reconcile_settlement_outcome(ldk, db, &payment_id, &kind).await {
+            first_error.get_or_insert(error);
         }
-        if payment.status != PaymentStatus::Succeeded as i32 {
-            continue;
-        }
-        let direction = if payment.direction == 1 {
-            "outbound"
-        } else {
-            "inbound"
-        };
-        db.mark_settlement_succeeded(
-            &payment_id,
-            payment.amount_msat,
-            payment.fee_paid_msat,
-            Some(direction),
-        )
-        .map_err(|error| {
-            format!("failed to persist successful settlement {payment_id}: {error}")
-        })?;
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Persist one protocol payment's terminal outcome from LDK, recording any error with its payment id.
+async fn reconcile_settlement_outcome(
+    ldk: &dyn LdkServerCalls,
+    db: &Database,
+    payment_id: &str,
+    kind: &str,
+) -> Result<(), String> {
+    // A refund's attempts share one id, so its outcome is read and marked while no refund is being sent.
+    let _refunds = if kind == "refund" { Some(db.refund_outcomes().lock().await) } else { None };
+    let response = match ldk
+        .get_payment_details(GetPaymentDetailsRequest {
+            payment_id: payment_id.to_owned(),
+        })
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            stable_channels::audit::audit_event(
+                "RECONCILIATION_SETTLEMENT_LOOKUP_FAILED",
+                serde_json::json!({ "payment_id": payment_id, "kind": kind, "error": error.to_string() }),
+            );
+            return Err(format!("failed to query pending settlement {payment_id}: {error}"));
+        },
+    };
+    let Some(payment) = response.payment else {
+        // LDK holds no refund under the id while none is being sent, so nothing of it is in flight.
+        if kind == "refund" {
+            return db.mark_refund_payment_failed(payment_id).map(|_| ()).map_err(|error| write_failed("mark_refund_payment_failed", payment_id, error));
+        }
+        return Ok(());
+    };
+    if payment.status == PaymentStatus::Failed as i32 {
+        // Legacy stability rows are left to their rollback, which needs them pending.
+        let (op, marked) = match kind {
+            "sync" => ("mark_sync_payment_failed", db.mark_sync_payment_failed(payment_id)),
+            "refund" => ("mark_refund_payment_failed", db.mark_refund_payment_failed(payment_id)),
+            _ => return Ok(()),
+        };
+        return marked.map(|_| ()).map_err(|error| write_failed(op, payment_id, error));
+    }
+    if payment.status != PaymentStatus::Succeeded as i32 {
+        return Ok(());
+    }
+    let direction = if payment.direction == 1 {
+        "outbound"
+    } else {
+        "inbound"
+    };
+    db.mark_settlement_succeeded(
+        payment_id,
+        payment.amount_msat,
+        payment.fee_paid_msat,
+        Some(direction),
+    )
+    .map(|_| ())
+    .map_err(|error| write_failed("mark_settlement_succeeded", payment_id, error))
+}
+
+fn write_failed(op: &str, payment_id: &str, error: rusqlite::Error) -> String {
+    stable_channels::audit::audit_event(
+        "DB_WRITE_FAILED",
+        serde_json::json!({ "op": op, "payment_id": payment_id, "error": error.to_string() }),
+    );
+    format!("failed to persist the outcome of settlement {payment_id}: {error}")
 }
 
 // No address: a wallet's IP is location data and stays out of the append-only ledger.
@@ -575,5 +613,57 @@ mod tests {
         assert!(detail.get("address").is_none());
         assert_eq!(detail["node_id"], "node");
         assert_eq!(detail["is_connected"], true);
+    }
+
+    #[tokio::test]
+    async fn a_settlement_ldk_cannot_answer_for_does_not_stop_the_rows_after_it() {
+        use ldk_server_client::ldk_server_grpc::types::Payment;
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        for (payment_id, kind) in [("1-unanswered-sync", "sync"), ("2-failed-sync", "sync"), ("3-settled-refund", "refund")] {
+            db.record_settlement(payment_id, kind).unwrap();
+        }
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        ldk.payments.lock().unwrap().extend([
+            Payment { payment_id: "2-failed-sync".into(), status: PaymentStatus::Failed as i32, direction: 1, ..Default::default() },
+            Payment { payment_id: "3-settled-refund".into(), status: PaymentStatus::Succeeded as i32, direction: 1, amount_msat: Some(5_000), ..Default::default() },
+        ]);
+        ldk.payment_lookup_failures.store(1, std::sync::atomic::Ordering::SeqCst);
+        stable_channels::audit::enable_test_capture();
+        let result = reconcile_pending_settlement_outcomes(&ldk, &db).await;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let error = result.expect_err("the pass is still incomplete");
+        assert!(error.contains("1-unanswered-sync"), "{error}");
+        assert!(rows.iter().any(|(name, data)| name == "RECONCILIATION_SETTLEMENT_LOOKUP_FAILED" && data["payment_id"] == "1-unanswered-sync"));
+        assert_eq!(db.list_pending_settlements().unwrap(), vec![("1-unanswered-sync".to_owned(), "sync".to_owned())]);
+        let conn = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
+        let outcome = |id: &str| conn.query_row("SELECT outcome FROM settlement_payments WHERE payment_id = ?1", [id], |row| row.get::<_, String>(0)).unwrap();
+        assert_eq!((outcome("2-failed-sync"), outcome("3-settled-refund")), ("failed".to_owned(), "succeeded".to_owned()), "the rows after it are settled");
+    }
+
+    #[tokio::test]
+    async fn a_refund_failure_is_read_only_while_no_refund_is_being_sent() {
+        use ldk_server_client::ldk_server_grpc::types::Payment;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-sending");
+        db.claim_trade_fee_refund("trade-sending", 5_000, "02aa", 100, Some(&refund)).unwrap();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        // LDK still holds the failed first attempt while the retake's resend is on its way.
+        ldk.payments.lock().unwrap().push(Payment { payment_id: refund.clone(), status: PaymentStatus::Failed as i32, direction: 1, ..Default::default() });
+        let conn = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
+        let outcome = || conn.query_row("SELECT outcome FROM settlement_payments WHERE payment_id = ?1", [&refund], |row| row.get::<_, String>(0)).unwrap();
+        let sending = db.refund_outcomes().lock().await;
+        let resend_recorded = async {
+            tokio::task::yield_now().await;
+            assert_eq!(outcome(), "pending", "the backfill waits for the send");
+            ldk.payments.lock().unwrap()[0].status = PaymentStatus::Pending as i32;
+            drop(sending);
+        };
+        let (result, ()) = tokio::join!(reconcile_pending_settlement_outcomes(&ldk, &db), resend_recorded);
+        result.unwrap();
+        assert_eq!(outcome(), "pending", "the resend is in flight");
     }
 }

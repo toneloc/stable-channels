@@ -2753,6 +2753,17 @@ impl StableChannelManager {
                 return;
             }
         };
+        let tried: Vec<String> = pending.iter().map(|settlement| settlement.settlement_id.clone()).collect();
+        // Stamped before they are tried, so the next retry reads the rows behind them even if these keep failing.
+        if let Err(error) = self.db.note_inbound_stability_settlement_attempts(&tried, Self::unix_time_secs()) {
+            stable_channels::audit::audit_event(
+                "DB_WRITE_FAILED",
+                serde_json::json!({
+                    "op": "note_inbound_stability_settlement_attempts",
+                    "error": error.to_string(),
+                }),
+            );
+        }
         for settlement in pending {
             let record = CustomTlvRecord {
                 type_num: SIGNED_STABILITY_TLV_TYPE,
@@ -4760,6 +4771,11 @@ pub(crate) mod tests {
             if let Some(preimage) = req.preimage.clone().filter(|_| self.like_ldk_node) {
                 use bitcoin_hashes::{sha256, Hash};
                 let payment_id = sha256::Hash::hash(&hex::decode(preimage).unwrap()).to_string();
+                let live = [PaymentStatus::Pending as i32, PaymentStatus::Succeeded as i32];
+                // LDK Node refuses a second payment under an id it holds pending or succeeded, and LDK Server reports that as a LightningError.
+                if self.payments.lock().unwrap().iter().any(|payment| payment.payment_id == payment_id && live.contains(&payment.status)) {
+                    return Err(LdkServerError::new(LdkServerErrorCode::LightningError, "A payment with the given hash has already been initiated."));
+                }
                 let refused = take_one(&self.sends_refused);
                 let unrecorded = !refused && take_one(&self.sends_unrecorded);
                 if !unrecorded {
@@ -9943,6 +9959,92 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_refund_is_marked_and_a_later_success_of_its_resend_still_settles_it() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let fake = FakeLdkServer::new(vec![]);
+        let (_, by_event) = stable_channels::trade::trade_fee_refund_preimage("trade-by-event");
+        let (_, by_backfill) = stable_channels::trade::trade_fee_refund_preimage("trade-by-backfill");
+        for (trade, refund) in [("trade-by-event", &by_event), ("trade-by-backfill", &by_backfill)] {
+            mgr.db.claim_trade_fee_refund(trade, 5_000, COUNTERPARTY_HEX, 100, Some(refund)).unwrap();
+            mgr.db.record_trade_fee_refund_payment(trade, refund).unwrap();
+        }
+        for refund in [&by_event, &by_backfill] {
+            fake.payments.lock().unwrap().push(GrpcPayment {
+                payment_id: refund.clone(), status: PaymentStatus::Failed as i32,
+                direction: 1, amount_msat: Some(5_000), ..Default::default()
+            });
+        }
+        let set_status = |payment_id: &str, status: PaymentStatus| {
+            fake.payments.lock().unwrap().iter_mut().find(|p| p.payment_id == payment_id).unwrap().status = status as i32;
+        };
+        dispatch_sync_outcome(&mut mgr, &fake, &by_event, false).await;
+        assert_eq!(stability_outcome(&mgr, &by_event), "failed", "LDK holds it failed too");
+        set_status(&by_event, PaymentStatus::Succeeded);
+        dispatch_sync_outcome(&mut mgr, &fake, &by_event, true).await;
+        assert_eq!(stability_outcome(&mgr, &by_event), "succeeded", "a failure cannot hide a later success of the same id");
+        // The backfill reads the failure, then the success of a resend whose event was lost.
+        assert!(crate::backfill::reconcile_event_history(&fake, &mgr.db, None).await.settlement_outcomes_safe);
+        assert_eq!(stability_outcome(&mgr, &by_backfill), "failed");
+        set_status(&by_backfill, PaymentStatus::Succeeded);
+        assert!(crate::backfill::reconcile_event_history(&fake, &mgr.db, None).await.settlement_outcomes_safe);
+        assert_eq!(stability_outcome(&mgr, &by_backfill), "succeeded");
+    }
+
+    #[tokio::test]
+    async fn a_late_failure_never_marks_a_refund_whose_resend_is_in_flight() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let fake = FakeLdkServer::new(vec![]);
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-late");
+        mgr.db.claim_trade_fee_refund("trade-late", 5_000, COUNTERPARTY_HEX, 100, Some(&refund)).unwrap();
+        mgr.db.record_trade_fee_refund_payment("trade-late", &refund).unwrap();
+        // The first attempt failed and the operator's retake resent it before its failure event was handled.
+        assert!(mgr.db.retake_failed_trade_fee_refund("trade-late", &refund, &refund, 100, 200).unwrap());
+        fake.payments.lock().unwrap().push(GrpcPayment {
+            payment_id: refund.clone(), status: PaymentStatus::Pending as i32,
+            direction: 1, amount_msat: Some(5_000), ..Default::default()
+        });
+        dispatch_sync_outcome(&mut mgr, &fake, &refund, false).await;
+        assert_eq!(stability_outcome(&mgr, &refund), "pending", "LDK holds the resend in flight");
+        // A failure LDK cannot be asked about is left to the backfill.
+        fake.payments.lock().unwrap()[0].status = PaymentStatus::Failed as i32;
+        fake.payment_lookup_failures.store(1, Ordering::SeqCst);
+        dispatch_sync_outcome(&mut mgr, &fake, &refund, false).await;
+        assert_eq!(stability_outcome(&mgr, &refund), "pending");
+        // While a refund is being sent, LDK may still hold the earlier attempt failed: the event leaves the row to the backfill at once.
+        let db = std::sync::Arc::clone(&mgr.db);
+        let sending = db.refund_outcomes().lock().await;
+        let manager = tokio::sync::Mutex::new(mgr);
+        let dispatched = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            dispatch_sync_outcome(&mut *manager.lock().await, &fake, &refund, false).await
+        })
+        .await;
+        assert!(dispatched.is_ok(), "the event never waits for a refund being sent");
+        assert!(manager.try_lock().is_ok(), "the manager is free while the refund is sent");
+        let mut mgr = manager.into_inner();
+        assert_eq!(stability_outcome(&mgr, &refund), "pending");
+        drop(sending);
+        fake.payments.lock().unwrap()[0].status = PaymentStatus::Succeeded as i32;
+        dispatch_sync_outcome(&mut mgr, &fake, &refund, true).await;
+        assert_eq!(stability_outcome(&mgr, &refund), "succeeded");
+        assert!(!mgr.db.mark_settlement_succeeded(&refund, Some(5_000), Some(0), Some("outbound")).unwrap(), "settled once");
+    }
+
+    #[tokio::test]
+    async fn old_style_top_up_failure_event_still_rolls_back_and_never_settles_afterwards() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, fake) = seed_forwarded_fixture().await;
+        book_top_up_the_old_way(&mut mgr, 10_000, 12_500);
+        dispatch_sync_outcome(&mut mgr, &fake, "old-top-up", false).await;
+        assert_books(&mgr, 10.0, 10_000, 40_000);
+        assert_eq!(stability_outcome(&mgr, "old-top-up"), "failed");
+        dispatch_sync_outcome(&mut mgr, &fake, "old-top-up", true).await;
+        assert_eq!(stability_outcome(&mgr, "old-top-up"), "failed", "a rolled-back top-up never turns succeeded");
+        assert_books(&mgr, 10.0, 10_000, 40_000);
+    }
+
+    #[tokio::test]
     async fn sync_delivery_failed_attempt_registration_is_retried() {
         let (dir, mut mgr, fake) = sync_delivery_fixture().await;
         dispatch_sync_outcome(&mut mgr, &fake, "fake-payment-id", false).await;
@@ -12585,6 +12687,44 @@ pub(crate) mod tests {
                 .as_deref(),
             Some("applied")
         );
+    }
+
+    /// Registers pay-back `n` as received and not yet applied.
+    fn register_pay_back(mgr: &StableChannelManager, n: u8) -> String {
+        let settlement_id = format!("{n:02x}").repeat(32);
+        let record = signed_stability_record(&settlement_id, CHANNEL_ID_HEX, 1_000, stable_channels::stable::StabilityPaymentDirection::UserToLsp, 10.0);
+        let envelope = std::str::from_utf8(record.value.as_ref()).unwrap();
+        mgr.db.register_inbound_stability_settlement(&settlement_id, &format!("pay-back-{n:02}"), CHANNEL_ID_HEX, 1_000, "user_to_lsp", envelope).unwrap();
+        settlement_id
+    }
+
+    /// One retry pass, and the pay-backs it tried: each reaches the signature check, which keeps failing.
+    async fn retry_pay_backs(mgr: &mut StableChannelManager, fake: &FakeLdkServer) -> std::collections::HashSet<String> {
+        mgr.retry_pending_signed_stability(fake, 110_000.0).await;
+        fake.verify_calls
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|call| serde_json::from_slice::<serde_json::Value>(&call.message).unwrap()["settlement_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn pay_backs_that_keep_failing_do_not_starve_the_ones_behind_them() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let mut mgr = manager_at_par_for_signed_stability().await;
+        let fake = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true)]);
+        *fake.verify_failure.lock().unwrap() = Some(LdkServerErrorCode::InternalServerError);
+        let all: std::collections::HashSet<String> = (1..=33).map(|n| register_pay_back(&mgr, n)).collect();
+        let first = retry_pay_backs(&mut mgr, &fake).await;
+        assert_eq!(first.len(), 32, "a retry reads a page of 32");
+        let second = retry_pay_backs(&mut mgr, &fake).await;
+        assert_eq!(&first | &second, all, "every pay-back is tried across two retries");
+        let newest = register_pay_back(&mgr, 34);
+        let third = retry_pay_backs(&mut mgr, &fake).await;
+        let fourth = retry_pay_backs(&mut mgr, &fake).await;
+        assert!(third.contains(&newest) || fourth.contains(&newest), "a new pay-back is tried within two retries");
+        assert_eq!(mgr.db.inbound_stability_settlement_state(&newest).unwrap().as_deref(), Some("pending"), "a failed check leaves it to retry");
     }
 
     #[tokio::test]
