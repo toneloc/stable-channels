@@ -3596,7 +3596,7 @@ class AppState(private val context: Context) : ViewModel() {
             val paymentRowId = pendingSplice?.paymentRowId
             isSweeping = false
             pendingSplice = null
-            databaseService?.failPendingSplice(paymentRowId)
+            databaseService?.discardPendingSpliceStart(paymentRowId)
             _statusMessage.value = ""
         }
     }
@@ -5705,9 +5705,7 @@ class AppState(private val context: Context) : ViewModel() {
                 ),
             )
         } catch (e: Exception) {
-            isSweeping = false
-            pendingSplice = null
-            db.failPendingSplice(paymentRowId)
+            cancelPendingSpliceStart()
             _statusMessage.value = "Sweep failed: ${e.message}"
             AuditService.log("SWEEP_FAILED", mapOf("error" to (e.message ?: "")))
             return

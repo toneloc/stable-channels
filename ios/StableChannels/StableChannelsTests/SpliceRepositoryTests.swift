@@ -833,4 +833,50 @@ final class SpliceFailureRecoveryTests: XCTestCase {
         app.runStabilityCheck()
         XCTAssertFalse(app.isSweeping)
     }
+
+    func testStartLockedSpliceThrowDiscardsUnstartedRowFromHistory() throws {
+        try app.beginSpliceOut(amountSats: 50_000, address: "bc1qtest", channel: channel)
+        XCTAssertEqual(try db.paymentRepo.getRecentPayments(limit: 10).count, 1)
+
+        enum Boom: Error { case rejected }
+        XCTAssertThrowsError(try app.startLockedSplice { throw Boom.rejected })
+
+        XCTAssertFalse(app.isSweeping)
+        XCTAssertNil(app.pendingSplice)
+        XCTAssertTrue(try db.paymentRepo.getRecentPayments(limit: 10).isEmpty)
+        let opCount = try db.rawSQL.query("SELECT COUNT(*) FROM splice_operations").first?.int64(0)
+        XCTAssertEqual(opCount, 0)
+        XCTAssertFalse(SpliceStartService(spliceRepo: db.spliceRepo).failed(rowId: nil))
+    }
+
+    func testDiscardPendingSpliceStartKeepsNegotiatedClaimedOrLspHeldRows() throws {
+        let now = Date(timeIntervalSince1970: 2_000_000)
+
+        try beginNegotiatedSplice()
+        let negotiatedId = try XCTUnwrap(db.paymentRepo.getRecentPayments(limit: 10).first?.id)
+        XCTAssertFalse(db.spliceRepo.discardPendingSpliceStart(rowId: negotiatedId, now: now))
+        XCTAssertEqual(try rowStatus(negotiatedId), "pending")
+
+        let eventClaimedId = try recordLeftoverSpliceOut()
+        try db.rawSQL.execute(
+            "INSERT INTO splice_events (event_key, event_type, user_channel_id, channel_id, payment_row_id) VALUES (?, ?, ?, ?, ?)",
+            params: [
+                .text("negotiated:7:channel:tx"), .text("negotiated"),
+                .text("7"), .text("channel"), .integer(eventClaimedId)
+            ]
+        )
+        XCTAssertFalse(db.spliceRepo.discardPendingSpliceStart(rowId: eventClaimedId, now: now))
+        XCTAssertEqual(try rowStatus(eventClaimedId), "pending")
+
+        // Retire the earlier NULL-txid row so recordEvent(..., lspSplice: true) tracks lspHeldId cleanly.
+        try db.rawSQL.execute("UPDATE payments SET status = 'failed' WHERE id = ?", params: [.integer(eventClaimedId)])
+        let lspHeldId = try recordLeftoverSpliceOut()
+        let lspTxid = String(repeating: "cd", count: 32)
+        try db.spliceRepo.recordEvent(SpliceEventReceipt(
+            kind: .negotiated, userChannelId: "7", channelId: "channel",
+            identityTxid: lspTxid, funding: OutPoint(txid: lspTxid, vout: 0), channelValueSats: 100_000
+        ), lspSplice: true, now: now)
+        XCTAssertFalse(db.spliceRepo.discardPendingSpliceStart(rowId: lspHeldId, now: now))
+        XCTAssertEqual(try rowStatus(lspHeldId), "pending")
+    }
 }
