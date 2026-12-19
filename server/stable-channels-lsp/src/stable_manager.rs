@@ -588,6 +588,17 @@ impl StableChannelManager {
         }
     }
 
+    /// As `persist_pending_book_updates`, but no save starts once `deadline` has passed.
+    pub(crate) fn persist_pending_book_updates_until(&mut self, deadline: tokio::time::Instant) {
+        let updates: Vec<_> = self.pending_book_updates.keys().copied().collect();
+        for uid in updates {
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            self.persist_pending_book_update(uid);
+        }
+    }
+
     fn persist_pending_book_update(&mut self, uid: u128) -> bool {
         let Some(pending) = self.pending_book_updates.get(&uid).cloned() else {
             return true;

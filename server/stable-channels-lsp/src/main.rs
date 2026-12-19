@@ -288,19 +288,22 @@ async fn stop_after_signal<'a>(
     let signalled = tokio::time::Instant::now();
     info!("{} received; stopping, with up to {:?} for work in progress", signal, shutdown::SHUTDOWN_BUDGET);
     state.shutdown.begin();
-    let (outcome, held) = shutdown::drain(signalled + shutdown::SHUTDOWN_BUDGET, http, &state.shutdown, served, workers, &state.stable_manager).await;
+    let deadline = signalled + shutdown::SHUTDOWN_BUDGET;
+    let (outcome, held) = shutdown::drain(deadline, http, &state.shutdown, served, workers, &state.stable_manager).await;
+    // Logged first, so a supervisor's kill during the saves below can't hide why the stop ran long.
+    let code = shutdown::exit_code(&outcome, signalled.elapsed());
     // Past the budget the lock is still taken if nothing holds it, so the corrections left are logged and nothing starts under it before the exit.
     let manager = &state.stable_manager;
     let mut held = held.or_else(|| manager.try_lock().ok());
     match held.as_deref_mut() {
         Some(mgr) => {
-            // A book write that failed, such as a tick's backstop, gets one more try, as at an event's lock; it only writes.
-            mgr.persist_pending_book_updates();
+            // A book write that failed, such as a tick's backstop, gets one more try within the budget, as at an event's lock; past it the restart's backstop finds the shortfall again.
+            mgr.persist_pending_book_updates_until(deadline);
             mgr.report_unfinished_at_exit();
         },
         None => warn!("exiting while work in progress still holds the manager lock, so corrections it left unsaved can't be counted"),
     }
-    (shutdown::exit_code(&outcome, signalled.elapsed()), held)
+    (code, held)
 }
 
 /// Every route behind the session layer, by name, with its handler; each name needs an entry in the permission table.
@@ -1157,6 +1160,36 @@ mod tests {
         let mgr = held.expect("the lock is taken for the exit");
         assert!(mgr.unsaved_book_updates().is_empty(), "saved at the exit, so the restart starts from it");
         assert_eq!(crate::stable_manager::tests::saved_target_and_backing(&mgr, uid).1, corrected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_past_the_budget_logs_why_first_and_starts_no_book_save() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = offline_state_before_logins(dir.path(), &FakeLdk::new());
+        let mut mgr = crate::stable_manager::tests::make_manager();
+        crate::stable_manager::tests::seed_persisted_save_test_channel(&mut mgr, 10.0);
+        stable_channels::audit::set_audit_ledger(stable_channels::db::Database::open(mgr.data_dir()).unwrap());
+        crate::stable_manager::tests::leave_unsaved_correction(&mut mgr);
+        let uid = crate::stable_manager::tests::USER_CHANNEL_ID_DECIMAL;
+        let saved = crate::stable_manager::tests::saved_target_and_backing(&mgr, uid).1;
+        state.stable_manager = Arc::new(tokio::sync::Mutex::new(mgr));
+        let (logs, _logging) = capture_logs();
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(std::future::pending::<()>());
+        let (code, held) = shutdown::tests::within_real_time(
+            Duration::from_secs(30),
+            stop_after_signal("SIGTERM", &state, &axum_server::Handle::new(), async { true }, &mut workers),
+        )
+        .await;
+        assert_eq!(code, 1);
+        let mgr = held.expect("nothing held the lock at the budget, so it is taken for the exit");
+        assert_eq!(mgr.unsaved_book_updates().len(), 1, "no save starts past the budget");
+        assert_eq!(crate::stable_manager::tests::saved_target_and_backing(&mgr, uid).1, saved);
+        let printed = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let exceeded = printed.find("SHUTDOWN_BUDGET_EXCEEDED").expect(&printed);
+        let left = printed.find("1 book correction(s) unsaved").expect(&printed);
+        assert!(exceeded < left, "why the stop ran long is logged before the exit's work: {printed}");
     }
 
     #[tokio::test]
