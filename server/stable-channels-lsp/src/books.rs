@@ -47,10 +47,16 @@ pub async fn forwarding_totals(
 /// The longest the books wait on LDK in one tick or one event, so a slow node holds up main's next work by no more than this.
 pub(crate) const BOOKS_READ_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// While a books read has run out, only every this many regular ticks asks LDK anything for the books, so a node that hangs costs the lock nothing on the ticks between.
+pub(crate) const BOOKS_STALLED_PROBE_EVERY: u32 = 5;
+
+/// How long the probe a stalled tick makes waits on one page of the totals; once LDK answers, even with an error, the step runs.
+pub(crate) const BOOKS_STALLED_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How old a saved check may grow before a check that changed nothing writes its time again, so readers can tell books that are no longer checked; the GUI shows books unchecked for three of these as not checked.
 pub(crate) const BOOKS_CHECK_REFRESH_MS: i64 = 10 * 60 * 1000;
 
-/// The books-only LDK reads, each made only after main's writes for the same step: each is cut off at its budget, and once one runs out the reads an event makes are skipped until a tick's read succeeds, whose catch-up books the counted forwards from the totals. A clone shares the same state.
+/// The books-only LDK reads, each made only after main's writes for the same step: each is cut off at its budget, and once one runs out the reads an event makes are skipped, and a tick's books step runs only after a short probe LDK answers, every few ticks, until a tick's read succeeds, whose catch-up books the counted forwards from the totals. A clone shares the same state.
 #[derive(Default, Clone)]
 pub(crate) struct BooksReads {
     ran_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -210,17 +216,22 @@ pub(crate) struct Explained {
     pub above: bool,
 }
 
+/// How far `a` stands above `b`, or 0 when it does not; the books may be below zero, so figures are weighed signed.
+pub(crate) fn msat_above(a: i128, b: i128) -> u64 {
+    u64::try_from((a - b).max(0)).unwrap_or(u64::MAX)
+}
+
 /// Whether the books stand above the live balance, and whether the backing stands above both: each is a gap below.
-pub(crate) fn gaps_below(booked_msat: u64, live: LiveUserBalance, backing_msat: u64) -> (bool, bool) {
+pub(crate) fn gaps_below(booked_msat: i64, live: LiveUserBalance, backing_msat: u64) -> (bool, bool) {
     let tol = BOOKS_TOLERANCE_MSAT;
-    let books_above_live = booked_msat > live.high_msat.saturating_add(tol);
-    let backing_above_books = backing_msat > booked_msat.max(live.high_msat).saturating_add(tol);
+    let books_above_live = msat_above(booked_msat.into(), live.high_msat.into()) > tol;
+    let backing_above_books = msat_above(backing_msat.into(), i128::from(booked_msat).max(live.high_msat.into())) > tol;
     (books_above_live, backing_above_books)
 }
 
 /// One tick's check of the books, and of the backing they must hold (None when not checked), against the live balance.
 pub(crate) fn check_books(
-    booked_msat: u64,
+    booked_msat: i64,
     live: LiveUserBalance,
     backing_msat: u64,
     explained: Explained,
@@ -230,7 +241,7 @@ pub(crate) fn check_books(
     let tol = BOOKS_TOLERANCE_MSAT;
     let (books_above_live, backing_above_books) = gaps_below(booked_msat, live, backing_msat);
     let below = books_above_live || backing_above_books;
-    let above = !below && live.low_msat > booked_msat.saturating_add(tol);
+    let above = !below && msat_above(live.low_msat.into(), booked_msat.into()) > tol;
     let direction = if below {
         Some(GapDirection::Below)
     } else if above {
@@ -260,8 +271,8 @@ pub(crate) fn check_books(
     // A pause lasts while its gap keeps its direction, or one that cannot be read, whether or not a sighting counts.
     let still_paused = prev.state == CheckState::Paused && direction.is_some() && prev.direction.is_none_or(|prev| Some(prev) == direction);
 
-    let balance_gap_msat = booked_msat.saturating_sub(live.high_msat);
-    let backing_gap_msat = backing_msat.saturating_sub(booked_msat.max(live.high_msat));
+    let balance_gap_msat = msat_above(booked_msat.into(), live.high_msat.into());
+    let backing_gap_msat = msat_above(backing_msat.into(), i128::from(booked_msat).max(live.high_msat.into()));
     // A gap names the side its figure comes from.
     let gap_kind = direction.map(|direction| match direction {
         GapDirection::Below if backing_gap_msat > balance_gap_msat => GapKind::Backing,
@@ -272,7 +283,7 @@ pub(crate) fn check_books(
         Some(direction) => {
             let gap = match direction {
                 GapDirection::Below => balance_gap_msat.max(backing_gap_msat),
-                GapDirection::Above => live.low_msat.saturating_sub(booked_msat),
+                GapDirection::Above => msat_above(live.low_msat.into(), booked_msat.into()),
             };
             if still_paused || counts && sightings >= BOOKS_SIGHTINGS_TO_PAUSE {
                 // Money above the books that lasts is paused on like a gap below, since nothing proves what it is.
@@ -306,9 +317,10 @@ pub(crate) fn check_books(
 /// Sats by which native from the books may differ from the stored native before the shadow log names it.
 pub(crate) const BOOKS_NATIVE_TOLERANCE_SATS: u64 = 5;
 
-/// The books a check compares with the live balance: forwards still waiting in the inbox have already left or reached it.
-pub(crate) fn booked_with_queued(booked_msat: u64, queued: ForwardCursor) -> u64 {
-    booked_msat.saturating_sub(queued.spent_msat).saturating_add(queued.received_msat)
+/// The books a check compares with the live balance: forwards still waiting in the inbox have already left or reached it, so a queued spend may take them below zero.
+pub(crate) fn booked_with_queued(booked_msat: i64, queued: ForwardCursor) -> i64 {
+    let with_queued = i128::from(booked_msat) - i128::from(queued.spent_msat) + i128::from(queued.received_msat);
+    with_queued.clamp(i64::MIN.into(), i64::MAX.into()) as i64
 }
 
 /// `detail` with every field of the object `figures` added.
@@ -341,9 +353,9 @@ pub(crate) fn transition_row(
     }
 }
 
-/// Native from the books and its distance from the stored native, when that is beyond the tolerance.
-pub(crate) fn native_difference(booked_msat: u64, backing_sats: u64, native_sats: u64) -> Option<(u64, u64)> {
-    let booked_native_sats = (booked_msat / 1000).saturating_sub(backing_sats);
+/// Native from the books and its distance from the stored native, when that is beyond the tolerance; books below the backing hold no native.
+pub(crate) fn native_difference(booked_msat: i64, backing_sats: u64, native_sats: u64) -> Option<(u64, u64)> {
+    let booked_native_sats = msat_above(booked_msat.into(), i128::from(backing_sats) * 1000) / 1000;
     let difference_sats = booked_native_sats.abs_diff(native_sats);
     (difference_sats > BOOKS_NATIVE_TOLERANCE_SATS).then_some((booked_native_sats, difference_sats))
 }
@@ -376,14 +388,23 @@ fn moved_by(moved_msat: u64, delta_msat: u64, on_the_way_msat: u64) -> bool {
         && moved_msat <= delta_msat.saturating_add(SPLICE_ALLOWANCE_MSAT).saturating_add(on_the_way_msat)
 }
 
+/// The books a splice is weighed against: without the gap the operator kept, and with money the check last read above them while no booking has moved them since, so the user's side is weighed at what the channel held; books below zero keep their signed figure.
+pub(crate) fn splice_weighed_msat(booked_msat: i64, check: &BooksCheck) -> i64 {
+    match check.direction {
+        Some(GapDirection::Above) if check.booked_msat == Some(booked_msat) => booked_msat.saturating_add(i64::try_from(check.gap_msat).unwrap_or(i64::MAX)),
+        // A booking since the check may have taken in its gap, so the books are weighed as they stand; a change that then does not fit is left unattributed.
+        _ => booked_msat,
+    }
+}
+
 /// Whether the user's listed side fell from the books by about a splice-out of `delta_msat`, as `moved_by` weighs it.
-pub(crate) fn user_side_fell_by(booked_before_msat: u64, live_user_msat: u64, delta_msat: u64, on_the_way_msat: u64) -> bool {
-    moved_by(booked_before_msat.saturating_sub(live_user_msat), delta_msat, on_the_way_msat)
+pub(crate) fn user_side_fell_by(booked_before_msat: i64, live_user_msat: u64, delta_msat: u64, on_the_way_msat: u64) -> bool {
+    moved_by(msat_above(booked_before_msat.into(), live_user_msat.into()), delta_msat, on_the_way_msat)
 }
 
 /// Whether the user's listed side rose from the books by about a splice-in of `delta_msat`, as `moved_by` weighs it.
-pub(crate) fn user_side_rose_by(booked_before_msat: u64, live_user_msat: u64, delta_msat: u64, on_the_way_msat: u64) -> bool {
-    moved_by(live_user_msat.saturating_sub(booked_before_msat), delta_msat, on_the_way_msat)
+pub(crate) fn user_side_rose_by(booked_before_msat: i64, live_user_msat: u64, delta_msat: u64, on_the_way_msat: u64) -> bool {
+    moved_by(msat_above(live_user_msat.into(), booked_before_msat.into()), delta_msat, on_the_way_msat)
 }
 
 /// Whether a change in channel value of `change_sats` is the LSP's queued splice-in of `queued_sats` alone. In both pins LDK adds that amount plus a drift: BDK's fee less LDK's own estimate (+2 sats in ldk-node's test), and change under its 294-sat P2WPKH dust limit plus that change's fee, which the 1,660-sat splice allowance holds up to about 44 sat/vB: (1,660 - 293 - 2) sats over a 31-vB change output.
@@ -393,8 +414,8 @@ pub(crate) fn lsp_splice_in_alone(change_sats: i64, queued_sats: u64) -> bool {
 }
 
 /// Whether the user's listed side neither fell from the books at its highest (`live_high_msat`) nor rose from them at its lowest (`live_low_msat`) by more than the splice allowance.
-pub(crate) fn user_side_held_still(booked_before_msat: u64, live_low_msat: u64, live_high_msat: u64) -> bool {
-    booked_before_msat.saturating_sub(live_high_msat) <= SPLICE_ALLOWANCE_MSAT && live_low_msat.saturating_sub(booked_before_msat) <= SPLICE_ALLOWANCE_MSAT
+pub(crate) fn user_side_held_still(booked_before_msat: i64, live_low_msat: u64, live_high_msat: u64) -> bool {
+    msat_above(booked_before_msat.into(), live_high_msat.into()) <= SPLICE_ALLOWANCE_MSAT && msat_above(live_low_msat.into(), booked_before_msat.into()) <= SPLICE_ALLOWANCE_MSAT
 }
 
 /// Whether LDK's totals for a channel are behind the cursor on either side, as after its store was restored; a channel with no record counts from zero.
@@ -985,7 +1006,29 @@ mod tests {
     #[test]
     fn the_check_counts_forwards_waiting_in_the_inbox() {
         assert_eq!(booked_with_queued(50_000_000, cur(2_000_500, 1, 700_000, 1)), 48_699_500);
-        assert_eq!(booked_with_queued(1_000, cur(2_000_500, 1, 0, 0)), 0, "never below zero");
+        assert_eq!(booked_with_queued(1_000, cur(2_000_500, 1, 0, 0)), -1_999_500, "a queued spend may take the books below zero");
+        assert_eq!(booked_with_queued(-1_999_500, cur(0, 0, 2_000_500, 1)), 1_000, "and a queued receipt nets against it");
         assert_eq!(booked_with_queued(50_000_000, ForwardCursor::default()), 50_000_000);
+    }
+
+    #[test]
+    fn books_below_zero_are_checked_at_their_signed_figure() {
+        // Books 10,000 sats below zero against a user holding nothing, then 10,000 sats: the gap is all of what the books owe.
+        let (c, _) = check_books(-10_000_000, live(0, 0), 0, Explained::default(), &BooksCheck::default(), 1);
+        assert_eq!((c.direction, c.gap_kind, c.gap_msat), (Some(GapDirection::Above), Some(GapKind::Surplus), 10_000_000));
+        let (c, _) = check_books(-10_000_000, live(10_000_000, 10_000_000), 0, Explained::default(), &BooksCheck::default(), 1);
+        assert_eq!(c.gap_msat, 20_000_000);
+        assert_eq!(gaps_below(-10_000_000, live(0, 0), 5_000), (false, false), "the backing is weighed against the live balance, never against books below zero");
+        assert_eq!(native_difference(-10_000_000, 0, 0), None, "books below zero hold no native");
+        // A fall from books below zero is weighed from their signed figure.
+        assert!(user_side_rose_by(-10_000_000, 10_000_000, 20_000_000, 0));
+        assert!(!user_side_fell_by(-10_000_000, 0, 20_000_000, 0));
+        assert!(user_side_held_still(-1_000, 0, 0));
+        assert!(!user_side_held_still(-2_000_000, 0, 0), "a user holding nothing is 2,000 sats above books 2,000 sats below zero");
+        // A splice is weighed at what the channel held when the check read money above books below zero.
+        let above = BooksCheck { direction: Some(GapDirection::Above), gap_msat: 15_000_000, booked_msat: Some(-10_000_000), ..BooksCheck::default() };
+        assert_eq!(splice_weighed_msat(-10_000_000, &above), 5_000_000);
+        assert_eq!(splice_weighed_msat(-4_000_000, &above), -4_000_000, "a booking since the check weighs the books as they stand");
+        assert_eq!(splice_weighed_msat(-10_000_000, &BooksCheck { direction: Some(GapDirection::Below), ..above.clone() }), -10_000_000);
     }
 }

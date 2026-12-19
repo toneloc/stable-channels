@@ -824,6 +824,8 @@ pub struct StableChannelManager {
     pub(crate) books_reads: crate::books::BooksReads,
     /// Set by a regular tick's plan that ran through, and taken by the books' part of that tick.
     books_due: bool,
+    /// Stalled regular ticks since the last stall ended, so only every few of them probe LDK; the step's totals read that ends a stall sets it back to 0.
+    books_stalled_ticks: u32,
     /// When each alarm for a top-up that keeps waiting was last raised, by (payment id, alarm), so it repeats daily and not every tick.
     top_up_alarms: std::collections::HashMap<(String, &'static str), i64>,
     /// Whether the last pass over the top-ups on the way could not read them or could not ask the node about one of them.
@@ -1580,6 +1582,7 @@ impl StableChannelManager {
             books_lookups_spent_by: None,
             books_reads: crate::books::BooksReads::default(),
             books_due: false,
+            books_stalled_ticks: 0,
             top_up_alarms: std::collections::HashMap::new(),
             top_up_lookup_failed: false,
             top_ups_unresolved: Vec::new(),
@@ -3931,6 +3934,10 @@ impl StableChannelManager {
             self.books_waiting_ticks.clear();
             return;
         }
+        // While LDK's reads hang, a tick costs the lock no more than a short probe, and only every few ticks; once a probe is answered the step runs, and its totals read ends the stall.
+        if self.books_reads.stalled() && !self.books_stall_probe(ldk).await {
+            return;
+        }
         let deadline = self.books_reads.deadline();
         // The listing shows LDK as it stood at some time during the call, so it counts from the call's start.
         let listed_at_ms = Self::unix_time_ms();
@@ -3962,6 +3969,22 @@ impl StableChannelManager {
         };
         let held_msat = in_flight.as_ref().map(|(held, paying)| (held, paying));
         self.run_books_pass(ldk, deadline, listed_at_ms, &channels, held_msat, top_ups_in_flight.as_ref()).await;
+    }
+
+    /// Whether a tick's books step may run while the books' reads are stalled: only every `BOOKS_STALLED_PROBE_EVERY`th stalled tick asks LDK for one page of the totals, within `BOOKS_STALLED_PROBE_BUDGET`, and the step runs once LDK answers, whose own totals read ends the stall and starts the count again. Skipping a step refuses nothing, as the catch-up books from the totals later.
+    async fn books_stall_probe(&mut self, ldk: &dyn LdkServerCalls) -> bool {
+        let turn = self.books_stalled_ticks;
+        self.books_stalled_ticks = turn.wrapping_add(1);
+        if turn % crate::books::BOOKS_STALLED_PROBE_EVERY != 0 {
+            return false;
+        }
+        let probe = ldk.list_channel_forwarding_stats(ListChannelForwardingStatsRequest { page_token: None });
+        if tokio::time::timeout(crate::books::BOOKS_STALLED_PROBE_BUDGET, probe).await.is_err() {
+            books_read_unanswered("list_channel_forwarding_stats", "stats", &LdkServerError::new(LdkServerErrorCode::InternalError, "the books' stall probe ran out"));
+            return false;
+        }
+        // An answer here does not end the stall, as another read may still hang, so the count runs on until the step's totals read ends it.
+        true
     }
 
     /// Anchors, catches up and checks each stable channel's books against the channel reads just made, the listing at `listed_at_ms`, and logs where they disagree; it writes books rows and log lines only and moves no money. LDK's totals are read after those reads, by `deadline`.
@@ -3996,6 +4019,8 @@ impl StableChannelManager {
         let totals_after = match self.books_reads.within(deadline, crate::books::forwarding_totals(ldk)).await {
             Ok(totals) => {
                 self.books_reads.tick_read_succeeded();
+                // The stall is over, so the next one probes at its first tick.
+                self.books_stalled_ticks = 0;
                 totals
             }
             Err(e) => {
@@ -4223,7 +4248,7 @@ impl StableChannelManager {
             });
             if backing_above_books {
                 figures["backing_msat"] = serde_json::json!(backing_msat);
-                figures["backing_gap_msat"] = serde_json::json!(backing_msat.saturating_sub(checked_msat.max(live.high_msat)));
+                figures["backing_gap_msat"] = serde_json::json!(crate::books::msat_above(backing_msat.into(), i128::from(checked_msat).max(live.high_msat.into())));
             }
             let seen = crate::books::DisagreementContext {
                 top_up_on_the_way,
@@ -4789,14 +4814,7 @@ impl StableChannelManager {
             let low_msat = crate::books::live_user_balance(c, held_msat).low_msat.saturating_sub(unbooked_received_msat);
             Some((low_msat, high_msat, weighing.on_the_way_msat, unbooked_spent_msat, unbooked_received_msat))
         };
-        // The books are weighed without the gap the operator kept, and with money the check last read above them while no booking has moved them since, so the user's side is weighed at what the channel held.
-        let check_current = books.check.booked_msat == Some(books.booked_user_msat);
-        let weighed_msat = match books.check.direction {
-            Some(GapDirection::Above) if check_current => books.booked_user_msat.saturating_add(books.check.gap_msat),
-            // A booking since the check may have taken in its gap, so the books are weighed as they stand; a change that then does not fit is left unattributed.
-            Some(GapDirection::Above) => books.booked_user_msat,
-            _ => books.booked_user_msat,
-        };
+        let weighed_msat = crate::books::splice_weighed_msat(books.booked_user_msat, &books.check);
         // While the check reads a lasting gap below, or one whose side is unknown, a change no record names is left with it.
         let paused_below = books.check.state == CheckState::Paused && books.check.direction != Some(GapDirection::Above);
         let (made_by, delta_msat) = match (lsp_part, counted) {
@@ -10848,7 +10866,7 @@ pub(crate) mod tests {
     }
 
     // The channel's booked balance, the state of its books check and the gap the check holds, in msat.
-    fn books_state(mgr: &StableChannelManager) -> (u64, CheckState, u64) {
+    fn books_state(mgr: &StableChannelManager) -> (i64, CheckState, u64) {
         let books = mgr.db.booked_balance(mgr.stable_channels[0].user_channel_id).unwrap().expect("the channel has books");
         (books.booked_user_msat, books.check.state, books.check.gap_msat)
     }
@@ -15399,6 +15417,11 @@ pub(crate) mod tests {
             mgr.db.booked_balance(UID).unwrap()
         }
 
+        /// A balance in msat as the signed books hold it.
+        fn signed(msat: u64) -> i64 {
+            i64::try_from(msat).unwrap()
+        }
+
         pub(crate) fn ledger_rows(mgr: &StableChannelManager, event_type: &str) -> Vec<serde_json::Value> {
             let conn = save_test_connection(mgr);
             let mut stmt = conn.prepare("SELECT detail_json FROM ledger_events WHERE event_type = ?1 ORDER BY id").unwrap();
@@ -15429,7 +15452,7 @@ pub(crate) mod tests {
             ticks(&mut mgr, &fake, 1).await;
             let books = booked(&mgr).expect("anchored at the second tick");
             assert_eq!(books.channel_id, CHANNEL_ID_HEX);
-            assert_eq!(books.booked_user_msat, 49_000_000 + RESERVE_SATS * 1000, "the user's spendable balance and the reserve LDK holds for them");
+            assert_eq!(books.booked_user_msat, signed(49_000_000 + RESERVE_SATS * 1000), "the user's spendable balance and the reserve LDK holds for them");
             assert_eq!(books.channel_value_sats, 100_000);
             assert_eq!(books.cursor, cursor_so_far(), "the cursor starts at LDK's totals for this channel");
             ticks(&mut mgr, &fake, 2).await;
@@ -15585,7 +15608,7 @@ pub(crate) mod tests {
             syncs_delivered(&mut mgr, &fake).await;
             ticks(&mut mgr, &fake, 2).await;
             let books = booked(&mgr).expect("anchored once the balance can be read");
-            assert_eq!(books.booked_user_msat, 20_000_000 + RESERVE_SATS * 1000);
+            assert_eq!(books.booked_user_msat, signed(20_000_000 + RESERVE_SATS * 1000));
         }
 
         #[tokio::test]
@@ -16345,7 +16368,7 @@ pub(crate) mod tests {
             assert_eq!(mgr.stable_channels[0].expected_usd.0, 60.0);
             let trade_fee = |id: &str, msat: u64| (serde_json::json!("trade_fee"), serde_json::json!(id), serde_json::json!(-(msat as i64)));
             assert_eq!(booked_as(&mgr), vec![trade_fee(accepted_id, fee), trade_fee(rejected_id, 1), trade_fee(old_format_id, fee)]);
-            assert_eq!(booked(&mgr).unwrap().booked_user_msat, 299_900_000 - 2 * fee - 1);
+            assert_eq!(booked(&mgr).unwrap().booked_user_msat, signed(299_900_000 - 2 * fee - 1));
         }
 
         #[tokio::test]
@@ -16666,7 +16689,7 @@ pub(crate) mod tests {
                     inbox.finish(id).unwrap();
                     ticks(&mut mgr, &fake, 2).await;
                     let books = booked(&mgr).unwrap();
-                    assert_eq!((books.booked_user_msat, books.channel_value_sats, books.check.state), (user_msat, 80_000, CheckState::Ok), "{made_by} {by_tick}");
+                    assert_eq!((books.booked_user_msat, books.channel_value_sats, books.check.state), (signed(user_msat), 80_000, CheckState::Ok), "{made_by} {by_tick}");
                     assert!(ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH").is_empty(), "{made_by} {by_tick}");
                     assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").len(), 2, "{made_by} {by_tick}");
                 }
@@ -17121,7 +17144,7 @@ pub(crate) mod tests {
             assert_eq!(booked_as, expected.into_iter().map(|(reason, delta)| (serde_json::json!(reason), serde_json::json!(delta))).collect::<Vec<_>>());
             let books = booked(&mgr).unwrap();
             let live = crate::books::live_user_balance(&fake.channels.lock().unwrap()[0], 0);
-            assert_eq!((books.booked_user_msat, live.low_msat, live.high_msat), (user_msat, user_msat, user_msat));
+            assert_eq!((books.booked_user_msat, live.low_msat, live.high_msat), (signed(user_msat), user_msat, user_msat));
             assert_eq!((books.channel_value_sats, books.check.state), (80_000, CheckState::Ok));
             assert_eq!(count_events(&events, "BOOKED_BALANCE_DISAGREES"), 0);
             assert!(ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH").is_empty());
@@ -17605,7 +17628,7 @@ pub(crate) mod tests {
             assert_eq!(mgr.db.trade_decision_summary(rejected).unwrap().unwrap().outcome, "rejected");
             let evidence: Vec<_> = fee_bookings(&mgr).iter().map(|row| row["evidence"].clone()).collect();
             assert_eq!(evidence, [accepted, rejected, undecidable].map(|id| serde_json::json!(id)), "one booking each");
-            assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000 - fee - 100_000);
+            assert_eq!(booked(&mgr).unwrap().booked_user_msat, signed(50_000_000 - fee - 100_000));
             // The ticks book none of them again.
             ticks(&mut mgr, &fake, 2).await;
             assert_eq!(fee_bookings(&mgr).len(), 3);
@@ -17954,7 +17977,7 @@ pub(crate) mod tests {
                     (&serde_json::json!("user"), &serde_json::json!(delta_msat), &serde_json::json!(on_the_way_msat)),
                     "{second_channel}"
                 );
-                assert_eq!(booked(&mgr).unwrap().booked_user_msat, books_msat.saturating_add_signed(delta_msat), "{second_channel}");
+                assert_eq!(booked(&mgr).unwrap().booked_user_msat, books_msat + delta_msat, "{second_channel}");
             }
         }
 
@@ -18167,6 +18190,113 @@ pub(crate) mod tests {
         async fn a_books_read_runs_out(mgr: &StableChannelManager) {
             let reads = &mgr.books_reads;
             assert!(reads.within(reads.deadline(), std::future::pending::<Result<(), ldk_server_client::error::LdkServerError>>()).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn a_spend_beyond_books_that_missed_a_receipt_is_kept_below_zero_so_the_receipts_catch_up_lands_them_on_the_balance() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (mut mgr, fake, _inbox) = fixture(10.0).await;
+            anchor(&mut mgr, &fake).await;
+            assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000);
+            // A receipt of 20,000 sats with a 2,600 msat fee that LDK counts, whose event finds no totals because LDK's stats read fails.
+            *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 7_350_000, 3, 24_125_500, 3), totals(ROUTING_CHANNEL_HEX, 24_129_700, 3, 7_342_650, 3)];
+            user_holds(&fake, 70_000_000);
+            fake.stats_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+            forwarded(&mut mgr, &fake, OTHER_USER_CHANNEL_ID_DECIMAL, ROUTING_CHANNEL_HEX, Some(USER_CHANNEL_ID_DECIMAL), CHANNEL_ID_HEX, 20_000_000, 2_600).await;
+            fake.stats_fail.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000, "the receipt is left to the catch-up");
+            // Before the next tick, a spend of 60,000 sats out of the user books in full and takes the books below zero.
+            *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 67_350_000, 4, 24_125_500, 3), totals(ROUTING_CHANNEL_HEX, 24_129_700, 3, 67_341_650, 4)];
+            user_holds(&fake, 10_000_000);
+            forwarded(&mut mgr, &fake, USER_CHANNEL_ID_DECIMAL, CHANNEL_ID_HEX, None, ROUTING_CHANNEL_HEX, 59_999_000, 1_000).await;
+            assert_eq!(booked(&mgr).unwrap().booked_user_msat, -10_000_000);
+            // The tick's catch-up books the receipt, and the books land on what the user holds.
+            ticks(&mut mgr, &fake, 1).await;
+            let books = booked(&mgr).unwrap();
+            assert_eq!((books.booked_user_msat, books.check.state, books.check.direction), (10_000_000, CheckState::Ok, None));
+            let rows = ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED");
+            let afters: Vec<&serde_json::Value> = rows.iter().map(|row| &row["booked_after_msat"]).collect();
+            assert_eq!(afters, [&serde_json::json!(-10_000_000), &serde_json::json!(10_000_000)]);
+        }
+
+        #[tokio::test]
+        async fn a_stalled_tick_holds_the_lock_only_for_a_short_probe_every_few_ticks_and_a_probe_ldk_answers_ends_the_stall() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            tokio::time::pause();
+            let (mut mgr, fake, _inbox) = fixture(10.0).await;
+            anchor(&mut mgr, &fake).await;
+            // A forward of 10,000 msat out of the user with a 500 msat fee that LDK counted, whose event never comes, while its totals reads hang.
+            *fake.forwarding_stats.lock().unwrap() = totals_after_a_forward_out();
+            user_holds(&fake, 50_000_000 - 10_500);
+            *fake.stats_delay.lock().unwrap() = Some(std::time::Duration::from_secs(3_600));
+            fake.calls.lock().unwrap().clear();
+            let stats_asked = |fake: &FakeLdkServer| fake.calls.lock().unwrap().iter().filter(|call| call.ends_with("_forwarding_stats")).count();
+            // The time the books' part of each tick holds the lock for.
+            let mut held = Vec::new();
+            let every = crate::books::BOOKS_STALLED_PROBE_EVERY as usize;
+            for _ in 0..2 * every {
+                mgr.run_tick_plan(&fake, 100_000.0, TickScope::All).await;
+                let started = tokio::time::Instant::now();
+                mgr.run_books_tick(&fake).await;
+                held.push(started.elapsed());
+            }
+            // The tick that finds the stall waits its budget; after it, a probe every few ticks waits a short budget, and the ticks between ask LDK nothing.
+            assert!(held[0] >= crate::books::BOOKS_READ_BUDGET, "{held:?}");
+            assert!(mgr.books_reads.stalled());
+            let probes: Vec<usize> = (1..held.len()).filter(|tick| !held[*tick].is_zero()).collect();
+            assert_eq!(probes, [1, 1 + every], "{held:?}");
+            // The paused clock's timers fire a millisecond late.
+            assert!(held[1..].iter().all(|held| *held <= crate::books::BOOKS_STALLED_PROBE_BUDGET + std::time::Duration::from_millis(1)), "{held:?}");
+            assert_eq!(stats_asked(&fake), 1 + probes.len(), "one totals read that ran out, then one probe each");
+            assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000, "nothing is booked while stalled");
+            // LDK answers again: a tick before the next probe's turn still asks nothing, and the answered probe lets the step run, whose totals read ends the stall and books the forward.
+            *fake.stats_delay.lock().unwrap() = None;
+            ticks(&mut mgr, &fake, 1).await;
+            assert!(mgr.books_reads.stalled() && stats_asked(&fake) == 1 + probes.len(), "no probe before its turn");
+            ticks(&mut mgr, &fake, 1).await;
+            assert!(!mgr.books_reads.stalled());
+            let books = booked(&mgr).unwrap();
+            assert_eq!((books.booked_user_msat, books.check.state), (50_000_000 - 10_500, CheckState::Ok));
+        }
+
+        #[tokio::test]
+        async fn a_stall_in_a_read_besides_the_totals_backs_off_though_its_probes_are_answered_and_the_count_starts_again_once_it_ends() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            tokio::time::pause();
+            let (mut mgr, fake, _inbox) = fixture(10.0).await;
+            anchor(&mut mgr, &fake).await;
+            let listings = |fake: &FakeLdkServer| fake.calls.lock().unwrap().iter().filter(|call| **call == "list_channels").count();
+            // The books' own listing hangs while the totals answer, so each probe is answered and the step behind it runs out again.
+            let hang = |fake: &FakeLdkServer| *fake.listing_delay.lock().unwrap() = Some((listings(fake), std::time::Duration::from_secs(3_600)));
+            hang(&fake);
+            let every = crate::books::BOOKS_STALLED_PROBE_EVERY as usize;
+            let mut held = Vec::new();
+            for _ in 0..=2 * every {
+                let started = tokio::time::Instant::now();
+                one_books_pass(&mut mgr, &fake).await;
+                held.push(started.elapsed());
+            }
+            // The step that finds the stall, then one behind a probe every few passes; the passes between ask LDK nothing.
+            let waited: Vec<usize> = (0..held.len()).filter(|pass| !held[*pass].is_zero()).collect();
+            assert_eq!(waited, [0, 1, 1 + every], "{held:?}");
+            assert!(held.iter().all(|held| held.is_zero() || *held >= crate::books::BOOKS_READ_BUDGET), "{held:?}");
+            assert!(mgr.books_reads.stalled());
+            // LDK answers again: the next probe's step reads the totals, which ends the stall.
+            *fake.listing_delay.lock().unwrap() = None;
+            for _ in 0..every {
+                if mgr.books_reads.stalled() {
+                    one_books_pass(&mut mgr, &fake).await;
+                }
+            }
+            assert!(!mgr.books_reads.stalled());
+            // A new stall probes at its first tick, not at the turn the last one reached.
+            hang(&fake);
+            one_books_pass(&mut mgr, &fake).await;
+            assert!(mgr.books_reads.stalled());
+            let before = listings(&fake);
+            let started = tokio::time::Instant::now();
+            one_books_pass(&mut mgr, &fake).await;
+            assert!(started.elapsed() >= crate::books::BOOKS_READ_BUDGET && listings(&fake) == before + 1, "{:?}", started.elapsed());
         }
 
         #[tokio::test]
@@ -18994,6 +19124,11 @@ pub(crate) mod tests {
             forwarded(&mut mgr, &fake, USER_CHANNEL_ID_DECIMAL, CHANNEL_ID_HEX, None, ROUTING_CHANNEL_HEX, 10_000, 500).await;
             assert_eq!(stats_reads(&fake), 0);
             fake.stats_fail.store(false, Ordering::SeqCst);
+            // The stall went on past the answered probe, so the step runs again only at the next probe's turn, whose totals read ends it.
+            for _ in 1..crate::books::BOOKS_STALLED_PROBE_EVERY {
+                one_books_pass(&mut mgr, &fake).await;
+            }
+            assert!(mgr.books_reads.stalled(), "the ticks before the next probe's turn ask nothing");
             one_books_pass(&mut mgr, &fake).await;
             assert!(!mgr.books_reads.stalled());
         }
@@ -20483,12 +20618,12 @@ pub(crate) mod tests {
             let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(10.0).await;
             anchor(&mut mgr, &fake).await;
-            let start = booked(&mgr).unwrap().booked_user_msat;
+            let start = u64::try_from(booked(&mgr).unwrap().booked_user_msat).unwrap();
             // 3,000 sats no record names land on the user's side: the check reads a surplus.
             user_holds(&fake, start + 3_000_000);
             ticks(&mut mgr, &fake, 1).await;
             let check = booked(&mgr).unwrap().check;
-            assert_eq!((check.direction, check.gap_msat, check.booked_msat), (Some(GapDirection::Above), 3_000_000, Some(start)));
+            assert_eq!((check.direction, check.gap_msat, check.booked_msat), (Some(GapDirection::Above), 3_000_000, Some(signed(start))));
             // Two bookings that cancel: a receipt of 3,000 sats, then a counted spend of 3,000 sats; the user's side is back where it started.
             let change = |delta_msat: i64, reason: BookReason, evidence: &str| BookChange {
                 user_channel_id: UID, delta_msat, reason, evidence: evidence.to_owned(), cursor: None, channel_value_sats: None,
@@ -20498,14 +20633,14 @@ pub(crate) mod tests {
             mgr.db.book(&change(-3_000_000, BookReason::ForwardOut, "spend")).unwrap();
             user_holds(&fake, start);
             let books = booked(&mgr).unwrap();
-            assert_eq!((books.booked_user_msat, books.check.booked_msat), (start, None), "the books are back, but not to the check's gap");
+            assert_eq!((books.booked_user_msat, books.check.booked_msat), (signed(start), None), "the books are back, but not to the check's gap");
             // 3,000 sats of the LSP's side leave with no record; the user's side does not move.
             spliced(&fake, 97_000, start, SPLICE_OUT_TXID);
             splice_locked(&mut mgr, &fake, &format!("{SPLICE_OUT_TXID}:1")).await;
             let rows = ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED");
             let last = rows.last().unwrap();
             assert_eq!((last["made_by"].clone(), last["delta_msat"].clone()), (serde_json::json!("unattributed"), serde_json::json!(0)));
-            assert_eq!(booked(&mgr).unwrap().booked_user_msat, start);
+            assert_eq!(booked(&mgr).unwrap().booked_user_msat, signed(start));
         }
 
         #[tokio::test]
@@ -21042,7 +21177,7 @@ pub(crate) mod tests {
                 mgr.handle_trade_payment(&request, Some(payment_id), Some(fee), &fake, 100_000.0).await;
             }
             assert_eq!(booked_as(&mgr), vec![(serde_json::json!("trade_fee"), serde_json::json!(payment_id), serde_json::json!(-(fee as i64)))]);
-            assert_eq!(booked(&mgr).unwrap().booked_user_msat, 299_900_000 - fee);
+            assert_eq!(booked(&mgr).unwrap().booked_user_msat, signed(299_900_000 - fee));
             assert!(refusals(&mgr).is_empty());
         }
 
@@ -21054,7 +21189,7 @@ pub(crate) mod tests {
             let listed = fake.channels.lock().unwrap().clone();
             assert!(mgr.send_sync_message(&fake, UID, CHANNEL_ID_HEX, 50.0, 50_000, COUNTERPARTY_HEX).await);
             let sync_id = latest_send_id(&fake);
-            // A first listing leaves the channel out, as one made while it reconnects can; the second shows it.
+            // A first listing leaves the channel out, as one made while LDK Server restarts can; the second shows it.
             fake.channels.lock().unwrap().clear();
             *fake.channels_after_listing.lock().unwrap() = Some(listed.clone());
             fake.calls.lock().unwrap().clear();

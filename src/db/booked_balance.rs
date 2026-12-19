@@ -101,14 +101,15 @@ pub struct BooksCheck {
     /// Which figure a gap is; None without one, or on a check saved before it was recorded.
     pub gap_kind: Option<GapKind>,
     /// The booked figure this check was made against, so a reader can tell when a booking has moved the books since; None before the first check.
-    pub booked_msat: Option<u64>,
+    pub booked_msat: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookedBalance {
     pub user_channel_id: u128,
     pub channel_id: String,
-    pub booked_user_msat: u64,
+    /// Signed: a debit larger than the books takes them below zero, so the credit a missed event still owes nets against it.
+    pub booked_user_msat: i64,
     pub channel_value_sats: u64,
     pub cursor: ForwardCursor,
     pub check: BooksCheck,
@@ -188,7 +189,7 @@ pub struct BookChange {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BookOutcome {
-    Applied { before_msat: u64, after_msat: u64 },
+    Applied { before_msat: i64, after_msat: i64 },
     /// The evidence was booked or refused before.
     AlreadyBooked,
     /// No open books; a payment a record names is refused for good under its evidence, as the books it could be added to start without it or have closed.
@@ -361,7 +362,7 @@ fn read_row(row: &Row) -> SqliteResult<BookedBalance> {
     Ok(BookedBalance {
         user_channel_id: uid.parse().map_err(|_| corrupt(0, "user_channel_id is not a number"))?,
         channel_id: row.get(1)?,
-        booked_user_msat: to_u64(row.get(2)?),
+        booked_user_msat: row.get(2)?,
         channel_value_sats: to_u64(row.get(3)?),
         cursor: ForwardCursor {
             spent_msat: to_u64(row.get(4)?),
@@ -377,7 +378,7 @@ fn read_row(row: &Row) -> SqliteResult<BookedBalance> {
             sightings: u8::try_from(row.get::<_, i64>(12)?).unwrap_or(u8::MAX),
             checked_at_ms: row.get(13)?,
             gap_kind: row.get::<_, Option<String>>(15)?.as_deref().and_then(GapKind::parse),
-            booked_msat: row.get::<_, Option<i64>>(16)?.map(to_u64),
+            booked_msat: row.get(16)?,
         },
         closed_at: row.get(14)?,
     })
@@ -433,7 +434,7 @@ fn merge_detail(base: &mut serde_json::Value, extra: &serde_json::Value) {
     }
 }
 
-fn open_row(conn: &Connection, uid: &str) -> SqliteResult<Option<(String, u64)>> {
+fn open_row(conn: &Connection, uid: &str) -> SqliteResult<Option<(String, i64)>> {
     if !table_exists(conn)? {
         return Ok(None);
     }
@@ -445,7 +446,7 @@ fn open_row(conn: &Connection, uid: &str) -> SqliteResult<Option<(String, u64)>>
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(row.map(|(channel_id, booked)| (channel_id, to_u64(booked))))
+    Ok(row)
 }
 
 /// The open books of `uid` read with every column, so a table an earlier build created fails here and books nothing; None without the table or an open row.
@@ -587,16 +588,14 @@ fn capture(conn: &Connection, change: &BookChange, refusal: Option<BookOutcome>,
             return Ok((outcome, refuse(conn, change, key, &uid, &channel_id, reason, now_ms)?));
         }
     }
-    let wanted = i128::from(before) + i128::from(change.delta_msat);
-    let after = u64::try_from(wanted.max(0)).unwrap_or(u64::MAX);
-    let clamped = u64::try_from((-wanted).max(0)).unwrap_or(u64::MAX);
+    // Never clamped at zero: the cursor and evidence move on with the change, so a debit the books could not hold is kept below zero, and the credit a missed event still owes nets against it.
+    let after = before.saturating_add(change.delta_msat);
     let mut detail = serde_json::json!({
         "reason": change.reason.as_str(),
         "evidence": change.evidence,
         "delta_msat": change.delta_msat,
         "booked_before_msat": before,
         "booked_after_msat": after,
-        "clamped_msat": clamped,
         "cursor": change.cursor.as_ref().map(cursor_json),
         "channel_value_sats": change.channel_value_sats,
     });
@@ -611,7 +610,7 @@ fn capture(conn: &Connection, change: &BookChange, refusal: Option<BookOutcome>,
         "UPDATE booked_balances SET booked_user_msat = ?2, updated_at_ms = ?3,
              checked_booked_msat = CASE WHEN ?4 THEN NULL ELSE checked_booked_msat END
          WHERE user_channel_id = ?1",
-        params![uid, to_i64(after), now_ms, change.delta_msat != 0],
+        params![uid, after, now_ms, change.delta_msat != 0],
     )?;
     if let Some(cursor) = &change.cursor {
         conn.execute(
@@ -989,7 +988,7 @@ impl Database {
                 check.checked_at_ms,
                 now_ms,
                 check.gap_kind.map(GapKind::as_str),
-                check.booked_msat.map(to_i64)
+                check.booked_msat
             ],
         )?;
         let mut entry = None;
@@ -1275,16 +1274,23 @@ mod tests {
     }
 
     #[test]
-    fn a_spend_beyond_the_books_stops_at_zero() {
+    fn a_spend_beyond_the_books_takes_them_below_zero_and_a_later_credit_nets_against_it() {
         let (_dir, db) = open();
         anchor(&db, 1_000);
         assert_eq!(
             db.book(&change(-5_000, "p1")).unwrap(),
-            BookOutcome::Applied { before_msat: 1_000, after_msat: 0 }
+            BookOutcome::Applied { before_msat: 1_000, after_msat: -4_000 }
         );
         let detail: serde_json::Value = serde_json::from_str(&events(&db, "BOOKED_BALANCE_CHANGED")[0]).unwrap();
-        assert_eq!(detail["clamped_msat"], 4_000);
-        assert_eq!(db.booked_balance(UID).unwrap().unwrap().booked_user_msat, 0);
+        assert_eq!((&detail["booked_before_msat"], &detail["booked_after_msat"]), (&serde_json::json!(1_000), &serde_json::json!(-4_000)));
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().booked_user_msat, -4_000);
+        // The credit a missed event owed comes later, and the books land where the payments put them.
+        assert_eq!(db.book(&change(7_000, "r1")).unwrap(), BookOutcome::Applied { before_msat: -4_000, after_msat: 3_000 });
+        assert_eq!(db.conn.lock().unwrap().execute("UPDATE booked_balances SET booked_user_msat = -2 WHERE user_channel_id = ?1", params![UID.to_string()]).unwrap(), 1);
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().booked_user_msat, -2, "a figure below zero reads back as it was written");
+        db.mark_channel_closed(&UID.to_string()).unwrap();
+        let closed: serde_json::Value = serde_json::from_str(&events(&db, "BOOKED_BALANCE_CLOSED")[0]).unwrap();
+        assert_eq!(closed["booked_user_msat"], -2, "the closing record keeps the signed figure");
     }
 
     #[test]

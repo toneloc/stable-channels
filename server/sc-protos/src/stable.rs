@@ -52,7 +52,7 @@ pub struct StableChannelInfo {
 	/// Unix seconds when the daemon started tracking the channel; 0 when unknown.
 	#[prost(int64, tag = "10")]
 	pub created_at: i64,
-	/// The user's balance by the LSP's books, in sats; None until the books start.
+	/// The user's balance by the LSP's books, in sats, read as 0 while the books are below zero (a spend booked before a missed receipt's catch-up); None until the books start.
 	#[prost(uint64, optional, tag = "11")]
 	pub booked_sats: ::core::option::Option<u64>,
 	/// How the books compare with the live balance: ok, watching or paused (a lasting gap, logged only); None until the books start.

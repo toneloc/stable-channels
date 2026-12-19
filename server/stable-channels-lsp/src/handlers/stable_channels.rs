@@ -43,7 +43,8 @@ fn recent_locations(db: &stable_channels::db::Database, record_ips: bool, node_i
 fn add_books(info: &mut StableChannelInfo, books: Option<&BookedBalance>) {
     let Some(books) = books else { return };
     let check = &books.check;
-    info.booked_sats = Some(books.booked_user_msat / 1000);
+    // Books below zero read as 0 here, while the check's gap is measured from the signed books, so it can pass the live balance.
+    info.booked_sats = Some(u64::try_from(books.booked_user_msat).unwrap_or(0) / 1000);
     info.books_state = Some(check.state.as_str().to_owned());
     info.books_gap_sats = Some(check.gap_msat / 1000);
     info.books_gap_since_ms = check.first_seen_ms;
@@ -244,6 +245,10 @@ mod tests {
         surplus.check.gap_kind = Some(GapKind::Surplus);
         add_books(&mut info, Some(&surplus));
         assert_eq!(info.books_gap_kind.as_deref(), Some("surplus"));
+        // Books below zero show as zero, while the gap is still measured from their signed figure.
+        let owing = BookedBalance { booked_user_msat: -10_000_000, check: BooksCheck { gap_msat: 20_000_000, ..surplus.check.clone() }, ..surplus.clone() };
+        add_books(&mut info, Some(&owing));
+        assert_eq!((info.booked_sats, info.books_gap_sats), (Some(0), Some(20_000)));
         // A check written before the side was recorded names none.
         balance.check.gap_kind = None;
         add_books(&mut info, Some(&balance));
