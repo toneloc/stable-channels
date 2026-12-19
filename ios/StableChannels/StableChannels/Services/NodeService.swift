@@ -306,6 +306,12 @@ class NodeService: AppNodeService {
         // Ensure data directory exists
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
 
+        // ldk-node would start stored monitors without their manager as a fresh node.
+        let storeVerdict = SQLiteLdkStoreInspector(dataDir: dataDir).verdict {
+            AuditService.log("LDK_STORE_CHECK", data: ["result": $0])
+        }
+        if case let .halt(reason) = storeVerdict { throw NodeServiceError.storeIntegrityHalt(reason) }
+
         var config = defaultConfig()
         config.storageDirPath = dataDir.path
         config.network = network
@@ -904,9 +910,9 @@ class NodeService: AppNodeService {
         let filesToDelete = [
             "keys_seed",
             "seed_phrase",
-            "ldk_node_data.sqlite",
-            "ldk_node_data.sqlite-wal",
-            "ldk_node_data.sqlite-shm"
+            LdkDbMaintenance.databaseFilename,
+            LdkDbMaintenance.databaseFilename + "-wal",
+            LdkDbMaintenance.databaseFilename + "-shm"
         ]
         for file in filesToDelete {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(file))
@@ -921,6 +927,7 @@ enum NodeServiceError: LocalizedError {
     case staleLightningSync
     case invalidFeeRate
     case invalidSeedPhrase
+    case storeIntegrityHalt(LdkStoreIntegrity.HaltReason)
 
     var errorDescription: String? {
         switch self {
@@ -930,6 +937,8 @@ enum NodeServiceError: LocalizedError {
         case .staleLightningSync: return "Lightning wallet chain sync is too old to safely pay"
         case .invalidSeedPhrase:
             return "The saved seed phrase is not valid. Restore your wallet from your seed phrase."
+        case let .storeIntegrityHalt(reason):
+            return "The wallet's channel state could not be loaded (\(reason)), so the node did not start."
         case .invalidFeeRate:
             return "Fee rate must be between \(Int(Constants.minAllowedFeeRateSatVb)) and \(Int(Constants.maxAllowedFeeRateSatVb)) sat/vB"
         }

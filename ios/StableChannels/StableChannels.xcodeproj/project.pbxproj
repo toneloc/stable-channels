@@ -119,6 +119,15 @@
 		496DADB730D11FE000FA3885 /* ConfirmationRemovalChecks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496DADB530D11FE000FA3885 /* ConfirmationRemovalChecks.swift */; };
 		496DADB830D11FE000FA3885 /* ConfirmationOutcomeResolution.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496DADB430D11FE000FA3885 /* ConfirmationOutcomeResolution.swift */; };
 		496DADB930D11FE000FA3885 /* ConfirmationRevalidation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496DADB630D11FE000FA3885 /* ConfirmationRevalidation.swift */; };
+		496DE66030D3C9E700DE5FF8 /* StartFailureViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496DE65F30D3C9E700DE5FF8 /* StartFailureViews.swift */; };
+		496DE66130D3C9E700DE5FF8 /* NodeStartFailureHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496DE65E30D3C9E700DE5FF8 /* NodeStartFailureHandler.swift */; };
+		496DE66330D3CA0200DE5FF8 /* LdkStoreIntegrity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496DE66230D3CA0200DE5FF8 /* LdkStoreIntegrity.swift */; };
+		496DE66530D3CA1900DE5FF8 /* LdkStoreInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496DE66430D3CA1900DE5FF8 /* LdkStoreInspector.swift */; };
+		496DE66630D3CA1900DE5FF8 /* LdkStoreInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496DE66430D3CA1900DE5FF8 /* LdkStoreInspector.swift */; };
+		496DE66930D3CA4E00DE5FF8 /* NodeStartFailureHandlerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496DE66830D3CA4E00DE5FF8 /* NodeStartFailureHandlerTests.swift */; };
+		496DE66A30D3CA4E00DE5FF8 /* LdkStoreIntegrityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496DE66730D3CA4E00DE5FF8 /* LdkStoreIntegrityTests.swift */; };
+		496DE66C30D3CA5700DE5FF8 /* LdkStoreInspectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496DE66B30D3CA5700DE5FF8 /* LdkStoreInspectorTests.swift */; };
+		496DE66D30D3CD2400DE5FF8 /* LdkStoreIntegrity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496DE66230D3CA0200DE5FF8 /* LdkStoreIntegrity.swift */; };
 		49780D8730C96B9D0083EF95 /* OnboardingIntro.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49780D8630C96B9D0083EF95 /* OnboardingIntro.swift */; };
 		49780D8A30C96BC60083EF95 /* OnboardingIntroStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49780D8830C96BC60083EF95 /* OnboardingIntroStore.swift */; };
 		49780D8B30C96BC60083EF95 /* WalletFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49780D8930C96BC60083EF95 /* WalletFiles.swift */; };
@@ -574,6 +583,13 @@
 		496DADB430D11FE000FA3885 /* ConfirmationOutcomeResolution.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfirmationOutcomeResolution.swift; sourceTree = "<group>"; };
 		496DADB530D11FE000FA3885 /* ConfirmationRemovalChecks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfirmationRemovalChecks.swift; sourceTree = "<group>"; };
 		496DADB630D11FE000FA3885 /* ConfirmationRevalidation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfirmationRevalidation.swift; sourceTree = "<group>"; };
+		496DE65E30D3C9E700DE5FF8 /* NodeStartFailureHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeStartFailureHandler.swift; sourceTree = "<group>"; };
+		496DE65F30D3C9E700DE5FF8 /* StartFailureViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StartFailureViews.swift; sourceTree = "<group>"; };
+		496DE66230D3CA0200DE5FF8 /* LdkStoreIntegrity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LdkStoreIntegrity.swift; sourceTree = "<group>"; };
+		496DE66430D3CA1900DE5FF8 /* LdkStoreInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LdkStoreInspector.swift; sourceTree = "<group>"; };
+		496DE66730D3CA4E00DE5FF8 /* LdkStoreIntegrityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LdkStoreIntegrityTests.swift; sourceTree = "<group>"; };
+		496DE66830D3CA4E00DE5FF8 /* NodeStartFailureHandlerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeStartFailureHandlerTests.swift; sourceTree = "<group>"; };
+		496DE66B30D3CA5700DE5FF8 /* LdkStoreInspectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LdkStoreInspectorTests.swift; sourceTree = "<group>"; };
 		49780D8630C96B9D0083EF95 /* OnboardingIntro.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingIntro.swift; sourceTree = "<group>"; };
 		49780D8830C96BC60083EF95 /* OnboardingIntroStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingIntroStore.swift; sourceTree = "<group>"; };
 		49780D8930C96BC60083EF95 /* WalletFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalletFiles.swift; sourceTree = "<group>"; };
@@ -1160,6 +1176,7 @@
 				4991278D2FFEC05D00D9C81F /* Constants.swift */,
 				499127792FFEB50B00D9C81F /* IncomingPaymentHandler.swift */,
 				49305EA430AACE1500537257 /* LdkDbMaintenance.swift */,
+				496DE66430D3CA1900DE5FF8 /* LdkStoreInspector.swift */,
 				BB9FA0AF6BCBF33B350E316C /* LightningPaymentRecovery.swift */,
 				49E6F92630C8552B00E2F83A /* LogFile.swift */,
 				4991277A2FFEB50B00D9C81F /* Logger.swift */,
@@ -1295,6 +1312,7 @@
 		49D9974B3074F5F00024B3A7 /* Network */ = {
 			isa = PBXGroup;
 			children = (
+				496DE66230D3CA0200DE5FF8 /* LdkStoreIntegrity.swift */,
 				49D9974C3074F6090024B3A7 /* NetworkMonitoring.swift */,
 				49D9974D3074F6090024B3A7 /* NetworkReachabilityEvaluator.swift */,
 				49D9974E3074F6090024B3A7 /* NetworkStatus.swift */,
@@ -1333,9 +1351,11 @@
 				FFC40949E35E9317ACA30E35 /* AppState.swift */,
 				D62A82EA774DC10F10A6574A /* ContentView.swift */,
 				623F41D841B312F0C9AE01E6 /* MainTabView.swift */,
+				496DE65E30D3C9E700DE5FF8 /* NodeStartFailureHandler.swift */,
 				49C46D363080C465005A2FF5 /* NodeStartupCoordinator.swift */,
 				491D2E873008F96B0009FADF /* PaymentDetailCoordinator.swift */,
 				B785A33E02FD999CB62019AD /* StableChannelsApp.swift */,
+				496DE65F30D3C9E700DE5FF8 /* StartFailureViews.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -1627,6 +1647,8 @@
 				0874B3D19B79A2C866999887 /* HomeOnchainRowsTests.swift */,
 				4944458330540C3500B5A146 /* InputSanitizerTests.swift */,
 				49305EA230AACDE100537257 /* LdkDbMaintenanceTests.swift */,
+				496DE66B30D3CA5700DE5FF8 /* LdkStoreInspectorTests.swift */,
+				496DE66730D3CA4E00DE5FF8 /* LdkStoreIntegrityTests.swift */,
 				EF0BE1A99B8FF958F94EBF3E /* LightningPaymentRecoveryTests.swift */,
 				D20000000000000000000042 /* LNURLServiceTests.swift */,
 				498CE37C30B5EB98009D89F5 /* LspBackingPolicyTests.swift */,
@@ -1636,6 +1658,7 @@
 				49FEF36C30124CEE0089850F /* MempoolWebSocketServiceTests.swift */,
 				2D90EF28125B88C700ACAAFC /* MissedReceiveRecoveryTests.swift */,
 				49D997473074F5D10024B3A7 /* NetworkReachabilityTests.swift */,
+				496DE66830D3CA4E00DE5FF8 /* NodeStartFailureHandlerTests.swift */,
 				49C46D383080C47C005A2FF5 /* NodeStartupCoordinatorTests.swift */,
 				D1A60F120000000000000010 /* NodeStartupFailoverTests.swift */,
 				49C46D393080C47C005A2FF5 /* NodeStartupPolicyTests.swift */,
@@ -1828,6 +1851,8 @@
 				7719B8EC3611239A6CEDCA0E /* LspSplicePushTests.swift in Sources */,
 				49C46D3A3080C47C005A2FF5 /* NodeStartupPolicyTests.swift in Sources */,
 				49C46D3B3080C47C005A2FF5 /* NodeStartupCoordinatorTests.swift in Sources */,
+				496DE66930D3CA4E00DE5FF8 /* NodeStartFailureHandlerTests.swift in Sources */,
+				496DE66A30D3CA4E00DE5FF8 /* LdkStoreIntegrityTests.swift in Sources */,
 				4993591830712D1500D6B50E /* AddressVisualChunkerTests.swift in Sources */,
 				4993591930712D1500D6B50E /* Base58CheckTests.swift in Sources */,
 				4917BDF430CAFE1200C90718 /* ChannelOpenGateTests.swift in Sources */,
@@ -1857,6 +1882,7 @@
 				4993591A30712D1500D6B50E /* SQLitePaymentDatabaseTests.swift in Sources */,
 				49305EA330AACDE100537257 /* LdkDbMaintenanceTests.swift in Sources */,
 				490A133B304F147D005CDA39 /* TradeSyncParityTests.swift in Sources */,
+				496DE66C30D3CA5700DE5FF8 /* LdkStoreInspectorTests.swift in Sources */,
 				494A935C3095F87700CC0FF5 /* EmailSettingsTests.swift in Sources */,
 				498CE37130B5DC3B009D89F5 /* ChannelPresenceTests.swift in Sources */,
 				498CE37230B5DC3B009D89F5 /* ReceiveRoutePolicyTests.swift in Sources */,
@@ -2110,6 +2136,7 @@
 				49356DAE30CFB4F900142D60 /* StabilitySettlementEvents.swift in Sources */,
 				49356DAF30CFB4F900142D60 /* StabilityPorts.swift in Sources */,
 				49356DB030CFB4F900142D60 /* StabilityReconciliation.swift in Sources */,
+				496DE66530D3CA1900DE5FF8 /* LdkStoreInspector.swift in Sources */,
 				49356DB130CFB4F900142D60 /* StabilityBookRepair.swift in Sources */,
 				49F0B0DF2FC0EF3A003A3B89 /* ChannelSettingsView.swift in Sources */,
 				49F0B0E02FC0EF3A003A3B89 /* NodeSettingsView.swift in Sources */,
@@ -2170,6 +2197,8 @@
 				6929CC2C37EEDC6219317621 /* TradeService.swift in Sources */,
 				49780D8A30C96BC60083EF95 /* OnboardingIntroStore.swift in Sources */,
 				49780D8B30C96BC60083EF95 /* WalletFiles.swift in Sources */,
+				496DE66030D3C9E700DE5FF8 /* StartFailureViews.swift in Sources */,
+				496DE66130D3C9E700DE5FF8 /* NodeStartFailureHandler.swift in Sources */,
 				A20400000000000000000002 /* TradeProtocol.swift in Sources */,
 				49356DBC30CFB54D00142D60 /* StabilityEngine.swift in Sources */,
 				2C4A664F5F0343319A539889 /* BackupModels.swift in Sources */,
@@ -2199,6 +2228,7 @@
 				495CB3FF3017724E00560837 /* ReconnectionManager.swift in Sources */,
 				495CB4003017724E00560837 /* ProcessedTxStore.swift in Sources */,
 				49780D8730C96B9D0083EF95 /* OnboardingIntro.swift in Sources */,
+				496DE66330D3CA0200DE5FF8 /* LdkStoreIntegrity.swift in Sources */,
 				49C46D3F3080D63C005A2FF5 /* SendPreflight.swift in Sources */,
 				1039784966D1ED4635CA96E6 /* LSPConfig.swift in Sources */,
 				49D8450E308CF99000882583 /* OnchainAmount.swift in Sources */,
@@ -2236,6 +2266,7 @@
 				499127902FFEC05D00D9C81F /* StableControlParser.swift in Sources */,
 				4991306230B75D370092EEA7 /* BuildFeatures.swift in Sources */,
 				4981EF17309A7432000A1062 /* SharedDefaultsKey.swift in Sources */,
+				496DE66D30D3CD2400DE5FF8 /* LdkStoreIntegrity.swift in Sources */,
 				A20400000000000000000003 /* TradeProtocol.swift in Sources */,
 				4991278B2FFEB51600D9C81F /* PriceFetcher.swift in Sources */,
 				49A368E6309B9171009FF99E /* SharedNodeSyncConstants.swift in Sources */,
@@ -2248,6 +2279,7 @@
 				499127802FFEB50B00D9C81F /* IncomingPaymentHandler.swift in Sources */,
 				499127812FFEB50B00D9C81F /* Logger.swift in Sources */,
 				499127822FFEB50B00D9C81F /* NodeStarter.swift in Sources */,
+				496DE66630D3CA1900DE5FF8 /* LdkStoreInspector.swift in Sources */,
 				4981EF12309A6DC1000A1062 /* ChainURLStore.swift in Sources */,
 				499127832FFEB50B00D9C81F /* UserToLSPHandler.swift in Sources */,
 				499127842FFEB50B00D9C81F /* LSPToUserHandler.swift in Sources */,

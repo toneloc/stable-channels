@@ -41,7 +41,7 @@ final class DefaultNodeStarter: NodeStarter {
         logger.log("Mem before build: \(memBefore / 1024 / 1024) MB")
 
         // Strip gossip first
-        let ldkDbPath = dataDir.appendingPathComponent("ldk_node_data.sqlite")
+        let ldkDbPath = dataDir.appendingPathComponent(LdkDbMaintenance.databaseFilename)
 
         let attrs = try? FileManager.default.attributesOfItem(atPath: ldkDbPath.path)
         let dbSize = (attrs?[.size] as? UInt64) ?? 0
@@ -60,6 +60,11 @@ final class DefaultNodeStarter: NodeStarter {
         }
         logger
             .log("stability_gate {\"event\":\"node_metrics_reset\",\"platform\":\"ios\",\"reset\":\(nodeMetricsReset)}")
+
+        // Before either build: ldk-node would start stored monitors without their manager as a fresh node.
+        if case let .halt(reason) = SQLiteLdkStoreInspector(dataDir: dataDir).verdict(log: logger.log) {
+            throw reason
+        }
 
         // Node config
         var config = LDKNode.defaultConfig()

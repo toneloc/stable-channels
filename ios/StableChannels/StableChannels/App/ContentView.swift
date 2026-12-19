@@ -55,6 +55,9 @@ struct ContentView: View {
             case .error(let message):
                 ErrorDisplayView(message: message)
                     .transition(.opacity)
+            case .storeHalt:
+                StoreHaltView()
+                    .transition(.opacity)
             }
 
             OnboardingIntroLayer()
@@ -264,32 +267,6 @@ struct SyncingView: View {
             if startTime == 0.0 {
                 startTime = Date().timeIntervalSinceReferenceDate
             }
-        }
-    }
-}
-
-struct ErrorDisplayView: View {
-    let message: String
-    @Environment(AppState.self) private var appState
-
-    var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.largeTitle)
-                .foregroundStyle(.red)
-            Text(String(localized: "error_title", defaultValue: "Error"))
-                .font(.title2.bold())
-            Text(message)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal)
-
-            Button(String(localized: "try_again", defaultValue: "Try Again")) {
-                appState.phase = .loading
-                Task { await appState.start() }
-            }
-            .buttonStyle(.bordered)
-            .padding(.top, 8)
         }
     }
 }

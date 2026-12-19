@@ -21,6 +21,8 @@ class AppState {
         case wallet
         case offline
         case error(String)
+        /// The LDK store check stopped the start; only a restore or support can move on.
+        case storeHalt
 
         /// A failed start from these phases comes from recovery after a failed launch (the
         /// network monitor or a scheduled retry), so it routes like a launch failure.
@@ -1223,7 +1225,7 @@ class AppState {
             } catch is CancellationError {
                 endStartPaused("STARTUP_LAUNCH_PAUSED")
             } catch {
-                await handleNodeStartFailure(error, failPrefix: "Node start failed") {
+                await startFailures.handle(error, failPrefix: "Node start failed") {
                     AuditService.log("STARTUP_OFFLINE", data: ["error": error.localizedDescription])
                     await transitionToOfflineAfterSplash(since: prologueStart)
                 }
@@ -1269,7 +1271,7 @@ class AppState {
             } catch is CancellationError {
                 endStartPaused("WALLET_CREATE_PAUSED")
             } catch {
-                await handleNodeStartFailure(error, failPrefix: "Wallet creation failed") {
+                await startFailures.handle(error, failPrefix: "Wallet creation failed") {
                     AuditService.log("WALLET_CREATE_OFFLINE", data: ["error": error.localizedDescription])
                     await transitionToOfflineAfterSplash(since: prologueStart)
                 }
@@ -1342,13 +1344,13 @@ class AppState {
                 let schedule = nodeStartup.rescheduleIfResumed(
                     maxDelay: Constants.nodeStartRetryMaxDelay,
                     reason: "resumed after pause",
-                    run: nodeStartRetryRun()
+                    run: startFailures.retryRun()
                 )
-                if let schedule { showRetrySchedule(schedule) }
+                if let schedule { startFailures.showRetrySchedule(schedule) }
                 endStartPaused("NODE_START_RETRY_PAUSED", keepPending: schedule == nil)
             } catch {
                 if previousPhase.isRecoveringNodeStart {
-                    await handleNodeStartFailure(error, failPrefix: "Node start failed") {
+                    await startFailures.handle(error, failPrefix: "Node start failed") {
                         self.phase = .offline
                     }
                 } else {
@@ -1362,92 +1364,6 @@ class AppState {
             mempoolWebSocketService.connect()
         }
         return true
-    }
-
-    /// Classifies a failed node start for `NodeStartupPolicy`.
-    private func nodeStartFailureOutcome(for error: Error) -> NodeStartupPolicy.FailureOutcome {
-        let isNetworkOffline = !networkMonitor.isOnline
-        return NodeStartupPolicy.failureOutcome(
-            isNetworkOffline: isNetworkOffline,
-            looksOffline: NetworkReachabilityEvaluator.shouldPresentOfflineNotice(
-                error: error,
-                isNetworkOffline: isNetworkOffline
-            ),
-            isRetryable: error.isRetryableNodeStartError
-        )
-    }
-
-    /// Routes a failed node start by `NodeStartupPolicy`: offline runs `onOffline`, a transient
-    /// failure retries with backoff, anything else shows the error screen.
-    private func handleNodeStartFailure(
-        _ error: Error,
-        failPrefix: String,
-        onOffline: () async -> Void
-    ) async {
-        switch nodeStartFailureOutcome(for: error) {
-        case .offline:
-            await onOffline()
-        case .retry:
-            retryNodeStartLater(reason: error.localizedDescription)
-        case .fail:
-            nodeStartup.reset()
-            pendingOnlineRetry = false
-            phase = .error("\(failPrefix): \(error.localizedDescription)")
-        }
-    }
-
-    /// Keeps the syncing screen up and retries node start with backoff after a transient
-    /// chain-source failure.
-    private func retryNodeStartLater(reason: String) {
-        showRetrySchedule(nodeStartup.scheduleRetry(
-            maxDelay: Constants.nodeStartRetryMaxDelay,
-            maxRetries: Constants.nodeStartMaxRetries,
-            reason: reason,
-            run: nodeStartRetryRun()
-        ))
-    }
-
-    /// Syncing while a retry is scheduled; once the budget is spent, the error screen, whose
-    /// Try Again starts a fresh launch.
-    private func showRetrySchedule(_ schedule: NodeStartupCoordinator.RetrySchedule) {
-        switch schedule {
-        case .scheduled:
-            phase = .syncing
-        case .exhausted:
-            phase = .error(String(
-                localized: "error_network_unstable_sync",
-                defaultValue: "Could not sync your wallet. The network is unstable right now. Please try again."
-            ))
-        }
-    }
-
-    /// The node-start retry steps for `NodeStartupCoordinator`.
-    private func nodeStartRetryRun() -> NodeStartupCoordinator.RetryRun {
-        NodeStartupCoordinator.RetryRun(
-            shouldRun: { [weak self] in
-                guard let self else { return false }
-                switch NodeStartupPolicy.retryGate(
-                    isNodeRunning: self.nodeService.isRunning,
-                    isNetworkOffline: !self.networkMonitor.isOnline
-                ) {
-                case .run:
-                    return true
-                case .skip:
-                    return false
-                case .offline:
-                    // Offline recovery belongs to the network monitor, which calls retryConnection when back online.
-                    self.phase = .offline
-                    return false
-                }
-            },
-            // Re-probe providers so the retry doesn't start against the one that just stalled.
-            probe: { [weak self] in await self?.chainSourceProbe.resolve() ?? Constants.primaryChainURL },
-            start: { [weak self] url in
-                guard let self else { return false }
-                self.chainURL = url
-                return await self.retryConnection()
-            }
-        )
     }
 
     /// True while the 30s background stop is armed and has not run yet; read by tests, which cannot wait 30 s.
@@ -1589,6 +1505,19 @@ class AppState {
     private let makeDatabase: (URL) throws -> DatabaseService
     /// True while node start is being retried after a transient chain-source failure.
     var isRetryingNodeStart: Bool { nodeStartup.isRetrying }
+    @ObservationIgnored private lazy var startFailures = NodeStartFailureHandler(
+        startup: nodeStartup,
+        isNetworkOffline: { [weak self] in !(self?.networkMonitor.isOnline ?? false) },
+        isNodeRunning: { [weak self] in self?.nodeService.isRunning ?? false },
+        setPhase: { [weak self] in self?.phase = $0 },
+        clearPendingOnlineRetry: { [weak self] in self?.pendingOnlineRetry = false },
+        probe: { [weak self] in await self?.chainSourceProbe.resolve() ?? Constants.primaryChainURL },
+        start: { [weak self] url in
+            guard let self else { return false }
+            self.chainURL = url
+            return await self.retryConnection()
+        }
+    )
 
     private func finishNodeFlow() {
         nodeFlowInProgress = false
@@ -1682,7 +1611,7 @@ class AppState {
             nodeStartup.resumeIfIdle(
                 maxDelay: Constants.nodeStartRetryMaxDelay,
                 reason: "resumed on foreground",
-                run: nodeStartRetryRun()
+                run: startFailures.retryRun()
             )
             return
         }
