@@ -118,88 +118,26 @@ final class NodeStartFailureHandlerTests: XCTestCase {
         XCTAssertFalse(startup.isRetrying)
     }
 
+    func testHaltIfStoreHalt_showsTheHaltScreenAndStopsRetries() async {
+        _ = await handle(transient)
+
+        XCTAssertTrue(makeHandler().haltIfStoreHalt(halt))
+
+        XCTAssertEqual(phases.last, .storeHalt)
+        XCTAssertEqual(pendingRetryClears, 1)
+        XCTAssertFalse(startup.isRetrying)
+    }
+
+    func testHaltIfStoreHalt_leavesOtherFailuresToTheCaller() {
+        XCTAssertFalse(makeHandler().haltIfStoreHalt(transient))
+        XCTAssertFalse(makeHandler().haltIfStoreHalt(NodeServiceError.invalidSeedPhrase))
+        XCTAssertEqual(phases, [])
+        XCTAssertEqual(pendingRetryClears, 0)
+    }
+
     func testStoreHalt_isNotRetryableByEitherClassifier() {
         XCTAssertFalse(halt.isRetryableNodeStartError)
         XCTAssertFalse(halt.isRetryableEsploraStartupError)
         XCTAssertEqual(makeHandler().outcome(for: halt), .halt)
     }
-}
-
-/// Restore from the store-halt screen: its sheet lives on that screen, so the channel guard must answer while
-/// the phase is still `.storeHalt`, or the "this closes your channel" prompt has no screen to show on.
-@MainActor
-final class StoreHaltRestoreTests: XCTestCase {
-    private static let words = Array(repeating: "abandon", count: 11).joined(separator: " ") + " about"
-
-    override func setUp() async throws {
-        URLProtocol.registerClass(ChannelExistsURLProtocol.self)
-    }
-
-    override func tearDown() async throws {
-        URLProtocol.unregisterClass(ChannelExistsURLProtocol.self)
-        ChannelExistsURLProtocol.answer = nil
-        ChannelExistsURLProtocol.onRequest = nil
-    }
-
-    func testRestoreWithALiveChannel_keepsTheHaltScreenWhileTheGuardAsks() async throws {
-        try await assertGuardKeepsHaltScreen(answer: #"{"exists":true}"#, expected: .activeChannelDetected)
-    }
-
-    func testRestoreWithTheGuardUnavailable_keepsTheHaltScreenWhileTheGuardAsks() async throws {
-        try await assertGuardKeepsHaltScreen(answer: nil, expected: .channelCheckUnavailable)
-    }
-
-    private func assertGuardKeepsHaltScreen(
-        answer: String?,
-        expected: AppState.WalletRestoreError
-    ) async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("halt-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
-        let appState = AppState(
-            nodeService: NodeService(dataDir: dir),
-            networkMonitor: MockNetworkMonitor(initialStatus: .online)
-        )
-        appState.phase = .storeHalt
-        var phaseWhileAsking: AppState.Phase?
-        ChannelExistsURLProtocol.answer = answer
-        ChannelExistsURLProtocol.onRequest = {
-            DispatchQueue.main.sync { phaseWhileAsking = MainActor.assumeIsolated { appState.phase } }
-        }
-
-        do {
-            try await appState.restoreWalletFromMnemonic(Self.words)
-            XCTFail("The guard must stop the restore")
-        } catch let error as AppState.WalletRestoreError {
-            XCTAssertEqual(error, expected)
-        }
-
-        XCTAssertEqual(phaseWhileAsking, .storeHalt, "The halt screen and its restore sheet must stay up")
-        XCTAssertEqual(appState.phase, .storeHalt)
-        XCTAssertFalse(appState.isSyncing)
-    }
-}
-
-/// Answers the LSP channel-exists check; a nil answer is a 503, the guard's "could not tell".
-private final class ChannelExistsURLProtocol: URLProtocol {
-    nonisolated(unsafe) static var answer: String?
-    nonisolated(unsafe) static var onRequest: (() -> Void)?
-
-    override class func canInit(with request: URLRequest) -> Bool {
-        request.url?.absoluteString == Constants.lspChannelExistsURL
-    }
-
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        Self.onRequest?()
-        let url = request.url!
-        let status = Self.answer == nil ? 503 : 200
-        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data((Self.answer ?? "").utf8))
-        client?.urlProtocolDidFinishLoading(self)
-    }
-
-    override func stopLoading() {}
 }

@@ -216,6 +216,11 @@ protocol AppNodeService: NodeServiceProtocol, EmailRequestSigning, ChannelOpenin
     func receiveViaJitChannel(amountMsat: UInt64, description: String) throws -> Bolt11Invoice
 }
 
+extension AppNodeService {
+    /// ldk-node's SQLite store, the file support asks for when the node halts.
+    var ldkDatabaseURL: URL { LdkDbMaintenance(dataDir: dataDir).databaseURL }
+}
+
 @Observable
 class NodeService: AppNodeService {
     static let shared = NodeService()
@@ -307,10 +312,13 @@ class NodeService: AppNodeService {
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
 
         // ldk-node would start stored monitors without their manager as a fresh node.
-        let storeVerdict = SQLiteLdkStoreInspector(dataDir: dataDir).verdict {
-            AuditService.log("LDK_STORE_CHECK", data: ["result": $0])
+        do {
+            try SQLiteLdkStoreInspector(dataDir: dataDir).requireStartable {
+                AuditService.log("LDK_STORE_CHECK", data: ["result": $0])
+            }
+        } catch let reason as LdkStoreIntegrity.HaltReason {
+            throw NodeServiceError.storeIntegrityHalt(reason)
         }
-        if case let .halt(reason) = storeVerdict { throw NodeServiceError.storeIntegrityHalt(reason) }
 
         var config = defaultConfig()
         config.storageDirPath = dataDir.path

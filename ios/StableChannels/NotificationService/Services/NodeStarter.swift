@@ -62,9 +62,7 @@ final class DefaultNodeStarter: NodeStarter {
             .log("stability_gate {\"event\":\"node_metrics_reset\",\"platform\":\"ios\",\"reset\":\(nodeMetricsReset)}")
 
         // Before either build: ldk-node would start stored monitors without their manager as a fresh node.
-        if case let .halt(reason) = SQLiteLdkStoreInspector(dataDir: dataDir).verdict(log: logger.log) {
-            throw reason
-        }
+        try SQLiteLdkStoreInspector(dataDir: dataDir).requireStartable(log: logger.log)
 
         // Node config
         var config = LDKNode.defaultConfig()

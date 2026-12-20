@@ -52,8 +52,7 @@ struct StoreHaltView: View {
                 .multilineTextAlignment(.center)
 
                 Button(String(localized: "store_halt_export", defaultValue: "Export database for support")) {
-                    let store = LdkDbMaintenance(dataDir: appState.nodeService.dataDir)
-                    ShareSheetPresenter.present(items: [store.databaseURL])
+                    ShareSheetPresenter.present(items: [appState.nodeService.ldkDatabaseURL])
                 }
                 .buttonStyle(.borderedProminent)
                 .padding(.top, 8)
@@ -84,7 +83,7 @@ struct StoreHaltView: View {
             ))
         }
         .sheet(isPresented: $showsRestore) {
-            RestoreSeedSheet(entry: $entry, onCancel: {}, onSuccess: {})
+            RestoreSeedSheet(entry: $entry, warnsAboutReplacing: false, onCancel: {}, onSuccess: {})
         }
     }
 }

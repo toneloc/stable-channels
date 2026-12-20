@@ -1,5 +1,4 @@
 import SCForceClose
-import SQLite3
 @testable import StableChannels
 import XCTest
 
@@ -563,27 +562,13 @@ final class OwnForceCloseTests: XCTestCase {
     }
 
     func testReadsOnlyMonitorsAndTheirUpdates() throws {
-        let dataDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("OwnForceClose-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dataDir) }
-        var db: OpaquePointer?
-        XCTAssertEqual(sqlite3_open(dataDir.appendingPathComponent("ldk_node_data.sqlite").path, &db), SQLITE_OK)
-        sqlite3_exec(
-            db,
-            """
-            CREATE TABLE ldk_node_data (primary_namespace TEXT NOT NULL, secondary_namespace TEXT NOT NULL,
-                key TEXT NOT NULL, value BLOB);
-            INSERT INTO ldk_node_data VALUES ('monitors', '', 'aa_1', x'0102');
-            INSERT INTO ldk_node_data VALUES ('monitor_updates', 'aa_1', '3', x'03');
-            INSERT INTO ldk_node_data VALUES ('', '', 'manager', x'04');
-            INSERT INTO ldk_node_data VALUES ('archived_monitors', '', 'bb_0', x'05');
-            """,
-            nil,
-            nil,
-            nil
-        )
-        sqlite3_close(db)
+        let dataDir = try makeTemporaryDirectory()
+        try LdkStoreFixture.make(in: dataDir, """
+        INSERT INTO ldk_node_data VALUES ('monitors', '', 'aa_1', x'0102');
+        INSERT INTO ldk_node_data VALUES ('monitor_updates', 'aa_1', '3', x'03');
+        INSERT INTO ldk_node_data VALUES ('', '', 'manager', x'04');
+        INSERT INTO ldk_node_data VALUES ('archived_monitors', '', 'bb_0', x'05');
+        """)
 
         let values = try OwnForceClose.readMonitors(dataDir: dataDir)
             .sorted { $0.primaryNamespace < $1.primaryNamespace }

@@ -1,5 +1,4 @@
 @testable import StableChannels
-import SQLite3
 import XCTest
 
 /// `SQLiteLdkStoreInspector` on temp-dir fixtures with ldk-node's table layout.
@@ -18,22 +17,13 @@ final class LdkStoreInspectorTests: XCTestCase {
         SQLiteLdkStoreInspector(dataDir: dataDir).verdict { self.logs.append($0) }
     }
 
-    /// Creates ldk-node's table and runs `sql` on it.
     private func makeStore(_ sql: String = "") throws {
-        try store.withDatabase(flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) { db in
-            try store.exec(db, """
-            CREATE TABLE ldk_node_data (
-                primary_namespace TEXT NOT NULL, secondary_namespace TEXT DEFAULT '' NOT NULL,
-                key TEXT NOT NULL CHECK (key <> ''), value BLOB,
-                PRIMARY KEY (primary_namespace, secondary_namespace, key));
-            \(sql)
-            """)
-        }
+        try LdkStoreFixture.make(in: dataDir, sql)
     }
 
-    private let manager = "INSERT INTO ldk_node_data VALUES ('', '', 'manager', randomblob(900));"
-    private let monitor = "INSERT INTO ldk_node_data VALUES ('monitors', '', 'aa_0', randomblob(400));"
-    private let archived = "INSERT INTO ldk_node_data VALUES ('archived_monitors', '', 'bb_0', randomblob(400));"
+    private let manager = LdkStoreFixture.manager
+    private let monitor = LdkStoreFixture.monitor
+    private let archived = LdkStoreFixture.archived
 
     func testHealthyStore_isHealthy() throws {
         try makeStore(manager + monitor)

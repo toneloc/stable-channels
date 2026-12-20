@@ -40,9 +40,27 @@ struct NodeStartFailureHandler {
             stopRetrying()
             setPhase(.error("\(failPrefix): \(error.localizedDescription)"))
         case .halt:
-            stopRetrying()
-            setPhase(.storeHalt)
+            showHalt()
         }
+    }
+
+    /// A failed reconnect start. From the offline or syncing screen it routes like any start; from the wallet
+    /// the screen stays and the failure is logged, unless the store halted.
+    func handleRetryFailure(_ error: Error, from phase: AppState.Phase, onOffline: () async -> Void) async {
+        if phase.isRecoveringNodeStart {
+            await handle(error, failPrefix: "Node start failed", onOffline: onOffline)
+        } else if !haltIfStoreHalt(error) {
+            AuditService.log("RETRY_CONNECTION_WALLET_FAILED", data: ["error": error.localizedDescription])
+        }
+    }
+
+    /// For a start whose other failures stay on the current screen (a foreground restart, a retry from the
+    /// wallet): a store halt still shows the halt screen. True when the error was a halt.
+    @discardableResult
+    func haltIfStoreHalt(_ error: Error) -> Bool {
+        guard error.isStoreIntegrityHalt else { return false }
+        showHalt()
+        return true
     }
 
     /// Syncing while a retry is scheduled; once the budget is spent, the error screen, whose
@@ -92,6 +110,11 @@ struct NodeStartFailureHandler {
             reason: reason,
             run: retryRun()
         ))
+    }
+
+    private func showHalt() {
+        stopRetrying()
+        setPhase(.storeHalt)
     }
 
     private func stopRetrying() {

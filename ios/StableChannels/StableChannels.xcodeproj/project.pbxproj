@@ -145,6 +145,10 @@
 		497A42533067156C003B908A /* LivePriceLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 497A42523067156C003B908A /* LivePriceLabel.swift */; };
 		497AB32B30D507FB003734F6 /* PriceCandlePolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 497AB32A30D507FB003734F6 /* PriceCandlePolicyTests.swift */; };
 		497AB32D30D50822003734F6 /* PriceCandlePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 497AB32C30D50822003734F6 /* PriceCandlePolicy.swift */; };
+		497D9C2F30D8619F00382CF8 /* LdkStoreFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 497D9C2E30D8619F00382CF8 /* LdkStoreFixture.swift */; };
+		497D9C3130D861A900382CF8 /* StoreHaltStartTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 497D9C3030D861A900382CF8 /* StoreHaltStartTests.swift */; };
+		497D9C3330D8634B00382CF8 /* NodeFlowCount.swift in Sources */ = {isa = PBXBuildFile; fileRef = 497D9C3230D8634B00382CF8 /* NodeFlowCount.swift */; };
+		497D9C3530D8638900382CF8 /* NodeFlowCountTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 497D9C3430D8638900382CF8 /* NodeFlowCountTests.swift */; };
 		4980E2882FCD0EB5009B5A3E /* ShareSheetPresenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4980E2872FCD0EB5009B5A3E /* ShareSheetPresenter.swift */; };
 		4981EF12309A6DC1000A1062 /* ChainURLStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4981EF11309A6DC1000A1062 /* ChainURLStore.swift */; };
 		4981EF13309A6DC1000A1062 /* ChainURLStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4981EF11309A6DC1000A1062 /* ChainURLStore.swift */; };
@@ -607,6 +611,10 @@
 		497A42523067156C003B908A /* LivePriceLabel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePriceLabel.swift; sourceTree = "<group>"; };
 		497AB32A30D507FB003734F6 /* PriceCandlePolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceCandlePolicyTests.swift; sourceTree = "<group>"; };
 		497AB32C30D50822003734F6 /* PriceCandlePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceCandlePolicy.swift; sourceTree = "<group>"; };
+		497D9C2E30D8619F00382CF8 /* LdkStoreFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LdkStoreFixture.swift; sourceTree = "<group>"; };
+		497D9C3030D861A900382CF8 /* StoreHaltStartTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreHaltStartTests.swift; sourceTree = "<group>"; };
+		497D9C3230D8634B00382CF8 /* NodeFlowCount.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeFlowCount.swift; sourceTree = "<group>"; };
+		497D9C3430D8638900382CF8 /* NodeFlowCountTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeFlowCountTests.swift; sourceTree = "<group>"; };
 		4980E2872FCD0EB5009B5A3E /* ShareSheetPresenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareSheetPresenter.swift; sourceTree = "<group>"; };
 		4981EF11309A6DC1000A1062 /* ChainURLStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChainURLStore.swift; sourceTree = "<group>"; };
 		4981EF14309A7424000A1062 /* ChainSourceProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChainSourceProbe.swift; sourceTree = "<group>"; };
@@ -1152,9 +1160,10 @@
 			isa = PBXGroup;
 			children = (
 				498CE37530B5DD0B009D89F5 /* ChannelDetailsFixture.swift */,
-				49E6F93130C897E700E2F83A /* ExplorerPostURLProtocol.swift */,
 				49E6F93B30C89B1D00E2F83A /* ChannelOpenFakes.swift */,
+				49E6F93130C897E700E2F83A /* ExplorerPostURLProtocol.swift */,
 				49780D9D30C96C870083EF95 /* IsolatedTestStorage.swift */,
+				497D9C2E30D8619F00382CF8 /* LdkStoreFixture.swift */,
 			);
 			path = Support;
 			sourceTree = "<group>";
@@ -1316,6 +1325,7 @@
 				49D9974C3074F6090024B3A7 /* NetworkMonitoring.swift */,
 				49D9974D3074F6090024B3A7 /* NetworkReachabilityEvaluator.swift */,
 				49D9974E3074F6090024B3A7 /* NetworkStatus.swift */,
+				497D9C3230D8634B00382CF8 /* NodeFlowCount.swift */,
 				49C46D3C3080C492005A2FF5 /* NodeStartupPolicy.swift */,
 			);
 			path = Network;
@@ -1658,6 +1668,7 @@
 				49FEF36C30124CEE0089850F /* MempoolWebSocketServiceTests.swift */,
 				2D90EF28125B88C700ACAAFC /* MissedReceiveRecoveryTests.swift */,
 				49D997473074F5D10024B3A7 /* NetworkReachabilityTests.swift */,
+				497D9C3430D8638900382CF8 /* NodeFlowCountTests.swift */,
 				496DE66830D3CA4E00DE5FF8 /* NodeStartFailureHandlerTests.swift */,
 				49C46D383080C47C005A2FF5 /* NodeStartupCoordinatorTests.swift */,
 				D1A60F120000000000000010 /* NodeStartupFailoverTests.swift */,
@@ -1706,6 +1717,7 @@
 				49DDD01B3054000100B5A146 /* StabilityStatusAdaptersTests.swift */,
 				498CE38230B6F9F7009D89F5 /* StabilitySurfaceTests.swift */,
 				499DBE752FD2DADF003E89F9 /* StaggeredTaskLauncherTests.swift */,
+				497D9C3030D861A900382CF8 /* StoreHaltStartTests.swift */,
 				49F36400000000000000A005 /* ToRemoteRecoveryTests.swift */,
 				49B22AA630983B1700447D17 /* TradeFormModelTests.swift */,
 				498CE38330B6F9F7009D89F5 /* TradeServiceAvailabilityTests.swift */,
@@ -1859,6 +1871,7 @@
 				497AB32B30D507FB003734F6 /* PriceCandlePolicyTests.swift in Sources */,
 				D20000000000000000000037 /* Bech32Tests.swift in Sources */,
 				D20000000000000000000043 /* LNURLServiceTests.swift in Sources */,
+				497D9C3130D861A900382CF8 /* StoreHaltStartTests.swift in Sources */,
 				49206E233073C2F200217838 /* SendMultiStepViewTests.swift in Sources */,
 				490224CC302F90A500DF84AA /* PriceServiceTests.swift in Sources */,
 				4944457E3053DB5000B5A146 /* PriceChartAlgorithmsTests.swift in Sources */,
@@ -1888,6 +1901,7 @@
 				498CE37230B5DC3B009D89F5 /* ReceiveRoutePolicyTests.swift in Sources */,
 				498CE37730B5DD0B009D89F5 /* ChannelDetailsFixture.swift in Sources */,
 				499DBE762FD2DADF003E89F9 /* OnchainTxidResolverTests.swift in Sources */,
+				497D9C2F30D8619F00382CF8 /* LdkStoreFixture.swift in Sources */,
 				49E6F93030C897DF00E2F83A /* ExplorerBroadcastTests.swift in Sources */,
 				4993591B30712D1500D6B50E /* PaymentDestinationClassifierTests.swift in Sources */,
 				49E6F93630C89AB700E2F83A /* ChannelOpenCancelTests.swift in Sources */,
@@ -1916,6 +1930,7 @@
 				49206DFD3073A90200217838 /* SendFlowModelTests.swift in Sources */,
 				49206DFE3073A90200217838 /* CurveGeometryTests.swift in Sources */,
 				49206DFF3073A90200217838 /* SendAmountCalculatorTests.swift in Sources */,
+				497D9C3530D8638900382CF8 /* NodeFlowCountTests.swift in Sources */,
 				49780D9E30C96C870083EF95 /* IsolatedTestStorage.swift in Sources */,
 				4944458730540C3500B5A146 /* ExtensionsFormattingTests.swift in Sources */,
 				4944458830540C3500B5A146 /* InputSanitizerTests.swift in Sources */,
@@ -2094,6 +2109,7 @@
 				3DBEBB9A611388A35C38F1D2 /* MainTabView.swift in Sources */,
 				8173B7F0205744685F9E67E6 /* NodeService.swift in Sources */,
 				C1911B3A7E4C92444F07A5C6 /* OnChainView.swift in Sources */,
+				497D9C3330D8634B00382CF8 /* NodeFlowCount.swift in Sources */,
 				49D9C2E42FB6F45600133509 /* AppAccessSettingsView.swift in Sources */,
 				6B789335CAF664AC4DA75B1A /* PaymentDetailView.swift in Sources */,
 				4993590C307003E600D6B50E /* BalanceBarHeaderView.swift in Sources */,

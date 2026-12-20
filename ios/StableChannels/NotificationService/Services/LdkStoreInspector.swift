@@ -1,12 +1,16 @@
 import Foundation
 import SQLite3
 
-/// Reads the store facts `LdkStoreIntegrity` judges. Never writes.
-protocol LdkStoreInspector {
-    func snapshot() throws -> LdkStoreIntegrity.Snapshot
-}
+/// Reads ldk-node's SQLite store for the facts `LdkStoreIntegrity` judges, shared by the app and the
+/// notification extension. Never writes. Callers hold the wallet-dir lock (NodeDirLock) with no node running.
+struct SQLiteLdkStoreInspector {
+    let dataDir: URL
 
-extension LdkStoreInspector {
+    /// Throws the halt reason when a node start must not run on this store.
+    func requireStartable(log: (String) -> Void) throws {
+        if case let .halt(reason) = verdict(log: log) { throw reason }
+    }
+
     /// The verdict for a node start. A store that cannot be read is `.unknown`, so a failed check never
     /// blocks a start.
     func verdict(log: (String) -> Void) -> LdkStoreIntegrity.Verdict {
@@ -20,12 +24,6 @@ extension LdkStoreInspector {
             return .unknown
         }
     }
-}
-
-/// Reads ldk-node's SQLite store, shared by the app and the notification extension. Callers hold the
-/// wallet-dir lock (NodeDirLock) with no node running.
-struct SQLiteLdkStoreInspector: LdkStoreInspector {
-    let dataDir: URL
 
     func snapshot() throws -> LdkStoreIntegrity.Snapshot {
         let store = LdkDbMaintenance(dataDir: dataDir)

@@ -836,6 +836,12 @@ class AppState {
         }
         // The intro's restore runs before any start(), and its channel check logs.
         AuditService.setLogPath(Constants.auditLogPath)
+        // Marked before the channel check: a reconnect while it waits would start the node this restore wipes.
+        nodeFlows.begin()
+        defer {
+            isSyncing = false
+            finishNodeFlow()
+        }
 
         // Restore-divergence guard: a seed-only restore wipes LDK channel
         // state; if this node_id still has a channel with the LSP, the next
@@ -879,18 +885,12 @@ class AppState {
         phase = .syncing
         isSyncing = true
         statusMessage = "Restoring wallet..."
-        nodeFlowInProgress = true
-        defer {
-            isSyncing = false
-            finishNodeFlow()
-        }
 
         // The app stops sending its own close of the old channel (#456), once a step in progress ends:
-        // its build stops and restarts the node, and ends the node flow this restore marked.
+        // its build stops and restarts the node.
         await ownForceClose.clear()
         if let ownForceCloseTask { await ownForceCloseTask.value }
         ownForceCloseState = nil
-        nodeFlowInProgress = true
 
         cancelBackgroundStop()
 
@@ -967,7 +967,7 @@ class AppState {
             statusMessage = ""
             NotificationCenter.default.post(name: .priceHistoryUpdated, object: nil)
         } catch is CancellationError {
-            phase = priorPhase
+            phase = WalletRestorePolicy.phaseAfterPausedRestore(prior: priorPhase)
             statusMessage = ""
             // The restored seed is saved, so the pending start opens the restored wallet on foreground.
             endStartPaused("WALLET_RESTORE_PAUSED", data: ["wiped": "true"])
@@ -1091,7 +1091,7 @@ class AppState {
         // Guard the whole flow: performBackgroundStop must not release the
         // wallet-dir lock while this startup is still live (there is a window
         // between our acquire and NodeService.start setting isStarting).
-        nodeFlowInProgress = true
+        nodeFlows.begin()
         defer { finishNodeFlow() }
 
         // Logging must be live before the startup prologue: chain resolution and the wallet-dir lock both log.
@@ -1307,7 +1307,7 @@ class AppState {
     /// false when turned away because another retry or node start is already in flight.
     @discardableResult
     func retryConnection() async -> Bool {
-        guard !isRetryingConnection else { return false }
+        guard !isRetryingConnection, phase != .storeHalt else { return false }
         guard !nodeFlowInProgress, !nodeService.isStarting else {
             pendingOnlineRetry = true
             return false
@@ -1347,15 +1347,7 @@ class AppState {
                 if let schedule { startFailures.showRetrySchedule(schedule) }
                 endStartPaused("NODE_START_RETRY_PAUSED", keepPending: schedule == nil)
             } catch {
-                if previousPhase.isRecoveringNodeStart {
-                    await startFailures.handle(error, failPrefix: "Node start failed") {
-                        self.phase = .offline
-                    }
-                } else {
-                    AuditService.log("RETRY_CONNECTION_WALLET_FAILED", data: [
-                        "error": error.localizedDescription
-                    ])
-                }
+                await startFailures.handleRetryFailure(error, from: previousPhase) { self.phase = .offline }
             }
         } else {
             await synchronizeActiveWalletState()
@@ -1493,7 +1485,8 @@ class AppState {
     /// restore) is live — including the stretch before NodeService.start sets
     /// isStarting. performBackgroundStop must not release the wallet-dir lock
     /// out from under such a flow.
-    private var nodeFlowInProgress = false
+    private var nodeFlows = NodeFlowCount()
+    private var nodeFlowInProgress: Bool { nodeFlows.isRunning }
     var isNodeFlowInProgress: Bool { nodeFlowInProgress }
     private var pendingOnlineRetry = false
     /// Node-start failover and automatic retry after transient chain-source failures.
@@ -1518,8 +1511,8 @@ class AppState {
     )
 
     private func finishNodeFlow() {
-        nodeFlowInProgress = false
-        if pendingOnlineRetry {
+        nodeFlows.finish()
+        if !nodeFlowInProgress, pendingOnlineRetry {
             pendingOnlineRetry = false
             Task { @MainActor [weak self] in
                 await self?.retryConnection()
@@ -1624,7 +1617,7 @@ class AppState {
             cancelBackgroundStop()
             return
         }
-        nodeFlowInProgress = true
+        nodeFlows.begin()
         defer { finishNodeFlow() }
         // Reload only while holding the wallet dir: the NSE writes the books until then, and the
         // save after start would overwrite those writes with an earlier read.
@@ -1669,6 +1662,7 @@ class AppState {
         } catch is CancellationError {
             endStartPaused("FOREGROUND_RESTART_PAUSED")
         } catch {
+            startFailures.haltIfStoreHalt(error)
             print("[App] Node restart failed: \(error)")
         }
     }
@@ -3297,7 +3291,7 @@ class AppState {
     /// ldk-node and the app each have their own SQLite, and two in one process must not use the same
     /// file at once. The wallet dir lock stays held, so the NSE starts no node meanwhile.
     private func buildOwnForceClose(channelId: String, seed: Data) async throws -> ForceCloseTransactions {
-        nodeFlowInProgress = true
+        nodeFlows.begin()
         defer { finishNodeFlow() }
         ownForceCloseBuilding = true
         defer { ownForceCloseBuilding = false }
