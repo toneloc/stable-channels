@@ -101,6 +101,8 @@ fun Long.btcSpacedFormatted(): String {
     return String(chars)
 }
 
+fun String.abbreviatedID(): String = if (length > 16) take(8) + "\u2026" + takeLast(8) else this
+
 fun Double.usdFormatted(): String {
     return AppFormatters.formatUsd(this)
 }

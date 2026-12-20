@@ -16,13 +16,13 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.TradeRecord
 import com.stablechannels.app.services.TradeOutcome
 import com.stablechannels.app.ui.components.DoneButton
 import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.theme.LocalDarkTheme
-import com.stablechannels.app.util.Constants
-import com.stablechannels.app.util.btcSpacedFormatted
+import com.stablechannels.app.util.abbreviatedID
 import com.stablechannels.app.util.shortString
 import com.stablechannels.app.util.usdFormatted
 
@@ -101,8 +101,7 @@ fun OrderDetailBottomSheet(trade: TradeRecord, onDismiss: () -> Unit) {
                     )
                     DetailRow(
                         "BTC Amount",
-                        Math.round(trade.amountBTC * Constants.SATS_IN_BTC).btcSpacedFormatted() +
-                            " BTC",
+                        Bitcoin.fromBTC(trade.amountBTC).formatted,
                     )
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 8.dp),
@@ -150,8 +149,7 @@ fun OrderDetailBottomSheet(trade: TradeRecord, onDismiss: () -> Unit) {
                             modifier = Modifier.padding(vertical = 8.dp),
                             color = MaterialTheme.colorScheme.outlineVariant,
                         )
-                        val displayPid =
-                            if (pid.length > 16) pid.take(8) + "..." + pid.takeLast(8) else pid
+                        val displayPid = pid.abbreviatedID()
                         CopyableDetailRow("Payment ID", displayPid, pid)
                     }
                 }
