@@ -92,6 +92,13 @@ final class BinarySearchTests: XCTestCase {
         )
     }
 
+    func testBinarySearchNearestIntegerDoesNotOverflowAcrossTheFullRange() {
+        // 0 - Int64.min is 2^63, which does not fit Int64.
+        let values: [Int64] = [.min, .max]
+        XCTAssertEqual(values.binarySearchNearest(target: 0, keySelector: { $0 }), .max)
+        XCTAssertEqual(values.binarySearchNearest(target: -1, keySelector: { $0 }), .min)
+    }
+
     func testEmptyCollection() {
         let empty = [Int]()
         XCTAssertEqual(empty.lowerBound(for: 10), 0)

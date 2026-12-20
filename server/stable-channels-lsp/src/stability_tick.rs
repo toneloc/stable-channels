@@ -80,23 +80,37 @@ pub(crate) async fn ticks(
             share_wakes_due(&state.push, &[]).await;
             continue;
         }
-        let (plan, peers) = {
-            let mut mgr = state.stable_manager.lock().await;
-            // A tick that waited for the lock while a stop came starts no round, so no new top-up or SYNC goes out.
-            if stop.is_stopping() {
-                return;
-            }
-            mgr.reconcile_unless_hydrated(ldk, btc_price).await;
-            let plan = mgr.run_tick_plan(ldk, btc_price, TickScope::All).await;
-            (plan, mgr.channel_peer_ids())
-        };
-        share_channel_peers(&state.push_registrations, peers);
-        share_wakes_due(&state.push, &plan.notifications).await;
-        // Pushes go out on the watcher task so a slow provider never delays the next tick.
-        if !plan.notifications.is_empty() && wakes.send(plan.notifications).is_err() {
-            warn!("[stability_tick] wake watcher stopped; notifications dropped");
-        }
+        regular_tick(ldk, &state.stable_manager, &state.push, &state.push_registrations, &wakes, btc_price, stop).await;
     }
+}
+
+/// A tick with a price: the plan under the manager lock and its wakes handed to the watcher, then the books under the lock again, so neither the lock's release nor a wake waits on the books' reads.
+pub(crate) async fn regular_tick(
+    ldk: &dyn LdkServerCalls,
+    manager: &Mutex<crate::stable_manager::StableChannelManager>,
+    push: &Arc<Mutex<PushService>>,
+    registrations: &Arc<crate::push::registrations::Registrations>,
+    wakes: &mpsc::UnboundedSender<Vec<WakeNotificationRequest>>,
+    btc_price: f64,
+    stop: &crate::shutdown::Shutdown,
+) {
+    let (plan, peers) = {
+        let mut mgr = manager.lock().await;
+        // A tick that waited for the lock while a stop came starts no round, so no new top-up or SYNC goes out.
+        if stop.is_stopping() {
+            return;
+        }
+        mgr.reconcile_unless_hydrated(ldk, btc_price).await;
+        let plan = mgr.run_tick_plan(ldk, btc_price, TickScope::All).await;
+        (plan, mgr.channel_peer_ids())
+    };
+    share_channel_peers(registrations, peers);
+    share_wakes_due(push, &plan.notifications).await;
+    // Pushes go out on the watcher task so a slow provider never delays the next tick.
+    if !plan.notifications.is_empty() && wakes.send(plan.notifications).is_err() {
+        warn!("[stability_tick] wake watcher stopped; notifications dropped");
+    }
+    manager.lock().await.run_books_tick(ldk).await;
 }
 
 /// Tell the push service which nodes this tick wants to wake, before their pushes go out, so a queued splice's push yields to a stability wake instead of taking the node's one push slot.

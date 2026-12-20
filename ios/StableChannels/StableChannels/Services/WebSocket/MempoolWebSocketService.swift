@@ -456,7 +456,7 @@ final class MempoolWebSocketService: NSObject, URLSessionWebSocketDelegate, Memp
 
             if isRecentlyProcessed(dedupKey) { continue }
             // The feed is untrusted: an impossible total is dropped rather than summed.
-            guard let amountSats = receivedSats(in: tx, to: Set(addresses)) else {
+            guard let amountSats = receivedSats(in: tx, to: addresses) else {
                 logger.warning("[WebSocket] Rejected impossible output total for \(targetKey): \(txid)")
                 AuditService.log("WEBSOCKET_AMOUNT_REJECTED", data: ["target": targetKey, "txid": txid])
                 continue
@@ -564,7 +564,7 @@ final class MempoolWebSocketService: NSObject, URLSessionWebSocketDelegate, Memp
 
     /// Sats `tx` pays to `addresses`, or nil when an output value is negative or the total is
     /// more than can exist. Addresses match in normalized form, as in `MissedReceiveRecovery`.
-    private func receivedSats(in tx: MempoolWSTransaction, to addresses: Set<String>) -> Int64? {
+    private func receivedSats(in tx: MempoolWSTransaction, to addresses: [String]) -> Int64? {
         let targets = Set(addresses.map(PaymentDestinationClassifier.normalizeAddress))
         let values = (tx.vout ?? []).lazy
             .filter {
