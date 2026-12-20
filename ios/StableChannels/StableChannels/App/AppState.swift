@@ -837,16 +837,6 @@ class AppState {
         // The intro's restore runs before any start(), and its channel check logs.
         AuditService.setLogPath(Constants.auditLogPath)
 
-        let priorPhase = phase
-        phase = .syncing
-        isSyncing = true
-        statusMessage = "Restoring wallet..."
-        nodeFlowInProgress = true
-        defer {
-            isSyncing = false
-            finishNodeFlow()
-        }
-
         // Restore-divergence guard: a seed-only restore wipes LDK channel
         // state; if this node_id still has a channel with the LSP, the next
         // reestablish presents empty state and force-closes it. Detect that
@@ -867,7 +857,6 @@ class AppState {
                     "RESTORE_ACTIVE_CHANNEL_DETECTED",
                     data: ["node_id": derivedNodeId ?? ""]
                 )
-                phase = priorPhase
                 statusMessage = ""
                 throw WalletRestoreError.activeChannelDetected
             case .none:
@@ -878,13 +867,22 @@ class AppState {
                     "RESTORE_GUARD_UNAVAILABLE",
                     data: ["node_id": derivedNodeId ?? "derive_failed"]
                 )
-                phase = priorPhase
                 statusMessage = ""
                 throw WalletRestoreError.channelCheckUnavailable
             case .some(false):
                 break // verified: no open channel — safe to proceed
             }
-            statusMessage = "Restoring wallet..."
+        }
+
+        // The phase changes only after the guard, so a guard stop leaves the screen (and its restore sheet) up.
+        let priorPhase = phase
+        phase = .syncing
+        isSyncing = true
+        statusMessage = "Restoring wallet..."
+        nodeFlowInProgress = true
+        defer {
+            isSyncing = false
+            finishNodeFlow()
         }
 
         // The app stops sending its own close of the old channel (#456), once a step in progress ends:
