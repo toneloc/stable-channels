@@ -821,7 +821,7 @@ mod tests {
         use crate::stable_manager::StableChannelManager;
         use ldk_server_client::ldk_server_grpc::events::event_envelope::Event as EventVariant;
         use ldk_server_client::ldk_server_grpc::events::{ChannelState, ChannelStateChanged};
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (dir, db) = fresh_db();
         stable_channels::audit::set_audit_ledger(db.clone());
         let mut mgr = StableChannelManager::new(Arc::new(db.clone()), dir.path().to_path_buf());
