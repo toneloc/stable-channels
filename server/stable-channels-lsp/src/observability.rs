@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn kept_records_and_reports_are_written_to_the_ledger_stream() {
         use crate::stable_manager::tests::AUDIT_TEST_GUARD;
-        let _guard = AUDIT_TEST_GUARD.lock().unwrap();
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let report = crate::record_limits::LimitedDay { peer: None, kind: RecordKind::NeverUsable, day: 20_389, not_recorded: 4, day_over: true };
         let records = ObservedRecords {
             connections: vec![(USABLE.to_string(), true), (USABLE.to_string(), false)],

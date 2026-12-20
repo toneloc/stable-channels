@@ -8,8 +8,8 @@ import Foundation
 /// seed is the private key of the BIP32 master of the wallet's 64-byte seed (ldk-node builder.rs).
 /// Same derivation as the force close recovery script. The app only opens anchor channels, so only
 /// the anchor output kind is covered.
-struct ToRemoteKeys {
-    struct Key {
+struct ToRemoteKeys: Sendable {
+    struct Key: Sendable {
         let index: Int
         let privateKey: Data
         /// `<pubkey> OP_CHECKSIGVERIFY 1 OP_CSV`, paid to as P2WSH.
@@ -20,8 +20,18 @@ struct ToRemoteKeys {
             guard let publicKey = Secp256k1.publicKey(privateKey) else { throw KeyError.invalidKey }
             self.index = index
             self.privateKey = privateKey
-            witnessScript = Data([0x21]) + publicKey + Data([0xAD, 0x51, 0xB2])
-            scriptPubKey = Data([0x00, 0x20]) + Data(SHA256.hash(data: witnessScript))
+            var witness = Data()
+            witness.reserveCapacity(1 + publicKey.count + 3)
+            witness.append(0x21)
+            witness.append(publicKey)
+            witness.append(contentsOf: [0xAD, 0x51, 0xB2])
+            witnessScript = witness
+
+            var spk = Data()
+            spk.reserveCapacity(34)
+            spk.append(contentsOf: [0x00, 0x20])
+            spk.append(contentsOf: SHA256.hash(data: witness))
+            scriptPubKey = spk
         }
     }
 
@@ -34,10 +44,17 @@ struct ToRemoteKeys {
     init(seed: Data) throws {
         let ldkSeed = Self.master(seed).key
         let base = try Self.master(ldkSeed).hardenedChild(8)
-        keys = try (0 ..< Self.count).map { index in
-            try Key(index: index, privateKey: base.hardenedChild(UInt32(index)).key)
+        var derivedKeys: [Key] = []
+        derivedKeys.reserveCapacity(Self.count)
+        var indexByScript: [Data: Int] = [:]
+        indexByScript.reserveCapacity(Self.count)
+        for index in 0 ..< Self.count {
+            let derived = try Key(index: index, privateKey: base.hardenedChild(UInt32(index)).key)
+            derivedKeys.append(derived)
+            indexByScript[derived.scriptPubKey] = index
         }
-        byScript = Dictionary(uniqueKeysWithValues: keys.map { ($0.scriptPubKey, $0.index) })
+        keys = derivedKeys
+        byScript = indexByScript
     }
 
     init(mnemonic: String) throws {
@@ -76,7 +93,10 @@ struct ToRemoteKeys {
         let chainCode: Data
 
         func hardenedChild(_ index: UInt32) throws -> ExtendedKey {
-            var data = Data([0x00]) + key
+            var data = Data()
+            data.reserveCapacity(1 + key.count + 4)
+            data.append(0x00)
+            data.append(key)
             withUnsafeBytes(of: (index | 0x8000_0000).bigEndian) { data.append(contentsOf: $0) }
             let i = Data(HMAC<SHA512>.authenticationCode(for: data, using: SymmetricKey(data: chainCode)))
             guard let child = Secp256k1.add(key, i.prefix(32)) else { throw KeyError.invalidKey }

@@ -24,6 +24,13 @@ pub fn drain_test_capture() -> Vec<(String, Value)> {
     std::mem::take(&mut *CAPTURE.lock().unwrap())
 }
 
+/// Held by every root test that uses the capture, since one capture serves the whole process; a test that panicked leaves it usable.
+#[cfg(test)]
+pub(crate) fn capture_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GUARD: Mutex<()> = Mutex::new(());
+    GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 static AUDIT_LOG_PATH: OnceLock<String> = OnceLock::new();
 static AUDIT_LEDGER: Mutex<Option<Database>> = Mutex::new(None);
 
@@ -44,6 +51,18 @@ pub fn set_audit_ledger(database: Database) {
     *AUDIT_LEDGER.lock().unwrap() = Some(database);
 }
 
+#[cfg(test)]
+thread_local! {
+    // Ahead of the process-wide ledger, so a write a test leaves hung holds no other test.
+    static THREAD_LEDGER: std::cell::RefCell<Option<Database>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sends this thread's audit events to `database` alone.
+#[cfg(test)]
+pub(crate) fn set_thread_audit_ledger(database: Database) {
+    THREAD_LEDGER.with(|ledger| *ledger.borrow_mut() = Some(database));
+}
+
 /// Record one event: channel state changes go to the SQLite ledger and are then mirrored to
 /// JSONL; operational events go to JSONL only and come back with `event_id` 0, so a caller
 /// that needs a committed record can tell. A mirror error never changes the SQLite result.
@@ -59,6 +78,8 @@ pub fn record_event(event: &str, data: Value) -> rusqlite::Result<AppendOutcome>
     }
     let draft = LedgerEventDraft::from_audit_event(event, data.clone());
     let database = AUDIT_LEDGER.lock().unwrap().clone();
+    #[cfg(test)]
+    let database = THREAD_LEDGER.with(|ledger| ledger.borrow().clone()).or(database);
     let outcome = match database {
         Some(database) => match database.append_ledger_event(&draft) {
             Ok(outcome) => outcome,
@@ -249,6 +270,7 @@ mod tests {
 
     #[test]
     fn test_capture_records_events_when_enabled() {
+        let _capture = capture_test_guard();
         enable_test_capture();
         audit_event("CAP_TEST", serde_json::json!({"user_channel_id": "42"}));
         let got = drain_test_capture();

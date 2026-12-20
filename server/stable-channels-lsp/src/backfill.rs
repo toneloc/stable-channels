@@ -326,6 +326,8 @@ async fn reconcile_settlement_outcome(
     } else {
         "inbound"
     };
+    // A payment to a user whose event was missed is kept for the books with no LDK call, before its row is marked, so books anchored meanwhile still wait on it; the next books pass books it before checking any channel.
+    crate::stable_manager::StableChannelManager::keep_lsp_payment(db, payment_id, payment.amount_msat);
     db.mark_settlement_succeeded(
         payment_id,
         payment.amount_msat,

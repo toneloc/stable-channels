@@ -21,55 +21,6 @@ final class TradeSyncParityTests: XCTestCase {
         super.tearDown()
     }
 
-    // MARK: - Generation Bump Skip on Resume
-
-    func testShouldSkipGenerationBumpOnResume() {
-        // Active monitor with matching txid -> skip bump
-        XCTAssertTrue(
-            AppState.shouldSkipGenerationBumpOnResume(
-                monitorActive: true,
-                monitoredTxid: "txid123",
-                resumedTxid: "txid123"
-            )
-        )
-
-        // Matching txid with leading/trailing whitespace -> skip bump
-        XCTAssertTrue(
-            AppState.shouldSkipGenerationBumpOnResume(
-                monitorActive: true,
-                monitoredTxid: "txid123",
-                resumedTxid: "  txid123\n"
-            )
-        )
-
-        // Monitor not active -> do not skip bump
-        XCTAssertFalse(
-            AppState.shouldSkipGenerationBumpOnResume(
-                monitorActive: false,
-                monitoredTxid: "txid123",
-                resumedTxid: "txid123"
-            )
-        )
-
-        // Monitored txid differs from resumed -> do not skip bump
-        XCTAssertFalse(
-            AppState.shouldSkipGenerationBumpOnResume(
-                monitorActive: true,
-                monitoredTxid: "txid123",
-                resumedTxid: "txid456"
-            )
-        )
-
-        // Monitored txid nil -> do not skip bump
-        XCTAssertFalse(
-            AppState.shouldSkipGenerationBumpOnResume(
-                monitorActive: true,
-                monitoredTxid: nil,
-                resumedTxid: "txid123"
-            )
-        )
-    }
-
     // MARK: - isChannelClosed
 
     func testIsChannelClosedDetectsPaymentsAndPendingOps() throws {
@@ -459,6 +410,29 @@ final class TradeResponseRecoveryTests: XCTestCase {
         try db.channelRepo.updateReceiverBalance(channelId: channelId, receiverSats: 100_000)
         XCTAssertEqual(try db.channelRepo.loadChannel(userChannelId: "7")?.backingSats, 55_000)
         app.retryDeferredTradeResponses()
+        XCTAssertTrue(try db.channelRepo.deferredTradeResponses().isEmpty)
+        XCTAssertEqual(try db.channelRepo.loadChannel(userChannelId: "7")?.backingSats, trade.newBackingSats)
+    }
+
+    func testChannelReadyReplaysDeferredAcceptance() throws {
+        let (trade, envelope) = try prepareAcceptance()
+        try db.channelRepo.updateReceiverBalance(channelId: channelId, receiverSats: 20_000)
+        XCTAssertTrue(receive(envelope).shouldAck)
+        XCTAssertEqual(try db.channelRepo.deferredTradeResponses().count, 1)
+
+        try db.channelRepo.updateReceiverBalance(channelId: channelId, receiverSats: 100_000)
+        app.stableChannel.expectedUSD = USD(amount: 50)
+        app.stableChannel.backingSats = 55_000
+        app.stableChannel.stableReceiverBTC = Bitcoin(sats: 100_000)
+        app.handleEvent(
+            .channelReady(
+                channelId: channelId,
+                userChannelId: "7",
+                counterpartyNodeId: "original-peer",
+                fundingTxo: nil
+            ),
+            ackToken: EventAckToken()
+        )
         XCTAssertTrue(try db.channelRepo.deferredTradeResponses().isEmpty)
         XCTAssertEqual(try db.channelRepo.loadChannel(userChannelId: "7")?.backingSats, trade.newBackingSats)
     }

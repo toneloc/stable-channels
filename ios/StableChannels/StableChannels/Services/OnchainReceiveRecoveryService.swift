@@ -46,9 +46,11 @@ final class OnchainReceiveRecoveryService {
                 resultParser: { EsploraTransaction.recentReceives(json: $0, address: address, nowSecs: now) }
             )
             guard let self, let receives, self.databaseService === databaseService else { return }
-            for receive in receives {
-                do {
-                    let recorded = try databaseService.onchainRepo.recordMissedReceive(
+            let recorded = MissedReceiveRecovery.recordEach(
+                receives,
+                spliceWithoutTxid: databaseService.spliceRepo.hasPendingSpliceWithoutTxid,
+                record: { receive in
+                    try databaseService.onchainRepo.recordMissedReceive(
                         txid: receive.txid,
                         amountSats: receive.sats,
                         amountUSD: OnchainAmount.usd(sats: receive.sats, price: price),
@@ -56,18 +58,20 @@ final class OnchainReceiveRecoveryService {
                         address: address,
                         sinceSecs: now - MissedReceiveRecovery.windowSeconds,
                         balanceCounted: balanceCounts(receive.txid),
-                        hasSpliceWithoutTxid: try databaseService.spliceRepo.hasPendingSpliceWithoutTxid()
+                        hasSpliceWithoutTxid: false
                     )
-                    guard recorded else { continue }
-                    // This receive now owns its row, so the pending deposit link points at it.
-                    transactionLinkService.setReceiveTxid(receive.txid)
-                    AuditService.log("ONCHAIN_RECEIVE_RECOVERED", data: [
-                        "txid": receive.txid,
-                        "sats": "\(receive.sats)"
-                    ])
-                } catch {
+                },
+                onFailure: { error in
                     AuditService.log("ONCHAIN_RECEIVE_RECOVERY_FAILED", data: ["error": "\(error)"])
                 }
+            )
+            for item in recorded {
+                // This receive now owns its row, so the pending deposit link points at it.
+                transactionLinkService.setReceiveTxid(item.txid)
+                AuditService.log("ONCHAIN_RECEIVE_RECOVERED", data: [
+                    "txid": item.txid,
+                    "sats": "\(item.sats)"
+                ])
             }
         }
     }

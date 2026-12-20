@@ -31,49 +31,35 @@ final class PriceChartService: PriceChartFetching, @unchecked Sendable {
             return nil
         }
 
+        guard let candles = await fetchKrakenCandles(from: url) else { return nil }
+
+        return candles.compactMap { candle -> (Int64, Double)? in
+            guard candle.count >= 5 else { return nil }
+            guard let ts = PriceCandlePolicy.timestamp(from: candle[0]) else { return nil }
+
+            let closeStr: String
+            if let s = candle[4] as? String {
+                closeStr = s
+            } else {
+                return nil
+            }
+            guard let close = Double(closeStr), close > 0 else { return nil }
+
+            return (ts, close)
+        }
+    }
+
+    /// BTC/USD candles from a Kraken OHLC URL. Nil on a network or API error, empty when the pair is missing.
+    private func fetchKrakenCandles(from url: URL) async -> [[Any]]? {
         do {
             let (data, response) = try await chartSession.data(from: url)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (json["error"] as? [Any])?.isEmpty ?? true,
+                  let result = json["result"] as? [String: Any] else {
                 return nil
             }
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return nil
-            }
-            if let errors = json["error"] as? [Any], !errors.isEmpty {
-                return nil
-            }
-            guard let result = json["result"] as? [String: Any] else {
-                return nil
-            }
-
-            let candlesArray: [[Any]]? = (result["XXBTZUSD"] as? [[Any]]) ?? (result["XBTUSD"] as? [[Any]])
-            guard let candles = candlesArray else {
-                return []
-            }
-
-            return candles.compactMap { candle -> (Int64, Double)? in
-                guard candle.count >= 5 else { return nil }
-                let ts: Int64
-                if let t = candle[0] as? Int64 {
-                    ts = t
-                } else if let t = candle[0] as? Int {
-                    ts = Int64(t)
-                } else if let t = candle[0] as? Double {
-                    ts = Int64(t)
-                } else {
-                    return nil
-                }
-
-                let closeStr: String
-                if let s = candle[4] as? String {
-                    closeStr = s
-                } else {
-                    return nil
-                }
-                guard let close = Double(closeStr), ts > 0, close > 0 else { return nil }
-
-                return (ts, close)
-            }
+            return (result["XXBTZUSD"] as? [[Any]]) ?? (result["XBTUSD"] as? [[Any]]) ?? []
         } catch {
             return nil
         }
@@ -100,64 +86,36 @@ final class PriceChartService: PriceChartFetching, @unchecked Sendable {
         }
         guard let url = URL(string: urlString) else { return nil }
 
-        do {
-            let (data, response) = try await chartSession.data(from: url)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                return nil
-            }
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return nil
-            }
-            if let errors = json["error"] as? [Any], !errors.isEmpty {
-                return nil
-            }
-            guard let result = json["result"] as? [String: Any] else {
-                return nil
-            }
+        guard let candles = await fetchKrakenCandles(from: url) else { return nil }
 
-            let candlesArray: [[Any]]? = (result["XXBTZUSD"] as? [[Any]]) ?? (result["XBTUSD"] as? [[Any]])
-            guard let candles = candlesArray else { return [] }
+        return candles.compactMap { candle -> (String, Double, Double, Double, Double, Double?)? in
+            guard candle.count >= 5 else { return nil }
+            guard let ts = PriceCandlePolicy.timestamp(from: candle[0]) else { return nil }
 
-            return candles.compactMap { candle -> (String, Double, Double, Double, Double, Double?)? in
-                guard candle.count >= 5 else { return nil }
-                let ts: Int64
-                if let t = candle[0] as? Int64 {
-                    ts = t
-                } else if let t = candle[0] as? Int {
-                    ts = Int64(t)
-                } else if let t = candle[0] as? Double {
-                    ts = Int64(t)
-                } else {
-                    return nil
+            let date = DailyPriceKey.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+
+            func parseDouble(_ index: Int) -> Double? {
+                guard index < candle.count else { return nil }
+                if let s = candle[index] as? String {
+                    return Double(s)
+                } else if let d = candle[index] as? Double {
+                    return d
                 }
-
-                let date = DailyPriceKey.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
-
-                func parseDouble(_ index: Int) -> Double? {
-                    guard index < candle.count else { return nil }
-                    if let s = candle[index] as? String {
-                        return Double(s)
-                    } else if let d = candle[index] as? Double {
-                        return d
-                    }
-                    return nil
-                }
-
-                guard let open = parseDouble(1),
-                      let high = parseDouble(2),
-                      let low = parseDouble(3),
-                      let close = parseDouble(4),
-                      ts > 0, open > 0, high > 0, low > 0, close > 0,
-                      high >= low, open >= low, open <= high, close >= low, close <= high else {
-                    return nil
-                }
-
-                let volume = parseDouble(6)
-
-                return (date, open, high, low, close, volume)
+                return nil
             }
-        } catch {
-            return nil
+
+            guard let open = parseDouble(1),
+                  let high = parseDouble(2),
+                  let low = parseDouble(3),
+                  let close = parseDouble(4),
+                  open > 0, high > 0, low > 0, close > 0,
+                  high >= low, open >= low, open <= high, close >= low, close <= high else {
+                return nil
+            }
+
+            let volume = parseDouble(6)
+
+            return (date, open, high, low, close, volume)
         }
     }
 

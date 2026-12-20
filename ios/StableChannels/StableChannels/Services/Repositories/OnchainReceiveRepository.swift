@@ -300,6 +300,28 @@ final class OnchainReceiveRepository {
         )
     }
 
+    /// Applies [corrections] in one transaction and returns those committed with the errors seen. A
+    /// row that fails alone is skipped; a failed commit returns none.
+    func correctReceiveAmounts(_ corrections: [(txid: String, sats: Int64)])
+        -> (corrected: [(txid: String, sats: Int64)], errors: [Error]) {
+        guard !corrections.isEmpty else { return ([], []) }
+        var corrected: [(txid: String, sats: Int64)] = []
+        var errors: [Error] = []
+        do {
+            try rawSQL.inTransaction(mode: "IMMEDIATE") {
+                for correction in corrections {
+                    do {
+                        try correctReceiveAmount(txid: correction.txid, sats: correction.sats)
+                        corrected.append(correction)
+                    } catch { errors.append(error) }
+                }
+            }
+        } catch {
+            return ([], errors + [error])
+        }
+        return (corrected, errors)
+    }
+
     /// Sats of the on-chain receives already recorded for [txids], by txid, failed ones excluded,
     /// and only those recorded at or after [recordedSince] when given.
     /// The partial unique index allows one receive row per txid.
