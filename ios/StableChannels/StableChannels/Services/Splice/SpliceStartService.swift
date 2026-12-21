@@ -43,9 +43,10 @@ struct SpliceStartService {
         }
     }
 
-    /// The native call failed: the saved row [rowId] (the latest one when unknown) is terminal.
+    /// The native call failed: remove the un-started row [rowId] so failed start attempts leave no
+    /// history entry.
     @discardableResult
     func failed(rowId: Int64?) -> Bool {
-        spliceRepo.failPendingSplice(rowId: rowId)
+        spliceRepo.discardPendingSpliceStart(rowId: rowId)
     }
 }
