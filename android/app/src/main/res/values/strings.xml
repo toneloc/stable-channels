@@ -82,4 +82,36 @@
     <string name="label_your_invoice">Your Lightning Invoice</string>
     <string name="label_your_address">Your Bitcoin Address</string>
     <string name="link_backup">Backup</string>
+
+    <string name="collateral_health_healthy">Healthy</string>
+    <string name="collateral_health_caution">Caution</string>
+    <string name="collateral_health_low">Low</string>
+    <string name="collateral_coverage">%1$s provider backing for %2$s stabilized</string>
+    <string name="collateral_guidance_healthy">Provider liquidity covers most or all of your stabilized balance at the current price.</string>
+    <string name="collateral_guidance_caution">Provider liquidity is moderate. Sharp price drops could test the reserve limit.</string>
+    <string name="collateral_guidance_low">Provider liquidity is low. Sharp price drops may hit the reserve limit.</string>
+    <string name="collateral_unavailable">Coverage unavailable right now</string>
+    <string name="empty_collateral_status">No stabilized USD balance yet</string>
+    <string name="footer_collateral_unavailable">Coverage shows again once your channel is connected and ready.</string>
+    <string name="footer_collateral_inactive">Stabilize part of your channel balance to track provider collateral.</string>
+    <string name="a11y_collateral_ring_label">Provider collateral</string>
+    <string name="a11y_collateral_ring_value">%1$d percent, %2$s</string>
+    <string name="a11y_collateral_ring_inactive">Not active</string>
+    <string name="a11y_home_collateral_button">Provider collateral %1$d percent, %2$s</string>
+    <string name="a11y_home_collateral_action">Open Stable Position</string>
+    <string name="title_stable_position">Stable Position</string>
+    <string name="section_provider_coverage">Provider coverage</string>
+    <string name="section_position">Position</string>
+    <string name="label_your_side">Your side</string>
+    <string name="label_provider_side">Provider</string>
+    <string name="label_stabilized">Stabilized</string>
+    <string name="label_native_btc">Native BTC</string>
+    <string name="label_peg_status">Peg status</string>
+    <string name="label_counterparty">Counterparty</string>
+    <string name="button_copy">Copy</string>
+    <string name="button_copied">Copied</string>
+    <string name="peg_status_on_peg">On peg</string>
+    <string name="peg_status_settling">Settling</string>
+    <string name="peg_status_checking">Checking</string>
+    <string name="peg_status_paused">Paused</string>
 </resources>
