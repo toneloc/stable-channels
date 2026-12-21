@@ -204,15 +204,17 @@ pub fn random_entropy() -> NodeEntropy {
 // ================================================================
 
 /// Build a generic node on regtest with Esplora chain source
-pub fn setup_node(electrsd: &ElectrsD, alias_prefix: &str, anchor_channels: bool) -> Node {
+pub fn setup_node(electrsd: &ElectrsD, alias_prefix: &str, keep_anchor_reserve: bool) -> Node {
     let mut config = Config::default();
     config.network = Network::Regtest;
     config.storage_dir_path = random_storage_path().to_str().unwrap().to_owned();
     config.listening_addresses = Some(random_listening_addresses());
     config.node_alias = random_node_alias(alias_prefix);
 
-    if !anchor_channels {
-        config.anchor_channels_config = None;
+    if !keep_anchor_reserve {
+        // Node 0.8 always negotiates anchors. These regtest fixtures deliberately
+        // omit the wallet reserve so pre-existing funding amounts stay usable.
+        config.anchor_channels_config.per_channel_reserve_sats = 0;
     }
 
     let mut builder = Builder::from_config(config);
@@ -259,7 +261,7 @@ pub fn setup_lsp_node(electrsd: &ElectrsD) -> Node {
         client_trusts_lsp: true,
         disable_client_reserve: false,
     };
-    builder.set_liquidity_provider_lsps2(service_config);
+    builder.enable_liquidity_provider(service_config);
 
     let node = builder.build(random_entropy()).unwrap();
     node.start().unwrap();
@@ -288,10 +290,12 @@ pub fn setup_user_node_with_seed(
     config.storage_dir_path = random_storage_path().to_str().unwrap().to_owned();
     config.listening_addresses = Some(random_listening_addresses());
     config.node_alias = random_node_alias("user");
-    config.anchor_channels_config = Some(AnchorChannelsConfig {
+    config.anchor_channels_config = AnchorChannelsConfig {
         trusted_peers_no_reserve: vec![lsp_pubkey],
         per_channel_reserve_sats: 25_000,
-    });
+        ..Default::default()
+    };
+    config.lsps2_max_total_lsp_fee_limit_msat = Some(stable_channels::constants::MAX_TOTAL_LSP_FEE_LIMIT_MSAT);
 
     let mut builder = Builder::from_config(config);
     let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
@@ -302,7 +306,7 @@ pub fn setup_user_node_with_seed(
     builder.set_chain_source_esplora(esplora_url, Some(sync_config));
 
     // LSPS2 client
-    builder.set_liquidity_source_lsps2(lsp_pubkey, lsp_address, None);
+    builder.add_liquidity_source(lsp_pubkey, lsp_address, None, true);
 
     let node = builder.build(NodeEntropy::from_seed_bytes(seed)).unwrap();
     node.start().unwrap();
@@ -444,6 +448,7 @@ pub async fn open_channel(
             funding_amount_sat,
             push_msat,
             None,
+            None,
         )
         .unwrap();
 
@@ -500,7 +505,7 @@ pub fn create_stable_channel(
     let channels = node.list_channels();
     let ch = channels
         .iter()
-        .find(|c| c.counterparty_node_id == counterparty)
+        .find(|c| c.counterparty.node_id == counterparty)
         .expect("no channel found with counterparty");
 
     let btc_amount = expected_usd / price;

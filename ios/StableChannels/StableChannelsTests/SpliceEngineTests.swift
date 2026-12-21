@@ -71,7 +71,7 @@ final class SpliceEngineTests: XCTestCase {
                 expectsLspSplice: true,
                 lspHoldsMove: true
             ),
-            .deferNetworkCheck(txid: "tx-9")
+            .keepNegotiatedSplice(txid: "tx-9")
         )
         XCTAssertEqual(
             SpliceEngine.negotiationFailureAction(

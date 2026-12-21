@@ -122,7 +122,7 @@ enum ChannelOpenPolicy {
         lspPubkey: String,
         knownChannelIds: Set<String>,
         ended: EndedOpen?,
-        fundingInWallet: Bool,
+        fundingInWallet: Bool?,
         now: Date
     ) -> ChannelOpenStep {
         // User channel ids are random, so this close can only be the end a reconcile already settled.
@@ -138,8 +138,14 @@ enum ChannelOpenPolicy {
             guard open.fundingTxid == nil else { return .unrelated }
             return .save(open.adopting(userChannelId: event.userChannelId, fundingTxid: fundingTxid, now: now))
         case .ready:
+            guard let fundingInWallet else { return .unrelated }
             return open.afterReady(fundingInWallet: fundingInWallet, lastSyncEndedAt: nil, now: now)
         case .closed:
+            guard let fundingInWallet else {
+                // A confirmed commitment settles this exact open even if the wallet cannot list payments.
+                if event.closeConfirmsCommitment, open.userChannelId == event.userChannelId { return .fundedClose }
+                return .awaitingFundingHistory
+            }
             let unfunded = open.fundingTxid == nil && !event.closeProvesFunding
             return unfunded ? .refused : open.closedAfterFunding(
                 fundingInWallet: fundingInWallet,

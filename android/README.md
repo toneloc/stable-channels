@@ -83,6 +83,26 @@ cd android
 `build-android.sh` builds the library the app uses to send its own force close. Run it again after
 changes in `mobile/force-close`.
 
+The app pins the `0.8.0-rc.1-sc.1` Android package of LDK Node `0.8.0-rc.1` from
+`toneloc/ldk-node`. Its generated Kotlin bindings and native libraries must come from the same
+release. Foreground and background nodes share `walletNodeConfig`: the selected LSP remains
+trusted for zero-conf channels and splices, and zero-fee commitment channels remain disabled.
+The global LSPS2 opening-fee limit is now 20,000 sats (20,000,000 msat), matching the other
+clients; previously Android's fixed-amount JIT invoices had no additional absolute limit.
+
+Payment-history consumers exhaust every LDK page and preserve pending operations if a page
+cannot be read. A confirmed Move stays pending until the channel reports its new funding
+outpoint or a durable channel-ready event proves the splice locked. Explicit channel-closure
+receipts also survive background processing and restart; a missing channel snapshot is insufficient.
+Replacement splice transactions retain the same operation and books. Durable candidate receipts
+prevent old negotiation replays from undoing a replacement, while channel-ready/live-funding
+evidence can select an older candidate that actually won. A failed fee bump keeps the signed
+operation pending; a block-explorer miss alone is not proof that it was abandoned.
+Before shipping an LDK upgrade, run `./gradlew testDebugUnitTest assembleDebug`
+and exercise an existing wallet through foreground/background restart, on-chain send,
+channel open, splice, and force close. Include histories with more than 50 payments and a
+storage failure during recovery; a missing later page must never permit a duplicate send.
+
 The debug APK will be at `app/build/outputs/apk/debug/app-debug.apk`.
 
 ### Run

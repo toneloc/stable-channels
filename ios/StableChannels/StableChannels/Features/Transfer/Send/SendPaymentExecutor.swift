@@ -189,7 +189,7 @@ struct SendPaymentExecutor {
             try appState.startLockedSplice {
                 try appState.nodeService.spliceOut(
                     userChannelId: channel.userChannelId,
-                    counterpartyNodeId: channel.counterpartyNodeId,
+                    counterpartyNodeId: channel.counterparty.nodeId,
                     address: address,
                     amountSats: effectiveSats
                 )

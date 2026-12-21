@@ -48,7 +48,7 @@ internal fun List<ChannelDetails>.channelValue(
 
 /** The funding outpoint of the channel with the LSP, if there is one. */
 internal fun List<ChannelDetails>.lspFunding(lspPubkey: String): OutPoint? = firstOrNull {
-    it.counterpartyNodeId == lspPubkey
+    it.counterparty.nodeId == lspPubkey
 }
     ?.fundingTxo
 
@@ -56,6 +56,57 @@ internal fun List<ChannelDetails>.lspFunding(lspPubkey: String): OutPoint? = fir
 object SpliceEventRecorder {
     /** A negotiated LSP splice older than this no longer holds the books repair back. */
     const val LSP_SPLICE_PENDING_MAX_AGE_SECS = 24 * 60 * 60L
+
+    /** Even a candidate awaiting history assignment can survive a failed fee bump. */
+    internal fun hasNegotiatedOperation(
+        service: DatabaseService,
+        userChannelId: String,
+        channelId: String,
+    ): Boolean =
+        service.readableDatabase
+            .rawQuery(
+                "SELECT 1 FROM splice_events e JOIN payments p ON p.id = e.payment_row_id " +
+                    "WHERE p.status = 'pending' AND e.user_channel_id = ? AND e.channel_id = ? " +
+                    "AND e.event_type = 'negotiated' AND e.txid IS NOT NULL LIMIT 1",
+                arrayOf(userChannelId, channelId),
+            )
+            .use { it.moveToFirst() }
+
+    /** Persist before acknowledging a closure, including when the push service consumes it. */
+    fun recordClosure(service: DatabaseService, event: Event.ChannelClosed) =
+        recordClosure(service, event.userChannelId, event.channelId)
+
+    internal fun recordClosure(service: DatabaseService, userChannelId: String, channelId: String) {
+        val key = "closed:$userChannelId:$channelId"
+        service.writableDatabase
+            .insertWithOnConflict(
+                "splice_events",
+                null,
+                ContentValues().apply {
+                    put("event_key", key)
+                    put("event_type", "closed")
+                    put("user_channel_id", userChannelId)
+                    put("channel_id", channelId)
+                },
+                SQLiteDatabase.CONFLICT_IGNORE,
+            )
+            .also { result ->
+                // A duplicate is harmless, but SQL/storage errors must propagate before the event
+                // ack.
+                if (result == -1L) {
+                    check(
+                        service.readableDatabase
+                            .rawQuery(
+                                "SELECT 1 FROM splice_events WHERE event_key = ?",
+                                arrayOf(key),
+                            )
+                            .use { it.moveToFirst() }
+                    ) {
+                        "Could not persist the channel closure"
+                    }
+                }
+            }
+    }
 
     internal fun createTables(db: SQLiteDatabase) {
         db.execSQL(
@@ -207,6 +258,7 @@ object SpliceEventRecorder {
                             channelId,
                             funding?.txid,
                             matchPending = !lspSplice,
+                            liveFundingTxid = channelValue(userChannelId, channelId)?.fundingTxid,
                         )
                 insertOrThrow(
                     "splice_events",
@@ -216,6 +268,8 @@ object SpliceEventRecorder {
                         put("event_type", kind)
                         put("user_channel_id", userChannelId)
                         put("channel_id", channelId)
+                        put("txid", funding?.txid)
+                        funding?.let { put("vout", it.vout.toLong()) }
                         put("payment_row_id", rowId)
                     },
                 )
@@ -262,17 +316,8 @@ object SpliceEventRecorder {
                     )
                     movedTo = moveRowId
                 }
-            }
-            if (funding != null) {
-                update(
-                    "splice_events",
-                    ContentValues().apply {
-                        put("txid", funding.txid)
-                        put("vout", funding.vout.toLong())
-                    },
-                    "event_key = ? AND txid IS NULL",
-                    arrayOf(key),
-                )
+            } else if (kind == "ready" && funding != null) {
+                resolveReadyFunding(db, key, userChannelId, channelId, funding)
             }
             if (kind == "ready" && funding != null) {
                 val locked =
@@ -458,6 +503,7 @@ object SpliceEventRecorder {
         channelId: String,
         txid: String?,
         matchPending: Boolean = true,
+        liveFundingTxid: String? = null,
     ): Long? {
         // Exact txid matches also recognize terminal replays, without reviving their rows.
         val exact =
@@ -465,47 +511,83 @@ object SpliceEventRecorder {
                     """
             SELECT p.id FROM payments p LEFT JOIN splice_operations s ON s.payment_row_id = p.id
             WHERE p.txid = ? AND p.payment_type IN ('splice_in','splice_out')
-              AND (s.user_channel_id IS NULL OR s.user_channel_id = ?)
+              AND (s.user_channel_id IS NULL OR (s.user_channel_id = ? AND s.channel_id = ?))
             LIMIT 2
         """,
-                    arrayOf(txid.orEmpty(), userChannelId),
+                    arrayOf(txid.orEmpty(), userChannelId, channelId),
                 )
                 .use { c ->
                     buildList { while (c.moveToNext()) add(c.getLong(0)) }
                 }
         if (exact.isNotEmpty()) return exact.singleOrNull()
-        if (!matchPending || txid != null && lspSplice(db, txid) != null) return null
+        // A ready event may select an older RBF candidate that actually won. Negotiation replays
+        // retain this identity too, but cannot move the current txid backwards: their receipt is
+        // already present and recovery uses the newest captured negotiation (or a ready receipt).
+        val aliases =
+            db.rawQuery(
+                    "SELECT DISTINCT payment_row_id FROM splice_events WHERE txid = ? " +
+                        "AND user_channel_id = ? AND channel_id = ? AND payment_row_id IS NOT NULL LIMIT 2",
+                    arrayOf(txid.orEmpty(), userChannelId, channelId),
+                )
+                .use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }
+        if (aliases.isNotEmpty()) return aliases.singleOrNull()
+        // LDK also sends ChannelReady when only the peer contributed. A ready receipt can
+        // select known funding, but only a negotiation can claim a Move with no txid.
+        if (kind != "negotiated" || !matchPending || txid != null && lspSplice(db, txid) != null)
+            return null
 
-        // LDK keeps the channel ID across a splice, so a ready event must also prove funding
-        // changed from the saved outpoint, or an initial channel-ready replay would look like a
-        // splice.
-        val readyClause =
-            if (kind == "ready")
-                "AND s.previous_funding_txid IS NOT NULL AND (? = '' OR s.previous_funding_txid != ?)"
-            else "AND (s.previous_funding_txid IS NULL OR s.previous_funding_txid != ?)"
-        val trackedArgs = buildList {
-            add(userChannelId)
-            add(channelId)
-            if (kind == "ready") add(txid.orEmpty())
-            add(txid.orEmpty())
+        if (txid != null && liveFundingTxid != null) {
+            // LDK has no operation ID in this event. An existing negotiated operation on these
+            // exact channel IDs and its saved base funding are the evidence for a replacement.
+            // Never infer a replacement from the latest history row or an unavailable snapshot.
+            val replacements =
+                db.rawQuery(
+                        """
+                SELECT p.id FROM payments p JOIN splice_operations s ON s.payment_row_id = p.id
+                WHERE p.status = 'pending' AND p.txid IS NOT NULL
+                  AND s.user_channel_id = ? AND s.channel_id = ?
+                  AND s.previous_funding_txid IS NOT NULL AND s.previous_funding_txid != ?
+                  AND (s.previous_funding_txid = ? OR ? = ?)
+                  AND EXISTS (SELECT 1 FROM splice_events e WHERE e.payment_row_id = p.id
+                      AND e.event_type = 'negotiated' AND e.txid = p.txid)
+                  AND NOT EXISTS (SELECT 1 FROM payments other JOIN splice_operations os
+                      ON os.payment_row_id = other.id WHERE other.status = 'pending'
+                      AND other.id != p.id AND os.user_channel_id = s.user_channel_id
+                      AND os.channel_id = s.channel_id)
+                  AND NOT EXISTS (SELECT 1 FROM splice_events e WHERE e.payment_row_id = p.id
+                      AND e.event_type = 'ready' AND e.txid IS NOT NULL)
+                  AND NOT EXISTS (SELECT 1 FROM splice_events e WHERE e.event_type = 'closed'
+                      AND e.user_channel_id = s.user_channel_id AND e.channel_id = s.channel_id)
+                LIMIT 2
+                """,
+                        arrayOf(
+                            userChannelId,
+                            channelId,
+                            txid,
+                            liveFundingTxid,
+                            liveFundingTxid,
+                            txid,
+                        ),
+                    )
+                    .use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }
+            if (replacements.isNotEmpty()) return replacements.singleOrNull()
         }
-            .toTypedArray()
+
         val tracked =
             db.rawQuery(
                     """
             SELECT p.id FROM payments p JOIN splice_operations s ON s.payment_row_id = p.id
             WHERE p.status = 'pending' AND p.txid IS NULL
-              AND s.user_channel_id = ? AND s.channel_id = ? $readyClause
+              AND s.user_channel_id = ? AND s.channel_id = ?
+              AND (s.previous_funding_txid IS NULL OR s.previous_funding_txid != ?)
             LIMIT 2
         """,
-                    trackedArgs,
+                    arrayOf(userChannelId, channelId, txid.orEmpty()),
                 )
                 .use { c ->
                     buildList { while (c.moveToNext()) add(c.getLong(0)) }
                 }
         if (tracked.isNotEmpty()) return tracked.singleOrNull()
-
-        if (kind != "negotiated") return null
 
         // Upgrade path for rows created before operation identity was persisted: keep the
         // conservative single-recent-candidate rule, scoped to the saved channel.
@@ -532,6 +614,26 @@ object SpliceEventRecorder {
         return legacy.singleOrNull()
     }
 
+    private fun resolveReadyFunding(
+        db: SQLiteDatabase,
+        key: String,
+        userChannelId: String,
+        channelId: String,
+        funding: OutPoint,
+    ) {
+        val rowId = findOperation(db, "ready", userChannelId, channelId, funding.txid)
+        db.update(
+            "splice_events",
+            ContentValues().apply {
+                put("txid", funding.txid)
+                put("vout", funding.vout.toLong())
+                put("payment_row_id", rowId)
+            },
+            "event_key = ? AND txid IS NULL",
+            arrayOf(key),
+        )
+    }
+
     /** Resolve saved ChannelReady events against the same channel after node startup. */
     fun recoverReadyEvents(service: DatabaseService, funding: (String, String) -> OutPoint?) {
         service.writableDatabase.transaction {
@@ -552,15 +654,7 @@ object SpliceEventRecorder {
                     }
             for ((key, userChannelId, channelId) in events) {
                 val txo = funding(userChannelId, channelId) ?: continue
-                update(
-                    "splice_events",
-                    ContentValues().apply {
-                        put("txid", txo.txid)
-                        put("vout", txo.vout.toLong())
-                    },
-                    "event_key = ? AND txid IS NULL",
-                    arrayOf(key),
-                )
+                resolveReadyFunding(this, key, userChannelId, channelId, txo)
             }
             execSQL(
                 """
@@ -571,9 +665,69 @@ object SpliceEventRecorder {
                 )
             """
             )
+            // A ready event may have been consumed by an older app. The node's live funding is
+            // equally authoritative, including when an older RBF candidate won. Only a known
+            // outpoint captured for this exact pending operation can supply the missing receipt.
+            val operations =
+                rawQuery(
+                        "SELECT s.payment_row_id, s.user_channel_id, s.channel_id, s.previous_funding_txid " +
+                            "FROM splice_operations s JOIN payments p ON p.id = s.payment_row_id WHERE p.status = 'pending'",
+                        null,
+                    )
+                    .use { c ->
+                        buildList {
+                            while (c.moveToNext()) add(
+                                LiveOperation(
+                                    c.getLong(0),
+                                    c.getString(1),
+                                    c.getString(2),
+                                    c.getString(3),
+                                )
+                            )
+                        }
+                    }
+            for ((rowId, userChannelId, channelId, previousTxid) in operations) {
+                val txo = funding(userChannelId, channelId) ?: continue
+                if (txo.txid == previousTxid) continue
+                val known =
+                    rawQuery(
+                            "SELECT 1 FROM splice_events WHERE payment_row_id = ? AND user_channel_id = ? " +
+                                "AND channel_id = ? AND txid = ? AND vout = ? LIMIT 1",
+                            arrayOf(
+                                rowId.toString(),
+                                userChannelId,
+                                channelId,
+                                txo.txid,
+                                txo.vout.toString(),
+                            ),
+                        )
+                        .use { it.moveToFirst() }
+                if (!known) continue
+                insertWithOnConflict(
+                    "splice_events",
+                    null,
+                    ContentValues().apply {
+                        put("event_key", "ready:$userChannelId:$channelId:${txo.txid}")
+                        put("event_type", "ready")
+                        put("user_channel_id", userChannelId)
+                        put("channel_id", channelId)
+                        put("payment_row_id", rowId)
+                        put("txid", txo.txid)
+                        put("vout", txo.vout.toLong())
+                    },
+                    SQLiteDatabase.CONFLICT_IGNORE,
+                )
+            }
             recoverAssignments(service)
         }
     }
+
+    private data class LiveOperation(
+        val rowId: Long,
+        val userChannelId: String,
+        val channelId: String,
+        val previousTxid: String?,
+    )
 
     /**
      * Retries only captured identities (after a restart or txid collision); the payment's creation
@@ -585,24 +739,37 @@ object SpliceEventRecorder {
             val pending =
                 rawQuery(
                         """
-                SELECT e.txid, p.id, p.created_at FROM splice_events e
+                SELECT e.txid, p.id, p.created_at, p.txid FROM splice_events e
                 JOIN payments p ON p.id = e.payment_row_id
                 LEFT JOIN splice_operations s ON s.payment_row_id = p.id
-                WHERE p.status = 'pending' AND p.txid IS NULL AND e.txid IS NOT NULL
+                WHERE p.status = 'pending' AND e.txid IS NOT NULL
                   AND (e.event_type != 'ready' OR s.previous_funding_txid != e.txid)
+                ORDER BY (e.event_type = 'ready') DESC, e.rowid DESC
             """,
                         null,
                     )
                     .use { c ->
                         buildList {
                             while (c.moveToNext()) add(
-                                Triple(c.getString(0), c.getLong(1), c.getLong(2))
+                                Assignment(
+                                    c.getString(0),
+                                    c.getLong(1),
+                                    c.getLong(2),
+                                    c.getString(3),
+                                )
                             )
                         }
                     }
-            for ((txid, rowId, createdAt) in pending) {
-                service.assignPendingSpliceTxid(txid, rowId, createdAt)
+            for ((txid, rowId, createdAt, previousTxid) in pending.distinctBy { it.rowId }) {
+                service.assignPendingSpliceTxid(txid, rowId, createdAt, previousTxid)
             }
         }
     }
+
+    private data class Assignment(
+        val txid: String,
+        val rowId: Long,
+        val createdAt: Long,
+        val previousTxid: String?,
+    )
 }

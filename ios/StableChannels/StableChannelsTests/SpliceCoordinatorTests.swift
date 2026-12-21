@@ -345,6 +345,7 @@ final class SpliceCoordinatorTests: XCTestCase {
 
         store.pendingTxidByChannel["user-chan-1:chan-1"] = "tx-closed-splice"
         coordinator.handleChannelClosed(channelId: "chan-1", userChannelId: "user-chan-1")
+        XCTAssertTrue(store.closedChannels.contains("user-chan-1:chan-1"))
         XCTAssertEqual(store.deferredFailureChecks.map(\.txid), ["tx-closed-splice"])
     }
 
@@ -384,6 +385,11 @@ final class SpliceCoordinatorTests: XCTestCase {
         let generation = appState.spliceCoordinator.spliceGeneration
         appState.spliceCoordinator.stopMonitoring()
 
+        XCTAssertFalse(appState.completeConfirmedSplice(txid: negotiatedTxid, expectedGeneration: generation))
+        XCTAssertTrue(appState.spliceCoordinator.handleChannelReady(
+            channelId: "chan-1", userChannelId: "user-chan-1",
+            outpoint: SpliceOutpoint(txid: negotiatedTxid, vout: 0)
+        ))
         XCTAssertTrue(appState.completeConfirmedSplice(txid: negotiatedTxid, expectedGeneration: generation))
         XCTAssertFalse(appState.isSweeping)
         XCTAssertNil(appState.spliceTxid)
@@ -441,6 +447,7 @@ final class SpliceCoordinatorTests: XCTestCase {
 
         host.isSweeping = true
         host.spliceTxid = "tx-new"
+        store.closedTxids.insert("tx-old")
         store.deferredFailureChecks = [
             PendingSpliceFailureCheck(txid: "tx-old", channelId: "chan-1", userChannelId: "user-chan-1")
         ]

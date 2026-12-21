@@ -73,6 +73,7 @@ extension SpliceCoordinator {
             }
             try store.recoverReadyEvents(liveFunding: lookup)
             try store.recoverUnboundNegotiations(liveFunding: lookup)
+            try store.recoverClosedSpliceFailureChecks()
         } catch {
             auditLog("SPLICE_READY_RECOVERY_FAILED", ["error": error.localizedDescription])
         }
@@ -91,9 +92,6 @@ extension SpliceCoordinator {
             return
         }
         guard let txid = pendingTxid else { return }
-        if node.isRunning, node.channels.isEmpty {
-            checkSpliceOfClosedChannel(txid: txid, channelId: "", userChannelId: "")
-        }
         let alreadyMonitoring = SpliceEngine.shouldSkipGenerationBumpOnResume(
             monitorActive: spliceConfirmationTask != nil,
             monitoredTxid: monitoredSpliceTxid,
@@ -111,16 +109,21 @@ extension SpliceCoordinator {
         txid: String,
         expectedGeneration: UInt64
     ) -> Bool {
-        let store = host.currentStore()
-        store?.recoverCompletionAssignments()
+        guard let store = host.currentStore() else { return false }
+        store.recoverCompletionAssignments()
+        guard (try? store.canCompleteConfirmedSplice(txid: txid)) == true else {
+            auditLog("SPLICE_COMPLETE_DEFERRED", ["txid": txid, "reason": "funding_not_locked"])
+            return false
+        }
+        guard let channelClosed = try? store.channelExplicitlyClosed(forSplice: txid) else { return false }
         let price = host.accountingBTCPrice
-        guard price > 0.0 else {
+        guard channelClosed || price > 0.0 else {
             auditLog("SPLICE_RECONCILE_DEFERRED", ["txid": txid, "reason": "no_trusted_price"])
             return false
         }
 
         host.refreshBalancesAndPosition()
-        guard let store, reconcileAndPersistBooks(txid: txid, price: price, store: store) else {
+        guard channelClosed || reconcileAndPersistBooks(txid: txid, price: price, store: store) else {
             return false
         }
 

@@ -168,8 +168,10 @@ pub const CHANNEL_OPENING_FEE_PPM: u32 = 0;
 pub const MIN_CHANNEL_OPENING_FEE_MSAT: u64 = 0;
 pub const MIN_CHANNEL_LIFETIME: u32 = 100;
 
-/// JIT channel fee limit (in ppm)
-pub const MAX_PROPORTIONAL_LSP_FEE_LIMIT_PPM_MSAT: u64 = 10_000_000;
+/// Node 0.8 applies one absolute cap to every JIT invoice. This 20k-sat ceiling is
+/// deliberately stricter than the former max(80% of the amount, 20k sats) policy
+/// for large fixed invoices; Node also refuses fees above the payment amount.
+pub const MAX_TOTAL_LSP_FEE_LIMIT_MSAT: u64 = 20_000_000;
 
 // ============================================================================
 // PRICE FEED CONFIGURATION

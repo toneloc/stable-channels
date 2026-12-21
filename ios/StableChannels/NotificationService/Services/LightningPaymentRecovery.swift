@@ -57,15 +57,16 @@ enum LightningPaymentRecovery {
     }
 
     /// Resolve pending outbound rows whose terminal event was acknowledged elsewhere.
-    /// `lookup` returns nil while LDK still reports the payment pending (or unknown);
+    /// `lookup` returns nil while LDK still reports the payment pending (or unknown).
+    /// Read failures leave that payment pending and allow other rows to recover;
     /// `apply` returns false when the row update did not persist. Returns the repaired count.
     static func reconcilePending(
         paymentIds: [String],
-        lookup: (String) -> LightningPaymentResolution?,
+        lookup: (String) throws -> LightningPaymentResolution?,
         apply: (String, LightningPaymentResolution) -> Bool
     ) -> Int {
         paymentIds.reduce(0) { repaired, paymentId in
-            guard let resolution = lookup(paymentId), apply(paymentId, resolution) else { return repaired }
+            guard let resolution = try? lookup(paymentId), apply(paymentId, resolution) else { return repaired }
             return repaired + 1
         }
     }

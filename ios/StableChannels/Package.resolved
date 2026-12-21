@@ -23,8 +23,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/toneloc/ldk-node.git",
       "state" : {
-        "revision" : "8201aac5bc91b0647a5c75bd6f80125ecca02cbe",
-        "version" : "0.7.5"
+        "revision" : "a98a1281ae8518155da5b4850352bfe812a204a5",
+        "version" : "0.8.0-rc.1-sc.1"
       }
     },
     {

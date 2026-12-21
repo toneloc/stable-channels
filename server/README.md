@@ -97,10 +97,25 @@ The GUI is a Dioxus app with two targets that share one codebase and stylesheet 
 ```bash
 git clone https://github.com/toneloc/stable-channels.git
 git clone https://github.com/lightningdevkit/ldk-server.git
-git -C ldk-server checkout d7e7a2e708664af922c53c786ad6a5df622f5dd8
+git -C ldk-server fetch origin e5a539676f7a7203a0df377c945cc506bbbbb8aa
+git -C ldk-server checkout e5a539676f7a7203a0df377c945cc506bbbbb8aa
 ```
 
 They can live anywhere on disk in any layout. Cargo pulls `ldk-server-client` from upstream at a pinned rev, so no sibling-directory requirement. Run LDK Server at that same rev (the `ldk-server-client` rev in `server/stable-channels-lsp/Cargo.toml`): the daemon and LDK Server must speak the same protobuf format.
+
+The pin currently tracks LDK Server PR #338 and LDK Node `0.8.0-rc.1`.
+Update the daemon, client/types, and LDK Server together. Queued splices resolve
+wallet payments by their on-chain transaction ID; payment IDs are opaque and
+may be unrelated to the transaction ID. A completed splice waits for its wallet
+record to appear before the queue releases it for another request.
+
+With this version, a client-funded splice on a zero-conf channel waits for six
+confirmations unless the server trusts that peer for zero-conf. LSP-funded
+splices retain zero-conf behavior when the client trusts the LSP. Bitcoin Core
+must be reachable at every LDK startup; Electrum configurations are no longer
+supported. Direct users of JIT or manual-claim RPCs must use the node-wide
+`liquidity.lsps2_max_total_lsp_fee_limit_msat` and validate the claimable amount
+before claiming; the old per-request limits are no longer applied.
 
 ### 2. Configure LDK Server
 
@@ -124,7 +139,7 @@ min_payment_size_msat        = 1000000
 proxy_address = "127.0.0.1:9050"
 ```
 
-This field requires the pinned `d7e7a2e7` LDK Server above; older Umbrel-pinned
+This field is supported by the pinned `e5a53967` LDK Server above; older Umbrel-pinned
 images reject it. Upgrade LDK Server and the SC daemon/client in lockstep and
 back up current configs and node data before changing versions. On rebuilt
 Umbrel images, the LDK image's entrypoint adds the key only if absent, preserving
@@ -148,7 +163,7 @@ amount.
 
 For the LdkLog route to return content, set `[log] file = "/some/path/ldk-server.log"` in the same config so a file exists to tail.
 
-Comment out the `[bitcoind]`, `[electrum]`, and `[[liquidity.lsps_client]]` blocks. The `[tor]` block must stay uncommented even if Tor isn't running.
+Comment out the `[bitcoind]` and `[[liquidity.lsps_client]]` blocks. The `[tor]` block must stay uncommented even if Tor isn't running.
 
 ### 3. Configure the SC daemon
 
@@ -224,4 +239,4 @@ In the operator GUI, then the wallet:
 
 ### Other networks
 
-For regtest or mainnet, the same shape applies: swap `network = "signet"` in both config files, swap the esplora URL (or activate `[bitcoind]` / `[electrum]` instead) in LDK Server's config, and update `DEFAULT_CHAIN_URL` + `FALLBACK_CHAIN_URL` in `src/constants.rs`. Drop the zero-fee LSPS2 values when you're not just testing.
+For regtest or mainnet, the same shape applies: swap `network = "signet"` in both config files, swap the esplora URL (or activate `[bitcoind]` instead) in LDK Server's config, and update `DEFAULT_CHAIN_URL` + `FALLBACK_CHAIN_URL` in `src/constants.rs`. Drop the zero-fee LSPS2 values when you're not just testing.

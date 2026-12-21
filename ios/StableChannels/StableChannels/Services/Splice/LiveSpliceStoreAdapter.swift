@@ -69,6 +69,31 @@ final class LiveSpliceStoreAdapter: SpliceStorePort {
         }
     }
 
+    func recordChannelClosed(userChannelId: String, channelId: String) throws {
+        _ = try recordSpliceEvent(kind: .closed, channelId: channelId, userChannelId: userChannelId,
+                                  outpoint: nil, lspSplice: false)
+    }
+
+    func channelExplicitlyClosed(forSplice txid: String) throws -> Bool {
+        try databaseService.spliceRepo.channelExplicitlyClosed(forSplice: txid)
+    }
+
+    func canCompleteConfirmedSplice(txid: String) throws -> Bool {
+        let channels = nodeService.channels
+        return try databaseService.spliceRepo.canCompleteConfirmedSplice(txid: txid) { userId, channelId in
+            SpliceEventReceipt.liveFunding(in: channels, userChannelId: userId, channelId: channelId)
+                .map { ($0.txid, $0.vout) }
+        }
+    }
+
+    func unnegotiatedRowId(userChannelId: String, channelId: String, matching rowId: Int64?) throws -> Int64? {
+        try databaseService.spliceRepo.unnegotiatedRowId(
+            userChannelId: userChannelId,
+            channelId: channelId,
+            matching: rowId
+        )
+    }
+
     func getPendingSpliceTxid() throws -> String? { try databaseService.spliceRepo.getPendingSpliceTxid() }
     func getPendingSpliceTxid(userChannelId: String, channelId: String) throws -> String? {
         try databaseService.spliceRepo.getPendingSpliceTxid(userChannelId: userChannelId, channelId: channelId)
@@ -83,6 +108,7 @@ final class LiveSpliceStoreAdapter: SpliceStorePort {
     }
 
     func failPendingSplice(rowId: Int64?) -> Bool { databaseService.spliceRepo.failPendingSplice(rowId: rowId) }
+    func recoverClosedSpliceFailureChecks() throws { try databaseService.spliceRepo.recoverClosedSpliceFailureChecks() }
     func pendingFailureChecks() throws -> [PendingSpliceFailureCheck] { try databaseService.spliceRepo
         .pendingFailureChecks()
     }

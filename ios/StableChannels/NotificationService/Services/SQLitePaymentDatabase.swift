@@ -911,8 +911,15 @@ final class SQLitePaymentDatabase: PaymentDatabase {
             && runSpliceStatement(db, SpliceEventRecorder.insertEventSQL, receipt, extra: [lsp])
         // Only the event's first receipt can record the LSP's splice, as in the app.
         let firstReceipt = inserted && sqlite3_changes(db) > 0
-        let committed = inserted
+        let recorded = inserted
+            && (!firstReceipt || (
+                runSpliceStatement(db, SpliceEventRecorder.captureReplacementSQL, receipt, extra: [lsp, now])
+                    && runSpliceStatement(db, SpliceEventRecorder.replaceFundingSQL, receipt)
+            ))
             && runSpliceStatement(db, SpliceEventRecorder.attachFundingSQL, receipt)
+        let resolvedFunding = recorded && sqlite3_changes(db) > 0
+        let committed = recorded
+            && (!resolvedFunding || runSpliceStatement(db, SpliceEventRecorder.replaceFundingSQL, receipt))
             && (!firstReceipt
                 || runSpliceStatement(db, SpliceEventRecorder.recordLspSpliceSQL, receipt, extra: [lsp, now]))
             && runSpliceStatement(db, SpliceEventRecorder.lockLspSpliceSQL, receipt, extra: [lsp, now])
@@ -996,6 +1003,11 @@ final class SQLitePaymentDatabase: PaymentDatabase {
             for (index, value) in extra.enumerated() {
                 sqlite3_bind_int64(stmt, Int32(7 + index), value)
             }
+            if let liveFunding = receipt.liveFundingTxid {
+                bindText(stmt, 10, liveFunding)
+            } else {
+                sqlite3_bind_null(stmt, 10)
+            }
             if let value = receipt.channelValueSats {
                 sqlite3_bind_int64(stmt, 9, Int64(clamping: value))
             } else {
@@ -1075,10 +1087,21 @@ final class SQLitePaymentDatabase: PaymentDatabase {
     }
 
     func reconcilePendingOutgoingPayment(node: LDKNode.Node) -> Bool {
+        reconcilePendingOutgoingPayment(payments: {
+            try LdkPaymentHistory.collect(node: node, matching: { payment in
+                guard payment.direction == .outbound, case .spontaneous = payment.kind else { return false }
+                return true
+            })
+        })
+    }
+
+    func reconcilePendingOutgoingPayment(payments: () throws -> [PaymentDetails]) -> Bool {
         guard var pending = loadPendingSend() else { return true }
 
         if pending.paymentId.isEmpty {
-            let candidates = node.listPayments().filter { payment in
+            // Keep the send marker if any page is unreadable; absence requires a complete scan.
+            guard let history = try? payments() else { return false }
+            let candidates = history.filter { payment in
                 guard payment.direction == .outbound,
                       payment.amountMsat == pending.amountMsat,
                       Int64(payment.latestUpdateTimestamp) >= pending.createdAt - 10,

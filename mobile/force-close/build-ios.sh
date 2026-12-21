@@ -11,23 +11,18 @@ cd "$(dirname "$0")/../.."
 PACKAGE=mobile/force-close/swift
 NAME=sc_force_closeFFI
 MIN_IOS=17.0
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 
 # The library reads the channel data that the app's ldk-node writes, so it must use the same LDK.
-ldk_rev() { sed -n 's/^lightning = .*rev = "\([0-9a-f]*\)".*/\1/p' | sort -u; }
-LDK_NODE_VERSION=$(grep -A2 'toneloc/ldk-node' ios/StableChannels/project.yml | sed -n 's/.*exactVersion: "\([0-9.]*\)".*/\1/p')
-APP_LDK=$(curl -fsSL "https://raw.githubusercontent.com/toneloc/ldk-node/v$LDK_NODE_VERSION/Cargo.toml" | ldk_rev)
-OUR_LDK=$(ldk_rev < mobile/force-close/Cargo.toml)
-if [ -z "$APP_LDK" ] || [ "$APP_LDK" != "$OUR_LDK" ]; then
-    echo "error: ldk-node $LDK_NODE_VERSION uses LDK '$APP_LDK', mobile/force-close uses '$OUR_LDK'" >&2
-    exit 1
-fi
+python3 mobile/force-close/check-ldk.py ios
 # --check-ldk stops here: CI runs only this check when the framework comes from its cache.
 [ "${1:-}" = "--check-ldk" ] && exit 0
 
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
 export CARGO_PROFILE_RELEASE_LTO=true
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-export CARGO_PROFILE_RELEASE_STRIP=true
+# Rust <1.99's symbol stripping can produce malformed dylibs on macOS 27.
+export CARGO_PROFILE_RELEASE_STRIP=none
 export IPHONEOS_DEPLOYMENT_TARGET=$MIN_IOS
 
 TARGETS="aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios"
@@ -37,13 +32,13 @@ for target in $TARGETS; do
 done
 
 # The bindings come from a host build, which keeps the metadata the release builds strip.
-BINDINGS=target/sc-force-close-swift
+BINDINGS="$TARGET_DIR/sc-force-close-swift"
 rm -rf "$BINDINGS"
 cargo build -p sc-force-close --locked
 cargo run -p sc-force-close --features bindgen --bin uniffi-bindgen --locked -- generate \
-    --library target/debug/libsc_force_close.dylib --language swift --out-dir "$BINDINGS"
+    --library "$TARGET_DIR/debug/libsc_force_close.dylib" --language swift --out-dir "$BINDINGS"
 
-FRAMEWORKS=target/sc-force-close-frameworks
+FRAMEWORKS="$TARGET_DIR/sc-force-close-frameworks"
 rm -rf "$FRAMEWORKS"
 # framework <platform> <dylib>...
 framework() {
@@ -72,9 +67,9 @@ framework() {
 </plist>
 EOF
 }
-framework iPhoneOS target/aarch64-apple-ios/release/libsc_force_close.dylib
-framework iPhoneSimulator target/aarch64-apple-ios-sim/release/libsc_force_close.dylib \
-    target/x86_64-apple-ios/release/libsc_force_close.dylib
+framework iPhoneOS "$TARGET_DIR/aarch64-apple-ios/release/libsc_force_close.dylib"
+framework iPhoneSimulator "$TARGET_DIR/aarch64-apple-ios-sim/release/libsc_force_close.dylib" \
+    "$TARGET_DIR/x86_64-apple-ios/release/libsc_force_close.dylib"
 
 rm -rf "$PACKAGE/$NAME.xcframework"
 xcodebuild -create-xcframework \

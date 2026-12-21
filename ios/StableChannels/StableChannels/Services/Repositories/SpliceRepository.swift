@@ -24,6 +24,21 @@ final class SpliceRepository {
         )
     }
 
+    /// The extension may have recorded the channel close without queueing the broadcast check.
+    func recoverClosedSpliceFailureChecks() throws {
+        try rawSQL.execute(
+            """
+            INSERT INTO pending_splice_failure_checks (txid, channel_id, user_channel_id)
+            SELECT p.txid, o.channel_id, o.user_channel_id
+            FROM payments p JOIN splice_operations o ON o.payment_row_id = p.id
+            WHERE p.status = 'pending' AND p.txid IS NOT NULL
+              AND p.payment_type IN \(SpliceEventRecorder.spliceTypesSQL)
+              AND \(Self.operationClosedSQL)
+            ON CONFLICT(txid) DO NOTHING
+            """
+        )
+    }
+
     func pendingFailureChecks() throws -> [PendingSpliceFailureCheck] {
         try rawSQL.query(
             "SELECT txid, channel_id, user_channel_id FROM pending_splice_failure_checks ORDER BY created_at, rowid"
@@ -125,6 +140,66 @@ final class SpliceRepository {
         ).first?.optInt64(0).map { $0 != 0 }
     }
 
+    /// One block proves broadcast, not that the peers activated the splice. The live outpoint
+    /// or a durable ChannelReady must match this operation's funding. A channel that explicitly
+    /// closed may finish its already-confirmed transaction even when no live listing remains.
+    /// Missing channels or unreadable evidence never release the move lock.
+    func canCompleteConfirmedSplice(
+        txid: String,
+        liveFunding: (_ userChannelId: String, _ channelId: String) -> (txid: String, vout: UInt32)?
+    ) throws -> Bool {
+        let rows = try rawSQL.query(
+            """
+            SELECT o.user_channel_id, o.channel_id,
+                EXISTS (SELECT 1 FROM splice_events e
+                    WHERE e.event_type = 'ready' AND e.payment_row_id = p.id AND e.txid = p.txid
+                      AND (o.payment_row_id IS NULL OR
+                           (e.user_channel_id = o.user_channel_id AND e.channel_id = o.channel_id))),
+                \(SpliceRepository.operationClosedSQL),
+                (SELECT e.vout FROM splice_events e
+                    WHERE e.payment_row_id = p.id AND e.txid = p.txid AND e.vout IS NOT NULL
+                      AND e.user_channel_id = o.user_channel_id AND e.channel_id = o.channel_id
+                    ORDER BY e.rowid DESC LIMIT 1)
+            FROM payments p LEFT JOIN splice_operations o ON o.payment_row_id = p.id
+            WHERE p.txid = ? AND p.payment_type IN \(SpliceEventRecorder.spliceTypesSQL)
+            """,
+            params: [.text(txid)]
+        )
+        return rows.contains { row in
+            if row.int64(2) != 0 || row.int64(3) != 0 { return true }
+            guard let userChannelId = row.optString(0), let channelId = row.optString(1),
+                  let vout = row.optInt64(4),
+                  let live = liveFunding(userChannelId, channelId) else { return false }
+            return live.txid == txid && Int64(live.vout) == vout
+        }
+    }
+
+    /// Closure evidence for the operation aliased `o`: the `closed` receipt this version records, or
+    /// the close an earlier version booked under the channel's id once its transaction was found
+    /// (`close-<user channel id>`, as `DefaultChannelCloseChecker` reads it). A close that was only asked
+    /// for is not evidence. Without an operation every id is NULL and neither matches.
+    static let operationClosedSQL = """
+    (EXISTS (SELECT 1 FROM splice_events e
+             WHERE e.event_type = 'closed' AND e.user_channel_id = o.user_channel_id
+               AND e.channel_id = o.channel_id)
+     OR EXISTS (SELECT 1 FROM payments c
+                WHERE c.payment_type = 'channel_close'
+                  AND c.payment_id IN (o.channel_id, 'close-' || o.channel_id,
+                                       o.user_channel_id, 'close-' || o.user_channel_id)))
+    """
+
+    /// A closed operation must not reconcile the books of a replacement channel.
+    func channelExplicitlyClosed(forSplice txid: String) throws -> Bool {
+        try !rawSQL.query(
+            """
+            SELECT 1 FROM payments p JOIN splice_operations o ON o.payment_row_id = p.id
+            WHERE p.txid = ? AND p.payment_type IN \(SpliceEventRecorder.spliceTypesSQL)
+              AND \(SpliceRepository.operationClosedSQL) LIMIT 1
+            """,
+            params: [.text(txid)]
+        ).isEmpty
+    }
+
     /// Whether a pending splice is still waiting for its negotiated txid.
     func hasPendingSpliceWithoutTxid() throws -> Bool {
         try !rawSQL.query(SpliceEventRecorder.hasPendingSpliceWithoutTxidSQL).isEmpty
@@ -153,6 +228,7 @@ final class SpliceRepository {
             .integer(lspSplice ? 1 : 0), .integer(Int64(now.timeIntervalSince1970)),
             receipt.channelValueSats.map { .integer(Int64(clamping: $0)) } ?? .null
         ]
+        let replacementParams = lspParams + [receipt.liveFundingTxid.map { SQLValue.text($0) } ?? .null]
         var change: LspSpliceChange?
         try rawSQL.inTransaction {
             for sql in SpliceEventRecorder.settleSpliceOutStatements {
@@ -161,7 +237,13 @@ final class SpliceRepository {
             let firstReceipt = try rawSQL.executeReturningChanges(
                 SpliceEventRecorder.insertEventSQL, params: Array(lspParams.prefix(7))
             ) > 0
-            try rawSQL.execute(SpliceEventRecorder.attachFundingSQL, params: params)
+            if firstReceipt {
+                try rawSQL.execute(SpliceEventRecorder.captureReplacementSQL, params: replacementParams)
+                try rawSQL.execute(SpliceEventRecorder.replaceFundingSQL, params: params)
+            }
+            if try rawSQL.executeReturningChanges(SpliceEventRecorder.attachFundingSQL, params: params) > 0 {
+                try rawSQL.execute(SpliceEventRecorder.replaceFundingSQL, params: params)
+            }
             if firstReceipt,
                try rawSQL.executeReturningChanges(SpliceEventRecorder.recordLspSpliceSQL, params: lspParams) > 0 {
                 change = .negotiated
@@ -200,10 +282,13 @@ final class SpliceRepository {
             )
             for event in events {
                 guard let funding = liveFunding(event.string(1), event.string(2)) else { continue }
-                try rawSQL.execute(
-                    "UPDATE splice_events SET txid = ?, vout = ? WHERE event_key = ? AND txid IS NULL",
-                    params: [.text(funding.txid), .integer(Int64(funding.vout)), .text(event.string(0))]
-                )
+                let params: [SQLValue] = [
+                    .text(event.string(0)), .text(SpliceEventReceipt.Kind.ready.rawValue),
+                    .text(event.string(1)), .text(event.string(2)),
+                    .text(funding.txid), .integer(Int64(funding.vout))
+                ]
+                try rawSQL.execute(SpliceEventRecorder.attachFundingSQL, params: params)
+                try rawSQL.execute(SpliceEventRecorder.replaceFundingSQL, params: params)
             }
             try rawSQL.execute(
                 """
@@ -305,6 +390,18 @@ final class SpliceRepository {
     /// A Move an LSP splice first named before this is no longer held (see `heldByLspSpliceSQL`).
     private static func lspSpliceHoldSince(_ now: Int64) -> Int64 {
         now - SpliceEventRecorder.lspSplicePendingMaxAgeSecs
+    }
+
+    func unnegotiatedRowId(userChannelId: String, channelId: String, matching rowId: Int64?) throws -> Int64? {
+        try rawSQL.query(
+            """
+            SELECT p.id FROM payments p JOIN splice_operations o ON o.payment_row_id = p.id
+            WHERE o.user_channel_id = ?1 AND o.channel_id = ?2 AND (?3 IS NULL OR p.id = ?3)
+              AND p.status IN ('pending', 'expired') AND p.txid IS NULL
+            ORDER BY p.id DESC LIMIT 1
+            """,
+            params: [.text(userChannelId), .text(channelId), rowId.map { .integer($0) } ?? .null]
+        ).first?.optInt64(0)
     }
 
     func getPendingSpliceTxid() throws -> String? {

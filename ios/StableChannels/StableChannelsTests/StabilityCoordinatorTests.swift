@@ -447,7 +447,18 @@ final class StabilityCoordinatorTests: XCTestCase {
     ) -> ChannelDetails {
         ChannelDetails(
             channelId: channelId,
-            counterpartyNodeId: counterparty,
+            counterparty: ChannelCounterparty(
+                nodeId: counterparty,
+                features: InitFeatures.fromBytes(bytes: Data()),
+                unspendablePunishmentReserve: 25_000,
+                forwardingInfo: CounterpartyForwardingInfo(
+                    feeBaseMsat: 1_000,
+                    feeProportionalMillionths: 100,
+                    cltvExpiryDelta: 144
+                ),
+                outboundHtlcMinimumMsat: 1_000,
+                outboundHtlcMaximumMsat: 200_000_000
+            ),
             fundingTxo: nil,
             fundingRedeemScript: nil,
             shortChannelId: nil,
@@ -466,14 +477,9 @@ final class StabilityCoordinatorTests: XCTestCase {
             isUsable: true,
             isAnnounced: false,
             cltvExpiryDelta: 144,
-            counterpartyUnspendablePunishmentReserve: 25_000,
-            counterpartyOutboundHtlcMinimumMsat: 1_000,
-            counterpartyOutboundHtlcMaximumMsat: 200_000_000,
-            counterpartyForwardingInfoFeeBaseMsat: 1_000,
-            counterpartyForwardingInfoFeeProportionalMillionths: 100,
-            counterpartyForwardingInfoCltvExpiryDelta: 144,
             nextOutboundHtlcLimitMsat: outboundCapacityMsat,
             nextOutboundHtlcMinimumMsat: 1_000,
+            nextSpliceOutMaximumSat: 0,
             forceCloseSpendDelay: 144,
             inboundHtlcMinimumMsat: 1_000,
             inboundHtlcMaximumMsat: 200_000_000,
@@ -485,7 +491,12 @@ final class StabilityCoordinatorTests: XCTestCase {
                 forceCloseAvoidanceMaxFeeSatoshis: 10_000,
                 acceptUnderpayingHtlcs: false
             ),
-            channelShutdownState: nil
+            channelShutdownState: nil,
+            reserveType: nil,
+            channelType: nil,
+            pendingInboundHtlcs: [],
+            pendingOutboundHtlcs: [],
+            currentDustExposureMsat: nil
         )
     }
 }

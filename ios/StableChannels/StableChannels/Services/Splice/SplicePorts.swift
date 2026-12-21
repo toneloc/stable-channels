@@ -51,11 +51,17 @@ protocol SpliceStorePort: AnyObject {
         outpoint: SpliceOutpoint?,
         lspSplice: Bool
     ) throws -> SpliceEventPersistenceResult
+    func recordChannelClosed(userChannelId: String, channelId: String) throws
+    func channelExplicitlyClosed(forSplice txid: String) throws -> Bool
+    func canCompleteConfirmedSplice(txid: String) throws -> Bool
+    func unnegotiatedRowId(userChannelId: String, channelId: String, matching rowId: Int64?) throws -> Int64?
+
     func getPendingSpliceTxid() throws -> String?
     func getPendingSpliceTxid(userChannelId: String, channelId: String) throws -> String?
     func deferFailureCheck(txid: String, channelId: String, userChannelId: String) throws
     func lspSpliceHoldsFailableSplice(rowId: Int64?) throws -> Bool
     func failPendingSplice(rowId: Int64?) -> Bool
+    func recoverClosedSpliceFailureChecks() throws
     func pendingFailureChecks() throws -> [PendingSpliceFailureCheck]
     func clearFailureCheck(txid: String) throws
     func failUnbroadcastSplice(txid: String) throws -> Bool

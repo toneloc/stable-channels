@@ -30,11 +30,11 @@ final class IncomingPaymentHandler: PaymentHandler {
                 continue
             }
             switch event {
-            case .paymentReceived(let paymentId, let paymentHash, let amountMsat, let customRecords):
+            case .paymentReceived(let paymentId, _, let amountMsat, let customRecords):
                 if price <= 0 {
                     price = priceFetcher.fetchPrice()
                 }
-                let payId = paymentId.map { "\($0)" } ?? "\(paymentHash)"
+                let payId = "\(paymentId)"
 
                 let stableControl = StableControlParser.handleStableControl(
                     node: node,
@@ -134,7 +134,7 @@ final class IncomingPaymentHandler: PaymentHandler {
                         persistenceFailed = true
                     }
                 }
-            case .spliceNegotiated, .channelReady, .spliceNegotiationFailed:
+            case .spliceNegotiated, .channelReady, .spliceNegotiationFailed, .channelClosed:
                 // Commit splice details before acking; a failure while a splice is pending is
                 // left for the foreground.
                 guard SpliceEventAcknowledgement.backgroundMayAcknowledge(

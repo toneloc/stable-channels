@@ -6,6 +6,7 @@ import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.models.USD
 import com.stablechannels.app.services.DatabaseService
+import com.stablechannels.app.services.SpliceEventRecorder
 import com.stablechannels.app.services.TradeControlApplyStatus
 import com.stablechannels.app.services.TradeControlMessage
 import com.stablechannels.app.services.TradeCorrelation
@@ -22,6 +23,8 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.lightningdevkit.ldknode.Event
+import org.lightningdevkit.ldknode.OutPoint
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
@@ -323,15 +326,24 @@ class BalanceCorrectionTest {
         assertBooks(9.0, 9_000L, 0)
     }
 
-    private fun pendingSplice(): Long =
-        db.recordPayment(
-            "splice-payment",
-            "splice_out",
-            "sent",
-            1_000_000L,
-            status = "pending",
-            txid = txid,
-        )
+    private fun pendingSplice(): Long {
+        val id =
+            db.recordPendingSplice(
+                "splice_out",
+                1_000_000L,
+                1.0,
+                price,
+                "7",
+                channelId,
+                previousFundingTxid = "previous-funding",
+            )
+        val funding = OutPoint(txid, 0u)
+        SpliceEventRecorder.record(db, Event.SpliceNegotiated(channelId, "7", "peer", funding)) {
+            null
+        }
+        SpliceEventRecorder.record(db, Event.ChannelReady(channelId, "7", "peer", funding)) { null }
+        return id
+    }
 
     @Suppress("UNCHECKED_CAST")
     private fun stateWithBooks(expected: Double, backing: Long, receiver: Long): AppState =

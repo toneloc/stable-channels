@@ -12,6 +12,7 @@ struct SpliceEventReceipt: Equatable {
     enum Kind: String {
         case negotiated
         case ready
+        case closed
     }
 
     let kind: Kind
@@ -25,6 +26,7 @@ struct SpliceEventReceipt: Equatable {
     /// negotiation the value before it (the listing stays on the old funding until the splice
     /// locks), for a ready event the value on its funding. Nil when the listing does not show that.
     let channelValueSats: UInt64?
+    let liveFundingTxid: String?
 
     /// Keyed by the funding it resolved to, so each outpoint-less ready on a channel (the open,
     /// then every splice) is stored once instead of all sharing one key. A stale replay still
@@ -34,7 +36,7 @@ struct SpliceEventReceipt: Equatable {
     }
 
     /// Maps an LDK event against the node's channel listing; nil for anything that is not
-    /// SpliceNegotiated or ChannelReady. A stale or early ready event may lack its outpoint, so the
+    /// SpliceNegotiated, ChannelReady, or ChannelClosed. A stale or early ready event may lack its outpoint, so the
     /// live channel funding fills in.
     init?(event: Event, channels: [ChannelDetails]) {
         switch event {
@@ -48,6 +50,11 @@ struct SpliceEventReceipt: Equatable {
             self.init(
                 kind: .ready, userChannelId: userChannelId, channelId: channelId,
                 identityTxid: fundingTxo?.txid, funding: fundingTxo ?? liveFunding, channels: channels
+            )
+        case .channelClosed(let channelId, let userChannelId, _, _):
+            self.init(
+                kind: .closed, userChannelId: userChannelId, channelId: channelId,
+                identityTxid: nil, funding: nil
             )
         default:
             return nil
@@ -70,7 +77,8 @@ struct SpliceEventReceipt: Equatable {
         self.init(
             kind: kind, userChannelId: userChannelId, channelId: channelId,
             identityTxid: identityTxid, funding: funding,
-            channelValueSats: seen ? listed?.channelValueSats : nil
+            channelValueSats: seen ? listed?.channelValueSats : nil,
+            liveFundingTxid: listed?.fundingTxo?.txid
         )
     }
 
@@ -93,7 +101,8 @@ struct SpliceEventReceipt: Equatable {
         channelId: String,
         identityTxid: String?,
         funding: OutPoint?,
-        channelValueSats: UInt64? = nil
+        channelValueSats: UInt64? = nil,
+        liveFundingTxid: String? = nil
     ) {
         self.kind = kind
         self.userChannelId = userChannelId
@@ -102,6 +111,7 @@ struct SpliceEventReceipt: Equatable {
         fundingTxid = funding?.txid
         fundingVout = funding?.vout
         self.channelValueSats = channelValueSats
+        self.liveFundingTxid = liveFundingTxid
     }
 }
 
@@ -200,7 +210,7 @@ struct LspSpliceWait {
             let moved = startFundingTxid.map { funding != $0 } ?? false
             guard moved || negotiatedTxids.contains(funding) else { return }
             lockedAt = now
-        case .spliceNegotiationFailed(_, let eventChannel, _):
+        case .spliceNegotiationFailed(_, let eventChannel, _, _, _):
             if watches(eventChannel) { failed = true }
         default:
             break

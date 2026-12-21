@@ -6,6 +6,7 @@ pub mod db;
 pub mod historical_prices;
 pub mod ledger;
 pub mod mempool_ws;
+pub mod payment_history;
 pub mod price_feeds;
 pub mod stabilization;
 pub mod stable;

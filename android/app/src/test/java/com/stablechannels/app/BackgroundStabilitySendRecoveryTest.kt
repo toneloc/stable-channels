@@ -11,6 +11,9 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.lightningdevkit.ldknode.Node
+import org.lightningdevkit.ldknode.PageToken
+import org.lightningdevkit.ldknode.PaymentDetails
+import org.lightningdevkit.ldknode.PaymentDetailsPage
 import org.lightningdevkit.ldknode.PaymentDirection
 import org.lightningdevkit.ldknode.PaymentKind
 import org.lightningdevkit.ldknode.PaymentStatus
@@ -40,7 +43,7 @@ class BackgroundStabilitySendRecoveryTest {
         db = DatabaseService(context)
         db.saveChannel("ab".repeat(32), "7", 100.0, 100_000L, null, 200_000L, 110_000.0)
         service = Robolectric.buildService(StabilityProcessingService::class.java).get()
-        node = Mockito.mock(Node::class.java, Mockito.RETURNS_DEEP_STUBS)
+        node = Mockito.mock(Node::class.java)
         // An ordinary keysend of the same amount, already in History.
         db.recordPayment(otherId, "lightning", "sent", amountMsat, status = "completed")
     }
@@ -52,18 +55,24 @@ class BackgroundStabilitySendRecoveryTest {
     }
 
     private fun stubKeysends(settlementStatus: PaymentStatus, createdAt: Long) {
-        val other = node.payment(otherId)!!
-        val settlement = node.payment(settlementId)!!
-        for ((payment, id) in listOf(other to otherId, settlement to settlementId)) {
-            Mockito.`when`(payment.id).thenReturn(id)
-            Mockito.`when`(payment.direction).thenReturn(PaymentDirection.OUTBOUND)
-            Mockito.`when`(payment.kind).thenReturn(PaymentKind.Spontaneous(id, null))
-            Mockito.`when`(payment.amountMsat).thenReturn(amountMsat.toULong())
-            Mockito.`when`(payment.latestUpdateTimestamp).thenReturn(createdAt.toULong())
-        }
-        Mockito.`when`(other.status).thenReturn(PaymentStatus.SUCCEEDED)
-        Mockito.`when`(settlement.status).thenReturn(settlementStatus)
-        Mockito.`when`(node.listPayments()).thenReturn(listOf(other, settlement))
+        fun keysend(id: String, status: PaymentStatus) =
+            PaymentDetails(
+                id,
+                PaymentKind.Spontaneous(id, null),
+                amountMsat.toULong(),
+                null,
+                PaymentDirection.OUTBOUND,
+                status,
+                createdAt.toULong(),
+            )
+        val other = keysend(otherId, PaymentStatus.SUCCEEDED)
+        val settlement = keysend(settlementId, settlementStatus)
+        Mockito.`when`(node.payment(otherId)).thenReturn(other)
+        Mockito.`when`(node.payment(settlementId)).thenReturn(settlement)
+        Mockito.`when`(node.listPayments(null))
+            .thenReturn(
+                org.lightningdevkit.ldknode.PaymentDetailsPage(listOf(other, settlement), null)
+            )
     }
 
     private fun reconcile(): Boolean =
@@ -111,6 +120,115 @@ class BackgroundStabilitySendRecoveryTest {
 
         assertFalse(reconcile())
         assertNotNull(db.loadPendingSend())
+        assertEquals(100_000L, db.loadChannel("7")!!.backingSats)
+    }
+
+    private fun oldMarkerAndPaginatedSettlement(status: PaymentStatus): PageToken {
+        // This marker predates planned IDs and has already passed the never-sent timeout.
+        val createdAt = System.currentTimeMillis() / 1000 - 600
+        db.writableDatabase.execSQL(
+            "INSERT INTO pending_stability_send (id, payment_id, amount_msat, price, created_at) VALUES (1, '', ?, 110000.0, ?)",
+            arrayOf<Any>(amountMsat, createdAt),
+        )
+        stubKeysends(status, createdAt)
+        val recent =
+            (1..50).map {
+                val id = it.toString(16).padStart(64, '0')
+                PaymentDetails(
+                    id,
+                    PaymentKind.Spontaneous(id, null),
+                    1_000UL,
+                    null,
+                    PaymentDirection.OUTBOUND,
+                    PaymentStatus.SUCCEEDED,
+                    createdAt.toULong(),
+                )
+            }
+        val next = Mockito.mock(PageToken::class.java)
+        Mockito.`when`(next.toString()).thenReturn("older-page")
+        Mockito.`when`(node.listPayments(null)).thenReturn(PaymentDetailsPage(recent, next))
+        val settlement = node.payment(settlementId)!!
+        Mockito.`when`(node.listPayments(next))
+            .thenReturn(PaymentDetailsPage(listOf(settlement), null))
+        return next
+    }
+
+    @Test
+    fun aRestartRecoversAnOlderSuccessBeyondTheFirstPageExactlyOnce() {
+        oldMarkerAndPaginatedSettlement(PaymentStatus.SUCCEEDED)
+        db.close()
+        db = DatabaseService(RuntimeEnvironment.getApplication())
+        service = Robolectric.buildService(StabilityProcessingService::class.java).get()
+
+        assertTrue(reconcile())
+        assertNull(db.loadPendingSend())
+        assertTrue(db.isOutgoingStabilityPayment(settlementId))
+        assertEquals(100_000L - amountMsat / 1000, db.loadChannel("7")!!.backingSats)
+        assertTrue(reconcile())
+        assertEquals(100_000L - amountMsat / 1000, db.loadChannel("7")!!.backingSats)
+    }
+
+    @Test
+    fun aLaterPageFailureKeepsTheMarkerAndBlocksAnotherSendUntilRecovery() {
+        val next = oldMarkerAndPaginatedSettlement(PaymentStatus.SUCCEEDED)
+        Mockito.`when`(node.listPayments(next))
+            .thenThrow(IllegalStateException("Store unavailable"))
+
+        assertFalse(reconcile())
+        assertNotNull(db.loadPendingSend())
+        assertFalse(db.claimPendingSend(amountMsat, 110_000.0, "12".repeat(32)))
+        assertEquals(100_000L, db.loadChannel("7")!!.backingSats)
+
+        Mockito.doReturn(PaymentDetailsPage(listOf(node.payment(settlementId)!!), null))
+            .`when`(node)
+            .listPayments(next)
+        service = Robolectric.buildService(StabilityProcessingService::class.java).get()
+        assertTrue(reconcile())
+        assertEquals(100_000L - amountMsat / 1000, db.loadChannel("7")!!.backingSats)
+    }
+
+    @Test
+    fun anOlderPendingPaymentOnTheSecondPageKeepsBlockingAfterTimeout() {
+        oldMarkerAndPaginatedSettlement(PaymentStatus.PENDING)
+        assertFalse(reconcile())
+        assertNotNull(db.loadPendingSend())
+        assertFalse(db.claimPendingSend(amountMsat, 110_000.0, "12".repeat(32)))
+    }
+
+    @Test
+    fun aSuccessfulFirstPageMatchDoesNotHideAnAmbiguousSecondPageMatch() {
+        val next = oldMarkerAndPaginatedSettlement(PaymentStatus.SUCCEEDED)
+        val firstPage = node.listPayments(null)
+        val another =
+            PaymentDetails(
+                "aa".repeat(32),
+                PaymentKind.Spontaneous("aa".repeat(32), null),
+                amountMsat.toULong(),
+                null,
+                PaymentDirection.OUTBOUND,
+                PaymentStatus.SUCCEEDED,
+                db.loadPendingSend()!!.createdAt.toULong(),
+            )
+        Mockito.`when`(node.listPayments(null))
+            .thenReturn(PaymentDetailsPage(firstPage.payments.dropLast(1) + another, next))
+
+        assertFalse(reconcile())
+        assertNotNull(db.loadPendingSend())
+        assertEquals(100_000L, db.loadChannel("7")!!.backingSats)
+    }
+
+    @Test
+    fun anUnreadablePlannedPaymentCannotBeClassifiedAsNeverSent() {
+        assertTrue(db.claimPendingSend(amountMsat, 110_000.0, settlementId))
+        db.writableDatabase.execSQL(
+            "UPDATE pending_stability_send SET created_at = ? WHERE id = 1",
+            arrayOf<Any>(System.currentTimeMillis() / 1000 - 600),
+        )
+        Mockito.`when`(node.payment(settlementId))
+            .thenThrow(IllegalStateException("Store unavailable"))
+        assertFalse(reconcile())
+        assertNotNull(db.loadPendingSend())
+        assertFalse(db.claimPendingSend(amountMsat, 110_000.0, "12".repeat(32)))
         assertEquals(100_000L, db.loadChannel("7")!!.backingSats)
     }
 }

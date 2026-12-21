@@ -1,5 +1,5 @@
 use eframe::{egui, App, Frame};
-use ldk_node::bitcoin::Network;
+use ldk_node::bitcoin::{Network, OutPoint};
 use ldk_node::config::{AnchorChannelsConfig, BackgroundSyncConfig, Config, EsploraSyncConfig};
 use ldk_node::lightning::offers::offer::Offer;
 use ldk_node::lightning_invoice::Bolt11Invoice;
@@ -196,15 +196,15 @@ struct IncomingSync {
     request_hash: Option<String>,
 }
 
-/// Dynamic confirmation threshold policy for splices and on-chain transactions:
-/// - splices (splice_in, splice_out): 1 confirmation (channel established/trusted)
+/// Confirmation counts cannot prove that both peers have locked a splice.
+/// - splices (splice_in, splice_out): wait for the matching channel funding to lock
 /// - onchain (inbound / outbound) / channel_close: 6 confirmations
 /// - lightning: 0 confirmations
 pub struct ConfirmationPolicy;
 
 impl ConfirmationPolicy {
     pub const DEFAULT_ONCHAIN_REQUIRED: u32 = 6;
-    pub const SPLICE_REQUIRED: u32 = 1;
+    pub const SPLICE_REQUIRED: u32 = 0;
     pub const LIGHTNING_REQUIRED: u32 = 0;
 
     pub fn required(payment_type: &str, _direction: &str) -> u32 {
@@ -229,6 +229,9 @@ pub fn payment_status_display(
 ) -> (String, Color32) {
     match status {
         "completed" => ("Confirmed".to_string(), theme::SUCCESS),
+        "pending" if matches!(payment_type, "splice_in" | "splice_out") => {
+            ("Waiting for channel lock".to_string(), theme::WARNING)
+        }
         "pending" => {
             let threshold = required_confirmations_for_payment(payment_type, direction);
             if threshold > 0 {
@@ -356,11 +359,53 @@ impl Drop for BackupSnapshotDir {
 
 #[derive(Clone, Debug)]
 pub struct PendingSplice {
+    pub payment_row_id: i64,
+    pub user_channel_id: u128,
     pub direction: String, // "in" or "out"
     pub amount_sats: u64,
     pub address: Option<String>, // For splice_out
     pub onchain_sats_at_start: u64,
     pub channel_value_sats_at_start: u64,
+    pub new_funding_txo: Option<OutPoint>,
+    pub channel_ready_seen: bool,
+}
+
+impl PendingSplice {
+    fn note_negotiated_funding(&mut self, user_channel_id: u128, funding_txo: OutPoint) {
+        if self.user_channel_id == user_channel_id && self.new_funding_txo != Some(funding_txo) {
+            self.new_funding_txo = Some(funding_txo);
+            // A fee bump must not inherit proof for the funding transaction it replaced.
+            self.channel_ready_seen = false;
+        }
+    }
+
+    fn matches_funding(&self, user_channel_id: u128, funding_txo: Option<OutPoint>) -> bool {
+        self.user_channel_id == user_channel_id
+            && self.new_funding_txo.is_some()
+            && self.new_funding_txo == funding_txo
+    }
+
+    fn note_channel_ready(&mut self, user_channel_id: u128, funding_txo: Option<OutPoint>) {
+        if self.matches_funding(user_channel_id, funding_txo) {
+            self.channel_ready_seen = true;
+        }
+    }
+
+    fn splice_in_complete(
+        &self,
+        onchain_sats: u64,
+        live_channel: Option<(u128, OutPoint, bool)>,
+    ) -> bool {
+        let funding_locked = self.new_funding_txo.is_some()
+            && (self.channel_ready_seen
+                || live_channel.is_some_and(|(id, funding, ready)| {
+                    ready && self.matches_funding(id, Some(funding))
+                }));
+        self.direction == "in"
+            && self.onchain_sats_at_start > 0
+            && onchain_sats < self.onchain_sats_at_start
+            && funding_locked
+    }
 }
 
 #[derive(Clone)]
@@ -460,7 +505,7 @@ pub struct UserApp {
     pub onchain_send_amount: String,
     pending_splice: Arc<std::sync::Mutex<Option<PendingSplice>>>,
     auto_splice_in_progress: Arc<std::sync::atomic::AtomicBool>,
-    /// On-chain sats at the time the auto-splice was initiated; used to detect confirmation.
+    /// On-chain sats at initiation; wallet spend and funding lock are tracked separately.
     auto_splice_onchain_at_start: Arc<std::sync::atomic::AtomicU64>,
     pub pending_outbound_onchain_sats: Arc<std::sync::atomic::AtomicU64>,
     pub show_onchain_receive: bool,
@@ -609,6 +654,56 @@ fn amount_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) ->
         .inner
 }
 
+fn wallet_node_config(lsp_pubkey: PublicKey) -> Config {
+    Config {
+        anchor_channels_config: AnchorChannelsConfig {
+            trusted_peers_no_reserve: vec![lsp_pubkey],
+            per_channel_reserve_sats: 25_000,
+            // Preserve existing anchor commitments until mobile recovery supports v3 sweeps.
+            enable_zero_fee_commitments: false,
+        },
+        lsps2_max_total_lsp_fee_limit_msat: Some(MAX_TOTAL_LSP_FEE_LIMIT_MSAT),
+        ..Default::default()
+    }
+}
+
+fn wallet_network(name: &str) -> Result<Network, String> {
+    Network::from_str(&name.to_ascii_lowercase())
+        .map_err(|error| format!("Invalid wallet network {name}: {error}"))
+}
+
+/// This wallet supports ordinary Bitcoin addresses, not required BIP21/BIP321 extensions.
+/// Validate keys before discarding the query, including percent-encoded required names.
+fn validate_bitcoin_uri_requirements(input: &str) -> Result<(), String> {
+    if !input.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("bitcoin:")) {
+        return Ok(());
+    }
+    let Some((_, query)) = input.split_once('?') else { return Ok(()) };
+    for pair in query.split('#').next().unwrap_or(query).split('&') {
+        let key = pair.split('=').next().unwrap_or("");
+        let mut decoded = Vec::new();
+        let mut bytes = key.bytes();
+        while let Some(byte) = bytes.next() {
+            if byte == b'%' {
+                let high = bytes.next().and_then(|b| (b as char).to_digit(16));
+                let low = bytes.next().and_then(|b| (b as char).to_digit(16));
+                match (high, low) {
+                    (Some(high), Some(low)) => decoded.push((high * 16 + low) as u8),
+                    _ => return Err("Invalid Bitcoin URI parameter encoding".into()),
+                }
+            } else {
+                decoded.push(byte);
+            }
+        }
+        let name = std::str::from_utf8(&decoded)
+            .map_err(|_| "Invalid Bitcoin URI parameter encoding".to_string())?;
+        if name.to_ascii_lowercase().starts_with("req-") {
+            return Err(format!("Unsupported required Bitcoin URI parameter: {name}"));
+        }
+    }
+    Ok(())
+}
+
 impl UserApp {
     pub fn new() -> Result<Self, String> {
         println!("Initializing user node...");
@@ -630,25 +725,11 @@ impl UserApp {
         set_audit_log_path(&audit_log_path);
 
         // Trust the LSP peer so no onchain anchor reserve is held for their channel
-        let config = Config {
-            anchor_channels_config: Some(AnchorChannelsConfig {
-                trusted_peers_no_reserve: vec![lsp_pubkey],
-                per_channel_reserve_sats: 25_000,
-            }),
-            ..Default::default()
-        };
+        let config = wallet_node_config(lsp_pubkey);
 
         let mut builder = Builder::from_config(config);
 
-        let network = match DEFAULT_NETWORK.to_lowercase().as_str() {
-            "signet" => Network::Signet,
-            "testnet" => Network::Testnet,
-            "bitcoin" => Network::Bitcoin,
-            _ => {
-                println!("Warning: Unknown network in config, defaulting to Bitcoin");
-                Network::Bitcoin
-            }
-        };
+        let network = wallet_network(DEFAULT_NETWORK)?;
 
         println!("[Init] Setting network to: {:?}", network);
         builder.set_network(network);
@@ -678,8 +759,7 @@ impl UserApp {
             .parse::<SocketAddress>()
             .map_err(|e| format!("Invalid LSP address: {}", e))?;
 
-        builder.set_liquidity_source_lsps2(lsp_pubkey, lsp_address.clone(), None);
-        builder.set_liquidity_source_lsps1(lsp_pubkey, lsp_address, None);
+        builder.add_liquidity_source(lsp_pubkey, lsp_address, None, true);
 
         // Determine mnemonic for wallet
         let seed_phrase_path = data_dir.join("seed_phrase");
@@ -720,7 +800,8 @@ impl UserApp {
             ] {
                 std::fs::remove_file(data_dir.join(name)).ok();
             }
-            let mnemonic = ldk_node::entropy::generate_entropy_mnemonic(None);
+            let mnemonic = ldk_node::bip39::Mnemonic::generate(ldk_node::bip39::WordCount::Words24)
+                .map_err(|e| format!("Failed to generate wallet mnemonic: {e}"))?;
             let words = mnemonic.to_string();
             write_secret_file(&seed_phrase_path, &words).expect("Failed to save seed phrase");
             let entropy = ldk_node::entropy::NodeEntropy::from_bip39_mnemonic(mnemonic, None);
@@ -1132,7 +1213,7 @@ impl UserApp {
 
                 // Housekeeping must continue during a price-feed outage. Only the optional USD
                 // metadata depends on price; balance observations and splice completion do not.
-                {
+                'housekeeping: {
                     // Balance FIRST, payments second: the payments snapshot can then only be
                     // fresher than the balance it must explain, so a sync landing between the
                     // two reads can no longer produce a delta whose txid is missing from the
@@ -1145,7 +1226,16 @@ impl UserApp {
                     // even if a prior mempool eviction marked the row failed. The sweep covers
                     // every deposit, not just the latest.
                     let mut new_deposits: Vec<(String, u64, PaymentStatus)> = Vec::new();
-                    for p in node_arc.list_payments() {
+                    let payments = match crate::payment_history::list_all_payments(&node_arc) {
+                        Ok(payments) => payments,
+                        Err(error) => {
+                            // Keep the balance watermark and anonymous-deposit timer untouched.
+                            // Missing history cannot justify a new deposit or completed payment.
+                            audit_event("ONCHAIN_HISTORY_UNAVAILABLE", json!({ "error": error }));
+                            break 'housekeeping;
+                        }
+                    };
+                    for p in payments {
                         let PaymentKind::Onchain { ref txid, .. } = p.kind else {
                             continue;
                         };
@@ -1183,7 +1273,9 @@ impl UserApp {
                         // completes it.
                         let mut covered = false;
                         let mut persistence_failed = false;
-                        for (txid, ldk_amount_msat, status) in &new_deposits {
+                        // Node 0.8 lists newest first. Append older deposits first so the
+                        // database's insertion order still puts the newest deposit on top.
+                        for (txid, ldk_amount_msat, status) in new_deposits.iter().rev() {
                             match db.payment_txid_exists(txid) {
                                 Ok(true) => {
                                     covered = true;
@@ -1312,29 +1404,32 @@ impl UserApp {
                     }
                 }
 
-                // The splice flag stays set until BDK observes the on-chain spend.
+                // A wallet spend precedes channel lock when the peer requires confirmations.
+                // Conversely, zero-conf lock can precede wallet sync. Require both observations.
                 if splice_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    let prev = splice_onchain_start.load(std::sync::atomic::Ordering::Relaxed);
                     let current = node_arc.list_balances().total_onchain_balance_sats;
-                    if prev > 0 && current < prev {
-                        splice_flag.store(false, std::sync::atomic::Ordering::Relaxed);
-                        splice_onchain_start.store(0, std::sync::atomic::Ordering::Relaxed);
-                        if let Ok(mut pending) = pending_splice.lock() {
-                            if pending
-                                .as_ref()
-                                .map(|splice| splice.direction == "in")
-                                .unwrap_or(false)
-                            {
+                    let channels = node_arc.list_channels();
+                    if let Ok(mut pending) = pending_splice.lock() {
+                        if let Some(splice) = pending.as_ref() {
+                            let live_channel = channels.iter()
+                                .find(|ch| ch.user_channel_id.0 == splice.user_channel_id)
+                                .and_then(|ch| ch.funding_txo.map(|funding| {
+                                    (ch.user_channel_id.0, funding, ch.is_channel_ready)
+                                }));
+                            if splice.splice_in_complete(current, live_channel) {
+                                audit_event(
+                                    "AUTO_SPLICE_CONFIRMED",
+                                    json!({
+                                        "prev_onchain": splice.onchain_sats_at_start,
+                                        "new_onchain": current,
+                                        "funding_txo": splice.new_funding_txo.map(|o| o.to_string()),
+                                    }),
+                                );
                                 *pending = None;
+                                splice_onchain_start.store(0, std::sync::atomic::Ordering::Relaxed);
+                                splice_flag.store(false, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
-                        audit_event(
-                            "AUTO_SPLICE_CONFIRMED",
-                            json!({
-                                "prev_onchain": prev,
-                                "new_onchain": current,
-                            }),
-                        );
                     }
                 }
 
@@ -1360,12 +1455,10 @@ impl UserApp {
         let result = match amount_sats {
             Some(sats) => {
                 let amount_msat = sats * 1000;
-                let max_lsp_fee_msat = (amount_msat * 80 / 100).max(20_000_000);
                 self.node.bolt11_payment().receive_via_jit_channel(
                     amount_msat,
                     &description,
                     INVOICE_EXPIRY_SECS,
-                    Some(max_lsp_fee_msat),
                 )
             }
             None => self
@@ -1374,7 +1467,6 @@ impl UserApp {
                 .receive_variable_amount_via_jit_channel(
                     &description,
                     INVOICE_EXPIRY_SECS,
-                    Some(MAX_PROPORTIONAL_LSP_FEE_LIMIT_PPM_MSAT),
                 ),
         };
         println!("[DEBUG] JIT invoice result: {:?}", result.is_ok());
@@ -1544,12 +1636,10 @@ impl UserApp {
         let result = match amount_sats {
             Some(sats) => {
                 let msats = sats * 1000;
-                let max_fee = (msats * 80 / 100).max(20_000_000);
                 self.node.bolt11_payment().receive_via_jit_channel(
                     msats,
                     &description,
                     INVOICE_EXPIRY_SECS,
-                    Some(max_fee),
                 )
             }
             None => self
@@ -1558,7 +1648,6 @@ impl UserApp {
                 .receive_variable_amount_via_jit_channel(
                     &description,
                     INVOICE_EXPIRY_SECS,
-                    Some(MAX_PROPORTIONAL_LSP_FEE_LIMIT_PPM_MSAT),
                 ),
         };
         match result {
@@ -1824,6 +1913,10 @@ impl UserApp {
             .map(|line| line.replace('\u{00A0}', " "))
             .unwrap_or_else(|| input.clone());
         let clean_trimmed = clean_input.trim();
+        if let Err(error) = validate_bitcoin_uri_requirements(clean_trimmed) {
+            self.send_error = error;
+            return false;
+        }
         let onchain_candidate = if clean_trimmed.len() >= 10
             && clean_trimmed.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("bitcoin://"))
         {
@@ -1906,13 +1999,32 @@ impl UserApp {
                                 return false;
                             }
 
+                            let Some(base_funding) = ch.funding_txo else {
+                                self.send_error = "Channel funding is unavailable".to_string();
+                                return false;
+                            };
+                            let amount_msat = amount_sats * 1000;
+                            let (amount_usd, btc_price_opt) = history_valuation(amount_msat);
+                            self.expire_stale_desktop_splices(&ch.user_channel_id.0.to_string());
+                            let payment_row_id = match self.db.record_desktop_splice(
+                                &ch.user_channel_id.0.to_string(), &base_funding.to_string(), "out",
+                                amount_msat, amount_usd, btc_price_opt, Some(normalized_addr),
+                            ) {
+                                Ok(id) => id,
+                                Err(error) => {
+                                    self.send_error = format!("Unable to record splice: {error}");
+                                    return false;
+                                }
+                            };
                             match self.node.splice_out(
                                 &ch.user_channel_id,
-                                ch.counterparty_node_id,
+                                ch.counterparty.node_id,
                                 &valid_addr,
                                 amount_sats,
+                                None,
                             ) {
                                 Ok(()) => {
+                                    self.note_desktop_splice_submitted(payment_row_id);
                                     // Block auto-splice while this splice is in flight
                                     self.auto_splice_in_progress
                                         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1924,28 +2036,16 @@ impl UserApp {
                                     );
 
                                     *self.pending_splice.lock().unwrap() = Some(PendingSplice {
+                                        payment_row_id,
+                                        user_channel_id: ch.user_channel_id.0,
                                         direction: "out".to_string(),
                                         amount_sats,
                                         address: Some(normalized_addr.to_string()),
                                         onchain_sats_at_start,
                                         channel_value_sats_at_start: ch.channel_value_sats,
+                                        new_funding_txo: None,
+                                        channel_ready_seen: false,
                                     });
-                                    // Record pending withdrawal in payment history immediately
-                                    let amount_msat = amount_sats * 1000;
-                                    let (amount_usd, btc_price_opt) = history_valuation(amount_msat);
-                                    let _ = self.db.record_payment(
-                                        None,
-                                        "splice_out",
-                                        "sent",
-                                        amount_msat,
-                                        amount_usd,
-                                        btc_price_opt,
-                                        None,
-                                        "pending",
-                                        None,
-                                        Some(normalized_addr),
-                                    );
-
                                     self.show_toast("Withdrawal started", "-");
                                     self.status_message = format!(
                                         "Splice-out: {:.8} BTC",
@@ -1958,6 +2058,9 @@ impl UserApp {
                                     return true;
                                 }
                                 Err(e) => {
+                                    // Only this request ends: LDK may have refused it because it
+                                    // still holds an earlier one that expired here.
+                                    let _ = self.db.fail_desktop_splice_operation(payment_row_id);
                                     self.send_error = format!("Splice-out failed: {}", e);
                                     return false;
                                 }
@@ -2060,13 +2163,13 @@ impl UserApp {
                                             std::thread::sleep(delay);
                                             attempt = attempt.saturating_add(1);
 
-                                            let terminal_failed = node_clone.list_payments().iter().any(|p| {
+                                            let terminal_failed = crate::payment_history::list_all_payments(&node_clone).map(|payments| payments.iter().any(|p| {
                                                 if let PaymentKind::Onchain { ref txid, .. } = p.kind {
                                                     txid.to_string() == txid_clone && p.status == PaymentStatus::Failed
                                                 } else {
                                                     false
                                                 }
-                                            });
+                                            })).unwrap_or(false);
                                             let sync_ok = node_clone.sync_wallets().is_ok();
                                             let payment_status = if terminal_failed {
                                                 Some(PaymentStatus::Failed)
@@ -2195,7 +2298,7 @@ impl UserApp {
             }
             match self
                 .node
-                .close_channel(&ch.user_channel_id, ch.counterparty_node_id)
+                .close_channel(&ch.user_channel_id, ch.counterparty.node_id)
             {
                 Ok(_) => self.status_message = format!("Closing channel {}", ch.channel_id),
                 Err(e) => {
@@ -2220,6 +2323,49 @@ impl UserApp {
             .get(key)
             .map(|t| t.elapsed() < Duration::from_secs(2))
             .unwrap_or(false)
+    }
+
+    /// A splice is recorded before LDK is asked for it, so a crash in between leaves an operation
+    /// LDK never saw and will never report. Release it after the negotiation wait instead of
+    /// holding the channel's splices until it closes; a late negotiation still finds it.
+    fn expire_stale_desktop_splices(&self, user_channel_id: &str) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        match self.db.expire_unnegotiated_desktop_splices(
+            user_channel_id,
+            now,
+            db::DESKTOP_SPLICE_NEGOTIATION_TIMEOUT_SECS,
+        ) {
+            Ok(expired) => {
+                for payment_row_id in expired {
+                    audit_event(
+                        "SPLICE_OPERATION_EXPIRED",
+                        json!({
+                            "user_channel_id": user_channel_id,
+                            "payment_row_id": payment_row_id,
+                            "reason": "no funding transaction was negotiated",
+                        }),
+                    );
+                }
+            }
+            Err(error) => audit_event(
+                "DB_WRITE_FAILED",
+                json!({ "op": "expire_unnegotiated_desktop_splices", "error": error.to_string() }),
+            ),
+        }
+    }
+
+    /// LDK accepted the request. Only a submitted operation can be given a negotiation that
+    /// arrives after it expired; one LDK never accepted cannot have negotiated anything.
+    fn note_desktop_splice_submitted(&self, payment_row_id: i64) {
+        if let Err(error) = self.db.mark_desktop_splice_submitted(payment_row_id) {
+            audit_event(
+                "DB_WRITE_FAILED",
+                json!({ "op": "mark_desktop_splice_submitted", "error": error.to_string() }),
+            );
+        }
     }
 
     /// User-initiated splice-in: move spendable onchain BTC into the channel.
@@ -2264,11 +2410,27 @@ impl UserApp {
             }),
         );
 
+        let Some(base_funding) = ch.funding_txo else {
+            self.status_message = "Channel funding is unavailable".to_string();
+            return;
+        };
+        self.expire_stale_desktop_splices(&ch.user_channel_id.0.to_string());
+        let payment_row_id = match self.db.record_desktop_splice(
+            &ch.user_channel_id.0.to_string(), &base_funding.to_string(), "in",
+            splice_amount * 1000, amount_usd, btc_price, None,
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                self.status_message = format!("Unable to record splice: {error}");
+                return;
+            }
+        };
         match self
             .node
-            .splice_in_with_all(&ch.user_channel_id, ch.counterparty_node_id)
+            .splice_in_with_all(&ch.user_channel_id, ch.counterparty.node_id, None)
         {
             Ok(()) => {
+                self.note_desktop_splice_submitted(payment_row_id);
                 self.auto_splice_in_progress
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 self.auto_splice_onchain_at_start.store(
@@ -2276,28 +2438,23 @@ impl UserApp {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 *self.pending_splice.lock().unwrap() = Some(PendingSplice {
+                    payment_row_id,
+                    user_channel_id: ch.user_channel_id.0,
                     direction: "in".to_string(),
                     amount_sats: splice_amount,
                     address: None,
                     onchain_sats_at_start: balances.total_onchain_balance_sats,
                     channel_value_sats_at_start: ch.channel_value_sats,
+                    new_funding_txo: None,
+                    channel_ready_seen: false,
                 });
-                let _ = self.db.record_payment(
-                    None,
-                    "splice_in",
-                    "received",
-                    splice_amount * 1000,
-                    amount_usd,
-                    btc_price,
-                    None,
-                    "pending",
-                    None,
-                    None,
-                );
                 self.status_message = "Moving all onchain funds to channel...".to_string();
                 self.show_toast("Splice started", "~");
             }
             Err(e) => {
+                // Only this request ends: LDK may have refused it because it still holds an
+                // earlier one that expired here.
+                let _ = self.db.fail_desktop_splice_operation(payment_row_id);
                 audit_event("SPLICE_FAILED", json!({ "error": format!("{e}") }));
                 self.status_message = format!("Splice failed: {}", e);
             }
@@ -2555,7 +2712,15 @@ impl UserApp {
         // Serialize payload and sign it with the node's key
         let payload_str = payload.to_string();
         let request_hash = stable_channels::trade::request_hash(payload_str.as_bytes());
-        let signature = self.node.sign_message(payload_str.as_bytes());
+        let signature = match self.node.sign_message(payload_str.as_bytes()) {
+            Ok(signature) => signature,
+            Err(error) => {
+                audit_event("TRADE_SIGN_FAILED", json!({ "trade_id": trade_id, "error": error.to_string() }));
+                self.trade_error = format!("Unable to sign trade: {error}");
+                self.status_message = self.trade_error.clone();
+                return None;
+            }
+        };
 
         // Envelope we actually send over the wire:
         // { "payload": "<JSON string above>", "signature": "<recoverable sig string>" }
@@ -3486,14 +3651,15 @@ impl UserApp {
                 Event::ChannelReady {
                     channel_id,
                     user_channel_id,
+                    funding_txo,
                     ..
                 } => {
-                    let txid_str = self
-                        .node
-                        .list_channels()
-                        .iter()
-                        .find(|ch| ch.channel_id == channel_id)
-                        .and_then(|ch| ch.funding_txo.as_ref())
+                    // The event identifies the funding that locked. A replay must not be
+                    // attributed to a newer funding transaction currently listed by the node.
+                    let funding_txo = funding_txo.or_else(|| self.node.list_channels().iter()
+                        .find(|ch| ch.channel_id == channel_id && ch.user_channel_id == user_channel_id && ch.is_channel_ready)
+                        .and_then(|ch| ch.funding_txo));
+                    let txid_str = funding_txo.as_ref()
                         .map(|outpoint| outpoint.txid.to_string())
                         .unwrap_or_else(|| "unknown".to_string());
 
@@ -3501,12 +3667,30 @@ impl UserApp {
                     // channel_id can't be the splice signal. Match the channel's actual
                     // funding txid against a recorded splice row instead; the update is
                     // exact-match and idempotent, so replayed events are no-ops.
-                    let mut completed_splice = txid_str != "unknown"
-                        && self
+                    let completed_operation = match funding_txo.map(|funding| self.db
+                        .complete_desktop_splice(&user_channel_id.0.to_string(), &funding.to_string())).transpose() {
+                        Ok(id) => id.flatten(),
+                        Err(error) => {
+                            audit_event("DB_WRITE_FAILED", json!({ "op": "complete_desktop_splice", "error": error.to_string() }));
+                            break;
+                        }
+                    };
+                    if let (Some(id), Some(funding)) = (completed_operation, funding_txo) {
+                        if let Ok(mut pending) = self.pending_splice.lock() {
+                            if let Some(splice) = pending.as_mut().filter(|splice| splice.payment_row_id == id) {
+                                // An earlier candidate can win the confirmation race against RBF.
+                                splice.note_negotiated_funding(user_channel_id.0, funding);
+                            }
+                        }
+                        if self.pending_splice_deduction.as_ref().is_some_and(|pending| pending.txid != txid_str) {
+                            self.pending_splice_deduction = None;
+                        }
+                    }
+                    let completed_splice = completed_operation.is_some() || (txid_str != "unknown" && self
                             .db
                             .complete_latest_splice(Some(txid_str.as_str()))
                             .map(|rows| rows > 0)
-                            .unwrap_or(false);
+                            .unwrap_or(false));
                     // If SpliceNegotiated's esplora deduction already reconciled this splice,
                     // ChannelReady must not reconcile again (persisted, so it survives a restart).
                     let splice_already_reconciled = txid_str != "unknown"
@@ -3516,14 +3700,15 @@ impl UserApp {
                             .unwrap_or(false);
                     let pending_splice_direction =
                         self.pending_splice.lock().ok().and_then(|guard| {
-                            guard.as_ref().map(|splice| splice.direction.clone())
+                            guard.as_ref()
+                                .filter(|splice| splice.matches_funding(user_channel_id.0, funding_txo))
+                                .map(|splice| splice.direction.clone())
                         });
                     let splice_direction = pending_splice_direction.clone().or_else(|| {
                         (txid_str != "unknown")
                             .then(|| self.db.get_splice_direction(&txid_str).ok().flatten())
                             .flatten()
                     });
-                    let keep_splice_in_pending = splice_direction.as_deref() == Some("in");
                     let funding_lookup_pending = self
                         .pending_splice_deduction
                         .as_ref()
@@ -3549,14 +3734,6 @@ impl UserApp {
                                 }),
                             );
                             sc.channel_id = channel_id;
-                            if !completed_splice {
-                                // Legacy fallback (no txid matched a splice row).
-                                completed_splice = self
-                                    .db
-                                    .complete_latest_splice(None)
-                                    .map(|rows| rows > 0)
-                                    .unwrap_or(false);
-                            }
                         }
                         is_splice = ours
                             && (completed_splice
@@ -3680,15 +3857,24 @@ impl UserApp {
                                     }
                                 }
                             }
-                            // A zero-conf splice-in becomes channel-ready before BDK removes the
-                            // spent input. Keep its accounting marker until the on-chain balance
-                            // drops. Splice-out can be cleared immediately here.
-                            if ack && !keep_splice_in_pending {
-                                self.auto_splice_in_progress
-                                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                                self.auto_splice_onchain_at_start
-                                    .store(0, std::sync::atomic::Ordering::Relaxed);
-                                *self.pending_splice.lock().unwrap() = None;
+                            if ack {
+                                let onchain = self.node.list_balances().total_onchain_balance_sats;
+                                if let Ok(mut pending) = self.pending_splice.lock() {
+                                    if let Some(splice) = pending.as_mut()
+                                        .filter(|splice| splice.matches_funding(user_channel_id.0, funding_txo))
+                                    {
+                                        splice.note_channel_ready(user_channel_id.0, funding_txo);
+                                        // If wallet sync came first, finish now. Otherwise keep
+                                        // this exact lock proof until the wallet spend is visible.
+                                        if splice.direction == "out" || splice.splice_in_complete(onchain, None) {
+                                            *pending = None;
+                                            self.auto_splice_onchain_at_start
+                                                .store(0, std::sync::atomic::Ordering::Relaxed);
+                                            self.auto_splice_in_progress
+                                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -3701,8 +3887,8 @@ impl UserApp {
                         self.update_balances(); // Update UI immediately
                     }
 
-                    // Splice rows were already completed above (exact txid match,
-                    // or the legacy latest-row fallback). Everything else with a
+                    // Splice rows were already completed above by exact txid match.
+                    // Everything else with a
                     // known funding txid is a regular channel open.
                     if !completed_splice && splice_direction.is_none() && txid_str != "unknown" {
                         let _ = self
@@ -4229,6 +4415,8 @@ impl UserApp {
                     fee_paid_msat,
                     ..
                 } => {
+                    // Keep the shared reconciliation interface compatible with legacy DB rows.
+                    let payment_id = Some(payment_id);
                     let payment_hash_str = format!("{payment_hash}");
                     if let Some(pid) = payment_id {
                         if let Err(error) = self.db.mark_trade_fee_paid(&format!("{pid}")) {
@@ -4326,6 +4514,7 @@ impl UserApp {
                     payment_hash,
                     reason,
                 } => {
+                    let payment_id = Some(payment_id);
                     let mut handled_stability_failure = false;
                     if let Some(pid) = payment_id {
                         match self.db.fail_pending_stability_payment(&format!("{pid}")) {
@@ -4468,12 +4657,24 @@ impl UserApp {
                         json!({
                             "channel_id": format!("{channel_id}"),
                             "user_channel_id": format!("{}", user_channel_id.0),
-                            "counterparty_node_id": counterparty_node_id.map(|pk| pk.to_string()),
+                            "counterparty_node_id": counterparty_node_id.to_string(),
                             "reason": closure_reason_to_json(&reason)
                         }),
                     );
                     self.status_message = format!("Channel {channel_id} has been closed");
                     self.show_toast("Channel closed", "-");
+
+                    let _ = self.db.fail_desktop_splice(&user_channel_id.0.to_string());
+                    if let Ok(mut pending) = self.pending_splice.lock() {
+                        if pending.as_ref().is_some_and(|splice| splice.user_channel_id == user_channel_id.0) {
+                            *pending = None;
+                            self.pending_splice_deduction = None;
+                            self.auto_splice_onchain_at_start
+                                .store(0, std::sync::atomic::Ordering::Relaxed);
+                            self.auto_splice_in_progress
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
 
                     // Clear stable state so a new channel starts fresh
                     {
@@ -4522,39 +4723,91 @@ impl UserApp {
                         }),
                     );
 
-                    // Record/update splice payment
                     let txid_str = new_funding_txo.txid.to_string();
-                    let pending_direction =
-                        self.pending_splice.lock().ok().and_then(|guard| {
-                            guard.as_ref().map(|splice| splice.direction.clone())
-                        });
-                    if let Some(direction) = pending_direction.as_deref() {
-                        if direction == "in" {
-                            // Auto-splice (splice_in) was already recorded in background thread
-                            // — just update it with the txid now that we know it
-                            let _ = self.db.set_pending_splice_txid(&txid_str);
-                        } else {
-                            // Splice-out was recorded when initiated; attach the txid
-                            // instead of inserting a second history row.
-                            let _ = self.db.set_pending_splice_out_txid(&txid_str);
+                    let live_funding = self.node.list_channels().iter()
+                        .find(|ch| ch.user_channel_id == user_channel_id && ch.channel_id == channel_id)
+                        .and_then(|ch| ch.funding_txo).map(|outpoint| outpoint.to_string());
+                    let association = match self.db.associate_desktop_splice_funding(
+                        &user_channel_id.0.to_string(), live_funding.as_deref(),
+                        &new_funding_txo.to_string(), &txid_str,
+                    ) {
+                        Ok(Some(association)) => Some(association),
+                        Ok(None) => None,
+                        Err(error) => {
+                            audit_event("DB_WRITE_FAILED", json!({ "op": "associate_desktop_splice_funding", "txid": txid_str, "error": error.to_string() }));
+                            break; // Preserve the event for a storage retry.
                         }
-                    } else {
-                        // pending_splice is in-memory and lost across restart. If this
-                        // event is a restart replay, the latest NULL-txid splice row is
-                        // this splice's initiation row — stamp it so ChannelReady can
-                        // complete it and the no-txid expiry can't mark it failed.
-                        // Direction is unknown here; splice_in is the dominant flow.
-                        let stamped_in = self
-                            .db
-                            .set_pending_splice_txid(&txid_str)
-                            .map(|rows| rows > 0)
-                            .unwrap_or(false);
-                        if !stamped_in {
-                            let _ = self.db.set_pending_splice_out_txid(&txid_str);
+                    };
+                    if association.as_ref().is_some_and(|operation| !operation.is_current) {
+                        // A delayed old negotiation cannot roll a replacement backward.
+                        let _ = self.node.event_handled();
+                        continue;
+                    }
+                    let pending_direction = match association.as_ref() {
+                        Some(operation) => Some(operation.direction.clone()),
+                        // Legacy rows can only be identified by an already-known exact txid.
+                        None => match self.db.get_splice_direction(&txid_str) {
+                            Ok(direction) => direction,
+                            Err(error) => {
+                                audit_event("DB_WRITE_FAILED", json!({ "op": "get_splice_direction", "txid": txid_str, "error": error.to_string() }));
+                                break; // Preserve the event for a storage retry.
+                            }
+                        },
+                    };
+                    if pending_direction.is_none() {
+                        // No retry can supply an identity that was never recorded. LDK reports a
+                        // negotiation after ChannelClosed when the channel closed with our funding
+                        // signatures ready, and a pre-upgrade row may carry no transaction ID.
+                        // Retaining the event would block every later payment and channel event,
+                        // across restarts, so record it for reconciliation and move on.
+                        //
+                        // Nothing is attached: a legacy row stays pending and is named in the
+                        // record, and no splice-out deduction is booked from a guess. If this
+                        // was a withdrawal past the native balance, the over-backed repair
+                        // lowers the stable claim to what the channel holds once it locks.
+                        let legacy_rows = match self.db.legacy_pending_splices_without_txid() {
+                            Ok(rows) => rows,
+                            Err(error) => {
+                                audit_event("DB_WRITE_FAILED", json!({ "op": "legacy_pending_splices_without_txid", "txid": txid_str, "error": error.to_string() }));
+                                break; // Preserve the event for a storage retry.
+                            }
+                        };
+                        audit_event(
+                            "SPLICE_NEGOTIATED_UNMATCHED",
+                            json!({
+                                "channel_id": format!("{channel_id}"),
+                                "user_channel_id": format!("{}", user_channel_id.0),
+                                "funding_txo": format!("{new_funding_txo}"),
+                                "channel_listed": live_funding.is_some(),
+                                "stable_deduction": "not booked; left to the over-backed repair",
+                                "legacy_rows_awaiting_reconciliation": legacy_rows.iter().map(|(id, kind, amount_msat)| json!({
+                                    "payment_row_id": id, "payment_type": kind, "amount_msat": amount_msat,
+                                })).collect::<Vec<_>>(),
+                            }),
+                        );
+                        self.status_message = if legacy_rows.is_empty() {
+                            "Splice transaction matches no recorded operation".to_string()
+                        } else {
+                            "Splice transaction matches no recorded operation; an earlier move needs reconciliation".to_string()
+                        };
+                        self.update_balances();
+                        let _ = self.node.event_handled();
+                        continue;
+                    }
+                    if let Some(operation) = association.as_ref() {
+                        if let Ok(mut pending) = self.pending_splice.lock() {
+                            if let Some(splice) = pending.as_mut().filter(|splice| splice.payment_row_id == operation.payment_row_id) {
+                                splice.note_negotiated_funding(user_channel_id.0, new_funding_txo);
+                            }
                         }
                     }
+                    if self.pending_splice_deduction.as_ref().is_some_and(|pending| pending.txid != txid_str) {
+                        // An obsolete lookup must not retry reconciliation against the old txid.
+                        self.pending_splice_deduction = None;
+                    }
 
-                    let live_splice_out = pending_direction.as_deref() == Some("out");
+                    let live_splice_out = pending_direction.as_deref() == Some("out")
+                        && !self.db.is_splice_stable_reconciled(&txid_str).unwrap_or(true);
 
                     // Deduct stable balance if splice-out exceeded native BTC.
                     // Uses the same capacity-delta approach as the LSP (via bitcoind)
@@ -4609,11 +4862,32 @@ impl UserApp {
                     user_channel_id,
                     ..
                 } => {
-                    self.auto_splice_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.auto_splice_onchain_at_start
-                        .store(0, std::sync::atomic::Ordering::Relaxed);
-                    let _ = self.db.fail_latest_pending_splice();
+                    // In Node 0.8 this also describes a failed fee-bump negotiation.
+                    // It does not abandon an already negotiated funding transaction.
+                    let negotiated = self.pending_splice.lock().ok().is_some_and(|pending|
+                        pending.as_ref().is_some_and(|splice| splice.user_channel_id == user_channel_id.0 && splice.new_funding_txo.is_some()));
+                    match self.db.desktop_splice_has_negotiated_funding(&user_channel_id.0.to_string()) {
+                        Ok(durable_negotiated) if negotiated || durable_negotiated => {
+                            self.status_message = "Splice negotiation failed; existing funding is still pending".to_string();
+                            let _ = self.node.event_handled();
+                            continue;
+                        }
+                        Err(error) => {
+                            audit_event("DB_WRITE_FAILED", json!({ "op": "desktop_splice_has_negotiated_funding", "error": error.to_string() }));
+                            break;
+                        }
+                        _ => {}
+                    }
+                    let _ = self.db.fail_desktop_splice(&user_channel_id.0.to_string());
+                    if let Ok(mut pending) = self.pending_splice.lock() {
+                        if pending.as_ref().is_some_and(|splice| splice.user_channel_id == user_channel_id.0) {
+                            *pending = None;
+                            self.auto_splice_onchain_at_start
+                                .store(0, std::sync::atomic::Ordering::Relaxed);
+                            self.auto_splice_in_progress
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
                     audit_event(
                         "SPLICE_FAILED",
                         json!({
@@ -4621,7 +4895,6 @@ impl UserApp {
                             "user_channel_id": format!("{:?}", user_channel_id)
                         }),
                     );
-                    *self.pending_splice.lock().unwrap() = None; // Clear pending splice on failure
                     self.status_message = "Splice failed".to_string();
                     self.show_toast("Splice failed", "!");
                 }
@@ -5138,12 +5411,12 @@ impl UserApp {
             .map(|channel| {
                 (
                     channel
-                        .counterparty_forwarding_info_fee_base_msat
-                        .map(u64::from)
+                        .counterparty.forwarding_info.as_ref()
+                        .map(|info| u64::from(info.fee_base_msat))
                         .unwrap_or(LIGHTNING_DEFAULT_FORWARDING_FEE_BASE_MSAT),
                     channel
-                        .counterparty_forwarding_info_fee_proportional_millionths
-                        .map(u64::from)
+                        .counterparty.forwarding_info.as_ref()
+                        .map(|info| u64::from(info.fee_proportional_millionths))
                         .unwrap_or(LIGHTNING_DEFAULT_FORWARDING_FEE_PROPORTIONAL_MILLIONTHS),
                 )
             })
@@ -7006,19 +7279,7 @@ impl UserApp {
                         // "Deposit confirming…" state. Asking ldk-node live at click
                         // time avoids the race entirely: by the time the user taps
                         // "View on explorer," the payment list is caught up.
-                        let live_inbound_onchain_txid: Option<String> =
-                            self.node.list_payments().iter().rev().find_map(|p| {
-                                if p.direction == ldk_node::payment::PaymentDirection::Inbound {
-                                    if let ldk_node::payment::PaymentKind::Onchain {
-                                        ref txid,
-                                        ..
-                                    } = p.kind
-                                    {
-                                        return Some(txid.to_string());
-                                    }
-                                }
-                                None
-                            });
+                        let explorer_node = Arc::clone(&self.node);
 
                         // Helper: a "View on explorer ↗" link. Priority order:
                         //   1. close-related sweep / commit tx (channel closing)
@@ -7053,6 +7314,10 @@ impl UserApp {
                                 }
                             }
                             // 3.
+                            // Paging reads storage in Node 0.8; do it on click, not every frame.
+                            let live_inbound_onchain_txid =
+                                crate::payment_history::list_all_payments(&explorer_node).ok()
+                                    .and_then(|payments| crate::payment_history::latest_inbound_onchain_txid(&payments));
                             if let Some(txid) = live_inbound_onchain_txid.as_deref() {
                                 ctx.open_url(egui::OpenUrl::new_tab(format!(
                                     "https://mempool.space/tx/{}",
@@ -8350,6 +8615,7 @@ impl UserApp {
                         let mempool_base = match self.network {
                             Network::Signet => "https://mempool.space/signet",
                             Network::Testnet => "https://mempool.space/testnet",
+                            Network::Testnet4 => "https://mempool.space/testnet4",
                             _ => "https://mempool.space",
                         };
                         let url = format!("{}/tx/{}", mempool_base, txid);
@@ -12305,6 +12571,41 @@ mod tests {
     use stable_channels::db::PendingTradeRow;
 
     #[test]
+    fn node_upgrade_preserves_trust_and_caps_all_jit_fees() {
+        let peer = crate::constants::DEFAULT_LSP_PUBKEY.parse().unwrap();
+        let config = super::wallet_node_config(peer);
+        assert_eq!(config.anchor_channels_config.trusted_peers_no_reserve, vec![peer]);
+        assert_eq!(config.anchor_channels_config.per_channel_reserve_sats, 25_000);
+        assert!(!config.anchor_channels_config.enable_zero_fee_commitments);
+        assert_eq!(config.lsps2_max_total_lsp_fee_limit_msat, Some(20_000_000));
+    }
+
+    #[test]
+    fn wallet_network_keeps_test_networks_distinct_and_rejects_unknown_names() {
+        assert_eq!(super::wallet_network("bitcoin").unwrap(), ldk_node::bitcoin::Network::Bitcoin);
+        assert_eq!(super::wallet_network("testnet").unwrap(), ldk_node::bitcoin::Network::Testnet);
+        assert_eq!(super::wallet_network("testnet4").unwrap(), ldk_node::bitcoin::Network::Testnet4);
+        assert_eq!(super::wallet_network("regtest").unwrap(), ldk_node::bitcoin::Network::Regtest);
+        assert!(super::wallet_network("unknown").is_err());
+    }
+
+    #[test]
+    fn required_bitcoin_uri_methods_cannot_be_downgraded_to_address_spends() {
+        for uri in [
+            "bitcoin:bc1address?req-tark=other-method",
+            "BITCOIN://bc1address?amount=1&req-creq=request",
+            "bitcoin:bc1address?%72eq%2Dtark=other-method",
+            "bitcoin:bc1address?req-unknown=1",
+            "bitcoin:bc1address?req-%ZZ=1",
+        ] {
+            assert!(super::validate_bitcoin_uri_requirements(uri).is_err(), "{uri}");
+        }
+        for uri in ["bitcoin:bc1address?amount=1&label=deposit", "bc1address", "bitcoin:bc1address"] {
+            assert!(super::validate_bitcoin_uri_requirements(uri).is_ok(), "{uri}");
+        }
+    }
+
+    #[test]
     fn a_trade_whose_fee_rounds_to_nothing_is_not_sent_unless_it_exits() {
         // At $100,000 a $0.09 change is 90 sats (no fee), $0.11 is 110 sats (1 sat); a full exit always goes.
         for (from, to, fee) in [
@@ -12693,11 +12994,15 @@ mod tests {
     #[test]
     fn splice_in_overlap_is_counted_exactly_once_after_channel_promotion() {
         let pending = PendingSplice {
+            payment_row_id: 1,
+            user_channel_id: 7,
             direction: "in".to_string(),
             amount_sats: 60_598,
             address: None,
             onchain_sats_at_start: 60_598,
             channel_value_sats_at_start: 102_345,
+            new_funding_txo: None,
+            channel_ready_seen: false,
         };
 
         // Negotiation has started, but the channel still has its old value.
@@ -12716,13 +13021,100 @@ mod tests {
     #[test]
     fn splice_out_never_suppresses_onchain_balance() {
         let pending = PendingSplice {
+            payment_row_id: 1,
+            user_channel_id: 7,
             direction: "out".to_string(),
             amount_sats: 20_000,
             address: Some("tb1qexample".to_string()),
             onchain_sats_at_start: 10_000,
             channel_value_sats_at_start: 100_000,
+            new_funding_txo: None,
+            channel_ready_seen: false,
         };
         assert_eq!(splice_in_overlap_sats(Some(&pending), 80_000, 30_000), 0);
+    }
+
+    fn pending_splice_in() -> PendingSplice {
+        PendingSplice {
+            payment_row_id: 1,
+            user_channel_id: 7,
+            direction: "in".to_string(),
+            amount_sats: 60_000,
+            address: None,
+            onchain_sats_at_start: 60_000,
+            channel_value_sats_at_start: 100_000,
+            new_funding_txo: None,
+            channel_ready_seen: false,
+        }
+    }
+
+    fn splice_funding(byte: u8) -> ldk_node::bitcoin::OutPoint {
+        use ldk_node::bitcoin::hashes::Hash;
+        ldk_node::bitcoin::OutPoint {
+            txid: ldk_node::bitcoin::Txid::from_byte_array([byte; 32]),
+            vout: 0,
+        }
+    }
+
+    #[test]
+    fn wallet_spend_waits_for_exact_new_channel_funding_to_lock() {
+        let old = splice_funding(1);
+        let new = splice_funding(2);
+        let mut pending = pending_splice_in();
+        assert!(!pending.splice_in_complete(0, Some((7, old, true))));
+        pending.note_negotiated_funding(7, new);
+        assert!(!pending.splice_in_complete(0, Some((7, old, true))));
+        assert!(!pending.splice_in_complete(0, Some((7, new, false))));
+        assert!(!pending.splice_in_complete(0, Some((8, new, true))));
+        let other_output = ldk_node::bitcoin::OutPoint { vout: 1, ..new };
+        assert!(!pending.splice_in_complete(0, Some((7, other_output, true))));
+        assert!(pending.splice_in_complete(0, Some((7, new, true))));
+        // Even an active new output cannot finish while BDK still counts its inputs.
+        assert!(!pending.splice_in_complete(60_000, Some((7, new, true))));
+        pending.direction = "out".to_string();
+        assert!(!pending.splice_in_complete(0, Some((7, new, true))));
+    }
+
+    #[test]
+    fn channel_ready_before_wallet_sync_retains_proof_until_inputs_are_spent() {
+        let funding = splice_funding(2);
+        let mut pending = pending_splice_in();
+        pending.note_negotiated_funding(7, funding);
+        pending.note_channel_ready(7, Some(funding));
+        assert!(!pending.splice_in_complete(60_000, None));
+        assert!(pending.splice_in_complete(0, None));
+    }
+
+    #[test]
+    fn wallet_sync_before_channel_ready_does_not_release_hold_for_an_old_event() {
+        let funding = splice_funding(2);
+        let mut pending = pending_splice_in();
+        pending.note_negotiated_funding(7, funding);
+        assert!(!pending.splice_in_complete(0, None));
+        pending.note_channel_ready(8, Some(funding));
+        pending.note_channel_ready(7, Some(splice_funding(1)));
+        pending.note_channel_ready(7, None);
+        assert!(!pending.splice_in_complete(0, None));
+        pending.note_channel_ready(7, Some(funding));
+        assert!(pending.splice_in_complete(0, None));
+    }
+
+    #[test]
+    fn replacement_splice_funding_needs_its_own_lock_proof() {
+        let original = splice_funding(2);
+        let replacement = splice_funding(3);
+        let mut pending = pending_splice_in();
+        pending.note_negotiated_funding(7, original);
+        pending.note_channel_ready(7, Some(original));
+        // Repeated negotiation and an unrelated channel cannot erase valid proof.
+        pending.note_negotiated_funding(7, original);
+        pending.note_negotiated_funding(8, replacement);
+        assert!(pending.splice_in_complete(0, None));
+        pending.note_negotiated_funding(7, replacement);
+        pending.note_channel_ready(7, Some(original));
+        assert!(!pending.splice_in_complete(0, Some((7, original, true))));
+        pending.note_channel_ready(7, Some(replacement));
+        assert!(pending.splice_in_complete(0, None));
     }
 
     #[test]
@@ -13060,8 +13452,8 @@ mod tests {
 
     #[test]
     fn test_required_confirmations_for_payment() {
-        assert_eq!(super::required_confirmations_for_payment("splice_in", "inbound"), 1);
-        assert_eq!(super::required_confirmations_for_payment("splice_out", "outbound"), 1);
+        assert_eq!(super::required_confirmations_for_payment("splice_in", "inbound"), 0);
+        assert_eq!(super::required_confirmations_for_payment("splice_out", "outbound"), 0);
         assert_eq!(super::required_confirmations_for_payment("onchain", "inbound"), 6);
         assert_eq!(super::required_confirmations_for_payment("onchain", "outbound"), 6);
         assert_eq!(super::required_confirmations_for_payment("channel_close", "inbound"), 6);
@@ -13077,8 +13469,13 @@ mod tests {
         assert_eq!(label, "Confirmed");
         assert_eq!(color, super::theme::SUCCESS);
 
-        let (label, _) = super::payment_status_display("pending", "splice_in", "inbound", 0);
-        assert_eq!(label, "0/1");
+        for (kind, direction) in [("splice_in", "inbound"), ("splice_out", "outbound")] {
+            for confirmations in [0, 1, 6, 100] {
+                let (label, color) = super::payment_status_display("pending", kind, direction, confirmations);
+                assert_eq!(label, "Waiting for channel lock");
+                assert_eq!(color, super::theme::WARNING);
+            }
+        }
 
         let (label, _) = super::payment_status_display("pending", "onchain", "inbound", 3);
         assert_eq!(label, "3/6");

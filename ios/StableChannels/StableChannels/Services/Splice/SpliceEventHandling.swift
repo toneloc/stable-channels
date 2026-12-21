@@ -99,23 +99,24 @@ extension SpliceCoordinator {
         }
     }
 
-    func handleChannelClosed(channelId: String, userChannelId: String) {
-        let txid: String?
+    @discardableResult
+    func handleChannelClosed(channelId: String, userChannelId: String,
+                             ackToken: (any SpliceEventAcking)? = nil) -> Bool {
         do {
-            txid = try host.currentStore()?.getPendingSpliceTxid(
-                userChannelId: userChannelId,
-                channelId: channelId
-            )
+            guard let store = host.currentStore() else {
+                throw DatabaseError.executeFailed("Database unavailable for splice recovery")
+            }
+            try store.recordChannelClosed(userChannelId: userChannelId, channelId: channelId)
+            if let txid = try store.getPendingSpliceTxid(userChannelId: userChannelId, channelId: channelId) {
+                try store.deferFailureCheck(txid: txid, channelId: channelId, userChannelId: userChannelId)
+                Task { [weak self] in await self?.retryPendingSpliceFailureChecks() }
+            }
+            return true
         } catch {
-            auditLog("SPLICE_CLOSED_LOOKUP_FAILED", [
-                "channel_id": channelId,
-                "user_channel_id": userChannelId,
-                "error": error.localizedDescription
-            ])
-            return
+            ackToken?.deferAcknowledgement()
+            auditLog("SPLICE_FAILURE_QUEUE_FAILED", ["error": error.localizedDescription])
+            return false
         }
-        guard let txid else { return }
-        checkSpliceOfClosedChannel(txid: txid, channelId: channelId, userChannelId: userChannelId)
     }
 
     func logLspSpliceChange(_ change: LspSpliceChange, channelId: String, userChannelId: String, txid: String) {

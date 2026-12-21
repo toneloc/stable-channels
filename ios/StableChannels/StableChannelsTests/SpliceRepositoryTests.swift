@@ -471,6 +471,9 @@ final class SpliceFailureRecoveryTests: XCTestCase {
     }
 
     private func queueFailure() throws {
+        try db.spliceRepo.recordEvent(SpliceEventReceipt(
+            kind: .closed, userChannelId: "7", channelId: "channel", identityTxid: nil, funding: nil
+        ))
         try db.spliceRepo.deferFailureCheck(txid: txid, channelId: "channel", userChannelId: "7")
     }
 
@@ -605,20 +608,36 @@ final class SpliceFailureRecoveryTests: XCTestCase {
         XCTAssertEqual(app.statusMessage, "Splice failed")
     }
 
-    func testFailureEventIsDurableBeforeAcknowledgement() throws {
+    func testFailureOnAnotherChannelPreservesTheMoveAndItsLock() throws {
+        try app.beginSpliceOut(amountSats: 50_000, address: "bc1qtest", channel: channel)
+        let rowId = try XCTUnwrap(app.pendingSplice?.rowId)
+        let ack = EventAckToken()
+        app.handleSpliceNegotiationFailed(channelId: "other", userChannelId: "8", ackToken: ack)
+        XCTAssertTrue(ack.shouldAck)
+        XCTAssertEqual(try rowStatus(rowId), "pending")
+        XCTAssertTrue(app.isSweeping)
+        XCTAssertEqual(app.pendingSplice?.rowId, rowId)
+    }
+
+    func testFailedFeeBumpPreservesTheDurableOriginalWithoutAbandonmentChecks() async throws {
         try beginNegotiatedSplice()
         let ack = EventAckToken()
         app.handleSpliceNegotiationFailed(channelId: "channel", userChannelId: "7", ackToken: ack)
         XCTAssertTrue(ack.shouldAck)
-        XCTAssertEqual(try db.spliceRepo.pendingFailureChecks().map(\.txid), [txid])
+        XCTAssertTrue(try db.spliceRepo.pendingFailureChecks().isEmpty)
+        XCTAssertEqual(try status(txid), "pending")
+        XCTAssertTrue(app.isSweeping)
+        // A failure check saved by an older app also must not fail the original on 404.
+        try db.spliceRepo.deferFailureCheck(txid: txid, channelId: "channel", userChannelId: "7")
+        app = makeApp(.notFound)
+        await app.retryPendingSpliceFailureChecks()
+        XCTAssertEqual(try status(txid), "pending")
+        XCTAssertTrue(try db.spliceRepo.pendingFailureChecks().isEmpty)
     }
 
-    func testQueueFailureKeepsLdkEventUnacknowledged() throws {
+    func testUnreadableNegotiationKeepsLdkFailureEventUnacknowledged() throws {
         try beginNegotiatedSplice()
-        try db.rawSQL.execute("""
-            CREATE TRIGGER fail_splice_inbox BEFORE INSERT ON pending_splice_failure_checks
-            BEGIN SELECT RAISE(ABORT, 'injected disk failure'); END
-        """)
+        try db.rawSQL.execute("DROP TABLE splice_operations")
         let ack = EventAckToken()
         app.handleSpliceNegotiationFailed(channelId: "channel", userChannelId: "7", ackToken: ack)
         XCTAssertFalse(ack.shouldAck)
@@ -659,9 +678,8 @@ final class SpliceFailureRecoveryTests: XCTestCase {
     func testClosedChannelFailsItsSpliceThatWasNeverBroadcast() async throws {
         app = makeApp(.notFound)
         try beginNegotiatedSplice()
-        let closed = try XCTUnwrap(db.spliceRepo.getPendingSpliceTxid(userChannelId: "7", channelId: "channel"))
 
-        app.checkSpliceOfClosedChannel(txid: closed, channelId: "channel", userChannelId: "7")
+        app.spliceCoordinator.handleChannelClosed(channelId: "channel", userChannelId: "7")
         await app.retryPendingSpliceFailureChecks()
 
         XCTAssertEqual(try status(txid), "failed")
@@ -669,11 +687,25 @@ final class SpliceFailureRecoveryTests: XCTestCase {
         XCTAssertFalse(app.isSweeping)
     }
 
+    func testResumeRecoversBroadcastCheckFromTheExtensionsCloseReceipt() async throws {
+        app = makeApp(.notFound)
+        try beginNegotiatedSplice()
+        try db.spliceRepo.recordEvent(SpliceEventReceipt(
+            kind: .closed, userChannelId: "7", channelId: "channel", identityTxid: nil, funding: nil
+        ))
+        XCTAssertTrue(try db.spliceRepo.pendingFailureChecks().isEmpty)
+        app.spliceCoordinator.resumePendingSpliceConfirmation()
+        await app.retryPendingSpliceFailureChecks()
+
+        XCTAssertEqual(try status(txid), "failed")
+        XCTAssertTrue(try db.spliceRepo.pendingFailureChecks().isEmpty)
+    }
+
     func testClosedChannelKeepsItsBroadcastSplice() async throws {
         app = makeApp(.exists)
         try beginNegotiatedSplice()
 
-        app.checkSpliceOfClosedChannel(txid: txid, channelId: "channel", userChannelId: "7")
+        app.spliceCoordinator.handleChannelClosed(channelId: "channel", userChannelId: "7")
         await app.retryPendingSpliceFailureChecks()
 
         XCTAssertEqual(try status(txid), "pending")

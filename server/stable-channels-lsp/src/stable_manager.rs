@@ -6453,6 +6453,12 @@ pub(crate) mod tests {
         /// Whether listing channels fails, as it does when the node is down.
         pub list_channels_fails: std::sync::atomic::AtomicBool,
         pub payments_page_size: StdMutex<Option<usize>>,
+        /// Failures and delays for paginated wallet-funding lookups, independently of ID lookups.
+        pub payment_listing_failures: AtomicUsize,
+        pub payment_listing_delay_ms: std::sync::atomic::AtomicU64,
+        pub payment_listing_calls: AtomicUsize,
+        /// A broken provider can repeat the same continuation token indefinitely.
+        pub payments_repeat_page_token: std::sync::atomic::AtomicBool,
         /// What the node's channel monitors report, with the payments still pending on each channel.
         pub lightning_balances: StdMutex<Vec<GrpcLightningBalance>>,
         /// Whether reading balances fails.
@@ -6556,6 +6562,10 @@ pub(crate) mod tests {
                 failed_lookup_hook: StdMutex::new(None),
                 list_channels_fails: std::sync::atomic::AtomicBool::new(false),
                 payments_page_size: StdMutex::new(None),
+                payment_listing_failures: AtomicUsize::new(0),
+                payment_listing_delay_ms: std::sync::atomic::AtomicU64::new(0),
+                payment_listing_calls: AtomicUsize::new(0),
+                payments_repeat_page_token: std::sync::atomic::AtomicBool::new(false),
                 lightning_balances: StdMutex::new(Vec::new()),
                 balances_fail: std::sync::atomic::AtomicBool::new(false),
                 forwarding_stats: StdMutex::new(Vec::new()),
@@ -6848,15 +6858,29 @@ pub(crate) mod tests {
             -> Result<ListPeersResponse, LdkServerError> {
             Ok(ListPeersResponse { peers: self.peers.lock().unwrap().clone() })
         }
-        async fn list_payments(&self, _req: ListPaymentsRequest)
+        async fn list_payments(&self, req: ListPaymentsRequest)
             -> Result<ListPaymentsResponse, LdkServerError> {
-            // Newest first, like LDK Node; a page size cuts the list and signals that more pages exist.
+            self.payment_listing_calls.fetch_add(1, Ordering::SeqCst);
+            let delay = self.payment_listing_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            if take_one(&self.payment_listing_failures) {
+                return Err(LdkServerError::new(self.failure_code.lock().unwrap().clone(), "payment listing unavailable"));
+            }
+            // Newest first, like LDK Node, with opaque continuation tokens for subsequent pages.
             let payments = self.payments.lock().unwrap().clone();
+            let offset = req.page_token.as_deref().and_then(|token| token.strip_prefix("page-")).and_then(|offset| offset.parse().ok()).unwrap_or(0);
             match *self.payments_page_size.lock().unwrap() {
-                Some(size) if payments.len() > size => Ok(ListPaymentsResponse {
-                    payments: payments.into_iter().take(size).collect(),
-                    next_page_token: Some("next-page".into()),
-                }),
+                Some(size) => {
+                    let next = offset + size;
+                    let next_page_token = if self.payments_repeat_page_token.load(Ordering::SeqCst) {
+                        Some("page-0".into())
+                    } else {
+                        (next < payments.len()).then(|| format!("page-{next}"))
+                    };
+                    Ok(ListPaymentsResponse { payments: payments.into_iter().skip(offset).take(size).collect(), next_page_token })
+                }
                 _ => Ok(ListPaymentsResponse { payments, next_page_token: None }),
             }
         }
@@ -15208,6 +15232,7 @@ pub(crate) mod tests {
             channel_id: CHANNEL_ID_HEX.into(),
             user_channel_id: USER_CHANNEL_ID_DECIMAL.into(),
             counterparty_node_id: COUNTERPARTY_HEX.into(),
+            ..Default::default()
         });
         for event in [negotiated.clone(), negotiated, failed] {
             let outcome = crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;

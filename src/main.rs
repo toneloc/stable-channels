@@ -18,6 +18,7 @@ pub mod audit;
 pub mod constants;
 pub mod db;
 pub mod ledger;
+pub mod payment_history;
 pub mod price_feeds;
 pub mod stable;
 pub mod trade;
@@ -25,6 +26,8 @@ pub mod types;
 pub mod user;
 
 fn main() {
+    // Node and HTTP dependencies enable different providers; choose before any TLS use.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let mode = env::args().nth(1).unwrap_or_else(|| "user".to_string());
 
     match mode.as_str() {

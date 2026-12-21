@@ -1151,7 +1151,7 @@ mod tests {
     /// A request signed over the canonical bytes for `lsp`, with `node_id` exactly as given.
     fn signed(secret: &SecretKey, node_id: &str, lsp: &str, timestamp: u64) -> Vec<u8> {
         let message = crate::messages::funding_outpoints_signed_bytes(node_id, lsp, timestamp);
-        request(node_id, timestamp, &message_signing::sign(&message, secret))
+        request(node_id, timestamp, &message_signing::sign(&message, secret).expect("test signature"))
     }
 
     fn junk(node_id: &str) -> Vec<u8> {
@@ -1234,7 +1234,7 @@ mod tests {
         let ts = NOW - 299;
         // The bytes as the PR documents them for app authors, written out by hand.
         let message = format!(r#"{{"type":"FUNDING_OUTPOINTS_V1","node_id":"{node}","lsp_node_id":"{LSP}","ts":{ts}}}"#);
-        let body = request(&node, ts, &message_signing::sign(message.as_bytes(), &secret));
+        let body = request(&node, ts, &message_signing::sign(message.as_bytes(), &secret).expect("test signature"));
         let (status, reply) = answer(&Arc::new(FakeLdk::new(vec![])), &db, &route(), &body, NOW).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(reply, serde_json::json!({"funding_outpoints": [
@@ -1264,7 +1264,7 @@ mod tests {
         let (secret, node) = wallet(0x11);
         opened(&db, &node, ALICE_UID, &format!("{TX_OPEN}:1"), 1_000);
         let upper = node.to_ascii_uppercase();
-        let signed_lowercase = request(&upper, NOW, &message_signing::sign(&crate::messages::funding_outpoints_signed_bytes(&node, LSP, NOW), &secret));
+        let signed_lowercase = request(&upper, NOW, &message_signing::sign(&crate::messages::funding_outpoints_signed_bytes(&node, LSP, NOW), &secret).expect("test signature"));
         assert_eq!(answer(&Arc::new(FakeLdk::new(vec![])), &db, &route(), &signed_lowercase, NOW).await.0, StatusCode::UNAUTHORIZED);
         let (status, reply) = answer(&Arc::new(FakeLdk::new(vec![])), &db, &route(), &signed(&secret, &upper, LSP, NOW), NOW).await;
         assert_eq!(status, StatusCode::OK);

@@ -1,7 +1,27 @@
 import XCTest
+import LDKNode
 @testable import StableChannels
 
 final class PaymentDestinationClassifierTests: XCTestCase {
+    func testUnknownOfferChainIsNeverTreatedAsMainnet() throws {
+        let offer = "lno1qgsqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq2p32x2um5ypmx2cm5dae8x93pqthvwfzadd7jejes8q9lhc4rvjxd022zv5l44g6qah82ru5rdpnpj"
+        let parsed = try Offer.fromStr(offerStr: offer)
+        XCTAssertTrue(parsed.networks().isEmpty)
+        for network: LDKNode.Network? in [nil, .bitcoin, .testnet] {
+            guard case .invalid = PaymentDestinationClassifier.classify(offer, network: network) else {
+                XCTFail("Unknown chains must not default to Bitcoin")
+                continue
+            }
+        }
+    }
+
+    func testTestnet4DoesNotAliasTestnetOrMainnet() {
+        let address = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+        guard case .invalid = PaymentDestinationClassifier.classify(address, network: .testnet4) else {
+            return XCTFail("Testnet4 is not a supported wallet network")
+        }
+    }
+
     func testClassifyLightningAddress() {
         let input = "alice@lightning.example.com"
         let result = PaymentDestinationClassifier.classify(input)

@@ -9,16 +9,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 APP=android/app/src/main
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 
 # The library reads the channel data that the app's ldk-node writes, so it must use the same LDK.
-ldk_rev() { sed -n 's/^lightning = .*rev = "\([0-9a-f]*\)".*/\1/p' | sort -u; }
-LDK_NODE_VERSION=$(sed -n 's/.*ldk-node-android:\([0-9.]*\)@aar.*/\1/p' android/app/build.gradle.kts)
-APP_LDK=$(curl -fsSL "https://raw.githubusercontent.com/toneloc/ldk-node/v$LDK_NODE_VERSION/Cargo.toml" | ldk_rev)
-OUR_LDK=$(ldk_rev < mobile/force-close/Cargo.toml)
-if [ -z "$APP_LDK" ] || [ "$APP_LDK" != "$OUR_LDK" ]; then
-    echo "error: ldk-node $LDK_NODE_VERSION uses LDK '$APP_LDK', mobile/force-close uses '$OUR_LDK'" >&2
-    exit 1
-fi
+python3 mobile/force-close/check-ldk.py android
+[ "${1:-}" = "--check-ldk" ] && exit 0
 
 SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 NDK="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* | sort -V | tail -1)}}"
@@ -32,7 +27,8 @@ CLANG_DIR="$NDK/toolchains/llvm/prebuilt/$HOST/bin"
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
 export CARGO_PROFILE_RELEASE_LTO=true
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-export CARGO_PROFILE_RELEASE_STRIP=true
+# Also applies to host proc-macro dylibs; keep them loadable on macOS 27.
+export CARGO_PROFILE_RELEASE_STRIP=none
 
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 for abi_target in \
@@ -47,11 +43,11 @@ for abi_target in \
         "AR_${target//-/_}=$CLANG_DIR/llvm-ar" \
         cargo build -p sc-force-close --release --target "$target" --locked
     mkdir -p "$APP/jniLibs/$abi"
-    cp "target/$target/release/libsc_force_close.so" "$APP/jniLibs/$abi/"
+    cp "$TARGET_DIR/$target/release/libsc_force_close.so" "$APP/jniLibs/$abi/"
 done
 
 # The bindings come from a host build, which keeps the metadata the release builds strip.
 cargo build -p sc-force-close --locked
 cargo run -p sc-force-close --features bindgen --bin uniffi-bindgen --locked -- generate \
-    --library "target/debug/libsc_force_close.$HOST_LIB" --language kotlin --no-format \
+    --library "$TARGET_DIR/debug/libsc_force_close.$HOST_LIB" --language kotlin --no-format \
     --out-dir "$APP/java"

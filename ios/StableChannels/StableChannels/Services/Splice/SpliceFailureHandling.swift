@@ -12,57 +12,41 @@ extension SpliceCoordinator {
             guard let store = host.currentStore() else {
                 throw DatabaseError.executeFailed("Database unavailable for splice recovery")
             }
-            let capturedTxid = try host.spliceTxid ?? store.getPendingSpliceTxid()
-            let pendingRowId = host.pendingSplice?.rowId
+            let capturedTxid = try store.getPendingSpliceTxid(userChannelId: userChannelId, channelId: channelId)
             let expectsLsp = expectsLspSplice
-            let lspHolds = (capturedTxid == nil || capturedTxid?.isEmpty == true) && !expectsLsp
-                ? try store.lspSpliceHoldsFailableSplice(rowId: pendingRowId)
-                : false
-
+            var pendingRowId: Int64?
+            if capturedTxid?.isEmpty != false, !expectsLsp {
+                pendingRowId = try store.unnegotiatedRowId(
+                    userChannelId: userChannelId, channelId: channelId, matching: host.pendingSplice?.rowId
+                )
+            }
+            let lspHolds = try pendingRowId.map { try store.lspSpliceHoldsFailableSplice(rowId: $0) } ?? false
             let action = SpliceEngine.negotiationFailureAction(
                 capturedTxid: capturedTxid,
                 expectsLspSplice: expectsLsp,
                 lspHoldsMove: lspHolds
             )
             switch action {
-            case .deferNetworkCheck(let txid):
-                try queueFailureCheck(txid: txid, channelId: channelId, userChannelId: userChannelId, on: store)
+            case .keepNegotiatedSplice(let txid):
+                auditLog("SPLICE_FEE_BUMP_FAILED", ["splice_txid": txid])
             case .logLspSpliceFailed:
                 auditLog("LSP_SPLICE_FAILED", [
                     "channel_id": channelId,
                     "user_channel_id": userChannelId
                 ])
             case .failPendingMove:
+                guard let pendingRowId else { return }
                 guard store.failPendingSplice(rowId: pendingRowId) else {
                     throw DatabaseError.executeFailed("Could not persist splice failure")
                 }
-                teardownSpliceState(channelId: channelId, capturedTxid: nil, userChannelId: userChannelId)
+                if host.spliceTxid == nil {
+                    teardownSpliceState(channelId: channelId, capturedTxid: nil, userChannelId: userChannelId)
+                }
             }
         } catch {
             ackToken?.deferAcknowledgement()
             auditLog("SPLICE_FAILURE_QUEUE_FAILED", ["error": error.localizedDescription])
         }
-    }
-
-    /// A splice cannot complete once its channel has closed; queues the check that fails it
-    /// if its tx never reached the network so it stops blocking Move and on-chain sends (#467).
-    func checkSpliceOfClosedChannel(txid: String, channelId: String, userChannelId: String) {
-        guard let store = host.currentStore() else { return }
-        do {
-            try queueFailureCheck(txid: txid, channelId: channelId, userChannelId: userChannelId, on: store)
-        } catch {
-            auditLog("SPLICE_FAILURE_QUEUE_FAILED", ["error": error.localizedDescription])
-        }
-    }
-
-    private func queueFailureCheck(
-        txid: String,
-        channelId: String,
-        userChannelId: String,
-        on store: any SpliceStorePort
-    ) throws {
-        try store.deferFailureCheck(txid: txid, channelId: channelId, userChannelId: userChannelId)
-        Task { [weak self] in await self?.retryPendingSpliceFailureChecks() }
     }
 
     func retryPendingSpliceFailureChecks() async {
@@ -97,6 +81,11 @@ extension SpliceCoordinator {
         case .inconclusive:
             auditLog("SPLICE_FAILED_CHECK_INCONCLUSIVE", ["splice_txid": check.txid])
         case .notFound:
+            // A pre-upgrade failure check may refer to a rejected fee bump.
+            guard try store.channelExplicitlyClosed(forSplice: check.txid) else {
+                try store.clearFailureCheck(txid: check.txid)
+                return
+            }
             let failed = try store.failUnbroadcastSplice(txid: check.txid)
             if failed && host.spliceTxid == check.txid {
                 teardownSpliceState(
