@@ -674,6 +674,17 @@ pub(crate) fn sent_refund(payment: Option<Payment>) -> Option<Payment> {
     payment.filter(|payment| payment.direction == PaymentDirection::Outbound as i32)
 }
 
+/// Books a refund LDK holds as landed and marks its row succeeded, as the reconnect pass does, so it no longer reads as on its way.
+fn settle_landed_refund(db: &Database, payment: &Payment) {
+    crate::stable_manager::StableChannelManager::keep_lsp_payment(db, &payment.payment_id, payment.amount_msat);
+    if let Err(error) = db.mark_settlement_succeeded(&payment.payment_id, payment.amount_msat, payment.fee_paid_msat, Some("outbound")) {
+        stable_channels::audit::audit_event(
+            "DB_WRITE_FAILED",
+            serde_json::json!({ "op": "mark_settlement_succeeded", "payment_id": payment.payment_id, "error": error.to_string() }),
+        );
+    }
+}
+
 /// Refunds a rejected trade fee exactly once: claim, keysend the received amount back, record the payment id.
 pub async fn refund_trade_fee(
     db: &Arc<Database>,
@@ -694,7 +705,8 @@ pub async fn refund_trade_fee(
         .filter(|amount| *amount > 0)
         .ok_or(RefundError::NotRejectedTradeFee)?;
     let (preimage, expected_payment_id) = stable_channels::trade::trade_fee_refund_preimage(trade_payment_id);
-    let _refunds = db.refund_outcomes().lock().await;
+    let lock = db.refund_outcome(&expected_payment_id);
+    let _refunds = lock.lock().await;
     // A refund recorded as landed is never sent again, whatever LDK's record of it says later.
     if db.refund_settlement_succeeded(&expected_payment_id).map_err(db_error)? {
         return Err(RefundError::AlreadyRefunded);
@@ -709,10 +721,13 @@ pub async fn refund_trade_fee(
         if db.refund_settlement_succeeded(&previous).map_err(db_error)? {
             return Err(RefundError::AlreadyRefunded);
         }
-        let status = sent_refund(details(previous.clone()).await.map_err(|e| RefundError::Send(e.to_string()))?.payment).map(|p| p.status);
-        let resend = match status {
-            Some(s) if s == PaymentStatus::Failed as i32 => true,
-            Some(s) if s == PaymentStatus::Succeeded as i32 => return Err(RefundError::AlreadyRefunded),
+        let held = sent_refund(details(previous.clone()).await.map_err(|e| RefundError::Send(e.to_string()))?.payment);
+        let resend = match &held {
+            Some(p) if p.status == PaymentStatus::Failed as i32 => true,
+            Some(p) if p.status == PaymentStatus::Succeeded as i32 => {
+                settle_landed_refund(db, p);
+                return Err(RefundError::AlreadyRefunded);
+            },
             Some(_) => false,
             // LDK holds no payment under the id this refund always uses: the earlier attempt never
             // left. Sending the same preimage again can only produce that same payment, never a second refund.
@@ -745,9 +760,12 @@ pub async fn refund_trade_fee(
                 | LdkServerErrorCode::AuthorizationError
         ) => {
             // LDK Server reports a duplicate-payment refusal as a LightningError too, so the claim is kept while LDK holds this id live.
-            match details(expected_payment_id.clone()).await.map(|r| sent_refund(r.payment).map(|p| p.status)) {
-                Ok(Some(s)) if s == PaymentStatus::Succeeded as i32 => return Err(RefundError::AlreadyRefunded),
-                Ok(Some(s)) if s != PaymentStatus::Failed as i32 => return Err(RefundError::RefundPending),
+            match details(expected_payment_id.clone()).await.map(|r| sent_refund(r.payment)) {
+                Ok(Some(p)) if p.status == PaymentStatus::Succeeded as i32 => {
+                    settle_landed_refund(db, &p);
+                    return Err(RefundError::AlreadyRefunded);
+                },
+                Ok(Some(p)) if p.status != PaymentStatus::Failed as i32 => return Err(RefundError::RefundPending),
                 Ok(_) => {
                     let _ = db.release_trade_fee_refund(trade_payment_id, Some(&expected_payment_id));
                 },
@@ -1476,9 +1494,8 @@ mod tests {
         assert_eq!(refund_trade_fee(&db, &ldk, "t8", 50).await.unwrap().0, refund);
         set_status(&ldk, &refund, PaymentStatus::Succeeded);
         assert_eq!(refund_trade_fee(&db, &ldk, "t8", 60).await, Err(RefundError::AlreadyRefunded));
-        assert!(db.mark_settlement_succeeded(&refund, Some(5_000), Some(0), Some("outbound")).unwrap());
+        assert_eq!(refund_outcome(&dir, &refund).as_deref(), Some("succeeded"), "LDK's answer settles the row");
         assert!(!db.mark_settlement_succeeded(&refund, Some(5_000), Some(0), Some("outbound")).unwrap(), "settled once");
-        assert_eq!(refund_outcome(&dir, &refund).as_deref(), Some("succeeded"));
         assert_eq!(ldk.sends.lock().unwrap().len(), 3, "each send left only after the one before it failed");
     }
 
@@ -1495,6 +1512,7 @@ mod tests {
         set_status(&ldk, &refund, PaymentStatus::Succeeded);
         rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap().execute("DELETE FROM trade_fee_refunds", []).unwrap();
         assert_eq!(refund_trade_fee(&db, &ldk, "t8b", 20).await, Err(RefundError::AlreadyRefunded));
+        assert_eq!(refund_outcome(&dir, &refund).as_deref(), Some("succeeded"), "the new claim's row is settled, not left waiting");
         assert_eq!(db.list_trade_fee_refunds().unwrap().len(), 1);
         assert!(ldk.sends.lock().unwrap().is_empty(), "nothing was sent twice");
     }
@@ -1587,7 +1605,9 @@ mod tests {
         let (_dir, db) = temp_db();
         let fake = Fake::default();
         rejected_trade(&db, &fake, "t-lock", 5_000);
-        let checking = db.refund_outcomes().lock().await;
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("t-lock");
+        let refund_lock = db.refund_outcome(&refund);
+        let checking = refund_lock.lock().await;
         let check_done = async {
             tokio::task::yield_now().await;
             assert!(db.list_trade_fee_refunds().unwrap().is_empty() && fake.sends.lock().unwrap().is_empty(), "nothing is claimed or sent during the check");

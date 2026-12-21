@@ -930,6 +930,7 @@ where
     // compatibility AppState timestamp is never used as a substitute for a failed database read.
     let Some(mut health) = health_from_a_new_gap(state).await else { return };
     let mut first = true;
+    let mut refund_recheck: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         // Nothing writes the inbox between subscriptions, so counting it first lets the reader start the moment the stream opens.
         let saved = count_saved(&inbox);
@@ -962,6 +963,13 @@ where
         let subscribed_at = tokio::time::Instant::now();
         let (mut reader, mut events, active) = start_reader(UntilStopped { source: stream, stop: stop.clone() }, Arc::clone(&inbox), saved, LIMITS);
         info!("[event_loop] subscribed");
+        // Failed refunds are asked about again after each reconnect, off the reconnect gate, one pass at a time; a stop ends its waits.
+        if refund_recheck.as_ref().is_none_or(|recheck| recheck.is_finished()) {
+            let (ldk_server, db, stop) = (Arc::clone(&state.ldk_server), Arc::clone(&state.db), state.shutdown.clone());
+            refund_recheck = Some(tokio::spawn(async move {
+                crate::backfill::recheck_failed_refunds_until_answered(ldk_server.as_ref(), db.as_ref(), MAX_RETRY_WAIT, &stop).await;
+            }));
+        }
         let node_info = ldk.get_node_info(ldk_server_client::ldk_server_grpc::api::GetNodeInfoRequest {}).await;
         if let Ok(info) = &node_info {
             state.funding_outpoints.remember_lsp_node_id(&info.node_id);
@@ -1374,7 +1382,7 @@ fn allow_channel_record(mgr: &mut StableChannelManager, peer: Option<&str>) -> b
     mgr.record_limits.allow(peer.unwrap_or_default(), crate::record_limits::RecordKind::NeverUsable, crate::revenue::now_secs())
 }
 
-/// A refund's attempts share one id, so its failure event may describe an attempt a resend replaced: the row is marked only when LDK, asked while no refund is being sent, holds the id failed or not at all. Never waits for a refund, since the caller holds the manager lock.
+/// A refund's attempts share one id, so its failure event may describe an attempt a resend replaced: the row is marked only when LDK, asked while no refund is being sent under that id, holds it failed or not at all. Never waits for a refund, since the caller holds the manager lock.
 async fn mark_refund_failed_if_ldk_agrees(
     db: &stable_channels::db::Database,
     ldk: &dyn LdkServerCalls,
@@ -1383,8 +1391,9 @@ async fn mark_refund_failed_if_ldk_agrees(
     if !db.refund_settlement_pending(payment_id).map_err(|error| ("refund_settlement_pending", error))? {
         return Ok(());
     }
-    let Ok(_refunds) = db.refund_outcomes().try_lock() else {
-        warn!("[event_loop] a refund is being sent, so failed refund {} is left pending for the backfill to settle", payment_id);
+    let lock = db.refund_outcome(payment_id);
+    let Ok(_refunds) = lock.try_lock() else {
+        warn!("[event_loop] a refund is being sent under {}, so its failure is left pending for the backfill to settle", payment_id);
         return Ok(());
     };
     let request = ldk_server_client::ldk_server_grpc::api::GetPaymentDetailsRequest { payment_id: payment_id.to_owned() };

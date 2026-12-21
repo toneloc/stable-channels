@@ -278,6 +278,36 @@ pub(crate) async fn reconcile_pending_settlement_outcomes(
     first_error.map_or(Ok(()), Err)
 }
 
+/// Ask LDK again about refunds marked failed whose claim still holds their id, booking any that landed after all; off the reconnect gate, as nothing waits on them.
+pub(crate) async fn recheck_failed_refunds(ldk: &dyn LdkServerCalls, db: &Database) -> Result<(), String> {
+    let failed = db.list_failed_refunds_to_recheck().map_err(|error| format!("failed to list failed refunds: {error}"))?;
+    let mut first_error = None;
+    for payment_id in failed {
+        if let Err(error) = reconcile_settlement_outcome(ldk, db, &payment_id, "refund").await {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Re-checks failed refunds until LDK has answered for all of them, waiting up to `max_wait` between passes; a stop starts no new pass.
+pub(crate) async fn recheck_failed_refunds_until_answered(
+    ldk: &dyn LdkServerCalls,
+    db: &Database,
+    max_wait: std::time::Duration,
+    stop: &crate::shutdown::Shutdown,
+) {
+    let mut wait = std::time::Duration::from_secs(1);
+    while !stop.is_stopping() {
+        let Err(error) = recheck_failed_refunds(ldk, db).await else { return };
+        tracing::warn!("[backfill] failed refunds not all re-checked: {}; again in {:?}", error, wait);
+        if !stop.sleep(wait).await {
+            return;
+        }
+        wait = (wait * 2).min(max_wait);
+    }
+}
+
 /// Persist one protocol payment's terminal outcome from LDK, recording any error with its payment id.
 async fn reconcile_settlement_outcome(
     ldk: &dyn LdkServerCalls,
@@ -285,8 +315,15 @@ async fn reconcile_settlement_outcome(
     payment_id: &str,
     kind: &str,
 ) -> Result<(), String> {
-    // A refund's attempts share one id, so its outcome is read and marked while no refund is being sent.
-    let _refunds = if kind == "refund" { Some(db.refund_outcomes().lock().await) } else { None };
+    // A refund's attempts share one id, so its outcome is read and marked only while none is being sent under it; one being sent is settled by that send's events.
+    let lock = (kind == "refund").then(|| db.refund_outcome(payment_id));
+    let _refunds = match lock.as_ref().map(|lock| lock.try_lock()) {
+        Some(Err(_)) => {
+            tracing::info!("[backfill] refund {} is being sent, so that send's events settle it", payment_id);
+            return Ok(());
+        },
+        held => held,
+    };
     let response = match ldk
         .get_payment_details(GetPaymentDetailsRequest {
             payment_id: payment_id.to_owned(),
@@ -299,10 +336,6 @@ async fn reconcile_settlement_outcome(
                 "RECONCILIATION_SETTLEMENT_LOOKUP_FAILED",
                 serde_json::json!({ "payment_id": payment_id, "kind": kind, "error": error.to_string() }),
             );
-            // A refund already marked failed is only re-read in case it landed late, so not hearing about it holds no live events; the next pass asks again.
-            if kind == "refund" && matches!(db.refund_settlement_pending(payment_id), Ok(false)) {
-                return Ok(());
-            }
             return Err(format!("failed to query pending settlement {payment_id}: {error}"));
         },
     };
@@ -663,15 +696,57 @@ mod tests {
         let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
         ldk.payment_lookup_failures.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
         stable_channels::audit::enable_test_capture();
-        let result = reconcile_pending_settlement_outcomes(&ldk, &db).await;
+        reconcile_pending_settlement_outcomes(&ldk, &db).await.expect("a failed refund is not in the reconnect pass");
+        assert_eq!(ldk.payment_lookups.load(std::sync::atomic::Ordering::SeqCst), 0, "nor asked about there");
+        let error = recheck_failed_refunds(&ldk, &db).await.expect_err("its own re-check asks again later");
         let rows = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
-        result.expect("a failed refund LDK cannot answer for leaves the pass safe");
+        assert!(error.contains(&refund), "{error}");
         assert!(rows.iter().any(|(name, data)| name == "RECONCILIATION_SETTLEMENT_LOOKUP_FAILED" && data["payment_id"] == refund.as_str()));
-        assert_eq!(db.list_pending_settlements().unwrap(), vec![(refund.clone(), "refund".to_owned())], "it is read again next pass");
+        assert_eq!(db.list_failed_refunds_to_recheck().unwrap(), vec![refund.clone()], "it is read again next re-check");
         assert!(db.retake_failed_trade_fee_refund("trade-unanswered", &refund, &refund, 100, 200).unwrap());
         let error = reconcile_pending_settlement_outcomes(&ldk, &db).await.expect_err("a refund being resent still holds them");
         assert!(error.contains(&refund), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_refunds_are_asked_about_again_until_ldk_answers_and_one_that_landed_is_booked() {
+        use ldk_server_client::ldk_server_grpc::types::Payment;
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-late-success");
+        db.claim_trade_fee_refund("trade-late-success", 5_000, "02aa", 100, Some(&refund)).unwrap();
+        db.record_trade_fee_refund_payment("trade-late-success", &refund).unwrap();
+        assert!(db.mark_refund_payment_failed(&refund).unwrap());
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        ldk.payments.lock().unwrap().push(Payment { payment_id: refund.clone(), status: PaymentStatus::Succeeded as i32, direction: 1, amount_msat: Some(5_000), ..Default::default() });
+        ldk.payment_lookup_failures.store(3, std::sync::atomic::Ordering::SeqCst);
+        let stop = crate::shutdown::Shutdown::default();
+        let started = tokio::time::Instant::now();
+        recheck_failed_refunds_until_answered(&ldk, &db, std::time::Duration::from_secs(2), &stop).await;
+        assert_eq!(tokio::time::Instant::now() - started, std::time::Duration::from_secs(1 + 2 + 2), "1 s, then doubling up to the most it waits");
+        let conn = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
+        let outcome: String = conn.query_row("SELECT outcome FROM settlement_payments WHERE payment_id = ?1", [&refund], |row| row.get(0)).unwrap();
+        assert_eq!(outcome, "succeeded", "a resend that landed after its failure was marked is booked");
+        assert!(db.list_failed_refunds_to_recheck().unwrap().is_empty());
+
+        // A stop ends its wait and starts no new pass.
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-stopping");
+        db.claim_trade_fee_refund("trade-stopping", 5_000, "02aa", 100, Some(&refund)).unwrap();
+        db.record_trade_fee_refund_payment("trade-stopping", &refund).unwrap();
+        assert!(db.mark_refund_payment_failed(&refund).unwrap());
+        ldk.payment_lookup_failures.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        let asked = ldk.payment_lookups.load(std::sync::atomic::Ordering::SeqCst);
+        let stopping = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            stopping.begin();
+        });
+        let started = tokio::time::Instant::now();
+        recheck_failed_refunds_until_answered(&ldk, &db, std::time::Duration::from_secs(60), &stop).await;
+        assert_eq!(tokio::time::Instant::now() - started, std::time::Duration::from_millis(1_500), "the stop ends the wait at once");
+        assert_eq!(ldk.payment_lookups.load(std::sync::atomic::Ordering::SeqCst) - asked, 2, "no pass starts after the stop");
     }
 
     #[tokio::test]
@@ -692,7 +767,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refund_failure_is_read_only_while_no_refund_is_being_sent() {
+    async fn a_refund_being_sent_is_left_to_that_send_and_never_waited_for() {
         use ldk_server_client::ldk_server_grpc::types::Payment;
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
@@ -703,15 +778,18 @@ mod tests {
         ldk.payments.lock().unwrap().push(Payment { payment_id: refund.clone(), status: PaymentStatus::Failed as i32, direction: 1, ..Default::default() });
         let conn = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
         let outcome = || conn.query_row("SELECT outcome FROM settlement_payments WHERE payment_id = ?1", [&refund], |row| row.get::<_, String>(0)).unwrap();
-        let sending = db.refund_outcomes().lock().await;
-        let resend_recorded = async {
-            tokio::task::yield_now().await;
-            assert_eq!(outcome(), "pending", "the backfill waits for the send");
-            ldk.payments.lock().unwrap()[0].status = PaymentStatus::Pending as i32;
-            drop(sending);
-        };
-        let (result, ()) = tokio::join!(reconcile_pending_settlement_outcomes(&ldk, &db), resend_recorded);
-        result.unwrap();
-        assert_eq!(outcome(), "pending", "the resend is in flight");
+        let refund_lock = db.refund_outcome(&refund);
+        let sending = refund_lock.lock().await;
+        let other_lock = db.refund_outcome("another-trades-refund");
+        let _other_sending = other_lock.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), reconcile_pending_settlement_outcomes(&ldk, &db))
+            .await
+            .expect("the pass never waits for a refund being sent")
+            .unwrap();
+        assert_eq!(outcome(), "pending", "LDK may still hold the failed first attempt, so nothing is marked");
+        assert_eq!(ldk.payment_lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(sending);
+        reconcile_pending_settlement_outcomes(&ldk, &db).await.unwrap();
+        assert_eq!(outcome(), "failed", "once its send is done, LDK is asked, whatever another refund's send is doing");
     }
 }

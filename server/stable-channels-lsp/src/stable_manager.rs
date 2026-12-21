@@ -5166,8 +5166,9 @@ impl StableChannelManager {
         if payment.trade_payment_id.is_none() {
             return if payment.outcome.as_deref() == Some("succeeded") { LspMoneyState::Gone } else { LspMoneyState::Waiting("lsp_payment_pending") };
         }
-        // A refund is claimed or retaken and sent under this lock, and until its send returns LDK may hold an earlier attempt's record, so the books wait; never waited for, as they run under the manager lock.
-        let Ok(_refunds) = self.db.refund_outcomes().try_lock() else {
+        // A refund is claimed or retaken and sent under its id's lock, and until its send returns LDK may hold an earlier attempt's record, so the books wait; never waited for, as they run under the manager lock.
+        let lock = self.db.refund_outcome(payment_id);
+        let Ok(_refunds) = lock.try_lock() else {
             return LspMoneyState::Waiting("lsp_payment_unknown");
         };
         // A send under the same id goes out again only after a retake or a new claim, which move the claim, and an older daemon's claim LDK never held is asked again once its send is recorded, so until then it is not asked again.
@@ -12280,6 +12281,8 @@ pub(crate) mod tests {
         assert_eq!(stability_outcome(&mgr, &by_backfill), "failed");
         set_status(&by_backfill, PaymentStatus::Succeeded);
         assert!(crate::backfill::reconcile_event_history(&fake, &mgr.db, None).await.settlement_outcomes_safe);
+        assert_eq!(stability_outcome(&mgr, &by_backfill), "failed", "the reconnect pass reads only pending rows");
+        crate::backfill::recheck_failed_refunds(&fake, &mgr.db).await.unwrap();
         assert_eq!(stability_outcome(&mgr, &by_backfill), "succeeded");
     }
 
@@ -12305,8 +12308,8 @@ pub(crate) mod tests {
         dispatch_sync_outcome(&mut mgr, &fake, &refund, false).await;
         assert_eq!(stability_outcome(&mgr, &refund), "pending");
         // While a refund is being sent, LDK may still hold the earlier attempt failed: the event leaves the row to the backfill at once.
-        let db = std::sync::Arc::clone(&mgr.db);
-        let sending = db.refund_outcomes().lock().await;
+        let refund_lock = mgr.db.refund_outcome(&refund);
+        let sending = refund_lock.lock().await;
         let manager = tokio::sync::Mutex::new(mgr);
         let dispatched = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             dispatch_sync_outcome(&mut *manager.lock().await, &fake, &refund, false).await
@@ -12321,6 +12324,25 @@ pub(crate) mod tests {
         dispatch_sync_outcome(&mut mgr, &fake, &refund, true).await;
         assert_eq!(stability_outcome(&mgr, &refund), "succeeded");
         assert!(!mgr.db.mark_settlement_succeeded(&refund, Some(5_000), Some(0), Some("outbound")).unwrap(), "settled once");
+    }
+
+    #[tokio::test]
+    async fn a_refund_being_sent_never_holds_back_another_refunds_failure() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let fake = FakeLdkServer::new(vec![]);
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-failed");
+        mgr.db.claim_trade_fee_refund("trade-failed", 5_000, COUNTERPARTY_HEX, 100, Some(&refund)).unwrap();
+        mgr.db.record_trade_fee_refund_payment("trade-failed", &refund).unwrap();
+        fake.payments.lock().unwrap().push(GrpcPayment {
+            payment_id: refund.clone(), status: PaymentStatus::Failed as i32,
+            direction: 1, amount_msat: Some(5_000), ..Default::default()
+        });
+        let (_, other) = stable_channels::trade::trade_fee_refund_preimage("trade-sending");
+        let other_lock = mgr.db.refund_outcome(&other);
+        let _sending = other_lock.lock().await;
+        dispatch_sync_outcome(&mut mgr, &fake, &refund, false).await;
+        assert_eq!(stability_outcome(&mgr, &refund), "failed", "another trade's refund being sent holds nothing back");
     }
 
     #[tokio::test]
@@ -21594,7 +21616,8 @@ pub(crate) mod tests {
             fake.payment_lookups.store(0, Ordering::SeqCst);
             assert_eq!(gate(&mgr, &fake).await, None);
             // The operator retakes it and sends again under the same id: not asked while the send is on its way, as LDK still holds the failed attempt, then asked again, it holds the anchor while LDK says pending.
-            let sending = mgr.db.refund_outcomes().try_lock().unwrap();
+            let refund_lock = mgr.db.refund_outcome(&refund_id);
+            let sending = refund_lock.try_lock().unwrap();
             assert!(mgr.db.retake_failed_trade_fee_refund(trade_payment_id, &refund_id, &refund_id, claimed_at, now).unwrap());
             assert_eq!(gate(&mgr, &fake).await, Some("lsp_payment_unknown"), "not asked while the send is on its way");
             mgr.db.record_trade_fee_refund_payment(trade_payment_id, &refund_id).unwrap();
@@ -21614,7 +21637,8 @@ pub(crate) mod tests {
                 assert_eq!(gate(&mgr, &fake).await, None);
             }
             assert_eq!(asked(&fake), 1);
-            let sending = mgr.db.refund_outcomes().try_lock().unwrap();
+            let refund_lock = mgr.db.refund_outcome(&refund_id);
+            let sending = refund_lock.try_lock().unwrap();
             assert!(mgr.db.retake_failed_trade_fee_refund(trade_payment_id, &refund_id, &refund_id, claimed_at, now).unwrap());
             node_reports_sent(&fake, &refund_id, 2_150_000);
             mgr.db.record_trade_fee_refund_payment(trade_payment_id, &refund_id).unwrap();
