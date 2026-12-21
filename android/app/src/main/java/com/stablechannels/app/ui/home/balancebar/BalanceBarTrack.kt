@@ -75,7 +75,7 @@ fun BalanceBarEmptyTrack(
 
 @Composable
 fun BalanceBarTrack(
-    fraction: Float,
+    fraction: Float?,
     thumbXPx: Float,
     barWidthPx: Float,
     barHeight: Dp,
@@ -85,7 +85,17 @@ fun BalanceBarTrack(
     nativeColor: Color,
     modifier: Modifier = Modifier,
 ) {
-    if (isEmpty && !isAwakening) {
+    if (fraction == null) {
+        Box(
+            modifier
+                .fillMaxWidth()
+                .height(barHeight)
+                .background(
+                    MaterialTheme.colorScheme.surfaceVariant,
+                    RoundedCornerShape(6.dp),
+                )
+        )
+    } else if (isEmpty && !isAwakening) {
         BalanceBarEmptyTrack(
             thumbXPx = thumbXPx,
             barWidthPx = barWidthPx,

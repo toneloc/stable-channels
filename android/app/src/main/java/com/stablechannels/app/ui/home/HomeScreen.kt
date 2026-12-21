@@ -288,6 +288,7 @@ fun HomeScreen(
                 showBtcFormat = showBTC,
                 modifier = Modifier.padding(horizontal = 18.dp),
                 stableSats = allocation.stableSats,
+                hasBackingSats = hasAuthoritativeBacking,
                 onDragStarted = { appState.ensureLSPConnected() },
                 onTradeRequest =
                     if (hasReadyChannel && isOnline)

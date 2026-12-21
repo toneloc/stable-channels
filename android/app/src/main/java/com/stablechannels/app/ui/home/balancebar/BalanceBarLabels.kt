@@ -13,7 +13,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.btcSpacedFormatted
 import com.stablechannels.app.util.usdFormatted
 
@@ -28,8 +27,7 @@ fun BalanceBarLabels(
     stableColor: Color,
     nativeColor: Color,
     modifier: Modifier = Modifier,
-    stableSats: Long =
-        if (btcPrice > 0) (stableUSD / btcPrice * Constants.SATS_IN_BTC).toLong() else 0L,
+    stableSats: Long?,
 ) {
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -55,8 +53,11 @@ fun BalanceBarLabels(
                 )
             }
             Text(
-                if (showBtcFormat) stableSats.btcSpacedFormatted() + " BTC"
-                else stableUSD.usdFormatted(),
+                when {
+                    !showBtcFormat -> stableUSD.usdFormatted()
+                    stableSats != null -> stableSats.btcSpacedFormatted() + " BTC"
+                    else -> "..."
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color =
                     if (btcPrice > 0 && !isEmpty) MaterialTheme.colorScheme.onSurface
@@ -84,8 +85,11 @@ fun BalanceBarLabels(
                 )
             }
             Text(
-                if (showBtcFormat) nativeSats.btcSpacedFormatted() + " BTC"
-                else if (btcPrice > 0) nativeUSD.usdFormatted() else "...",
+                when {
+                    showBtcFormat && stableSats != null -> nativeSats.btcSpacedFormatted() + " BTC"
+                    btcPrice > 0 -> nativeUSD.usdFormatted()
+                    else -> "..."
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color =
                     if (btcPrice > 0 && !isEmpty) MaterialTheme.colorScheme.onSurface
