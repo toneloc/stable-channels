@@ -444,6 +444,7 @@ fn describe(events: &[ChannelLedgerEvent], channel: &str, amount: Option<u64>, t
 			(EntryKind::Other, text.to_owned())
 		},
 		"BOOKED_BALANCE_MISMATCH_CLEARED" => (EntryKind::Other, "Books and the channel agree again".to_owned()),
+		"BOOKED_BALANCE_RESTARTED" => (EntryKind::Other, "Books started again from the channel balance (logged only)".to_owned()),
 		"BOOKED_BALANCE_NOT_STARTED" => (EntryKind::Other, "Books not started".to_owned()),
 		"BOOKED_BALANCE_SKIPPED" => (EntryKind::Other, "Books change skipped".to_owned()),
 		"CHANNEL_ACCOUNTING_STATE_COMMITTED"
@@ -574,6 +575,7 @@ mod tests {
 		assert_eq!(summary("BOOKED_BALANCE_MISMATCH", serde_json::json!({"effect": "log_only", "gap_kind": "backing"})), "Stable part above the books (logged only)");
 		assert_eq!(summary("BOOKED_BALANCE_MISMATCH", serde_json::json!({"direction": "above", "gap_kind": "surplus", "effect": "log_only"})), "Balance above the books (logged only)");
 		assert_eq!(summary("BOOKED_BALANCE_MISMATCH_CLEARED", serde_json::json!({})), "Books and the channel agree again");
+		assert_eq!(summary("BOOKED_BALANCE_RESTARTED", serde_json::json!({"effect": "log_only"})), "Books started again from the channel balance (logged only)");
 		assert_eq!(summary("BOOKED_BALANCE_NOT_STARTED", serde_json::json!({})), "Books not started");
 		assert_eq!(summary("BOOKED_BALANCE_SKIPPED", serde_json::json!({})), "Books change skipped");
 	}
@@ -584,7 +586,7 @@ mod tests {
 		for event in ["BOOKED_BALANCE_ANCHORED", "BOOKED_BALANCE_CHANGED", "BOOKED_BALANCE_REFUSED", "BOOKED_BALANCE_CLOSED"] {
 			assert!(is_routine(&entry(event)), "{event}: every forward and SYNC books a change");
 		}
-		for event in ["BOOKED_BALANCE_MISMATCH", "BOOKED_BALANCE_MISMATCH_CLEARED", "BOOKED_BALANCE_NOT_STARTED", "BOOKED_BALANCE_SKIPPED"] {
+		for event in ["BOOKED_BALANCE_MISMATCH", "BOOKED_BALANCE_MISMATCH_CLEARED", "BOOKED_BALANCE_RESTARTED", "BOOKED_BALANCE_NOT_STARTED", "BOOKED_BALANCE_SKIPPED"] {
 			assert!(!is_routine(&entry(event)), "{event}");
 		}
 	}
