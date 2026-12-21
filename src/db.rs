@@ -1474,6 +1474,18 @@ impl Database {
         .map(|row| row.is_some())
     }
 
+    /// Whether a refund payment is recorded as landed; only a payment the node sent marks it so.
+    pub fn refund_settlement_succeeded(&self, payment_id: &str) -> SqliteResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM settlement_payments WHERE payment_id = ?1 AND kind = 'refund' AND outcome = 'succeeded'",
+            params![payment_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|row| row.is_some())
+    }
+
     /// Marks a refund LDK reports failed. Its retake re-arms it, and a later success of the same id still settles it.
     pub fn mark_refund_payment_failed(&self, payment_id: &str) -> SqliteResult<bool> {
         let conn = self.conn.lock().unwrap();

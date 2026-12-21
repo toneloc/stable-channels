@@ -1199,7 +1199,7 @@ async fn mark_refund_failed_if_ldk_agrees(
     };
     let request = ldk_server_client::ldk_server_grpc::api::GetPaymentDetailsRequest { payment_id: payment_id.to_owned() };
     let status = match ldk.get_payment_details(request).await {
-        Ok(response) => response.payment.map(|payment| payment.status),
+        Ok(response) => crate::revenue::sent_refund(response.payment).map(|payment| payment.status),
         Err(error) => {
             // Left pending: the next reconnect's backfill asks again.
             warn!("[event_loop] couldn't ask LDK Server whether failed refund {} has a resend in flight: {}", payment_id, error);

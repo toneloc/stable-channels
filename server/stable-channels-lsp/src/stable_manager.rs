@@ -5113,7 +5113,7 @@ impl StableChannelManager {
         self.books_reads.asking(payment_id);
         // A refund's row may record its outcome late, or say failed while a resend under the same id is on its way, so LDK is asked whatever the row says.
         match self.books_reads.within(lookups.deadline, ldk.get_payment_details(GetPaymentDetailsRequest { payment_id: payment_id.to_owned() })).await {
-            Ok(response) => match response.payment {
+            Ok(response) => match crate::revenue::sent_refund(response.payment) {
                 Some(found) if found.status == PaymentStatus::Succeeded as i32 => LspMoneyState::Landed(payment_id.to_owned(), found.amount_msat),
                 Some(found) if found.status == PaymentStatus::Failed as i32 => self.found_final(uid, payment_id, payment, "failed"),
                 Some(_) => LspMoneyState::Waiting("lsp_payment_pending"),
@@ -11986,6 +11986,22 @@ pub(crate) mod tests {
         dispatch_sync_outcome(&mut mgr, &fake, &refund, true).await;
         assert_eq!(stability_outcome(&mgr, &refund), "succeeded");
         assert!(!mgr.db.mark_settlement_succeeded(&refund, Some(5_000), Some(0), Some("outbound")).unwrap(), "settled once");
+    }
+
+    #[tokio::test]
+    async fn a_refund_failure_event_reads_no_payment_received_under_its_id_as_in_flight() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let fake = FakeLdkServer::new(vec![]);
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-taken");
+        mgr.db.claim_trade_fee_refund("trade-taken", 5_000, COUNTERPARTY_HEX, 100, Some(&refund)).unwrap();
+        mgr.db.record_trade_fee_refund_payment("trade-taken", &refund).unwrap();
+        fake.payments.lock().unwrap().push(GrpcPayment {
+            payment_id: refund.clone(), status: PaymentStatus::Pending as i32,
+            direction: ldk_server_client::ldk_server_grpc::types::PaymentDirection::Inbound as i32, ..Default::default()
+        });
+        dispatch_sync_outcome(&mut mgr, &fake, &refund, false).await;
+        assert_eq!(stability_outcome(&mgr, &refund), "failed");
     }
 
     #[tokio::test]
@@ -21082,6 +21098,28 @@ pub(crate) mod tests {
         /// What holds channel `UID` from anchoring on a listing made now, asked by a pass of its own.
         async fn gate(mgr: &StableChannelManager, fake: &FakeLdkServer) -> Option<&'static str> {
             gate_at(mgr, fake, StableChannelManager::unix_time_ms()).await
+        }
+
+        #[tokio::test]
+        async fn a_payment_received_under_a_refunds_id_is_never_booked_as_the_refund() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let trade_payment_id = "7c2e9a4f1b6d3e8a0f5c2b9d7e4a1f6c3b8e0d5a2f9c6e3b1d8a4f7c0e2b5d93";
+            let (_, refund_id) = stable_channels::trade::trade_fee_refund_preimage(trade_payment_id);
+            let claimed_at = StableChannelManager::unix_time_secs() - 2 * LSP_PAYMENT_UNKNOWN_GRACE_SECS;
+            let (mgr, fake, _inbox) = fixture(50.0).await;
+            assert!(mgr.db.persist_trade_rejection(trade_payment_id, "trade-1", "hash", CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, "quote_expired", 100, "{}").unwrap());
+            assert!(mgr.db.claim_trade_fee_refund(trade_payment_id, 2_150_000, COUNTERPARTY_HEX, claimed_at, Some(&refund_id)).unwrap().is_none());
+            mgr.db.record_trade_fee_refund_payment(trade_payment_id, &refund_id).unwrap();
+            fake.payments.lock().unwrap().push(GrpcPayment {
+                payment_id: refund_id.clone(),
+                amount_msat: Some(2_150_000),
+                direction: ldk_server_client::ldk_server_grpc::types::PaymentDirection::Inbound as i32,
+                status: PaymentStatus::Succeeded as i32,
+                ..Default::default()
+            });
+            assert_eq!(gate(&mgr, &fake).await, None, "the refund never left, so none of it is on the user's side");
+            assert_eq!(mgr.lsp_money_unbooked(&fake, &lookups(&mgr), UID, true).await, None);
+            assert!(kept_ids(&mgr).is_empty());
         }
 
         #[tokio::test]

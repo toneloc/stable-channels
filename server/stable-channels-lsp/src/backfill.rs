@@ -306,7 +306,9 @@ async fn reconcile_settlement_outcome(
             return Err(format!("failed to query pending settlement {payment_id}: {error}"));
         },
     };
-    let Some(payment) = response.payment else {
+    // A payment received under a refund's id is not the refund.
+    let payment = if kind == "refund" { crate::revenue::sent_refund(response.payment) } else { response.payment };
+    let Some(payment) = payment else {
         // LDK holds no refund under the id while none is being sent, so nothing of it is in flight.
         if kind == "refund" {
             return db.mark_refund_payment_failed(payment_id).map(|_| ()).map_err(|error| write_failed("mark_refund_payment_failed", payment_id, error));
@@ -670,6 +672,23 @@ mod tests {
         assert!(db.retake_failed_trade_fee_refund("trade-unanswered", &refund, &refund, 100, 200).unwrap());
         let error = reconcile_pending_settlement_outcomes(&ldk, &db).await.expect_err("a refund being resent still holds them");
         assert!(error.contains(&refund), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_payment_received_under_a_refunds_id_marks_the_refund_failed() {
+        use ldk_server_client::ldk_server_grpc::types::{Payment, PaymentDirection};
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-taken");
+        db.claim_trade_fee_refund("trade-taken", 5_000, "02aa", 100, Some(&refund)).unwrap();
+        db.record_trade_fee_refund_payment("trade-taken", &refund).unwrap();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        ldk.payments.lock().unwrap().push(Payment { payment_id: refund.clone(), status: PaymentStatus::Succeeded as i32, direction: PaymentDirection::Inbound as i32, amount_msat: Some(1), ..Default::default() });
+        reconcile_pending_settlement_outcomes(&ldk, &db).await.unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
+        let outcome: String = conn.query_row("SELECT outcome FROM settlement_payments WHERE payment_id = ?1", [&refund], |row| row.get(0)).unwrap();
+        assert_eq!(outcome, "failed", "the refund never left");
     }
 
     #[tokio::test]

@@ -190,7 +190,9 @@ pub fn classify(src: &Sources) -> (Vec<RevenueItem>, HashSet<&'static str>) {
         src.channels.iter().map(|c| (c.user_channel_id.as_str(), c.counterparty_node_id.as_str())).collect();
     let mut funding: HashSet<&str> = src.ledger.funding_txids.iter().map(String::as_str).collect();
     funding.extend(src.channels.iter().filter_map(|c| c.funding_txo.as_ref().map(|o| o.txid.as_str())));
-    let status_of: HashMap<&str, i32> = src.payments.iter().map(|p| (p.payment_id.as_str(), p.status)).collect();
+    // Read only for refunds, so only payments the node sent count.
+    let status_of: HashMap<&str, i32> =
+        src.payments.iter().filter(|p| p.direction == PaymentDirection::Outbound as i32).map(|p| (p.payment_id.as_str(), p.status)).collect();
     let opened_channel: HashMap<&str, &str> =
         src.ledger.first_funding.iter().map(|(uid, txid)| (txid.as_str(), uid.as_str())).collect();
     // LSPS2 opens JIT channels outbound and unannounced; a closed channel falls back to its recorded flags.
@@ -659,6 +661,11 @@ impl RefundError {
     }
 }
 
+/// The payment LDK holds under a refund's id, if the node sent it: the id follows from the trade, so a payment received under it is never the refund.
+pub(crate) fn sent_refund(payment: Option<Payment>) -> Option<Payment> {
+    payment.filter(|payment| payment.direction == PaymentDirection::Outbound as i32)
+}
+
 /// Refunds a rejected trade fee exactly once: claim, keysend the received amount back, record the payment id.
 pub async fn refund_trade_fee(
     db: &Arc<Database>,
@@ -680,6 +687,10 @@ pub async fn refund_trade_fee(
         .ok_or(RefundError::NotRejectedTradeFee)?;
     let (preimage, expected_payment_id) = stable_channels::trade::trade_fee_refund_preimage(trade_payment_id);
     let _refunds = db.refund_outcomes().lock().await;
+    // A refund recorded as landed is never sent again, whatever LDK's record of it says later.
+    if db.refund_settlement_succeeded(&expected_payment_id).map_err(db_error)? {
+        return Err(RefundError::AlreadyRefunded);
+    }
     if let Some(existing) =
         db.claim_trade_fee_refund(trade_payment_id, amount_msat, &decision.counterparty, now, Some(&expected_payment_id)).map_err(db_error)?
     {
@@ -687,7 +698,10 @@ pub async fn refund_trade_fee(
             // A claim written before refunds carried a deterministic id: nothing can say whether it left.
             return Err(RefundError::OutcomeUnknown);
         };
-        let status = details(previous.clone()).await.map_err(|e| RefundError::Send(e.to_string()))?.payment.map(|p| p.status);
+        if db.refund_settlement_succeeded(&previous).map_err(db_error)? {
+            return Err(RefundError::AlreadyRefunded);
+        }
+        let status = sent_refund(details(previous.clone()).await.map_err(|e| RefundError::Send(e.to_string()))?.payment).map(|p| p.status);
         let resend = match status {
             Some(s) if s == PaymentStatus::Failed as i32 => true,
             Some(s) if s == PaymentStatus::Succeeded as i32 => return Err(RefundError::AlreadyRefunded),
@@ -723,7 +737,7 @@ pub async fn refund_trade_fee(
                 | LdkServerErrorCode::AuthorizationError
         ) => {
             // LDK Server reports a duplicate-payment refusal as a LightningError too, so the claim is kept while LDK holds this id live.
-            match details(expected_payment_id.clone()).await.map(|r| r.payment.map(|p| p.status)) {
+            match details(expected_payment_id.clone()).await.map(|r| sent_refund(r.payment).map(|p| p.status)) {
                 Ok(Some(s)) if s == PaymentStatus::Succeeded as i32 => return Err(RefundError::AlreadyRefunded),
                 Ok(Some(s)) if s != PaymentStatus::Failed as i32 => return Err(RefundError::RefundPending),
                 Ok(_) => {
@@ -926,6 +940,7 @@ mod tests {
         assert_eq!(status_marked(None, Some("r"), true), "pending", "a retry would not resend under another id");
         assert_eq!(status_marked(Some(pay(&retry, false, PaymentStatus::Pending, Some(1), None, 2, None)), Some(&retry), true), "pending", "LDK's own answer comes first");
         assert_eq!(status_marked(Some(pay(&retry, false, PaymentStatus::Succeeded, Some(1), None, 2, None)), Some(&retry), true), "succeeded");
+        assert_eq!(status_marked(Some(pay(&retry, true, PaymentStatus::Succeeded, Some(1), None, 2, None)), Some(&retry), true), "failed", "a payment received under the id is not the refund");
     }
 
     #[test]
@@ -1466,6 +1481,46 @@ mod tests {
         assert_eq!(refund_trade_fee(&db, &ldk, "t8b", 20).await, Err(RefundError::AlreadyRefunded));
         assert_eq!(db.list_trade_fee_refunds().unwrap().len(), 1);
         assert!(ldk.sends.lock().unwrap().is_empty(), "nothing was sent twice");
+    }
+
+    #[tokio::test]
+    async fn a_payment_received_under_a_refunds_id_is_never_taken_for_the_refund() {
+        let (dir, db) = temp_db();
+        let ldk = rejected_trade_on_ldk_node(&db, "t8c", 5_000);
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("t8c");
+        // LDK Node before 33a38f1 filed a received payment under its hash, so one could hold the refund's id, and LDK then refuses the refund as a duplicate.
+        ldk.payments.lock().unwrap().push(pay(&refund, true, PaymentStatus::Succeeded, Some(1), None, 5, None));
+        db.claim_trade_fee_refund("t8c", 5_000, "02aa", 5, Some(&refund)).unwrap();
+        db.record_trade_fee_refund_payment("t8c", &refund).unwrap();
+        for at in [10, 20] {
+            assert!(matches!(refund_trade_fee(&db, &ldk, "t8c", at).await, Err(RefundError::Send(_))), "never answered as already refunded");
+            assert!(db.list_trade_fee_refunds().unwrap().is_empty(), "the claim is released");
+            assert_eq!(refund_outcome(&dir, &refund).as_deref(), Some("failed"));
+        }
+        assert!(ldk.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refund_recorded_as_landed_is_never_sent_again_whatever_ldk_says_later() {
+        let (dir, db) = temp_db();
+        let ldk = rejected_trade_on_ldk_node(&db, "t8d", 5_000);
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("t8d");
+        assert_eq!(refund_trade_fee(&db, &ldk, "t8d", 10).await.unwrap(), (refund.clone(), 5_000));
+        set_status(&ldk, &refund, PaymentStatus::Succeeded);
+        assert!(db.mark_settlement_succeeded(&refund, Some(5_000), Some(0), Some("outbound")).unwrap());
+        set_status(&ldk, &refund, PaymentStatus::Failed);
+        assert_eq!(refund_trade_fee(&db, &ldk, "t8d", 20).await, Err(RefundError::AlreadyRefunded), "with its claim kept");
+        rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap().execute("DELETE FROM trade_fee_refunds", []).unwrap();
+        assert_eq!(refund_trade_fee(&db, &ldk, "t8d", 30).await, Err(RefundError::AlreadyRefunded), "with its claim gone");
+        assert!(db.list_trade_fee_refunds().unwrap().is_empty(), "and no new claim");
+        // A claim an older daemon made under another id is read the same way.
+        let ldk = rejected_trade_on_ldk_node(&db, "t8e", 5_000);
+        db.claim_trade_fee_refund("t8e", 5_000, "02aa", 40, Some("older-refund")).unwrap();
+        db.record_trade_fee_refund_payment("t8e", "older-refund").unwrap();
+        assert!(db.mark_settlement_succeeded("older-refund", Some(5_000), Some(0), Some("outbound")).unwrap());
+        ldk.payments.lock().unwrap().push(pay("older-refund", false, PaymentStatus::Failed, Some(5_000), None, 41, None));
+        assert_eq!(refund_trade_fee(&db, &ldk, "t8e", 50).await, Err(RefundError::AlreadyRefunded));
+        assert!(ldk.sends.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
