@@ -28,10 +28,12 @@ const WAKE_WATCH_RPC_TIMEOUT_SECS: u64 = 5;
 /// Bound on the tick's own list_channels for opening records, so a stalled call can't hold up the tick.
 const OPENINGS_RPC_TIMEOUT_SECS: u64 = 10;
 
-pub fn spawn(state: AppState) {
+pub fn spawn(state: AppState, workers: &mut JoinSet<()>) {
     let (wakes, plans) = mpsc::unbounded_channel();
-    tokio::spawn(watch_wakes(state.clone(), plans));
-    tokio::spawn(run(state, wakes));
+    workers.spawn(watch_wakes(state.clone(), plans));
+    workers.spawn(async move {
+        ticks(&state, state.ldk_server.as_ref(), stable_channels::price_feeds::get_fresh_cached_price_no_fetch, wakes).await
+    });
 }
 
 /// Record openings the daily record limit held back once their funding confirms; it needs no price or loaded list, so it runs every tick.
@@ -43,23 +45,34 @@ pub(crate) async fn record_confirmed_openings(ldk: &dyn LdkServerCalls, manager:
     }
 }
 
-async fn run(state: AppState, wakes: mpsc::UnboundedSender<Vec<WakeNotificationRequest>>) {
+/// One stability round per interval until the daemon stops; a round in progress finishes, so a top-up it records is also sent.
+pub(crate) async fn ticks(
+    state: &AppState,
+    ldk: &dyn LdkServerCalls,
+    price: fn() -> f64,
+    wakes: mpsc::UnboundedSender<Vec<WakeNotificationRequest>>,
+) {
     let interval_secs = stable_channels::constants::STABILITY_CHECK_INTERVAL_SECS;
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     info!("[stability_tick] running every {}s", interval_secs);
+    let stop = &state.shutdown;
     loop {
-        ticker.tick().await;
+        if stop.idle(ticker.tick()).await.is_none() {
+            return;
+        }
         // Before the price check: recording a confirmed opening needs no price.
-        record_confirmed_openings(state.ldk_server.as_ref(), &state.stable_manager).await;
-        let btc_price = stable_channels::price_feeds::get_fresh_cached_price_no_fetch();
+        record_confirmed_openings(ldk, &state.stable_manager).await;
+        let btc_price = price();
         if btc_price <= 0.0 {
             warn!("[stability_tick] price cache cold; skipping");
             // Top-up outcomes need no price, so a cold cache must not leave a claimed one unbooked.
             let peers = {
                 let mut mgr = state.stable_manager.lock().await;
-                mgr.resolve_top_ups_in_flight(state.ldk_server.as_ref() as &dyn LdkServerCalls)
-                    .await;
+                if stop.is_stopping() {
+                    return;
+                }
+                mgr.resolve_top_ups_in_flight(ldk).await;
                 mgr.channel_peer_ids()
             };
             share_channel_peers(&state.push_registrations, peers);
@@ -67,15 +80,7 @@ async fn run(state: AppState, wakes: mpsc::UnboundedSender<Vec<WakeNotificationR
             share_wakes_due(&state.push, &[]).await;
             continue;
         }
-        regular_tick(
-            state.ldk_server.as_ref() as &dyn LdkServerCalls,
-            &state.stable_manager,
-            &state.push,
-            &state.push_registrations,
-            &wakes,
-            btc_price,
-        )
-        .await;
+        regular_tick(ldk, &state.stable_manager, &state.push, &state.push_registrations, &wakes, btc_price, stop).await;
     }
 }
 
@@ -87,9 +92,14 @@ pub(crate) async fn regular_tick(
     registrations: &Arc<crate::push::registrations::Registrations>,
     wakes: &mpsc::UnboundedSender<Vec<WakeNotificationRequest>>,
     btc_price: f64,
+    stop: &crate::shutdown::Shutdown,
 ) {
     let (plan, peers) = {
         let mut mgr = manager.lock().await;
+        // A tick that waited for the lock while a stop came starts no round, so no new top-up or SYNC goes out.
+        if stop.is_stopping() {
+            return;
+        }
         mgr.reconcile_unless_hydrated(ldk, btc_price).await;
         let plan = mgr.run_tick_plan(ldk, btc_price, TickScope::All).await;
         (plan, mgr.channel_peer_ids())
@@ -277,6 +287,9 @@ async fn watch_wakes(
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let notifications = tokio::select! {
+            biased;
+            // Checked first, so no push starts once a stop is asked for; wakes still being watched are left to the regular tick after the restart.
+            () = state.shutdown.stopped() => return,
             received = plans.recv() => match received {
                 Some(notifications) => notifications,
                 None => return,
@@ -297,7 +310,7 @@ async fn watch_wakes(
                 continue;
             }
             _ = poll.tick(), if !watcher.watching.is_empty() => {
-                settle_reconnected(&state, &mut watcher).await;
+                settle_reconnected(&state, state.ldk_server.as_ref(), stable_channels::price_feeds::get_fresh_cached_price_no_fetch, &mut watcher).await;
                 continue;
             }
         };
@@ -314,8 +327,7 @@ async fn watch_wakes(
 }
 
 /// One poll of the watched peers. Each peer found usable gets one settlement pass over its channels.
-async fn settle_reconnected(state: &AppState, watcher: &mut WakeWatcher) {
-    let ldk = state.ldk_server.as_ref() as &dyn LdkServerCalls;
+async fn settle_reconnected(state: &AppState, ldk: &dyn LdkServerCalls, price: fn() -> f64, watcher: &mut WakeWatcher) {
     let rpc_timeout = Duration::from_secs(WAKE_WATCH_RPC_TIMEOUT_SECS);
     let channels = match timeout(rpc_timeout, ldk.list_channels(ListChannelsRequest {})).await {
         Ok(Ok(response)) => response.channels,
@@ -345,12 +357,15 @@ async fn settle_reconnected(state: &AppState, watcher: &mut WakeWatcher) {
         let Some(peer) = watch.channels.first().map(|request| request.counterparty.as_str()) else {
             continue;
         };
-        let btc_price = stable_channels::price_feeds::get_fresh_cached_price_no_fetch();
+        let btc_price = price();
         if btc_price <= 0.0 {
             warn!("[stability_tick] {} reconnected but the price cache is cold", peer);
             continue;
         }
         let mut mgr = state.stable_manager.lock().await;
+        if state.shutdown.is_stopping() {
+            return;
+        }
         // Wakes this pass asks for are dropped: the push that started the watch holds the peer's cooldown, and the regular tick asks again.
         mgr.run_tick_plan(ldk, btc_price, TickScope::WokenPeer(peer)).await;
     }
@@ -553,5 +568,176 @@ mod tests {
         assert!(matches!(outcomes.as_slice(), [WakeOutcome::TimedOut(_)]));
         assert!(watcher.watching.is_empty());
         assert_eq!(watcher.accept(vec![lsp_to_user(1, "peer")]).len(), 1);
+    }
+
+    /// A daemon state around this manager, for running the tick loop.
+    fn tick_state(mgr: crate::stable_manager::StableChannelManager, dir: &std::path::Path) -> AppState {
+        let mut state = crate::access::testing::offline_state_before_logins(dir, &crate::access::testing::FakeLdk::new());
+        state.stable_manager = Arc::new(Mutex::new(mgr));
+        state
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_running_when_the_stop_comes_sends_its_top_up_and_no_other_round_starts() {
+        use crate::stable_manager::tests::{settled_forwards_fixture, top_ups_sent, AUDIT_TEST_GUARD};
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // $50 on 50,000 sats is short at $90,000, so the first round sends a top-up.
+        let (mgr, ldk) = settled_forwards_fixture(0, 50_000);
+        let dir = tempfile::tempdir().unwrap();
+        let state = tick_state(mgr, dir.path());
+        // The stop comes while the top-up is on its way.
+        let stopping = state.shutdown.clone();
+        *ldk.send_hook.lock().unwrap() = Some(Box::new(move || stopping.begin()));
+        *ldk.send_delay.lock().unwrap() = Some(Duration::from_secs(2));
+        let (wakes, plans) = mpsc::unbounded_channel();
+        let started = tokio::time::Instant::now();
+        timeout(Duration::from_secs(3_600), ticks(&state, &ldk, || 90_000.0, wakes)).await.expect("the loop ends at its next wait");
+        assert_eq!(started.elapsed(), Duration::from_secs(2), "the top-up in hand finished and no later round ran");
+        assert_eq!(top_ups_sent(&ldk), 1);
+        let books = stable_channels::db::Database::open(state.stable_manager.lock().await.data_dir()).unwrap();
+        assert_eq!(books.stability_top_ups_in_flight().unwrap().len(), 1, "booked as on its way");
+        timeout(Duration::from_secs(1), watch_wakes(state.clone(), plans)).await.expect("the wake watcher ends too");
+    }
+
+    /// Run the tick loop with the stop coming after the tick has recorded confirmed openings, while its round or cold-price pass waits for the lock.
+    async fn tick_while_the_stop_comes_as_its_round_waits_for_the_lock(state: &AppState, ldk: &crate::stable_manager::tests::FakeLdkServer, price: fn() -> f64) {
+        let (wakes, _plans) = mpsc::unbounded_channel();
+        let manager = Arc::clone(&state.stable_manager);
+        let stopping = state.shutdown.clone();
+        // An event handler holds the lock, so the tick waits for it to record confirmed openings.
+        let handler = state.stable_manager.lock().await;
+        let (ended, ()) = tokio::join!(timeout(Duration::from_secs(3_600), ticks(state, ldk, price, wakes)), async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            // The lock is first come, first served, so this takes it between the openings record and the tick's next wait for it.
+            let mut next = std::pin::pin!(manager.lock());
+            tokio::select! {
+                biased;
+                _ = &mut next => panic!("the handler still holds the lock"),
+                () = std::future::ready(()) => {},
+            }
+            drop(handler);
+            let held = next.await;
+            stopping.begin();
+            drop(held);
+        });
+        ended.expect("the loop ends");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tick_waiting_for_the_lock_when_the_stop_comes_starts_no_round() {
+        use crate::stable_manager::tests::{settled_forwards_fixture, top_ups_sent, AUDIT_TEST_GUARD};
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, ldk) = settled_forwards_fixture(0, 50_000);
+        let dir = tempfile::tempdir().unwrap();
+        let state = tick_state(mgr, dir.path());
+        tick_while_the_stop_comes_as_its_round_waits_for_the_lock(&state, &ldk, || 90_000.0).await;
+        assert_eq!(top_ups_sent(&ldk), 0, "no round starts once a stop is asked for");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tick_waiting_for_the_lock_when_the_stop_comes_loads_nothing() {
+        use crate::stable_manager::tests::{fifty_dollars_then_restart, AUDIT_TEST_GUARD};
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A restarted daemon whose list isn't loaded, so a round would load it first, and a load can send a startup SYNC.
+        let (mgr, ldk) = fifty_dollars_then_restart().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = tick_state(mgr, dir.path());
+        let listed = ldk.list_channels_calls.load(std::sync::atomic::Ordering::SeqCst);
+        tick_while_the_stop_comes_as_its_round_waits_for_the_lock(&state, &ldk, || 90_000.0).await;
+        assert_eq!(ldk.list_channels_calls.load(std::sync::atomic::Ordering::SeqCst), listed + 1, "only the openings record asked LDK Server");
+        assert!(!state.stable_manager.lock().await.is_hydrated(), "no load starts once a stop is asked for");
+        assert!(ldk.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_comes_back_after_the_stop_gets_no_round() {
+        use crate::stable_manager::tests::{settled_forwards_fixture, top_ups_sent, AUDIT_TEST_GUARD, COUNTERPARTY_HEX, USER_CHANNEL_ID_DECIMAL};
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // $50 on 50,000 sats is short at $90,000, so a round for this peer would send a top-up.
+        let (mgr, ldk) = settled_forwards_fixture(0, 50_000);
+        let dir = tempfile::tempdir().unwrap();
+        let state = tick_state(mgr, dir.path());
+        let mut watcher = WakeWatcher::default();
+        watching(&mut watcher, vec![lsp_to_user(USER_CHANNEL_ID_DECIMAL.parse().unwrap(), COUNTERPARTY_HEX)], Instant::now());
+        // The peer is found usable in the poll that runs as the stop comes.
+        let stopping = state.shutdown.clone();
+        *ldk.list_channels_hook.lock().unwrap() = Some(Box::new(move || stopping.begin()));
+        timeout(Duration::from_secs(10), settle_reconnected(&state, &ldk, || 90_000.0, &mut watcher)).await.expect("the poll ends");
+        assert_eq!(ldk.list_channels_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the poll ran");
+        assert!(watcher.watching.is_empty(), "the peer was found usable");
+        assert_eq!(top_ups_sent(&ldk), 0, "no round starts once a stop is asked for");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_poll_waiting_for_the_lock_when_the_stop_comes_starts_no_round() {
+        use crate::stable_manager::tests::{settled_forwards_fixture, top_ups_sent, AUDIT_TEST_GUARD, COUNTERPARTY_HEX, USER_CHANNEL_ID_DECIMAL};
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // $50 on 50,000 sats is short at $90,000, so a round for this peer would send a top-up.
+        let (mgr, ldk) = settled_forwards_fixture(0, 50_000);
+        let dir = tempfile::tempdir().unwrap();
+        let state = tick_state(mgr, dir.path());
+        let mut watcher = WakeWatcher::default();
+        watching(&mut watcher, vec![lsp_to_user(USER_CHANNEL_ID_DECIMAL.parse().unwrap(), COUNTERPARTY_HEX)], Instant::now());
+        // An event's handler holds the lock as the stop comes.
+        let holder = state.stable_manager.lock().await;
+        let stopping = state.shutdown.clone();
+        let ((), ()) = tokio::join!(
+            crate::shutdown::tests::within_real_time(Duration::from_secs(30), settle_reconnected(&state, &ldk, || 90_000.0, &mut watcher)),
+            async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                stopping.begin();
+                drop(holder);
+            },
+        );
+        assert!(watcher.watching.is_empty(), "the peer was found usable");
+        assert_eq!(top_ups_sent(&ldk), 0, "no round starts once a stop is asked for");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tick_with_a_cold_price_waiting_for_the_lock_when_the_stop_comes_looks_nothing_up() {
+        use crate::stable_manager::tests::{top_up_in_flight, AUDIT_TEST_GUARD};
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A top-up is on its way, which a tick with a cold price would look up and book.
+        let (mgr, ldk, _push) = top_up_in_flight().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = tick_state(mgr, dir.path());
+        let asked = ldk.payment_lookups.load(std::sync::atomic::Ordering::SeqCst);
+        tick_while_the_stop_comes_as_its_round_waits_for_the_lock(&state, &ldk, || 0.0).await;
+        assert_eq!(ldk.payment_lookups.load(std::sync::atomic::Ordering::SeqCst), asked, "no top-up is looked up once a stop is asked for");
+    }
+
+    #[tokio::test]
+    async fn the_wake_watcher_ends_at_the_stop_while_the_tick_still_finishes() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::access::testing::offline_state_before_logins(dir.path(), &crate::access::testing::FakeLdk::new());
+        // An event handler holds the lock, so the tick waits for it and keeps its sender to the watcher open.
+        let handler = state.stable_manager.lock().await;
+        let mut workers = JoinSet::new();
+        spawn(state.clone(), &mut workers);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        state.shutdown.begin();
+        // Only the watcher can end while the tick waits; one left running could still settle a woken peer after the stop.
+        let ended = crate::shutdown::tests::within_real_time(Duration::from_secs(10), workers.join_next()).await;
+        assert!(ended.expect("a worker ended").is_ok());
+        assert_eq!(workers.len(), 1, "the tick still waits for the lock");
+        drop(handler);
+        let ended = crate::shutdown::tests::within_real_time(Duration::from_secs(10), workers.join_next()).await;
+        assert!(ended.expect("the tick ended").is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_wake_watcher_starts_no_push_once_a_stop_is_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::access::testing::offline_state_before_logins(dir.path(), &crate::access::testing::FakeLdk::new());
+        let sender = FakeSender::new(true);
+        state.push = service(sender.clone(), dir.path(), &["peer"]);
+        // The tick still holds its sender, and a wake is queued as the stop comes.
+        let (wakes, plans) = mpsc::unbounded_channel();
+        state.shutdown.begin();
+        wakes.send(vec![lsp_to_user(42, "peer")]).unwrap();
+        timeout(Duration::from_secs(10), watch_wakes(state.clone(), plans)).await.expect("the watcher ends at the stop while a sender is still open");
+        assert!(sender.sent().is_empty(), "no push starts once a stop is asked for");
+        drop(wakes);
     }
 }

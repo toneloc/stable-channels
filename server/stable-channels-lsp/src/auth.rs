@@ -20,7 +20,7 @@ pub const MAX_AUTH_BODY_BYTES: usize = 1024 * 1024;
 /// before a single byte is buffered. A missing or unparseable header returns `false` — the
 /// streaming read is still hard-capped at [`MAX_AUTH_BODY_BYTES`], so chunked bodies with no
 /// declared length cannot bypass the limit.
-fn declared_length_exceeds(content_length: Option<&str>, cap: usize) -> bool {
+pub(crate) fn declared_length_exceeds(content_length: Option<&str>, cap: usize) -> bool {
     content_length
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(|len| len > cap as u64)

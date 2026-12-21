@@ -21,6 +21,7 @@ mod queued_splice;
 mod record_limits;
 mod revenue;
 mod secret_file;
+mod shutdown;
 mod stability_tick;
 mod stable_manager;
 mod state;
@@ -178,7 +179,10 @@ async fn main() -> Result<()> {
         funding_outpoints: Arc::default(),
         ldk_log_file,
         last_event_before_start_ms,
+        shutdown: shutdown::Shutdown::default(),
     };
+    // Listened for before any worker starts, so neither signal kills the daemon part-way through work.
+    let signals = shutdown::Signals::listen().context("failed to listen for SIGTERM and SIGINT")?;
 
     let (price_tx, _price_rx) = tokio::sync::watch::channel(0.0_f64);
     tokio::spawn(async move {
@@ -186,40 +190,12 @@ async fn main() -> Result<()> {
     });
 
     // Load the channel list from the database and the node before events, ticks or edits act on it. The books need no price, so this does not wait for one; it retries until it succeeds.
-    {
-        let state = state.clone();
-        tokio::spawn(async move {
-            let ldk: &dyn crate::stable_manager::LdkServerCalls = state.ldk_server.as_ref();
-            let mut retry = Duration::from_secs(1);
-            loop {
-                let peers = {
-                    let mut mgr = state.stable_manager.lock().await;
-                    if !mgr.is_hydrated() {
-                        let btc_price = stable_channels::price_feeds::get_fresh_cached_price_no_fetch();
-                        mgr.reconcile_from_grpc(ldk, btc_price).await;
-                    }
-                    mgr.channel_peer_ids()
-                };
-                if peers.is_some() {
-                    // Registrations held since start are stored now rather than at the first tick after the load.
-                    crate::stability_tick::share_channel_peers(&state.push_registrations, peers);
-                    break;
-                }
-                tracing::warn!("startup reconcile failed; retrying in {:?}", retry);
-                tokio::time::sleep(retry).await;
-                retry = (retry * 2).min(Duration::from_secs(STARTUP_RECONCILE_MAX_RETRY_SECS));
-            }
-        });
-    }
+    spawn_startup_load(&state);
     // GUI logins open once LDK Server says who the daemon's token is; the REST server starts now regardless.
     tokio::spawn(open_gui_logins(state.clone()));
-    event_loop::spawn(state.clone());
-    stability_tick::spawn(state.clone());
-    queued_splice::spawn(state.clone());
-    observability::spawn(state.clone());
-    trade_response_retry::spawn(state.clone());
-    revenue::spawn(state.clone());
+    let workers = spawn_workers(&state, signals.listening());
 
+    let stopping = state.clone();
     let router = build_router(state);
 
     let listen_addr: std::net::SocketAddr =
@@ -233,12 +209,102 @@ async fn main() -> Result<()> {
     info!("listening on https://{}", listen_addr);
 
     let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls_config));
-    axum_server::bind_rustls(listen_addr, rustls_config)
-        .serve(router.into_make_service())
-        .await
-        .context("axum_server crashed")?;
+    let (http, server) = serve_rest(axum_server::bind_rustls(listen_addr, rustls_config), router, &stopping.shutdown, HEADER_READ_TIMEOUT);
+    serve_until_stopped(signals, &stopping, http, server, workers).await
+}
 
-    Ok(())
+/// Serve until the REST server ends or a stop signal comes; at a signal, stop within the budget and exit the process with the stop's code, the manager lock still held.
+async fn serve_until_stopped(
+    mut signals: shutdown::Signals,
+    state: &AppState,
+    http: axum_server::Handle,
+    mut server: tokio::task::JoinHandle<std::io::Result<()>>,
+    mut workers: tokio::task::JoinSet<()>,
+) -> Result<()> {
+    let signal = tokio::select! {
+        served = &mut server => {
+            served.context("REST server task failed")?.context("axum_server crashed")?;
+            return Ok(());
+        },
+        signal = signals.recv() => signal,
+    };
+    // `_held` keeps the manager lock until the process exits, which runs no destructors.
+    let (code, _held) = stop_after_signal(signal, state, &http, served_cleanly(server), &mut workers).await;
+    std::process::exit(code)
+}
+
+/// Start the startup load, which ends at the stop as the workers do; the stop waits for it only through the manager lock.
+fn spawn_startup_load(state: &AppState) -> tokio::task::JoinHandle<()> {
+    let state = state.clone();
+    tokio::spawn(async move {
+        load_channels_at_startup(&state, state.ldk_server.as_ref(), stable_channels::price_feeds::get_fresh_cached_price_no_fetch).await;
+    })
+}
+
+/// Longest an HTTP/1 client may take to send a request's headers, the wait for its next request included; HTTP/2 and a connection that has sent no byte yet have no such limit.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Close an HTTP/1 connection whose next request's headers don't all arrive within `limit`.
+fn limit_header_reads<A>(server: &mut axum_server::Server<A>, limit: Duration) {
+    server.http_builder().http1().timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(limit);
+}
+
+/// Serve the REST API on `server` under the handle the stop drains, so requests in progress finish and new ones are refused.
+fn serve_rest(
+    mut server: axum_server::Server<axum_server::tls_rustls::RustlsAcceptor>,
+    router: Router,
+    stop: &shutdown::Shutdown,
+    header_read: Duration,
+) -> (axum_server::Handle, tokio::task::JoinHandle<std::io::Result<()>>) {
+    limit_header_reads(&mut server, header_read);
+    stop.serving_http();
+    let http = axum_server::Handle::new();
+    let serving = tokio::spawn(server.handle(http.clone()).serve(router.into_make_service()));
+    (http, serving)
+}
+
+/// Wait for the REST server to end after the stop; false when it failed, since requests in progress may then have been cut.
+async fn served_cleanly(server: tokio::task::JoinHandle<std::io::Result<()>>) -> bool {
+    match server.await {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            warn!("REST server failed while stopping: {}", error);
+            false
+        },
+        Err(error) => {
+            warn!("REST server task failed while stopping: {}", error);
+            false
+        },
+    }
+}
+
+/// Stop after `signal`: tell every loop, drain requests, workers and the manager lock within the budget from now, log what is left, and give the exit code with the lock still held.
+async fn stop_after_signal<'a>(
+    signal: &str,
+    state: &'a AppState,
+    http: &axum_server::Handle,
+    served: impl std::future::Future<Output = bool>,
+    workers: &mut tokio::task::JoinSet<()>,
+) -> (i32, Option<tokio::sync::MutexGuard<'a, crate::stable_manager::StableChannelManager>>) {
+    let signalled = tokio::time::Instant::now();
+    info!("{} received; stopping, with up to {:?} for work in progress", signal, shutdown::SHUTDOWN_BUDGET);
+    state.shutdown.begin();
+    let deadline = signalled + shutdown::SHUTDOWN_BUDGET;
+    let (outcome, held) = shutdown::drain(deadline, http, &state.shutdown, served, workers, &state.stable_manager).await;
+    // Logged first, so a supervisor's kill during the saves below can't hide why the stop ran long.
+    let code = shutdown::exit_code(&outcome, signalled.elapsed());
+    // Past the budget the lock is still taken if nothing holds it, so the corrections left are logged and nothing starts under it before the exit.
+    let manager = &state.stable_manager;
+    let mut held = held.or_else(|| manager.try_lock().ok());
+    match held.as_deref_mut() {
+        Some(mgr) => {
+            // A book write that failed, such as a tick's backstop, gets one more try within the budget, as at an event's lock; past it the restart's backstop finds the shortfall again.
+            mgr.persist_pending_book_updates_until(deadline);
+            mgr.report_unfinished_at_exit();
+        },
+        None => warn!("exiting while work in progress still holds the manager lock, so corrections it left unsaved can't be counted"),
+    }
+    (code, held)
 }
 
 /// Every route behind the session layer, by name, with its handler; each name needs an entry in the permission table.
@@ -342,6 +408,8 @@ fn build_router(state: AppState) -> Router {
         // Defense-in-depth body cap covering every route, including the endpoints outside the session layer
         // that never reach its own capped read.
         .layer(axum::extract::DefaultBodyLimit::max(auth::MAX_AUTH_BODY_BYTES))
+        // Outside every other layer and route, so no request starts once a stop is asked for, even on a connection that missed the server's notice.
+        .layer(axum::middleware::from_fn_with_state(state.shutdown.clone(), shutdown::refuse_once_stopping))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -448,6 +516,46 @@ fn read_macaroon_file(path: &std::path::Path) -> Result<String> {
     Ok(token.to_owned())
 }
 
+/// Start the background work once both stop signals are caught; a stop waits for what comes back, while observability and revenue only read and record, so they just end at their next wait.
+fn spawn_workers(state: &AppState, _signals_caught: shutdown::Listening) -> tokio::task::JoinSet<()> {
+    let mut workers = tokio::task::JoinSet::new();
+    event_loop::spawn(state.clone(), &mut workers);
+    stability_tick::spawn(state.clone(), &mut workers);
+    queued_splice::spawn(state.clone(), &mut workers);
+    observability::spawn(state.clone());
+    trade_response_retry::spawn(state.clone(), &mut workers);
+    revenue::spawn(state.clone());
+    workers
+}
+
+/// Load the channel list, retrying until it succeeds or a stop is asked for.
+async fn load_channels_at_startup(state: &AppState, ldk: &dyn crate::stable_manager::LdkServerCalls, price: fn() -> f64) {
+    let mut retry = Duration::from_secs(1);
+    loop {
+        let peers = {
+            let mut mgr = state.stable_manager.lock().await;
+            // A load can send a startup SYNC, so none starts once a stop is asked for.
+            if state.shutdown.is_stopping() {
+                return;
+            }
+            if !mgr.is_hydrated() {
+                mgr.reconcile_from_grpc(ldk, price()).await;
+            }
+            mgr.channel_peer_ids()
+        };
+        if peers.is_some() {
+            // Registrations held since start are stored now rather than at the first tick after the load.
+            crate::stability_tick::share_channel_peers(&state.push_registrations, peers);
+            return;
+        }
+        tracing::warn!("startup reconcile failed; retrying in {:?}", retry);
+        if !state.shutdown.sleep(retry).await {
+            return;
+        }
+        retry = (retry * 2).min(Duration::from_secs(STARTUP_RECONCILE_MAX_RETRY_SECS));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +618,7 @@ mod tests {
             .unwrap();
         assert_eq!(reached.status(), StatusCode::SERVICE_UNAVAILABLE);
         let oversized = router
+            .clone()
             .oneshot(post(
                 "/api/register-email",
                 vec![b'x'; auth::MAX_AUTH_BODY_BYTES + 1],
@@ -517,6 +626,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // More than one byte over: the request layer stops reading there, and the route still refuses it.
+        let further = router.oneshot(post("/api/register-email", vec![b'x'; auth::MAX_AUTH_BODY_BYTES + 2])).await.unwrap();
+        assert_eq!(further.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     fn route_names() -> impl Iterator<Item = &'static str> {
@@ -910,5 +1022,461 @@ mod tests {
         let error = resolve_ldk_macaroon(Some(path.to_str().unwrap()), None).unwrap_err().to_string();
 
         assert!(error.contains("larger than"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_startup_load_starts_nothing_once_a_stop_is_asked_for() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, ldk) = crate::stable_manager::tests::fifty_dollars_then_restart().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = offline_state_before_logins(dir.path(), &FakeLdk::new());
+        state.stable_manager = Arc::new(tokio::sync::Mutex::new(mgr));
+        state.shutdown.begin();
+        let listed = ldk.list_channels_calls.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), load_channels_at_startup(&state, &ldk, || 100_000.0)).await.expect("the load ends at once");
+        assert!(!state.stable_manager.lock().await.is_hydrated(), "no load starts, since a load can send a startup SYNC");
+        assert_eq!(ldk.list_channels_calls.load(std::sync::atomic::Ordering::SeqCst), listed, "LDK Server isn't asked");
+        assert!(ldk.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_wait_to_load_again_ends_the_startup_load() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, ldk) = crate::stable_manager::tests::fifty_dollars_then_restart().await;
+        // The node is down, so the load fails and the next try waits a second.
+        ldk.list_channels_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = offline_state_before_logins(dir.path(), &FakeLdk::new());
+        state.stable_manager = Arc::new(tokio::sync::Mutex::new(mgr));
+        let stopping = state.shutdown.clone();
+        let start = tokio::time::Instant::now();
+        let loading = async {
+            tokio::time::timeout(Duration::from_secs(3_600), load_channels_at_startup(&state, &ldk, || 100_000.0)).await.expect("the load ends");
+            start.elapsed()
+        };
+        let (took, ()) = tokio::join!(loading, async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stopping.begin();
+        });
+        assert_eq!(took, Duration::from_millis(500), "the wait ends when the stop comes");
+    }
+
+    #[tokio::test]
+    async fn a_stop_signal_ends_every_worker_and_exits_cleanly() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let state = offline_state_before_logins(dir.path(), &FakeLdk::new());
+        let mut workers = spawn_workers(&state, shutdown::Listening::in_tests());
+        assert_eq!(workers.len(), 5, "the event loop, the tick and its wake watcher, queued splices and trade answers");
+        // Every worker has started its first pass or wait by then.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!state.shutdown.is_stopping());
+        let start = tokio::time::Instant::now();
+        // Nothing but the stop sequence tells the workers to stop.
+        let (code, held) = shutdown::tests::within_real_time(
+            Duration::from_secs(20),
+            stop_after_signal("SIGTERM", &state, &axum_server::Handle::new(), async { true }, &mut workers),
+        )
+        .await;
+        assert_eq!(code, 0, "a clean stop");
+        assert!(held.is_some(), "the lock comes back held for the exit");
+        assert!(start.elapsed() < Duration::from_secs(5), "each worker ends at its next wait: {:?}", start.elapsed());
+    }
+
+    /// Log lines written on this thread while the returned guard lives.
+    fn capture_logs() -> (Arc<std::sync::Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+        #[derive(Clone)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines(Arc::default());
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        (lines.0, tracing::subscriber::set_default(subscriber))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_with_a_worker_still_running_at_the_budget_exits_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = offline_state_before_logins(dir.path(), &FakeLdk::new());
+        crate::stable_manager::tests::leave_a_splice_correction(&mut *state.stable_manager.lock().await, 42);
+        let (logs, _logging) = capture_logs();
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(std::future::pending::<()>());
+        let start = tokio::time::Instant::now();
+        let (code, held) = shutdown::tests::within_real_time(
+            Duration::from_secs(30),
+            stop_after_signal("SIGTERM", &state, &axum_server::Handle::new(), async { true }, &mut workers),
+        )
+        .await;
+        assert_eq!(code, 1, "work cut off is not a clean stop");
+        assert_eq!(start.elapsed(), shutdown::SHUTDOWN_BUDGET, "the budget runs from the signal");
+        assert!(held.is_some(), "nothing held the lock at the budget, so it is taken for the exit");
+        let printed = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(printed.contains("1 splice correction(s) not applied"), "the corrections left are logged: {printed}");
+        drop(held);
+
+        // Work still holding the lock at the budget leaves them uncounted, and says so.
+        let holder = Arc::clone(&state.stable_manager).lock_owned().await;
+        let mut workers = tokio::task::JoinSet::new();
+        let (code, held) = shutdown::tests::within_real_time(
+            Duration::from_secs(30),
+            stop_after_signal("SIGTERM", &state, &axum_server::Handle::new(), async { true }, &mut workers),
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(held.is_none());
+        let printed = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(printed.contains("can't be counted"), "{printed}");
+        drop(holder);
+    }
+
+    #[tokio::test]
+    async fn a_book_correction_whose_save_failed_gets_one_more_try_at_the_exit() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = offline_state_before_logins(dir.path(), &FakeLdk::new());
+        let mut mgr = crate::stable_manager::tests::make_manager();
+        crate::stable_manager::tests::seed_persisted_save_test_channel(&mut mgr, 10.0);
+        stable_channels::audit::set_audit_ledger(stable_channels::db::Database::open(mgr.data_dir()).unwrap());
+        // A tick's backstop correction whose save failed waits in memory; no event comes to try it again.
+        crate::stable_manager::tests::leave_unsaved_correction(&mut mgr);
+        let uid = crate::stable_manager::tests::USER_CHANNEL_ID_DECIMAL;
+        let corrected = mgr.stable_channels[0].backing_sats - 1;
+        assert_ne!(crate::stable_manager::tests::saved_target_and_backing(&mgr, uid).1, corrected);
+        state.stable_manager = Arc::new(tokio::sync::Mutex::new(mgr));
+        let (code, held) = shutdown::tests::within_real_time(
+            Duration::from_secs(30),
+            stop_after_signal("SIGTERM", &state, &axum_server::Handle::new(), async { true }, &mut tokio::task::JoinSet::new()),
+        )
+        .await;
+        assert_eq!(code, 0);
+        let mgr = held.expect("the lock is taken for the exit");
+        assert!(mgr.unsaved_book_updates().is_empty(), "saved at the exit, so the restart starts from it");
+        assert_eq!(crate::stable_manager::tests::saved_target_and_backing(&mgr, uid).1, corrected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_past_the_budget_logs_why_first_and_starts_no_book_save() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = offline_state_before_logins(dir.path(), &FakeLdk::new());
+        let mut mgr = crate::stable_manager::tests::make_manager();
+        crate::stable_manager::tests::seed_persisted_save_test_channel(&mut mgr, 10.0);
+        stable_channels::audit::set_audit_ledger(stable_channels::db::Database::open(mgr.data_dir()).unwrap());
+        crate::stable_manager::tests::leave_unsaved_correction(&mut mgr);
+        let uid = crate::stable_manager::tests::USER_CHANNEL_ID_DECIMAL;
+        let saved = crate::stable_manager::tests::saved_target_and_backing(&mgr, uid).1;
+        state.stable_manager = Arc::new(tokio::sync::Mutex::new(mgr));
+        let (logs, _logging) = capture_logs();
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(std::future::pending::<()>());
+        let (code, held) = shutdown::tests::within_real_time(
+            Duration::from_secs(30),
+            stop_after_signal("SIGTERM", &state, &axum_server::Handle::new(), async { true }, &mut workers),
+        )
+        .await;
+        assert_eq!(code, 1);
+        let mgr = held.expect("nothing held the lock at the budget, so it is taken for the exit");
+        assert_eq!(mgr.unsaved_book_updates().len(), 1, "no save starts past the budget");
+        assert_eq!(crate::stable_manager::tests::saved_target_and_backing(&mgr, uid).1, saved);
+        let printed = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let exceeded = printed.find("SHUTDOWN_BUDGET_EXCEEDED").expect(&printed);
+        let left = printed.find("1 book correction(s) unsaved").expect(&printed);
+        assert!(exceeded < left, "why the stop ran long is logged before the exit's work: {printed}");
+    }
+
+    #[tokio::test]
+    async fn every_route_refuses_requests_once_a_stop_is_asked_for_and_closes_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = offline_state(dir.path(), &FakeLdk::new());
+        let stop = state.shutdown.clone();
+        let router = build_router(state);
+        let post = |path: &str| Request::post(path).body(Body::from(b"{}".to_vec())).unwrap();
+        let before = router.clone().oneshot(post("/GetNodeInfo")).await.unwrap();
+        assert_eq!(before.status(), StatusCode::UNAUTHORIZED, "before the stop the session layer answers");
+        stop.begin();
+        // A route behind the session layer, Login, and the wallet routes outside it.
+        let login = format!("/{LOGIN_PATH}");
+        for path in ["/GetNodeInfo", login.as_str(), "/api/register-push", "/api/channel-exists", "/api/funding-outpoints", "/api/register-email"] {
+            let refused = router.clone().oneshot(post(path)).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(refused.headers().get(axum::http::header::CONNECTION).map(|value| value.as_bytes()), Some(&b"close"[..]), "{path}");
+        }
+    }
+
+    /// Trusts any certificate, for a test client of the daemon's self-signed one.
+    #[derive(Debug)]
+    struct AnyCertificate;
+
+    impl tokio_rustls::rustls::client::danger::ServerCertVerifier for AnyCertificate {
+        fn verify_server_cert(
+            &self,
+            _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _: &[tokio_rustls::rustls::pki_types::CertificateDer<'_>],
+            _: &tokio_rustls::rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: tokio_rustls::rustls::pki_types::UnixTime,
+        ) -> Result<tokio_rustls::rustls::client::danger::ServerCertVerified, tokio_rustls::rustls::Error> {
+            Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> Result<tokio_rustls::rustls::client::danger::HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+            Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> Result<tokio_rustls::rustls::client::danger::HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+            Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+            tokio_rustls::rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// Finish a TLS handshake with the daemon on an open TCP connection.
+    async fn tls_connect(tcp: tokio::net::TcpStream) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+        let client = tokio_rustls::rustls::ClientConfig::builder().dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate)).with_no_client_auth();
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        tokio_rustls::TlsConnector::from(Arc::new(client)).connect(name, tcp).await
+    }
+
+    /// Everything the server sends on `stream` until it closes it; a close without TLS's close_notify also ends what it sent.
+    async fn read_until_closed(stream: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut sent = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut sent)).await.expect("the server closes the connection");
+        String::from_utf8_lossy(&sent).into_owned()
+    }
+
+    #[tokio::test]
+    async fn connections_mid_handshake_or_part_sent_at_the_stop_hold_nothing_and_the_stop_exits_0() {
+        use tokio::io::AsyncWriteExt;
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let state = offline_state_before_logins(dir.path(), &FakeLdk::new());
+        let certs = tempfile::tempdir().unwrap();
+        let tls = tls::get_or_generate_tls_config(None, certs.path().to_str().unwrap()).unwrap();
+        let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
+        let (http, server) = serve_rest(axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config), build_router(state.clone()), &state.shutdown, HEADER_READ_TIMEOUT);
+        let address = tokio::time::timeout(Duration::from_secs(5), http.listening()).await.unwrap().unwrap();
+        // One connection is still in its TLS handshake at the stop.
+        let in_handshake = tokio::net::TcpStream::connect(address).await.unwrap();
+        // Another has sent part of its first request and stalls for good: past the protocol check, so the server's own notice leaves it open.
+        let mut part_sent = tls_connect(tokio::net::TcpStream::connect(address).await.unwrap()).await.unwrap();
+        part_sent.write_all(b"POST /GetNodeInfo HTTP/1.1\r\nHost: lsp\r\nContent-Length: 0\r\n").await.unwrap();
+        part_sent.flush().await.unwrap();
+        shutdown::tests::within_real_time(Duration::from_secs(10), async {
+            while http.connection_count() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        // Time for the server to read that part, so the server's own notice leaves the connection open.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = std::time::Instant::now();
+        let mut workers = tokio::task::JoinSet::new();
+        // A broken stop that never begins would leave the client waiting, so the whole exchange has a real-time limit.
+        let ((code, held), (late, rest)) = shutdown::tests::within_real_time(Duration::from_secs(30), async {
+            tokio::join!(stop_after_signal("SIGTERM", &state, &http, served_cleanly(server), &mut workers), async {
+                state.shutdown.stopped().await;
+                // The handshake ends after the stop, and a request comes on that connection.
+                let late = match tls_connect(in_handshake).await {
+                    Ok(mut stream) => {
+                        let _ = stream.write_all(b"POST /GetNodeInfo HTTP/1.1\r\nHost: lsp\r\nContent-Length: 0\r\n\r\n").await;
+                        read_until_closed(&mut stream).await
+                    },
+                    Err(_) => String::new(),
+                };
+                (late, read_until_closed(&mut part_sent).await)
+            })
+        })
+        .await;
+        assert!(late.is_empty() || late.starts_with("HTTP/1.1 503"), "nothing is served on a connection whose handshake ended after the stop: {late}");
+        assert!(rest.is_empty(), "closed unserved: {rest:?}");
+        assert_eq!(code, 0, "both connections closed, so the stop is clean");
+        assert!(held.is_some());
+        assert!(started.elapsed() < Duration::from_secs(15), "well inside the 45 s budget: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_stop_signal_exits_the_process_with_the_stops_code() {
+        const NAME: &str = "tests::a_stop_signal_exits_the_process_with_the_stops_code";
+        let Some(case) = shutdown::tests::own_process_case() else {
+            // The REST server is bound to the handle the stop drains, so it ends and the process exits 0.
+            let (code, printed) = shutdown::tests::exit_in_own_process(NAME, "clean");
+            assert_eq!(code, Some(0), "{printed}");
+            // A REST server that fails while stopping may have cut requests, so the process exits 1.
+            let (code, printed) = shutdown::tests::exit_in_own_process(NAME, "failed");
+            assert_eq!(code, Some(1), "{printed}");
+            return;
+        };
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let state = offline_state_before_logins(dir.path(), &FakeLdk::new());
+            let signals = shutdown::Signals::listen().unwrap();
+            let (http, server) = if case == "clean" {
+                let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+                let certs = tempfile::tempdir().unwrap();
+                let tls = tls::get_or_generate_tls_config(None, certs.path().to_str().unwrap()).unwrap();
+                let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
+                let (http, server) = serve_rest(axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config), Router::new(), &state.shutdown, HEADER_READ_TIMEOUT);
+                tokio::time::timeout(Duration::from_secs(5), http.listening()).await.unwrap().unwrap();
+                (http, server)
+            } else {
+                // The server ends with an error once the stop comes.
+                let stopping = state.shutdown.clone();
+                let server = tokio::spawn(async move {
+                    stopping.stopped().await;
+                    Err::<(), _>(std::io::Error::other("accept failed"))
+                });
+                (axum_server::Handle::new(), server)
+            };
+            // The supervisor's stop.
+            let sent = std::process::Command::new("kill").args(["-TERM", &std::process::id().to_string()]).status().unwrap();
+            assert!(sent.success());
+            let returned = serve_until_stopped(signals, &state, http, server, tokio::task::JoinSet::new()).await;
+            panic!("returned instead of exiting the process: {returned:?}");
+        });
+    }
+
+    #[tokio::test]
+    async fn the_startup_load_main_starts_ends_at_the_stop() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        // LDK Server can't be reached, so the load keeps waiting to try again.
+        let state = offline_state_before_logins(dir.path(), &FakeLdk::new());
+        let load = spawn_startup_load(&state);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!load.is_finished(), "still trying to load");
+        state.shutdown.begin();
+        shutdown::tests::within_real_time(Duration::from_secs(10), load).await.expect("the load ends at the stop");
+    }
+
+    #[tokio::test]
+    async fn the_rest_server_main_starts_is_drained_by_the_stop() {
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let tls = tls::get_or_generate_tls_config(None, dir.path().to_str().unwrap()).unwrap();
+        let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
+        let stop = shutdown::Shutdown::default();
+        let (http, server) = serve_rest(axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config), Router::new(), &stop, HEADER_READ_TIMEOUT);
+        let listening = tokio::time::timeout(Duration::from_secs(5), http.listening()).await;
+        assert!(matches!(listening, Ok(Some(_))), "the server listens under the handle the stop drains");
+        let manager = tokio::sync::Mutex::new(());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut workers = tokio::task::JoinSet::new();
+        stop.begin();
+        assert!(tokio::time::timeout(Duration::from_millis(50), stop.reading_ends()).await.is_err(), "events are read until this server has drained");
+        let drained = shutdown::drain(deadline, &http, &stop, served_cleanly(server), &mut workers, &manager);
+        let (outcome, held) = shutdown::tests::within_real_time(Duration::from_secs(20), drained).await;
+        assert_eq!(outcome, shutdown::Stop::Clean, "the stop ended the server");
+        assert!(held.is_some());
+        tokio::time::timeout(Duration::from_secs(1), stop.reading_ends()).await.expect("then the event reader may end");
+    }
+
+    #[tokio::test]
+    async fn a_body_declared_over_the_cap_is_refused_before_it_arrives() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let http = axum_server::Handle::new();
+        let app = build_router(offline_state(dir.path(), &FakeLdk::new()));
+        let server = tokio::spawn(axum_server::bind("127.0.0.1:0".parse().unwrap()).handle(http.clone()).serve(app.into_make_service()));
+        let address = tokio::time::timeout(Duration::from_secs(5), http.listening()).await.unwrap().unwrap();
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let head = format!("POST /{LOGIN_PATH} HTTP/1.1\r\nHost: lsp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", auth::MAX_AUTH_BODY_BYTES + 1);
+        stream.write_all(head.as_bytes()).await.unwrap();
+        // No body follows; reading it would wait for the body timeout.
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer)).await.expect("refused at once");
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        http.shutdown();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_whose_request_headers_stall_is_closed_while_running() {
+        use tokio::io::AsyncWriteExt;
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let tls = tls::get_or_generate_tls_config(None, dir.path().to_str().unwrap()).unwrap();
+        let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
+        let ok = Router::new().route("/ok", axum::routing::get(|| async { "ok" }));
+        let (http, server) = serve_rest(axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config), ok, &shutdown::Shutdown::default(), Duration::from_millis(300));
+        let address = tokio::time::timeout(Duration::from_secs(5), http.listening()).await.unwrap().unwrap();
+        // Half a request head, then nothing.
+        let mut stalled = tls_connect(tokio::net::TcpStream::connect(address).await.unwrap()).await.unwrap();
+        stalled.write_all(b"GET /ok HTTP/1.1\r\nHost: lsp\r\n").await.unwrap();
+        // One answer, then no next request.
+        let mut idle = tls_connect(tokio::net::TcpStream::connect(address).await.unwrap()).await.unwrap();
+        idle.write_all(b"GET /ok HTTP/1.1\r\nHost: lsp\r\n\r\n").await.unwrap();
+        let (stalled, idle) = tokio::join!(read_until_closed(&mut stalled), read_until_closed(&mut idle));
+        assert!(!stalled.contains("200 OK"), "{stalled}");
+        assert!(idle.starts_with("HTTP/1.1 200") && idle.ends_with("ok"), "answered, then closed once no next request came: {idle}");
+        http.shutdown();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn a_rest_server_that_failed_while_stopping_exits_1() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(served_cleanly(tokio::spawn(async { Ok(()) })).await);
+        let failed = tokio::spawn(async { Err(std::io::Error::other("accept failed")) });
+        assert!(!served_cleanly(failed).await, "an error from the server");
+        let cut = tokio::spawn(std::future::pending::<std::io::Result<()>>());
+        cut.abort();
+        assert!(!served_cleanly(cut).await, "a server task that ended without an answer");
+        let dir = tempfile::tempdir().unwrap();
+        let state = offline_state_before_logins(dir.path(), &FakeLdk::new());
+        let failed = tokio::spawn(async { Err(std::io::Error::other("accept failed")) });
+        let (code, held) = shutdown::tests::within_real_time(
+            Duration::from_secs(20),
+            stop_after_signal("SIGTERM", &state, &axum_server::Handle::new(), served_cleanly(failed), &mut tokio::task::JoinSet::new()),
+        )
+        .await;
+        assert_eq!(code, 1, "requests in progress may have been cut, so it is not a clean stop");
+        assert!(held.is_some(), "the lock is still taken, so nothing runs under it before the exit");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_startup_load_waiting_for_the_lock_when_the_stop_comes_starts_nothing() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, ldk) = crate::stable_manager::tests::fifty_dollars_then_restart().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = offline_state_before_logins(dir.path(), &FakeLdk::new());
+        state.stable_manager = Arc::new(tokio::sync::Mutex::new(mgr));
+        let listed = ldk.list_channels_calls.load(std::sync::atomic::Ordering::SeqCst);
+        // An edit or a tick holds the lock as the stop comes.
+        let holder = state.stable_manager.lock().await;
+        let stopping = state.shutdown.clone();
+        let ((), ()) = tokio::join!(
+            shutdown::tests::within_real_time(Duration::from_secs(30), load_channels_at_startup(&state, &ldk, || 100_000.0)),
+            async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                stopping.begin();
+                drop(holder);
+            },
+        );
+        assert!(!state.stable_manager.lock().await.is_hydrated(), "no load starts, since a load can send a startup SYNC");
+        assert_eq!(ldk.list_channels_calls.load(std::sync::atomic::Ordering::SeqCst), listed, "LDK Server isn't asked");
+        assert!(ldk.sends.lock().unwrap().is_empty());
     }
 }

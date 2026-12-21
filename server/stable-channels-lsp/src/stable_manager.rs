@@ -864,15 +864,29 @@ pub struct EditOutcome {
 }
 
 impl StableChannelManager {
-    /// Keep the next event with its caller until earlier corrections commit. Return the lock
-    /// itself so a tick or settings edit cannot overtake the event after the check.
+    /// As `lock_for_event_unless_stopping`, never stopped.
+    #[cfg(test)]
     pub(crate) async fn lock_for_event<'a>(
         manager: &'a tokio::sync::Mutex<Self>,
         ldk: &dyn LdkServerCalls,
     ) -> tokio::sync::MutexGuard<'a, Self> {
+        Self::lock_for_event_unless_stopping(manager, ldk, &crate::shutdown::Shutdown::default()).await
+    }
+
+    /// Keep the next event with its caller until earlier corrections commit, returning the lock itself so a tick or settings edit can't overtake it; once a stop is asked for it comes back at once.
+    pub(crate) async fn lock_for_event_unless_stopping<'a>(
+        manager: &'a tokio::sync::Mutex<Self>,
+        ldk: &dyn LdkServerCalls,
+        stop: &crate::shutdown::Shutdown,
+    ) -> tokio::sync::MutexGuard<'a, Self> {
         let mut load_retry = std::time::Duration::from_secs(1);
         loop {
             let mut mgr = manager.lock().await;
+            if stop.is_stopping() {
+                // A failed book write gets one more try, as it only writes; splice corrections, SYNC retries and a reload can send, so none starts, and splice corrections end with the process, as on a crash.
+                mgr.persist_pending_book_updates();
+                return mgr;
+            }
             let price = stable_channels::price_feeds::get_fresh_cached_price_no_fetch();
             if !mgr.hydrated {
                 // An event handled against a list that is not loaded could register a tracked channel again at $0.
@@ -889,18 +903,32 @@ impl StableChannelManager {
                 wait
             };
             drop(mgr);
-            tokio::time::sleep(wait).await;
+            // A stop ends the wait and the next pass hands the lock back.
+            stop.sleep(wait).await;
         }
     }
 
-    /// lock_for_event, then book any top-up whose outcome event was missed, so the handler does not read its sats as spare balance. A node that cannot be asked is retried briefly before the event is handled anyway.
+    /// As `lock_for_event_with_top_ups_resolved_unless_stopping`, never stopped.
+    #[cfg(test)]
     pub(crate) async fn lock_for_event_with_top_ups_resolved<'a>(
         manager: &'a tokio::sync::Mutex<Self>,
         ldk: &dyn LdkServerCalls,
     ) -> tokio::sync::MutexGuard<'a, Self> {
+        Self::lock_for_event_with_top_ups_resolved_unless_stopping(manager, ldk, &crate::shutdown::Shutdown::default()).await
+    }
+
+    /// lock_for_event, then book any top-up whose outcome event was missed, so the handler does not read its sats as spare balance. A node that cannot be asked is retried briefly before the event is handled anyway. Once a stop is asked for, the lock comes back at once and the caller starts nothing.
+    pub(crate) async fn lock_for_event_with_top_ups_resolved_unless_stopping<'a>(
+        manager: &'a tokio::sync::Mutex<Self>,
+        ldk: &dyn LdkServerCalls,
+        stop: &crate::shutdown::Shutdown,
+    ) -> tokio::sync::MutexGuard<'a, Self> {
         let mut attempt = 1;
         loop {
-            let mut mgr = Self::lock_for_event(manager, ldk).await;
+            let mut mgr = Self::lock_for_event_unless_stopping(manager, ldk, stop).await;
+            if stop.is_stopping() {
+                return mgr;
+            }
             mgr.resolve_top_ups_in_flight(ldk).await;
             if !mgr.top_up_lookup_failed {
                 return mgr;
@@ -911,7 +939,26 @@ impl StableChannelManager {
             }
             attempt += 1;
             drop(mgr);
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            stop.sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Try once more to save every book correction whose save failed; it only writes.
+    pub(crate) fn persist_pending_book_updates(&mut self) {
+        let updates: Vec<_> = self.pending_book_updates.keys().copied().collect();
+        for uid in updates {
+            self.persist_pending_book_update(uid);
+        }
+    }
+
+    /// As `persist_pending_book_updates`, but no save starts once `deadline` has passed.
+    pub(crate) fn persist_pending_book_updates_until(&mut self, deadline: tokio::time::Instant) {
+        let updates: Vec<_> = self.pending_book_updates.keys().copied().collect();
+        for uid in updates {
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            self.persist_pending_book_update(uid);
         }
     }
 
@@ -998,6 +1045,22 @@ impl StableChannelManager {
         &self.data_dir
     }
 
+    /// The channels with a book correction computed but not yet saved.
+    pub(crate) fn unsaved_book_updates(&self) -> Vec<u128> {
+        self.pending_book_updates.keys().copied().collect()
+    }
+
+    /// Log corrections still unsaved or unapplied as the daemon exits: both are kept only in memory, so they end with the process, as after a crash.
+    pub(crate) fn report_unfinished_at_exit(&self) {
+        if !self.pending_book_updates.is_empty() || !self.pending_splices.is_empty() {
+            tracing::warn!(
+                "[stable] exiting with {} book correction(s) unsaved and {} splice correction(s) not applied; neither is kept across the restart",
+                self.pending_book_updates.len(),
+                self.pending_splices.len()
+            );
+        }
+    }
+
     pub(crate) fn unix_time_secs() -> i64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1082,18 +1145,23 @@ impl StableChannelManager {
         }
     }
 
-    /// Reconcile uncertain sends, expire 14-day obligations, prune 30-day response bytes, and
-    /// deliver all currently due decisions. Every send is reserved durably first.
+    /// As `retry_pending_trade_responses_until`, never stopped.
+    #[cfg(test)]
     pub async fn retry_pending_trade_responses(db: &Database, ldk: &dyn LdkServerCalls) {
+        Self::retry_pending_trade_responses_until(db, ldk, &crate::shutdown::Shutdown::default()).await
+    }
+
+    /// Reconcile uncertain sends, expire 14-day obligations, prune 30-day response bytes and deliver due decisions, each send reserved durably first; once a stop is asked for, no further lookup or send starts.
+    pub async fn retry_pending_trade_responses_until(db: &Database, ldk: &dyn LdkServerCalls, stop: &crate::shutdown::Shutdown) {
         let in_flight = db
             .in_flight_trade_response_payment_ids()
             .unwrap_or_default();
         for payment_id in in_flight {
-            let payment = ldk
-                .get_payment_details(GetPaymentDetailsRequest {
-                    payment_id: payment_id.clone(),
-                })
-                .await
+            // A lookup only reads and can take up to LDK Server's call limit, so a stop ends it and none starts after; the restart looks again.
+            let Some(looked_up) = stop.idle(ldk.get_payment_details(GetPaymentDetailsRequest { payment_id: payment_id.clone() })).await else {
+                return;
+            };
+            let payment = looked_up
                 .ok()
                 .and_then(|response| response.payment);
             match payment.as_ref().map(|payment| payment.status) {
@@ -1128,6 +1196,9 @@ impl StableChannelManager {
             }
         };
         for response in responses {
+            if stop.is_stopping() {
+                return;
+            }
             Self::send_pending_trade_response(db, ldk, &response).await;
         }
     }
@@ -6430,6 +6501,20 @@ pub(crate) mod tests {
         pub onchain_synced_at: StdMutex<Option<u64>>,
         /// Whether reading the node's info fails.
         pub node_info_fails: std::sync::atomic::AtomicBool,
+        /// Runs once as the next send starts: something that happens while a send is on its way.
+        pub send_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// How long every send takes before the node answers.
+        pub send_delay: StdMutex<Option<std::time::Duration>>,
+        /// Whether listing channels never answers.
+        pub list_channels_hangs: std::sync::atomic::AtomicBool,
+        /// How many times the channels were listed.
+        pub list_channels_calls: AtomicUsize,
+        /// Whether looking a payment up never answers.
+        pub payment_lookup_hangs: std::sync::atomic::AtomicBool,
+        /// Runs once as the next channel listing starts.
+        pub list_channels_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Runs once as the next splice-in call starts.
+        pub splice_in_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Listings from this one on, counted from 0 in `calls`, wait for an answer while it is set.
         pub stall_listings_from: StdMutex<Option<usize>>,
         /// How long listings take from this one on, counted from 0 in `calls`, when set.
@@ -6495,6 +6580,13 @@ pub(crate) mod tests {
                 balances_hook: StdMutex::new(None),
                 onchain_synced_at: StdMutex::new(Some(i64::MAX as u64)),
                 node_info_fails: std::sync::atomic::AtomicBool::new(false),
+                send_hook: StdMutex::new(None),
+                send_delay: StdMutex::new(None),
+                list_channels_hangs: std::sync::atomic::AtomicBool::new(false),
+                list_channels_calls: AtomicUsize::new(0),
+                payment_lookup_hangs: std::sync::atomic::AtomicBool::new(false),
+                list_channels_hook: StdMutex::new(None),
+                splice_in_hook: StdMutex::new(None),
                 stall_listings_from: StdMutex::new(None),
                 listing_delay: StdMutex::new(None),
                 listings_fail_from: StdMutex::new(None),
@@ -6542,6 +6634,14 @@ pub(crate) mod tests {
             &self,
             _req: ListChannelsRequest,
         ) -> Result<ListChannelsResponse, LdkServerError> {
+            self.list_channels_calls.fetch_add(1, Ordering::SeqCst);
+            let hook = self.list_channels_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            if self.list_channels_hangs.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             let index = {
                 let mut calls = self.calls.lock().unwrap();
                 calls.push("list_channels");
@@ -6603,6 +6703,10 @@ pub(crate) mod tests {
             Ok(ListChannelForwardingStatsResponse { stats: all[start..end].to_vec(), next_page_token })
         }
         async fn splice_in(&self, req: SpliceInRequest) -> Result<SpliceInResponse, LdkServerError> {
+            let hook = self.splice_in_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
             if let Some((code, message)) = self.splice_in_error.lock().unwrap().clone() {
                 return Err(LdkServerError::new(code, message));
             }
@@ -6624,6 +6728,14 @@ pub(crate) mod tests {
         ) -> Result<SpontaneousSendResponse, LdkServerError> {
             self.calls.lock().unwrap().push("spontaneous_send");
             self.send_calls.fetch_add(1, Ordering::SeqCst);
+            let hook = self.send_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            let delay = *self.send_delay.lock().unwrap();
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
             if self.send_should_fail {
                 return Err(LdkServerError::new(
                     LdkServerErrorCode::LightningError,
@@ -6751,6 +6863,9 @@ pub(crate) mod tests {
         async fn get_payment_details(&self, req: GetPaymentDetailsRequest)
             -> Result<GetPaymentDetailsResponse, LdkServerError> {
             self.payment_lookups.fetch_add(1, Ordering::SeqCst);
+            if self.payment_lookup_hangs.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             Self::wait_while(|| self.stall_lookups.load(Ordering::SeqCst)).await;
             let delay = *self.lookup_delay.lock().unwrap();
             if let Some(delay) = delay {
@@ -6853,7 +6968,7 @@ pub(crate) mod tests {
     }
 
     /// A $50 channel backed by 50,000 sats at $100k, saved by a daemon that then restarts.
-    async fn fifty_dollars_then_restart() -> (StableChannelManager, FakeLdkServer) {
+    pub(crate) async fn fifty_dollars_then_restart() -> (StableChannelManager, FakeLdkServer) {
         let mut mgr = make_manager();
         let ldk = FakeLdkServer::new(vec![make_channel(
             CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
@@ -6862,9 +6977,229 @@ pub(crate) mod tests {
         (restarted(&mgr), ldk)
     }
 
-    fn saved_target_and_backing(mgr: &StableChannelManager, user_channel_id: &str) -> (f64, u64) {
+    pub(crate) fn saved_target_and_backing(mgr: &StableChannelManager, user_channel_id: &str) -> (f64, u64) {
         let record = mgr.db.load_channel(user_channel_id).unwrap().unwrap();
         (record.expected_usd, record.backing_sats)
+    }
+
+    #[tokio::test]
+    async fn a_stop_hands_the_event_lock_back_without_loading_or_retrying() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, ldk) = fifty_dollars_then_restart().await;
+        let manager = tokio::sync::Mutex::new(mgr);
+        let stop = crate::shutdown::Shutdown::default();
+        stop.begin();
+        let listed = ldk.list_channels_calls.load(Ordering::SeqCst);
+        let mgr = tokio::time::timeout(std::time::Duration::from_secs(10), StableChannelManager::lock_for_event_unless_stopping(&manager, &ldk as &dyn LdkServerCalls, &stop))
+            .await
+            .expect("the lock comes back at the stop");
+        assert!(!mgr.hydrated, "no load starts once a stop is asked for, since a load can send a startup SYNC");
+        assert_eq!(ldk.list_channels_calls.load(Ordering::SeqCst), listed, "LDK Server isn't asked");
+        assert!(ldk.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stop_applies_no_splice_correction_at_the_event_lock() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
+        let uid = mgr.stable_channels[0].user_channel_id;
+        // A splice whose correction is still to be applied, which can send a SYNC once a price is known.
+        mgr.pending_splices.insert(uid, None);
+        // One for a channel that has since closed, which any try drops whatever the price.
+        let closed = uid + 1;
+        mgr.pending_splices.insert(closed, None);
+        let books = serde_json::to_string(&mgr.stable_channels[0]).unwrap();
+        let manager = tokio::sync::Mutex::new(mgr);
+        let stop = crate::shutdown::Shutdown::default();
+        stop.begin();
+        let listed = fake.list_channels_calls.load(Ordering::SeqCst);
+        let mgr = tokio::time::timeout(std::time::Duration::from_secs(10), StableChannelManager::lock_for_event_unless_stopping(&manager, &fake as &dyn LdkServerCalls, &stop))
+            .await
+            .expect("the lock comes back at the stop");
+        assert_eq!(fake.list_channels_calls.load(Ordering::SeqCst), listed, "the splice correction isn't tried");
+        assert!(fake.sends.lock().unwrap().is_empty());
+        assert_eq!(mgr.pending_splices.get(&uid), Some(&None), "it ends with the process, as on a crash");
+        assert!(mgr.pending_splices.contains_key(&closed), "no splice correction is tried");
+        assert_eq!(serde_json::to_string(&mgr.stable_channels[0]).unwrap(), books);
+    }
+
+    #[tokio::test]
+    async fn a_stop_retries_no_startup_sync_at_the_event_lock() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
+        // A retried SYNC is rebuilt from the saved books.
+        mgr.db.save_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 50.0, 50_000, 0, None).unwrap();
+        let uid = mgr.stable_channels[0].user_channel_id;
+        mgr.startup_sync_pending.insert(uid);
+        // A splice correction left for a channel that has since closed, so the catch-up before an event runs and retries SYNCs.
+        let closed = uid + 1;
+        mgr.pending_splices.insert(closed, None);
+        let manager = tokio::sync::Mutex::new(mgr);
+        let stop = crate::shutdown::Shutdown::default();
+        stop.begin();
+        let mgr = tokio::time::timeout(std::time::Duration::from_secs(10), StableChannelManager::lock_for_event_unless_stopping(&manager, &fake as &dyn LdkServerCalls, &stop))
+            .await
+            .expect("the lock comes back at the stop");
+        assert!(fake.sends.lock().unwrap().is_empty(), "no SYNC retry starts once a stop is asked for");
+        assert!(mgr.startup_sync_pending.contains(&uid), "it waits for the restart");
+        assert!(mgr.pending_splices.contains_key(&closed), "no splice correction is tried either");
+        drop(mgr);
+        // Without the stop the same catch-up sends it.
+        let mgr = StableChannelManager::lock_for_event(&manager, &fake).await;
+        assert!(!fake.sends.lock().unwrap().is_empty(), "the SYNC goes out once nothing stops it");
+        drop(mgr);
+    }
+
+    /// Leave a splice correction unapplied in memory, as a failed one is.
+    pub(crate) fn leave_a_splice_correction(mgr: &mut StableChannelManager, uid: u128) {
+        mgr.pending_splices.insert(uid, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_comes_while_an_event_waits_for_the_lock_hands_it_back_without_loading() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, ldk) = fifty_dollars_then_restart().await;
+        let manager = tokio::sync::Mutex::new(mgr);
+        let stop = crate::shutdown::Shutdown::default();
+        let listed = ldk.list_channels_calls.load(Ordering::SeqCst);
+        // A tick holds the lock as the stop comes.
+        let holder = manager.lock().await;
+        let stopping = stop.clone();
+        let (mgr, ()) = tokio::join!(
+            crate::shutdown::tests::within_real_time(
+                std::time::Duration::from_secs(30),
+                StableChannelManager::lock_for_event_unless_stopping(&manager, &ldk as &dyn LdkServerCalls, &stop),
+            ),
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                stopping.begin();
+                drop(holder);
+            },
+        );
+        assert!(!mgr.hydrated, "no load starts once a stop is asked for");
+        assert_eq!(ldk.list_channels_calls.load(Ordering::SeqCst), listed, "LDK Server isn't asked");
+        assert!(ldk.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_wait_to_load_the_list_again_hands_the_event_lock_back_at_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, ldk) = fifty_dollars_then_restart().await;
+        // The node is down, so the load fails and the next try waits a second.
+        ldk.list_channels_fails.store(true, Ordering::SeqCst);
+        let manager = tokio::sync::Mutex::new(mgr);
+        let stop = crate::shutdown::Shutdown::default();
+        let start = tokio::time::Instant::now();
+        let locking = async {
+            let mgr = StableChannelManager::lock_for_event_unless_stopping(&manager, &ldk as &dyn LdkServerCalls, &stop).await;
+            (mgr, start.elapsed())
+        };
+        let ((mgr, took), ()) = crate::shutdown::tests::within_real_time(std::time::Duration::from_secs(30), async {
+            tokio::join!(locking, async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                stop.begin();
+            })
+        })
+        .await;
+        assert_eq!(took, std::time::Duration::from_millis(500), "the wait ends when the stop comes");
+        assert!(!mgr.hydrated);
+    }
+
+    #[tokio::test]
+    async fn a_stop_leaves_top_ups_in_flight_unasked_for_the_restart() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, ldk, _push) = top_up_in_flight().await;
+        let manager = tokio::sync::Mutex::new(mgr);
+        let stop = crate::shutdown::Shutdown::default();
+        stop.begin();
+        let asked = ldk.payment_lookups.load(Ordering::SeqCst);
+        let mgr = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            StableChannelManager::lock_for_event_with_top_ups_resolved_unless_stopping(&manager, &ldk as &dyn LdkServerCalls, &stop),
+        )
+        .await
+        .expect("the lock comes back at the stop");
+        assert_eq!(ldk.payment_lookups.load(Ordering::SeqCst), asked, "no top-up is looked up or booked once a stop is asked for");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "it is still on its way for the restart");
+    }
+
+    #[tokio::test]
+    async fn a_stop_hands_the_lock_back_to_the_top_up_catch_up_without_loading() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, ldk) = fifty_dollars_then_restart().await;
+        let manager = tokio::sync::Mutex::new(mgr);
+        let stop = crate::shutdown::Shutdown::default();
+        stop.begin();
+        let listed = ldk.list_channels_calls.load(Ordering::SeqCst);
+        let locking = StableChannelManager::lock_for_event_with_top_ups_resolved_unless_stopping(&manager, &ldk as &dyn LdkServerCalls, &stop);
+        let mgr = crate::shutdown::tests::within_real_time(std::time::Duration::from_secs(30), locking).await;
+        assert!(!mgr.hydrated, "no load starts once a stop is asked for");
+        assert_eq!(ldk.list_channels_calls.load(Ordering::SeqCst), listed, "LDK Server isn't asked");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_comes_while_an_event_waits_for_the_lock_looks_no_top_up_up() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, ldk, _push) = top_up_in_flight().await;
+        let manager = tokio::sync::Mutex::new(mgr);
+        let stop = crate::shutdown::Shutdown::default();
+        let asked = ldk.payment_lookups.load(Ordering::SeqCst);
+        // A tick holds the lock as the stop comes.
+        let holder = manager.lock().await;
+        let stopping = stop.clone();
+        let (mgr, ()) = tokio::join!(
+            crate::shutdown::tests::within_real_time(
+                std::time::Duration::from_secs(30),
+                StableChannelManager::lock_for_event_with_top_ups_resolved_unless_stopping(&manager, &ldk as &dyn LdkServerCalls, &stop),
+            ),
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                stopping.begin();
+                drop(holder);
+            },
+        );
+        assert_eq!(ldk.payment_lookups.load(Ordering::SeqCst), asked, "no top-up is looked up once a stop is asked for");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "it is still on its way for the restart");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_wait_to_look_top_ups_up_again_hands_the_event_lock_back_at_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, ldk, _push) = top_up_in_flight().await;
+        // The node can't say how the top-up ended, so the next lookup waits a second.
+        ldk.payment_lookup_failures.store(1_000, Ordering::SeqCst);
+        let manager = tokio::sync::Mutex::new(mgr);
+        let stop = crate::shutdown::Shutdown::default();
+        let start = tokio::time::Instant::now();
+        let locking = async {
+            let mgr = StableChannelManager::lock_for_event_with_top_ups_resolved_unless_stopping(&manager, &ldk as &dyn LdkServerCalls, &stop).await;
+            (mgr, start.elapsed())
+        };
+        let ((_mgr, took), asked) = crate::shutdown::tests::within_real_time(std::time::Duration::from_secs(30), async {
+            tokio::join!(locking, async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                stop.begin();
+                ldk.payment_lookups.load(Ordering::SeqCst)
+            })
+        })
+        .await;
+        assert_eq!(took, std::time::Duration::from_millis(500), "the wait ends when the stop comes");
+        assert!(asked >= 1, "the lookup failed before the stop");
+        assert_eq!(ldk.payment_lookups.load(Ordering::SeqCst), asked, "and none is made after it");
+    }
+
+    /// Leave a correction to the only channel's books waiting in memory, as a tick's backstop does when its save fails.
+    pub(crate) fn leave_unsaved_correction(mgr: &mut StableChannelManager) {
+        let mut sc = mgr.stable_channels[0].clone();
+        sc.backing_sats -= 1;
+        sc.native_sats += 1;
+        mgr.pending_book_updates.insert(sc.user_channel_id, PendingBookUpdate {
+            channel_id: CHANNEL_ID_HEX.to_owned(),
+            proposed: sc,
+            context: "backstop",
+            audits: Vec::new(),
+            needs_sync: false,
+        });
     }
 
     #[tokio::test]
@@ -7835,7 +8170,7 @@ pub(crate) mod tests {
     }
 
     // A $50 position on 50k backing plus `native_sats`, with the user side of the 100k channel already at `live_sats`.
-    fn settled_forwards_fixture(native_sats: u64, live_sats: u64) -> (StableChannelManager, FakeLdkServer) {
+    pub(crate) fn settled_forwards_fixture(native_sats: u64, live_sats: u64) -> (StableChannelManager, FakeLdkServer) {
         let mut mgr = make_manager();
         seed_channel(&mut mgr, 189476124653200987495269098788434301048u128, COUNTERPARTY_HEX, CHANNEL_ID_HEX, 50.0, 50_000, native_sats, 50_000 + native_sats, 100_000.0);
         let fake = FakeLdkServer::new(vec![make_channel(
@@ -7870,7 +8205,7 @@ pub(crate) mod tests {
     }
 
     // SYNC keysends carry 1 msat, so anything larger is a stability payment.
-    fn top_ups_sent(fake: &FakeLdkServer) -> usize {
+    pub(crate) fn top_ups_sent(fake: &FakeLdkServer) -> usize {
         fake.sends.lock().unwrap().iter().filter(|send| send.amount_msat > 1).count()
     }
 
@@ -8556,10 +8891,10 @@ pub(crate) mod tests {
         assert!(fake.sends.lock().unwrap().is_empty(), "LSP must NOT send when user is above par (CHECK_ONLY)");
     }
 
-    type TopUpFixture = (StableChannelManager, FakeLdkServer, std::sync::Arc<tokio::sync::Mutex<crate::push::PushService>>);
+    pub(crate) type TopUpFixture = (StableChannelManager, FakeLdkServer, std::sync::Arc<tokio::sync::Mutex<crate::push::PushService>>);
 
     /// A $50 channel whose price fell to $80k: the LSP has sent a 12,500-sat top-up the peer has not claimed.
-    async fn top_up_in_flight() -> TopUpFixture {
+    pub(crate) async fn top_up_in_flight() -> TopUpFixture {
         let mut mgr = make_manager();
         let ldk = FakeLdkServer::new(vec![make_channel(
             CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
@@ -10115,7 +10450,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn seed_persisted_save_test_channel(mgr: &mut StableChannelManager, expected: f64) {
+    pub(crate) fn seed_persisted_save_test_channel(mgr: &mut StableChannelManager, expected: f64) {
         let backing = if expected > 0.0 { 10_000 } else { 0 };
         seed_channel(
             mgr,
@@ -10140,7 +10475,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    fn save_test_connection(mgr: &StableChannelManager) -> rusqlite::Connection {
+    pub(crate) fn save_test_connection(mgr: &StableChannelManager) -> rusqlite::Connection {
         rusqlite::Connection::open(mgr.data_dir().join(stable_channels::db::DB_FILENAME)).unwrap()
     }
 
@@ -12775,6 +13110,104 @@ pub(crate) mod tests {
         mgr.db.save_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 50.0, 50_000, 50_000, None).unwrap();
         let request = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &"b".repeat(64), 60.0, 100_000.0);
         (fake, request, expected_trade_fee_msat(50.0, 60.0, 100_000.0).unwrap())
+    }
+
+    #[tokio::test]
+    async fn trade_answers_not_yet_started_when_the_stop_comes_wait_for_the_restart() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let (fake, _, fee) = trade_request(&mut mgr);
+        for (trade_id, payment_id) in [("b".repeat(64), fresh_hex_id()), ("d".repeat(64), fresh_hex_id())] {
+            let envelope = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &trade_id, 60.0, 100_000.0);
+            mgr.handle_trade_payment(&envelope, Some(&payment_id), Some(fee), &fake, 100_000.0).await;
+        }
+        assert_eq!(mgr.db.due_trade_responses(StableChannelManager::unix_time_secs(), 32).unwrap().len(), 2);
+        // The stop comes while the first answer is on its way.
+        let stop = crate::shutdown::Shutdown::default();
+        let stopping = stop.clone();
+        *fake.send_hook.lock().unwrap() = Some(Box::new(move || stopping.begin()));
+        tokio::time::timeout(std::time::Duration::from_secs(10), StableChannelManager::retry_pending_trade_responses_until(mgr.db.as_ref(), &fake, &stop))
+            .await
+            .expect("the pass ends");
+        assert_eq!(fake.sends.lock().unwrap().len(), 1, "the answer in hand is sent, and no other starts");
+        assert_eq!(mgr.db.in_flight_trade_response_payment_ids().unwrap().len(), 1, "and it is booked as on its way");
+        // After the restart the other answer goes out, and the first isn't sent again.
+        StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
+        assert_eq!(fake.sends.lock().unwrap().len(), 2);
+    }
+
+    /// A manager with two trades decided and their answers due, and the node they go out through.
+    async fn two_trade_answers_due() -> (StableChannelManager, FakeLdkServer) {
+        let mut mgr = make_manager();
+        let (fake, _, fee) = trade_request(&mut mgr);
+        for (trade_id, payment_id) in [("b".repeat(64), fresh_hex_id()), ("d".repeat(64), fresh_hex_id())] {
+            let envelope = correlated_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, &trade_id, 60.0, 100_000.0);
+            mgr.handle_trade_payment(&envelope, Some(&payment_id), Some(fee), &fake, 100_000.0).await;
+        }
+        assert_eq!(mgr.db.due_trade_responses(StableChannelManager::unix_time_secs(), 32).unwrap().len(), 2);
+        (mgr, fake)
+    }
+
+    #[tokio::test]
+    async fn trade_answers_start_none_once_a_stop_is_asked_for() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, fake) = two_trade_answers_due().await;
+        let stop = crate::shutdown::Shutdown::default();
+        stop.begin();
+        let pass = StableChannelManager::retry_pending_trade_responses_until(mgr.db.as_ref(), &fake, &stop);
+        crate::shutdown::tests::within_real_time(std::time::Duration::from_secs(30), pass).await;
+        assert!(fake.sends.lock().unwrap().is_empty(), "no answer starts once a stop is asked for");
+        assert_eq!(mgr.db.due_trade_responses(StableChannelManager::unix_time_secs(), 32).unwrap().len(), 2, "both wait for the restart");
+    }
+
+    #[tokio::test]
+    async fn the_trade_answer_worker_starts_no_further_answer_once_a_stop_is_asked_for() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, fake) = two_trade_answers_due().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::access::testing::offline_state_before_logins(dir.path(), &crate::access::testing::FakeLdk::new());
+        state.db = Arc::clone(&mgr.db);
+        // The daemon's stop comes while the first answer is on its way.
+        let stopping = state.shutdown.clone();
+        *fake.send_hook.lock().unwrap() = Some(Box::new(move || stopping.begin()));
+        crate::shutdown::tests::within_real_time(std::time::Duration::from_secs(30), crate::trade_response_retry::passes(&state, &fake)).await;
+        assert_eq!(fake.sends.lock().unwrap().len(), 1, "the answer in hand is sent, and no other starts");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_lookup_of_a_trade_answer_on_its_way_and_starts_none() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mgr, fake) = two_trade_answers_due().await;
+        // The first answer goes out and is booked as on its way, and a stop ends that pass.
+        let first = crate::shutdown::Shutdown::default();
+        let stopping = first.clone();
+        *fake.send_hook.lock().unwrap() = Some(Box::new(move || stopping.begin()));
+        let pass = StableChannelManager::retry_pending_trade_responses_until(mgr.db.as_ref(), &fake, &first);
+        crate::shutdown::tests::within_real_time(std::time::Duration::from_secs(30), pass).await;
+        assert_eq!(mgr.db.in_flight_trade_response_payment_ids().unwrap().len(), 1);
+        // After the restart LDK Server doesn't answer the lookup of that answer, and the stop comes during it.
+        fake.payment_lookup_hangs.store(true, Ordering::SeqCst);
+        let lookups = fake.payment_lookups.load(Ordering::SeqCst);
+        let stop = crate::shutdown::Shutdown::default();
+        let stopping = stop.clone();
+        let start = tokio::time::Instant::now();
+        let ((), ()) = tokio::join!(
+            crate::shutdown::tests::within_real_time(
+                std::time::Duration::from_secs(30),
+                StableChannelManager::retry_pending_trade_responses_until(mgr.db.as_ref(), &fake, &stop),
+            ),
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                stopping.begin();
+            },
+        );
+        assert_eq!(start.elapsed(), std::time::Duration::from_millis(10), "the lookup ends at the stop");
+        assert_eq!(fake.payment_lookups.load(Ordering::SeqCst), lookups + 1);
+        assert_eq!(fake.sends.lock().unwrap().len(), 1, "no other answer starts");
+        // A pass that starts after the stop looks nothing up.
+        let pass = StableChannelManager::retry_pending_trade_responses_until(mgr.db.as_ref(), &fake, &stop);
+        crate::shutdown::tests::within_real_time(std::time::Duration::from_secs(30), pass).await;
+        assert_eq!(fake.payment_lookups.load(Ordering::SeqCst), lookups + 1, "no lookup starts once a stop is asked for");
     }
 
     #[tokio::test]
@@ -19545,7 +19978,8 @@ pub(crate) mod tests {
             let (wakes, mut woken) = tokio::sync::mpsc::unbounded_channel();
             let manager = tokio::sync::Mutex::new(mgr);
             let start = tokio::time::Instant::now();
-            let tick = crate::stability_tick::regular_tick(&fake as &dyn LdkServerCalls, &manager, &push, &registrations, &wakes, 80_000.0);
+            let stop = crate::shutdown::Shutdown::default();
+            let tick = crate::stability_tick::regular_tick(&fake as &dyn LdkServerCalls, &manager, &push, &registrations, &wakes, 80_000.0, &stop);
             let wake = async { (woken.recv().await, start.elapsed()) };
             let ((), (wake, woken_after)) = tokio::join!(tick, wake);
             assert_eq!(wake.expect("a wake").len(), 1);
@@ -21273,7 +21707,10 @@ pub(crate) mod tests {
             fake: &'a FakeLdkServer,
             envelope: ldk_server_client::ldk_server_grpc::events::EventEnvelope,
         ) -> impl std::future::Future<Output = (crate::event_loop::DispatchOutcome, std::time::Duration)> + 'a {
-            crate::event_loop::dispatch(envelope, None, manager, db, fake, || async { Ok::<(), rusqlite::Error>(()) })
+            async move {
+                let stop = crate::shutdown::Shutdown::default();
+                crate::event_loop::dispatch(envelope, None, manager, db, fake, &stop, || async { Ok::<(), rusqlite::Error>(()) }).await
+            }
         }
 
         /// Lets `handling` take the lock and finish.
