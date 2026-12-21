@@ -374,13 +374,29 @@ final class SpliceRepository {
         }
     }
 
-    /// Marks the pre-negotiation (NULL-txid) splice row [rowId] failed, or the latest one when
-    /// the row is not known (a negotiation failure after a relaunch). This is an explicit failure
-    /// signal (native call threw, or spliceNegotiationFailed arrived), so it also finalizes an
-    /// `expired` row: once the failure is known the row must become terminal instead of staying
-    /// recoverable. Rows that already carry a txid are left alone: their tx may be on-chain and the
-    /// confirmation monitor still owns them, so a failed native call or a stale negotiation-failure
-    /// replay must not tear them down.
+    /// Undo recordPendingSplice only if no event or LSP splice has claimed this start.
+    func discardSpliceStart(rowId: Int64) throws -> Bool {
+        try rawSQL.inTransaction {
+            let removed = try rawSQL.executeReturningChanges(
+                """
+                DELETE FROM payments
+                WHERE id = ? AND payment_type IN \(SpliceEventRecorder.spliceTypesSQL)
+                  AND status = 'pending' AND txid IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM splice_events WHERE payment_row_id = payments.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM lsp_splices WHERE move_row_id = payments.id AND status = 'negotiated'
+                  )
+                """,
+                params: [.integer(rowId)]
+            )
+            guard removed == 1 else { return false }
+            try rawSQL.execute("DELETE FROM splice_operations WHERE payment_row_id = ?", params: [.integer(rowId)])
+            return true
+        }
+    }
+
+    /// A negotiation failure finalizes even an expired splice. After a relaunch without a row
+    /// id, use the latest pre-negotiation splice. The confirmation monitor owns rows with a txid.
     @discardableResult
     func failPendingSplice(rowId: Int64? = nil) -> Bool {
         do {

@@ -12,6 +12,7 @@ import com.stablechannels.app.push.LspSpliceExpectation
 import com.stablechannels.app.push.StabilityProcessingService
 import com.stablechannels.app.services.DatabaseService
 import com.stablechannels.app.services.LdkBackgroundService
+import com.stablechannels.app.services.NodeService
 import com.stablechannels.app.services.SpliceBroadcastChecker
 import com.stablechannels.app.services.SpliceEventRecorder
 import com.stablechannels.app.util.Constants
@@ -33,8 +34,12 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.lightningdevkit.ldknode.ChannelDetails
 import org.lightningdevkit.ldknode.Event
 import org.lightningdevkit.ldknode.OutPoint
+import org.mockito.Mockito.doThrow
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -551,6 +556,74 @@ class SpliceEventRecoveryTest {
         db.saveChannel(channel, "9", 5.0, 5_000, null)
         handle(state, firstReady)
         assertEquals(5_000L, db.loadChannel("9")!!.backingSats)
+    }
+
+    private fun operationIds(): List<Long> =
+        db.readableDatabase
+            .rawQuery("SELECT payment_row_id FROM splice_operations ORDER BY payment_row_id", null)
+            .use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getLong(0)) } }
+
+    @Test
+    fun rejectedSpliceOutDiscardsOnlyItsOwnPaymentAndOperation() {
+        val state = appState()
+        setChannel(state, "7")
+        state.beginSpliceOut(1_000, "addr", 100_000.0)
+        val other = pending()
+        state.cancelPendingSpliceStart()
+        // A repeated cancellation has no row id and must not guess.
+        state.cancelPendingSpliceStart()
+
+        assertNull(state.pendingSplice)
+        assertFalse(state.isSpliceInFlight)
+        assertEquals(listOf(other), db.getRecentPayments(100).map { it.id })
+        assertEquals("pending", payment(other).status)
+        assertEquals(listOf(other), operationIds())
+    }
+
+    @Test
+    fun rejectedSweepDiscardsPaymentAndOperation() {
+        val state = appState()
+        val target = mock(ChannelDetails::class.java)
+        `when`(target.isChannelReady).thenReturn(true)
+        `when`(target.confirmations).thenReturn(1u)
+        `when`(target.userChannelId).thenReturn("7")
+        `when`(target.channelId).thenReturn(channel)
+        `when`(target.counterpartyNodeId).thenReturn("peer")
+        val node = mock(NodeService::class.java)
+        `when`(node.channels).thenReturn(listOf(target))
+        `when`(node.spendableOnchainSats()).thenReturn(1_000L)
+        doThrow(IllegalStateException("offline")).`when`(node).spliceInWithAll("7", "peer")
+        set(state, "nodeService", node)
+
+        state.sweepToChannel()
+
+        assertEquals("Sweep failed: offline", state.statusMessage.value)
+        assertNull(state.pendingSplice)
+        assertFalse(state.isSpliceInFlight)
+        assertTrue(db.getRecentPayments(100).isEmpty())
+        assertTrue(operationIds().isEmpty())
+    }
+
+    @Test
+    fun rejectedStartPreservesTxidEventAndLspClaims() {
+        val held = pending()
+        assertTrue(SpliceEventRecorder.record(db, negotiated, lspSplice = true) { null })
+        val bound = pending()
+        assertEquals(bound, db.assignPendingSpliceTxid("bound", bound))
+        val claimed = pending()
+        db.writableDatabase.execSQL(
+            """
+            INSERT INTO splice_events (event_key, event_type, user_channel_id, channel_id, payment_row_id)
+            VALUES ('receipt', 'ready', '7', 'channel', ?)
+            """,
+            arrayOf(claimed),
+        )
+
+        for (id in listOf(held, bound, claimed)) {
+            assertFalse(db.discardSpliceStart(id))
+            assertEquals("pending", payment(id).status)
+        }
+        assertEquals(listOf(held, bound, claimed), operationIds())
     }
 
     @Test
