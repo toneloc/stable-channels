@@ -23,6 +23,8 @@ axum             = "0.8"
 axum-server      = { version = "0.7", features = ["tls-rustls"] }
 tokio            = { version = "1", features = ["full"] }
 tower-http       = { version = "0.6", features = ["trace"] }
+# Already built for axum-server; named here for the timer behind the HTTP/1 header read timeout.
+hyper-util       = { version = "0.1", features = ["tokio"] }
 
 # Protobuf wire format
 prost            = "0.11"
@@ -62,3 +64,5 @@ getrandom        = "0.2"
 tempfile         = "3"
 tokio            = { version = "1", features = ["test-util"] }
 tower            = { version = "0.5", features = ["util"] }
+# Already built for hyper; an HTTP/2 client for the stop's tests.
+h2               = "0.4"
