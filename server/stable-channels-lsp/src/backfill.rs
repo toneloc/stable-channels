@@ -299,6 +299,10 @@ async fn reconcile_settlement_outcome(
                 "RECONCILIATION_SETTLEMENT_LOOKUP_FAILED",
                 serde_json::json!({ "payment_id": payment_id, "kind": kind, "error": error.to_string() }),
             );
+            // A refund already marked failed is only re-read in case it landed late, so not hearing about it holds no live events; the next pass asks again.
+            if kind == "refund" && matches!(db.refund_settlement_pending(payment_id), Ok(false)) {
+                return Ok(());
+            }
             return Err(format!("failed to query pending settlement {payment_id}: {error}"));
         },
     };
@@ -643,6 +647,29 @@ mod tests {
         let conn = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
         let outcome = |id: &str| conn.query_row("SELECT outcome FROM settlement_payments WHERE payment_id = ?1", [id], |row| row.get::<_, String>(0)).unwrap();
         assert_eq!((outcome("2-failed-sync"), outcome("3-settled-refund")), ("failed".to_owned(), "succeeded".to_owned()), "the rows after it are settled");
+    }
+
+    #[tokio::test]
+    async fn a_failed_refund_ldk_cannot_answer_for_does_not_hold_live_events() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-unanswered");
+        db.claim_trade_fee_refund("trade-unanswered", 5_000, "02aa", 100, Some(&refund)).unwrap();
+        db.record_trade_fee_refund_payment("trade-unanswered", &refund).unwrap();
+        assert!(db.mark_refund_payment_failed(&refund).unwrap());
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        ldk.payment_lookup_failures.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        stable_channels::audit::enable_test_capture();
+        let result = reconcile_pending_settlement_outcomes(&ldk, &db).await;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        result.expect("a failed refund LDK cannot answer for leaves the pass safe");
+        assert!(rows.iter().any(|(name, data)| name == "RECONCILIATION_SETTLEMENT_LOOKUP_FAILED" && data["payment_id"] == refund.as_str()));
+        assert_eq!(db.list_pending_settlements().unwrap(), vec![(refund.clone(), "refund".to_owned())], "it is read again next pass");
+        assert!(db.retake_failed_trade_fee_refund("trade-unanswered", &refund, &refund, 100, 200).unwrap());
+        let error = reconcile_pending_settlement_outcomes(&ldk, &db).await.expect_err("a refund being resent still holds them");
+        assert!(error.contains(&refund), "{error}");
     }
 
     #[tokio::test]
