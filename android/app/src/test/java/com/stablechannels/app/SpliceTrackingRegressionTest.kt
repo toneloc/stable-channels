@@ -68,7 +68,7 @@ class SpliceTrackingRegressionTest {
         assertEquals("DEFERRED", complete(state, null))
         assertEquals("pending", db.getRecentPayments().single { it.id == rowId }.status)
         assertNull(db.getRecentPayments().single { it.id == rowId }.txid)
-        assertNotEquals("Move confirmed", state.statusMessage.value)
+        assertNotEquals("Move confirmed", state.homeStatus.value.message)
         assertEquals(10.0, db.loadChannel("7")!!.expectedUSD, 0.0)
     }
 
@@ -78,7 +78,7 @@ class SpliceTrackingRegressionTest {
             db.recordPayment(null, "splice_out", "sent", 1_000_000, status = "failed", txid = txid)
         val state = state()
         assertEquals("DEFERRED", complete(state, rowId))
-        assertNotEquals("Move confirmed", state.statusMessage.value)
+        assertNotEquals("Move confirmed", state.homeStatus.value.message)
         assertEquals(10.0, db.loadChannel("7")!!.expectedUSD, 0.0)
     }
 
@@ -92,10 +92,10 @@ class SpliceTrackingRegressionTest {
         )
         assertEquals("DEFERRED", complete(state, rowId))
         assertTrue(db.hasPendingSpliceFor(txid))
-        assertNotEquals("Move confirmed", state.statusMessage.value)
+        assertNotEquals("Move confirmed", state.homeStatus.value.message)
         db.writableDatabase.execSQL("DROP TRIGGER reject_completion")
         assertEquals("COMPLETED", complete(state, rowId))
-        assertEquals("Move confirmed", state.statusMessage.value)
+        assertEquals("Move confirmed", state.homeStatus.value.message)
         assertEquals("COMPLETED", complete(state, rowId))
         assertEquals(9.0, db.loadChannel("7")!!.expectedUSD, 0.0)
     }

@@ -63,7 +63,7 @@ class ChannelOpenCancelReconcileTest {
         // The balance leaves this channel out, and a close that still comes is a repeat.
         assertEquals(mapOf(channelId to funding), store().cancelledOpens())
         assertEquals("42", store().endedUnfundedId)
-        assertEquals(ChannelOpenMessages.CANCELLED, state.statusMessage.value)
+        assertEquals(ChannelOpenMessages.CANCELLED, state.homeStatus.value.message)
     }
 
     @Test
@@ -73,7 +73,7 @@ class ChannelOpenCancelReconcileTest {
         assertNull(store().load())
         assertEquals("42", store().endedUnfundedId)
         assertEquals(emptyMap<String, String>(), store().cancelledOpens())
-        assertEquals(ChannelOpenMessages.NOT_CREATED, state.statusMessage.value)
+        assertEquals(ChannelOpenMessages.NOT_CREATED, state.homeStatus.value.message)
         assertEquals(
             ClosedOpen.UNFUNDED_AGAIN,
             ChannelOpenPolicy.closedOpen(null, store().endedUnfundedId, OpenCandidate("42")),

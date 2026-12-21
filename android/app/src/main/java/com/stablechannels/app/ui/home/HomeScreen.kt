@@ -1,6 +1,7 @@
 package com.stablechannels.app.ui.home
 
 import android.Manifest
+import android.database.sqlite.SQLiteException
 import android.os.Build
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
@@ -75,7 +76,7 @@ fun HomeScreen(
     val hasAuthoritativeBacking by appState.hasAuthoritativeBacking.collectAsState()
     val lastRxTxid by appState.lastReceiveTxid.collectAsState()
     val lastCloseTxid by appState.lastCloseTxid.collectAsState()
-    val statusMessage by appState.statusMessage.collectAsState()
+    val status = appState.homeStatus.collectAsState().value
     val onchainSats by appState.onchainBalanceSats.collectAsState()
     val hasReadyChannel by appState.hasReadyChannel.collectAsState()
     val canMoveToChannel by appState.canMoveToChannel.collectAsState()
@@ -815,11 +816,27 @@ fun HomeScreen(
                 onSell = { showSell = true },
             )
             // Status capsule
-            if (statusMessage.isNotEmpty()) {
+            if (status.message.isNotEmpty()) {
                 StatusCapsule(
-                    message = statusMessage,
+                    message = status.message,
                     onClick = {
-                        val msg = statusMessage.lowercase()
+                        val rowId = status.receiptRowId
+                        if (rowId != null) {
+                            scope.launch {
+                                val receipt =
+                                    withContext(Dispatchers.IO) {
+                                        try {
+                                            appState.databaseService?.getPaymentByRowId(rowId)
+                                        } catch (_: SQLiteException) {
+                                            null
+                                        }
+                                    }
+                                if (receipt == null) appState.dismissStatus(status)
+                                else selectedPayment = receipt
+                            }
+                            return@StatusCapsule
+                        }
+                        val msg = status.message.lowercase()
                         val isTrade =
                             msg.contains("buy") ||
                                 msg.contains("sell") ||
@@ -846,7 +863,7 @@ fun HomeScreen(
                                 }
                             }
                         } else {
-                            appState.setStatus("")
+                            appState.dismissStatus(status)
                         }
                     },
                 )
