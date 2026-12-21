@@ -394,7 +394,13 @@ pub struct TradeFeeRefund {
     pub amount_msat: u64,
     pub counterparty: String,
     pub created_at: i64,
+    /// Its refund payment's settlement row is marked failed: when last checked, LDK held none of it in flight.
+    pub settlement_failed: bool,
 }
+
+/// A refund claim's columns, read by trade_fee_refund_row from `trade_fee_refunds r`.
+const TRADE_FEE_REFUND_COLUMNS: &str = "r.trade_payment_id, r.refund_payment_id, r.amount_msat, r.counterparty, r.created_at,
+     EXISTS (SELECT 1 FROM settlement_payments s WHERE s.payment_id = r.refund_payment_id AND s.kind = 'refund' AND s.outcome = 'failed')";
 
 /// A ledger row the revenue snapshot reads: forward fees and channel funding events.
 #[derive(Debug, Clone, PartialEq)]
@@ -454,7 +460,19 @@ fn trade_fee_refund_row(row: &rusqlite::Row<'_>) -> SqliteResult<TradeFeeRefund>
         amount_msat: row.get::<_, i64>(2)? as u64,
         counterparty: row.get(3)?,
         created_at: row.get(4)?,
+        settlement_failed: row.get(5)?,
     })
+}
+
+/// Labels a refund payment `refund` and waits on it again: a pending or failed row is re-armed, a succeeded one is left alone.
+fn arm_refund_settlement(conn: &Connection, payment_id: &str, now: i64) -> SqliteResult<()> {
+    conn.execute(
+        "INSERT INTO settlement_payments (payment_id, kind, recorded_at) VALUES (?1, 'refund', ?2)
+         ON CONFLICT(payment_id) DO UPDATE SET outcome = 'pending', recorded_at = excluded.recorded_at
+         WHERE settlement_payments.kind = 'refund' AND settlement_payments.outcome IN ('pending', 'failed')",
+        params![payment_id, now],
+    )?;
+    Ok(())
 }
 
 /// An LSP splice-in the operator queued for a channel. The daemon wakes the phone and runs the
@@ -570,6 +588,7 @@ fn queued_splice_row(row: &rusqlite::Row<'_>) -> SqliteResult<QueuedSplice> {
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    refund_outcomes: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
 }
 
 /// Correlation attributes only, NEVER a forwarded-payment identity. Identical
@@ -706,6 +725,7 @@ impl Database {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            refund_outcomes: Arc::default(),
         };
 
         db.init_schema()?;
@@ -718,6 +738,7 @@ impl Database {
         let conn = Connection::open_in_memory()?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            refund_outcomes: Arc::default(),
         };
         db.init_schema()?;
         Ok(db)
@@ -1048,6 +1069,8 @@ impl Database {
              ON inbound_stability_settlements(state, updated_at)",
             [],
         )?;
+        // When the pay-back retry last tried the row, so each retry starts with the rows tried longest ago; ignore the error if the column is there already.
+        let _ = conn.execute("ALTER TABLE inbound_stability_settlements ADD COLUMN last_attempt_at INTEGER", []);
         // The books read the pay-backs pending on one channel under the manager lock, whichever case its id was stored in.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_inbound_stability_settlements_pending_channel
@@ -1349,35 +1372,54 @@ impl Database {
         now: i64,
         refund_payment_id: Option<&str>,
     ) -> SqliteResult<Option<TradeFeeRefund>> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         // The deterministic payment id is written with the claim, before anything is sent, so a
         // crash or ambiguous error afterwards leaves a row that a lookup by that id can resolve.
-        let inserted = conn.execute(
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO trade_fee_refunds (trade_payment_id, amount_msat, counterparty, created_at, refund_payment_id)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![trade_payment_id, amount_msat as i64, counterparty, now, refund_payment_id],
         )?;
         if inserted == 1 {
+            // Labelled and waited on before the send, so its outcome finds the row even if the daemon stops before recording it.
+            if let Some(payment_id) = refund_payment_id {
+                arm_refund_settlement(&tx, payment_id, now)?;
+            }
+            tx.commit()?;
             return Ok(None);
         }
-        conn.query_row(
-            "SELECT trade_payment_id, refund_payment_id, amount_msat, counterparty, created_at
-             FROM trade_fee_refunds WHERE trade_payment_id = ?1",
+        let existing = tx.query_row(
+            &format!("SELECT {TRADE_FEE_REFUND_COLUMNS} FROM trade_fee_refunds r WHERE r.trade_payment_id = ?1"),
             params![trade_payment_id],
             trade_fee_refund_row,
-        )
-        .map(Some)
+        )?;
+        Ok(Some(existing))
     }
 
-    /// Takes over a refund whose keysend failed, only if no one else already did.
-    pub fn retake_failed_trade_fee_refund(&self, trade_payment_id: &str, failed_payment_id: &str, now: i64) -> SqliteResult<bool> {
-        let conn = self.conn.lock().unwrap();
-        let updated = conn.execute(
-            "UPDATE trade_fee_refunds SET refund_payment_id = NULL, created_at = ?3
-             WHERE trade_payment_id = ?1 AND refund_payment_id = ?2",
-            params![trade_payment_id, failed_payment_id, now],
+    /// Takes over a refund whose keysend failed or never reached LDK, to resend it under `resend_payment_id`. Only a caller that saw the claim as it is now wins, so a retake happens once.
+    pub fn retake_failed_trade_fee_refund(
+        &self,
+        trade_payment_id: &str,
+        failed_payment_id: &str,
+        resend_payment_id: &str,
+        seen_created_at: i64,
+        now: i64,
+    ) -> SqliteResult<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        // The claim keeps an id through the resend, so an ambiguous error resolves by lookup; created_at always moves, so a caller holding the old claim loses.
+        let updated = tx.execute(
+            "UPDATE trade_fee_refunds SET refund_payment_id = ?3, created_at = MAX(?5, created_at + 1)
+             WHERE trade_payment_id = ?1 AND refund_payment_id = ?2 AND created_at = ?4",
+            params![trade_payment_id, failed_payment_id, resend_payment_id, seen_created_at, now],
         )?;
-        Ok(updated == 1)
+        if updated != 1 {
+            return Ok(false);
+        }
+        arm_refund_settlement(&tx, resend_payment_id, now)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Records the refund keysend's payment id and labels that payment `refund`.
@@ -1398,13 +1440,66 @@ impl Database {
     /// Drops a claim whose keysend never left, so the operator can try again. Only a claim still
     /// carrying no id or the id this attempt would have used is dropped, never a recorded send.
     pub fn release_trade_fee_refund(&self, trade_payment_id: &str, attempted_payment_id: Option<&str>) -> SqliteResult<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let released = tx.execute(
             "DELETE FROM trade_fee_refunds
              WHERE trade_payment_id = ?1 AND (refund_payment_id IS NULL OR refund_payment_id = ?2)",
             params![trade_payment_id, attempted_payment_id],
         )?;
-        Ok(())
+        if let (1, Some(payment_id)) = (released, attempted_payment_id) {
+            // The claim armed this row before the send; nothing left, so it is no longer waited on.
+            tx.execute(
+                "UPDATE settlement_payments SET outcome = 'failed' WHERE payment_id = ?1 AND kind = 'refund' AND outcome = 'pending'",
+                params![payment_id],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Held while a trade-fee refund under `payment_id` is claimed and sent, and while a failure of it is checked and marked, so no failure is marked while a resend under the same id is on its way; refunds under other ids never wait on it.
+    pub fn refund_outcome(&self, payment_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.refund_outcomes.lock().unwrap();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(payment_id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(payment_id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    /// Whether a refund payment is still waited on, so a failure of it is worth checking with LDK.
+    pub fn refund_settlement_pending(&self, payment_id: &str) -> SqliteResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM settlement_payments WHERE payment_id = ?1 AND kind = 'refund' AND outcome = 'pending'",
+            params![payment_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|row| row.is_some())
+    }
+
+    /// Whether a refund payment is recorded as landed; only a payment the node sent marks it so.
+    pub fn refund_settlement_succeeded(&self, payment_id: &str) -> SqliteResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM settlement_payments WHERE payment_id = ?1 AND kind = 'refund' AND outcome = 'succeeded'",
+            params![payment_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|row| row.is_some())
+    }
+
+    /// Marks a refund LDK reports failed. Its retake re-arms it, and a later success of the same id still settles it.
+    pub fn mark_refund_payment_failed(&self, payment_id: &str) -> SqliteResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE settlement_payments SET outcome = 'failed' WHERE payment_id = ?1 AND kind = 'refund' AND outcome = 'pending'",
+            params![payment_id],
+        )? == 1)
     }
 
     // =========================================================================
@@ -1838,9 +1933,7 @@ impl Database {
 
     pub fn list_trade_fee_refunds(&self) -> SqliteResult<Vec<TradeFeeRefund>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT trade_payment_id, refund_payment_id, amount_msat, counterparty, created_at FROM trade_fee_refunds",
-        )?;
+        let mut stmt = conn.prepare(&format!("SELECT {TRADE_FEE_REFUND_COLUMNS} FROM trade_fee_refunds r"))?;
         let rows = stmt.query_map([], trade_fee_refund_row)?;
         rows.collect()
     }
@@ -5143,6 +5236,7 @@ impl Database {
         rows.map(|row| row.map(|channel_id| channel_id.to_ascii_lowercase())).collect()
     }
 
+    /// Pending pay-backs, by when each was last tried or else registered, never-tried first within a second, so neither rows that keep failing nor a stream of new ones can hold the page.
     pub fn pending_inbound_stability_settlements(
         &self,
         limit: usize,
@@ -5153,7 +5247,7 @@ impl Database {
             "SELECT settlement_id, payment_id, amount_msat, envelope, channel_id
              FROM inbound_stability_settlements
              WHERE state = 'pending'
-             ORDER BY created_at ASC, settlement_id ASC
+             ORDER BY COALESCE(last_attempt_at, created_at) ASC, last_attempt_at IS NOT NULL ASC, created_at ASC, settlement_id ASC
              LIMIT ?1",
         )?;
         let settlements = statement
@@ -5172,6 +5266,19 @@ impl Database {
             })?
             .collect();
         settlements
+    }
+
+    /// Stamps the pay-backs a retry is about to try, so the next retry reads the ones tried longest ago first.
+    pub fn note_inbound_stability_settlement_attempts(&self, settlement_ids: &[String], now: i64) -> SqliteResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for settlement_id in settlement_ids {
+            tx.execute(
+                "UPDATE inbound_stability_settlements SET last_attempt_at = ?2 WHERE settlement_id = ?1",
+                params![settlement_id, now],
+            )?;
+        }
+        tx.commit()
     }
 
     /// Record a stability top-up as on the way without changing the channel's books. Returns false if the payment id was already present.
@@ -5706,14 +5813,16 @@ impl Database {
             tx.commit()?;
             return Ok(false);
         };
-        if outcome != "pending" {
+        // A stale failure of an earlier attempt can land after a refund's retake, so only a refund may still settle from failed.
+        let resent_refund = kind == "refund" && outcome == "failed";
+        if outcome != "pending" && !resent_refund {
             tx.commit()?;
             return Ok(false);
         }
         let updated = tx.execute(
             "UPDATE settlement_payments SET outcome = 'succeeded'
-             WHERE payment_id = ?1 AND outcome = 'pending' AND top_up_sats IS NULL",
-            params![payment_id],
+             WHERE payment_id = ?1 AND outcome = ?2 AND top_up_sats IS NULL",
+            params![payment_id, outcome],
         )?;
         if updated != 1 {
             tx.commit()?;
@@ -5945,6 +6054,19 @@ impl Database {
         rows.collect()
     }
 
+    /// Refunds marked failed whose claim still holds their id, so a resend of it that landed after the failure was marked can still be found.
+    pub fn list_failed_refunds_to_recheck(&self) -> SqliteResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT s.payment_id FROM settlement_payments s
+             WHERE s.kind = 'refund' AND s.outcome = 'failed' AND s.top_up_sats IS NULL
+               AND EXISTS (SELECT 1 FROM trade_fee_refunds r WHERE r.refund_payment_id = s.payment_id)
+             ORDER BY s.recorded_at ASC, s.payment_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect()
+    }
+
     /// Return the stored `user_channel_id` for a payment_id, or None if absent/NULL/not found.
     pub fn get_settlement_channel(&self, payment_id: &str) -> SqliteResult<Option<String>> {
         let conn = self.conn.lock().unwrap();
@@ -6000,7 +6122,7 @@ impl Database {
         Ok(user_channel_id.as_deref().and_then(user_channel_id_value))
     }
 
-    /// Channels with a payment from the LSP whose outcome is not known yet: a SYNC, a top-up sent the old way, a fee refund claimed or sent, or a trade response; rows from before `since` (unix seconds) do not count, so a refund whose failure is never marked stops counting then, and one whose row is marked failed or landed stops counting at once. A refund that lands after either leaves money above the books unexplained, which the check logs as a gap: it fails toward an alarm.
+    /// Channels with a payment from the LSP whose outcome is not known yet: a SYNC, a top-up sent the old way, a fee refund claimed or sent, or a trade response; rows from before `since` (unix seconds) do not count, so a refund whose outcome is never marked stops counting then, and one whose row is marked landed, or failed once LDK holds nothing of it in flight, stops counting at once. A refund that lands after either leaves money above the books unexplained, which the check logs as a gap: it fails toward an alarm.
     pub fn channels_awaiting_lsp_payment(&self, since: i64) -> SqliteResult<HashSet<u128>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(LSP_PAYMENTS_AWAITED_SQL)?;
@@ -6072,11 +6194,11 @@ pub struct LspMoneyPayments {
 /// A payment of money from the LSP to one user channel, as the books read it to tell whether it can still land without them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspMoneyPayment {
-    /// None for a refund claimed with no id: one written before refunds had fixed ids, or retaken and not yet recorded as sent again.
+    /// None for a refund claimed with no id: one written before refunds had fixed ids, or retaken by an older daemon and not yet recorded as sent again.
     pub payment_id: Option<String>,
     /// The trade whose fee a refund returns; None for a top-up an older daemon sent.
     pub trade_payment_id: Option<String>,
-    /// The payment's row outcome, or None for a refund claimed but not recorded as sent; only an older daemon's top-up is decided by it, never a refund.
+    /// The payment's row outcome, or None for a refund an older daemon claimed and had not recorded as sent; only an older daemon's top-up is decided by it, never a refund.
     pub outcome: Option<String>,
     /// When a refund was claimed or last retaken, or a top-up recorded, in unix seconds.
     pub since: i64,
@@ -6203,10 +6325,11 @@ mod tests {
         let existing = db.claim_trade_fee_refund("trade-1", 1_000_000, "02ab", 101, Some("ignored")).unwrap().expect("second claim sees the row");
         assert_eq!(existing.refund_payment_id, None);
         db.record_trade_fee_refund_payment("trade-1", "refund-1").unwrap();
-        assert!(!db.retake_failed_trade_fee_refund("trade-1", "other", 102).unwrap(), "only the recorded payment can be retaken");
-        assert!(db.retake_failed_trade_fee_refund("trade-1", "refund-1", 103).unwrap());
-        assert!(!db.retake_failed_trade_fee_refund("trade-1", "refund-1", 104).unwrap(), "a retake happens once");
-        db.release_trade_fee_refund("trade-1", None).unwrap();
+        assert!(!db.retake_failed_trade_fee_refund("trade-1", "other", "resend-1", 100, 102).unwrap(), "only the recorded payment can be retaken");
+        assert!(db.retake_failed_trade_fee_refund("trade-1", "refund-1", "resend-1", 100, 103).unwrap());
+        assert!(!db.retake_failed_trade_fee_refund("trade-1", "refund-1", "resend-1", 100, 104).unwrap(), "a retake happens once");
+        assert_eq!(db.list_trade_fee_refunds().unwrap()[0].refund_payment_id.as_deref(), Some("resend-1"), "the claim names the resend");
+        db.release_trade_fee_refund("trade-1", Some("resend-1")).unwrap();
         assert!(db.list_trade_fee_refunds().unwrap().is_empty(), "an unsent claim can be released");
         db.claim_trade_fee_refund("trade-2", 5_000, "02cd", 200, Some("expected-2")).unwrap();
         db.release_trade_fee_refund("trade-2", Some("other")).unwrap();
@@ -6218,6 +6341,64 @@ mod tests {
         assert_eq!((rows[0].amount_msat, rows[0].counterparty.as_str(), rows[0].refund_payment_id.as_deref()), (5_000, "02cd", Some("refund-2")));
         let (labels, _) = db.list_settlement_labels_after(0).unwrap();
         assert!(labels.iter().any(|l| l.payment_id == "refund-2" && l.kind == "refund"));
+    }
+
+    fn outcome_of(db: &Database, payment_id: &str) -> Option<String> {
+        db.conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT outcome FROM settlement_payments WHERE payment_id = ?1", params![payment_id], |row| row.get(0))
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn only_the_caller_that_saw_a_refund_claim_as_it_is_retakes_it() {
+        let db = Database::open_in_memory().unwrap();
+        let (_, refund) = crate::trade::trade_fee_refund_preimage("trade-race");
+        db.claim_trade_fee_refund("trade-race", 5_000, "02cd", 100, Some(&refund)).unwrap();
+        assert!(db.retake_failed_trade_fee_refund("trade-race", &refund, &refund, 100, 101).unwrap());
+        assert!(!db.retake_failed_trade_fee_refund("trade-race", &refund, &refund, 100, 102).unwrap(), "a second caller holding the old claim loses");
+        assert_eq!(db.list_trade_fee_refunds().unwrap()[0].created_at, 101);
+        assert!(db.retake_failed_trade_fee_refund("trade-race", &refund, &refund, 101, 101).unwrap(), "a retake in the same second still moves the claim");
+        assert!(!db.retake_failed_trade_fee_refund("trade-race", &refund, &refund, 101, 101).unwrap());
+        assert_eq!(db.list_trade_fee_refunds().unwrap()[0].created_at, 102);
+    }
+
+    #[test]
+    fn a_refund_row_is_armed_before_each_send_and_only_a_refund_settles_after_failing() {
+        let db = Database::open_in_memory().unwrap();
+        let (_, refund) = crate::trade::trade_fee_refund_preimage("trade-armed");
+        assert_eq!(db.claim_trade_fee_refund("trade-armed", 5_000, "02cd", 100, Some(&refund)).unwrap(), None);
+        assert_eq!(outcome_of(&db, &refund).as_deref(), Some("pending"), "the claim labels the refund before the send");
+        assert!(db.refund_settlement_pending(&refund).unwrap());
+        db.release_trade_fee_refund("trade-armed", Some(&refund)).unwrap();
+        assert_eq!(outcome_of(&db, &refund).as_deref(), Some("failed"), "a refused send is not waited on");
+        assert!(!db.refund_settlement_pending(&refund).unwrap());
+        assert!(db.list_pending_settlements().unwrap().is_empty() && db.list_failed_refunds_to_recheck().unwrap().is_empty(), "nor read again once its claim is gone");
+        db.claim_trade_fee_refund("trade-armed", 5_000, "02cd", 200, Some(&refund)).unwrap();
+        assert_eq!(outcome_of(&db, &refund).as_deref(), Some("pending"), "a new claim re-arms it");
+        db.record_trade_fee_refund_payment("trade-armed", &refund).unwrap();
+        assert!(db.mark_refund_payment_failed(&refund).unwrap());
+        assert!(db.list_pending_settlements().unwrap().is_empty(), "the reconnect pass reads only pending rows");
+        assert_eq!(db.list_failed_refunds_to_recheck().unwrap(), vec![refund.clone()], "a failed refund its claim may resend is read again");
+        assert!(db.retake_failed_trade_fee_refund("trade-armed", &refund, &refund, 200, 300).unwrap());
+        assert_eq!(outcome_of(&db, &refund).as_deref(), Some("pending"), "the retake re-arms it before the resend");
+        assert!(db.mark_refund_payment_failed(&refund).unwrap(), "a failure marked before LDK recorded the resend");
+        assert!(db.mark_settlement_succeeded(&refund, Some(5_000), Some(0), Some("outbound")).unwrap(), "the resend's success still settles it");
+        assert!(!db.mark_settlement_succeeded(&refund, Some(5_000), Some(0), Some("outbound")).unwrap(), "once");
+        assert!(!db.mark_refund_payment_failed(&refund).unwrap(), "a success is never undone");
+        db.conn.lock().unwrap().execute("DELETE FROM trade_fee_refunds", []).unwrap();
+        db.claim_trade_fee_refund("trade-armed", 5_000, "02cd", 400, Some(&refund)).unwrap();
+        assert_eq!(outcome_of(&db, &refund).as_deref(), Some("succeeded"), "a succeeded refund is never re-armed");
+        db.record_settlement_with_channel("sync-pay", "sync", "7").unwrap();
+        db.record_settlement("stability-pay", "stability").unwrap();
+        for other in ["sync-pay", "stability-pay"] {
+            assert!(!db.refund_settlement_pending(other).unwrap() && !db.mark_refund_payment_failed(other).unwrap(), "{other} is not a refund");
+        }
+        assert!(db.mark_sync_payment_failed("sync-pay").unwrap());
+        assert!(!db.mark_settlement_succeeded("sync-pay", Some(1), None, Some("outbound")).unwrap());
+        assert_eq!(outcome_of(&db, "sync-pay").as_deref(), Some("failed"), "only a refund settles after it was marked failed");
     }
 
     #[test]
@@ -9355,7 +9536,7 @@ mod tests {
         assert!(db.mark_trade_response_delivered(reply_id, now).unwrap());
         assert!(waiting(&db).is_empty());
 
-        // A failed refund's row stays pending, so it stops counting an hour after it was claimed and sent.
+        // A refund whose outcome is never marked stays pending, so it stops counting an hour after it was claimed and sent.
         let failed_trade = "9e2b5d8a1c4f7b0e3d6a9c2f5e8b1d4a7c0f3e6b9d2a5c8f1e4b7d0a3c6f9e2b";
         let failed_id = "a6d9b2e5f8a1c4d7e0b3a6f9c2d5e8b1a4f7c0d3e6a9b2f5c8e1d4a7b0f3c6e9";
         assert!(db.persist_trade_rejection(failed_trade, "trade-3", "hash", "physical", &refunding.to_string(), "02cd", "quote_expired", now, "{}").unwrap());
@@ -9405,7 +9586,7 @@ mod tests {
             since,
             found_final: false,
         };
-        // A refund claimed a month ago and never recorded as sent, and one claimed with no id, as a retake leaves it.
+        // A refund claimed a month ago whose outcome is not in, its row made by the claim, and one claimed with no id, as an older daemon's retake leaves it.
         let (claimed, unrecorded) = ("3f9a6c1e8b2d7f4a0c5e9b3d1f6a8c2e4b7d0f9a3c6e1b8d5f2a7c4e0b9d6f13", "c4d7e0a3b6f9c2e5a8d1b4f7e0c3a6d9b2e5f8a1c4d7e0b3a6f9c2d5e8b1a4f7");
         let retaken = "9e2b5d8a1c4f7b0e3d6a9c2f5e8b1d4a7c0f3e6b9d2a5c8f1e4b7d0a3c6f9e2b";
         for (trade, id) in [(claimed, Some(unrecorded)), (retaken, None)] {
@@ -9416,7 +9597,7 @@ mod tests {
         let all = |db: &Database, uid: u128| db.lsp_money_payments(uid, i64::MIN, i64::MIN).unwrap().payments;
         let mut found = all(&db, refunding);
         found.sort_by(|a, b| a.trade_payment_id.cmp(&b.trade_payment_id));
-        assert_eq!(found, [payment(Some(unrecorded), Some(claimed), None, long_ago), payment(None, Some(retaken), None, long_ago)], "a decision keyed in hex is the channel's too");
+        assert_eq!(found, [payment(Some(unrecorded), Some(claimed), Some("pending"), long_ago), payment(None, Some(retaken), None, long_ago)], "a decision keyed in hex is the channel's too");
         db.record_trade_fee_refund_payment(claimed, unrecorded).unwrap();
         assert!(db.mark_settlement_succeeded(unrecorded, Some(5_000), None, Some("outbound")).unwrap());
         let landed_refund = all(&db, refunding).into_iter().find(|payment| payment.payment_id.as_deref() == Some(unrecorded));
@@ -9505,7 +9686,7 @@ mod tests {
         assert_eq!((read[&busy].payments.len(), read[&busy].more, read[&busy].payments[0].since), (LSP_MONEY_PAYMENTS_PER_CHANNEL, true, now - 600), "the oldest first");
         assert_eq!((read[&quiet].payments.len(), read[&quiet].more), (1, false), "a busy channel leaves none of another's out");
         // The oldest found final leaves room for the newest.
-        db.note_lsp_payment_final(&id(1_000), now - 600, false, "unknown").unwrap();
+        db.note_lsp_payment_final(&id(1_000), now - 600, true, "unknown").unwrap();
         let read = db.lsp_money_payments_by_channel(0, unknown_until).unwrap();
         assert_eq!((read[&busy].payments.len(), read[&busy].more, read[&busy].payments[0].since), (LSP_MONEY_PAYMENTS_PER_CHANNEL, false, now - 599));
         // A key is read only by a pass whose listing came at or before it.
@@ -9525,7 +9706,7 @@ mod tests {
         claim(limit + 3, &format!("0{quiet}"), now - 300, Some(&id(2_001)));
         let read = |since| db.lsp_money_payments(quiet, since, unknown_until).unwrap().payments.into_iter().map(|payment| payment.payment_id).collect::<Vec<_>>();
         assert!(read(i64::MAX).contains(&Some(id(2_001))), "a refund with no key is read");
-        db.note_lsp_payment_final(&id(2_001), now - 300, false, "unknown").unwrap();
+        db.note_lsp_payment_final(&id(2_001), now - 300, true, "unknown").unwrap();
         assert!(!read(i64::MAX).contains(&Some(id(2_001))), "unless it was found final");
         let refused = BookChange { evidence: id(2_001), ..refused };
         assert_eq!(db.book(&refused).unwrap(), BookOutcome::NotAnchored);
@@ -9579,8 +9760,11 @@ mod tests {
         // A refund found final is left out of the read, so it is not asked about again.
         let found = |db: &Database| db.lsp_money_payments(uid, i64::MIN, i64::MIN).unwrap().payments.into_iter().map(|p| (p.since, p.found_final)).collect::<Vec<_>>();
         assert_eq!(found(&db), [(claimed_at, false)]);
-        // LDK holds no record of a send that never left, with none recorded.
+        // The claim records its send's row, so a note made with none recorded does not hide it.
         db.note_lsp_payment_final(refund_id, claimed_at, false, "unknown").unwrap();
+        assert_eq!(found(&db), [(claimed_at, false)]);
+        // An older daemon's claim has no row until its send is recorded: LDK holds no record of a send that never left, with none recorded.
+        db.conn.lock().unwrap().execute("DELETE FROM settlement_payments WHERE payment_id = ?1", params![refund_id]).unwrap();
         assert!(found(&db).is_empty());
         // A send under the same id recorded since is asked about again.
         db.record_trade_fee_refund_payment(trade, refund_id).unwrap();
@@ -9588,8 +9772,7 @@ mod tests {
         db.note_lsp_payment_final(refund_id, claimed_at, true, "failed").unwrap();
         assert!(found(&db).is_empty());
         // A retake moves the claim, so the resend under the same id is asked about again.
-        assert!(db.retake_failed_trade_fee_refund(trade, refund_id, claimed_at + 60).unwrap());
-        db.record_trade_fee_refund_payment(trade, refund_id).unwrap();
+        assert!(db.retake_failed_trade_fee_refund(trade, refund_id, refund_id, claimed_at, claimed_at + 60).unwrap());
         assert_eq!(found(&db), [(claimed_at + 60, false)]);
         // The note lives apart from main's rows.
         let marked: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM books_lsp_payment_final", [], |row| row.get(0)).unwrap();
@@ -9611,6 +9794,28 @@ mod tests {
         assert_eq!(db.pay_backs_unbooked(None, "CD02", 20).unwrap(), Some((20, 20_000)));
         assert_eq!(db.pay_backs_unbooked(None, "ab01", 19).unwrap(), None, "past the limit the sum is unknown");
         assert_eq!(db.pay_backs_unbooked(None, "ef03", 20).unwrap(), Some((0, 0)));
+    }
+
+    #[test]
+    fn a_pay_back_tried_before_newer_ones_arrived_is_not_kept_off_the_page_by_them() {
+        let db = Database::open_in_memory().unwrap();
+        let insert = |id: &str, created_at: i64| {
+            db.conn.lock().unwrap().execute(
+                "INSERT INTO inbound_stability_settlements (settlement_id, payment_id, amount_msat, direction, envelope, channel_id, state, created_at) VALUES (?1, ?1, 1000, 'inbound', 'e', 'ab01', 'pending', ?2)",
+                params![id, created_at],
+            ).unwrap();
+        };
+        let page = || db.pending_inbound_stability_settlements(32).unwrap().into_iter().map(|s| s.settlement_id).collect::<Vec<_>>();
+        insert("tried", 50);
+        db.note_inbound_stability_settlement_attempts(&["tried".to_owned()], 100).unwrap();
+        for n in 0..32 {
+            insert(&format!("new-{n:02}"), 200 + n);
+        }
+        assert_eq!(page()[0], "tried", "it was last tried before any of them arrived");
+        assert_eq!(page().len(), 32);
+        db.note_inbound_stability_settlement_attempts(&["tried".to_owned()], 300).unwrap();
+        assert!(!page().contains(&"tried".to_owned()), "tried again after they arrived, it waits behind them");
+        assert_eq!(page()[0], "new-00");
     }
 
     #[test]
