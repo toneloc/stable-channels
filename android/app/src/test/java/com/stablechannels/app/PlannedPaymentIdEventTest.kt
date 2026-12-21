@@ -8,6 +8,8 @@ import com.stablechannels.app.models.USD
 import com.stablechannels.app.push.StabilityProcessingService
 import com.stablechannels.app.services.DatabaseService
 import com.stablechannels.app.services.PreparedTrade
+import com.stablechannels.app.services.TradeControlMessage
+import com.stablechannels.app.services.TradeCorrelation
 import com.stablechannels.app.services.TradeProtocol
 import com.stablechannels.app.util.Constants
 import java.io.File
@@ -236,6 +238,84 @@ class PlannedPaymentIdEventTest {
 
         assertEquals("fee_paid", state.pendingTradePayments.value[plannedId]?.status)
         assertEquals("Buy fee paid; awaiting signed result", state.statusMessage.value)
+    }
+
+    private fun trackTrade(trade: PreparedTrade): Pair<AppState, Long> {
+        val row = db.recordPreparedTrade(trade, plannedId)
+        assertTrue(db.attachTradePaymentId(row, plannedId))
+        val state = appState()
+        val pending = db.unresolvedTradePayments().getValue(plannedId)
+        assertTrue(state.addPendingTradePayment(plannedId, pending))
+        return state to row
+    }
+
+    @Test
+    fun lateFeeSuccessKeepsTheConfirmedBuy() {
+        val buy = prepare()
+        val (state, row) = trackTrade(buy)
+        val sync =
+            TradeControlMessage.Sync(
+                channelId = channelId,
+                userChannelId = "7",
+                expectedUsd = buy.newExpectedUsd,
+                backingSats = buy.newBackingSats,
+                syncVersion = 1,
+                correlation = TradeCorrelation(buy.tradeId, plannedId, buy.requestHash),
+            )
+        AppState::class
+            .java
+            .getDeclaredMethod(
+                "processSignedSyncMessage",
+                TradeControlMessage::class.java,
+                String::class.java,
+                Long::class.javaPrimitiveType,
+            )
+            .apply { isAccessible = true }
+            .invoke(state, sync, otherId, TradeProtocol.RESULT_CONTROL_AMOUNT_MSAT)
+        assertEquals("Buy confirmed", state.statusMessage.value)
+
+        handle(state, success(plannedId))
+
+        assertEquals("Buy confirmed", state.statusMessage.value)
+        assertEquals("accepted" to plannedId, tradeRow(row))
+        assertTrue(state.pendingTradePayments.value.isEmpty())
+        assertTrue(state.tradeOutcomes.value.getValue(plannedId).accepted)
+    }
+
+    @Test
+    fun lateFeeSuccessPicksUpARejectionRecordedInTheBackground() {
+        val sell = prepare("sell")
+        val (state, row) = trackTrade(sell)
+        state.setStatus("Syncing wallet...")
+        db.applyTradeRejection(
+            TradeControlMessage.Rejected(
+                channelId = channelId,
+                correlation = TradeCorrelation(sell.tradeId, plannedId, sell.requestHash),
+                reasonCode = "quote_deviation",
+                decidedAt = System.currentTimeMillis() / 1000,
+            )
+        )
+        assertEquals("rejected" to plannedId, tradeRow(row))
+
+        handle(state, success(plannedId))
+
+        assertEquals("Syncing wallet...", state.statusMessage.value)
+        assertTrue(state.pendingTradePayments.value.isEmpty())
+        assertEquals(db.terminalTradeOutcome(plannedId), state.tradeOutcomes.value[plannedId])
+    }
+
+    @Test
+    fun repeatedFeeSuccessDoesNotReplaceANewerMessage() {
+        db.recordPreparedTrade(prepare("sell"), plannedId)
+        val state = appState()
+        handle(state, success(plannedId))
+        assertEquals("Sell fee paid; awaiting signed result", state.statusMessage.value)
+        state.setStatus("Syncing wallet...")
+
+        handle(state, success(plannedId))
+
+        assertEquals("Syncing wallet...", state.statusMessage.value)
+        assertEquals("fee_paid", state.pendingTradePayments.value.getValue(plannedId).status)
     }
 
     @Test
