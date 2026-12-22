@@ -2211,7 +2211,7 @@ impl StableChannelManager {
         Ok(CutChannel { index, uid, row })
     }
 
-    /// What "not a spend" would give back right now, or why it would be refused: the target was set again since the cut, a top-up is not settled, the node cannot be read, or under one cent of the cut can come from the user's own balance outside stable.
+    /// What "not a spend" would give back right now, or why it would be refused: the target was set again since the cut, a top-up is not settled, the node cannot be read, it lists no inbound capacity and so hides the balance under the channel reserve, or under one cent of the cut can come from the user's own balance outside stable.
     fn give_back_now(&self, cut: &stable_channels::db::OpenStableCut, channel: &CutChannel, listed: Option<&[Channel]>, btc_price: f64) -> Result<CutGiveBack, CutRefusal> {
         let listed_channel = listed.and_then(|channels| channels.iter().find(|c| parse_user_channel_id(&c.user_channel_id) == Some(channel.uid)));
         // Every id the channel's rows may be filed under: its own, the cut's, the saved row's and the node's.
@@ -2252,6 +2252,10 @@ impl StableChannelManager {
             }
         };
         let c = listed_channel.ok_or(CutRefusal::NodeUnavailable)?;
+        // With no inbound capacity the node shows the reserve for any balance at or under it: a ceiling on the user's sats, and nothing is given back from a ceiling.
+        if c.inbound_capacity_msat == 0 {
+            return Err(CutRefusal::NotCovered);
+        }
         let (lsp_sats, live_sats) = channel_peer_balances(c);
         let (sats, usd) = cut_give_back(cut, live_sats.saturating_sub(released_sats), channel.row.backing_sats, channel.row.expected_usd, btc_price);
         // A wallet reads a target of under one cent as none, so a give-back worth less, or of no sats, is not made and the cut stays open.
@@ -22647,6 +22651,7 @@ pub(crate) mod tests {
                 self.value_sats * 1000 - self.user_msat - self.held.iter().map(|held| held.0).sum::<u64>()
             }
 
+            /// The sats really in the user's balance, whatever the node lists for it.
             fn user_sats(&self) -> u64 {
                 self.user_msat / 1000
             }
@@ -22658,7 +22663,8 @@ pub(crate) mod tests {
             fn listed(&self) -> GrpcChannel {
                 let mut channel = make_channel(self.id, &self.uid.to_string(), COUNTERPARTY_HEX, self.value_sats, self.lsp_msat(), self.usable);
                 channel.counterparty_unspendable_punishment_reserve = self.reserve_sats;
-                channel.inbound_capacity_msat = self.user_msat - self.reserve_sats * 1000;
+                // A balance at or under the reserve is listed with no inbound capacity, as the node lists it: the reserve is then all its figures show.
+                channel.inbound_capacity_msat = self.user_msat.saturating_sub(self.reserve_sats * 1000);
                 channel
             }
         }
@@ -22820,6 +22826,16 @@ pub(crate) mod tests {
                         ROUTE_NODE.to_owned(), COUNTERPARTY_HEX.to_owned(), msat, Some(0), None, counted, &self.fake, self.price,
                     )
                     .await;
+            }
+
+            /// The LSP splices `sats` of its own into the channel under the funding `funding`; once it locks, the node keeps 1% of the larger channel back from the user.
+            async fn lsp_splices_in(&mut self, uid: u128, sats: u64, funding: String) {
+                let chan = self.chan(uid);
+                chan.value_sats += sats;
+                chan.reserve_sats = chan.value_sats / 100;
+                let channel_id = chan.id;
+                self.show();
+                self.mgr.handle_channel_ready(channel_id.to_owned(), uid.to_string(), Some(funding), &self.fake, self.price).await;
             }
 
             /// Whether main's trade rules accept a fresh, correctly paid request for `wanted` on the saved books and the listed balance.
@@ -23830,6 +23846,126 @@ pub(crate) mod tests {
             assert!(rig.review(cut, CutChoice::Spend).await.ok());
         }
 
+        /// A $100 channel on 100,000 of the user's 120,000 sats, cut by 40,000 sats and $40 for a payment of 60,000 that no tick saw listed and that then went through; the LSP then splices in 6,000,000 sats, and the node keeps 80,000 back from a user who holds 60,000.
+        async fn rig_with_a_cut_under_the_reserve() -> (Rig, i64) {
+            let mut chan = Chan::new(CHAN_A, UID_A, 2_000_000, 120_000);
+            chan.reserve_sats = 20_000;
+            let mut rig = Rig::new(vec![chan], 100_000.0);
+            rig.make_stable(CHAN_A, 100.0).await;
+            rig.hold(UID_A, 60_000, false);
+            rig.ticks(2).await;
+            let cuts = rig.cuts();
+            assert_eq!(cuts.iter().map(|cut| cut.sats_deducted).collect::<Vec<_>>(), [40_000]);
+            // The payment goes through: its 60,000 sats are spent for good.
+            rig.chan(UID_A).held.clear();
+            rig.lsp_splices_in(UID_A, 6_000_000, format!("{}:0", fresh_hex_id())).await;
+            rig.tick().await;
+            let (target, backing, _) = rig.saved(UID_A);
+            assert_eq!((target, backing), (60.0, 60_000), "the balance check reads the reserve as the balance, and cuts nothing");
+            assert_eq!((rig.chan(UID_A).user_sats(), rig.chan(UID_A).reserve_sats), (60_000, 80_000));
+            (rig, cuts[0].id)
+        }
+
+        /// The channel a cut left without backing at `cut_price`, after the user spent all but 30,000 of the sats that came back and the LSP spliced 3,000,000 sats in: the node keeps 50,000 back from the user.
+        async fn rig_emptied_by_a_cut_under_the_reserve(cut_price: f64) -> (Rig, i64) {
+            let (mut rig, cut) = rig_emptied_by_a_cut(cut_price).await;
+            rig.spend(UID_A, 970_000, true).await;
+            rig.lsp_splices_in(UID_A, 3_000_000, format!("{}:0", fresh_hex_id())).await;
+            rig.tick().await;
+            let (target, backing, _) = rig.saved(UID_A);
+            assert!(target < 0.01 && backing == 0, "target {target} on {backing} sats");
+            assert_eq!((rig.chan(UID_A).user_sats(), rig.chan(UID_A).reserve_sats), (30_000, 50_000));
+            (rig, cut)
+        }
+
+        /// While the node lists no inbound capacity for the channel: the list offers no give-back, "not a spend" is refused and stores nothing, and the cut stays open.
+        async fn assert_nothing_is_given_back_from_the_reserve(rig: &mut Rig, cut: i64) {
+            let listed = rig.fake.channels.lock().unwrap()[0].clone();
+            assert_eq!((listed.inbound_capacity_msat, listed.counterparty_unspendable_punishment_reserve), (0, rig.chan(UID_A).reserve_sats), "all the node lists of the balance is the reserve");
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, Some(CutRefusal::NotCovered), 0, 0.0));
+            let before = rig.snapshot();
+            let outcome = rig.review(cut, CutChoice::NotASpend).await;
+            assert_eq!((outcome.refusal, outcome.given_back_sats), (Some(CutRefusal::NotCovered), 0), "{}", outcome.status);
+            // The list's reason and the refusal are worded as any give-back of under one cent is: nothing can come out of a balance the node does not show.
+            let under_one_cent = "Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back";
+            assert_eq!((entry.give_back_refusal.map(CutRefusal::status), outcome.status.as_str()), (Some(under_one_cent), under_one_cent));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert_eq!(rig.cuts().iter().map(|open| open.id).collect::<Vec<_>>(), [cut], "the cut stays open");
+        }
+
+        #[tokio::test]
+        async fn a_balance_under_the_channel_reserve_gives_nothing_back_until_the_node_lists_it_again() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_under_the_reserve().await;
+            // The node lists 80,000 sats for the user's 60,000, every one of which is stable: the 20,000 between are not there to give back.
+            assert_nothing_is_given_back_from_the_reserve(&mut rig, cut).await;
+            // 30,000 sats arrive: the user's 90,000 stand above the reserve, the node lists them, and the 30,000 outside stable go back of the 40,000 that were cut.
+            rig.receive(UID_A, 30_000).await;
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, None, 30_000));
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 30_000, 30.0);
+            assert_saved(&rig, UID_A, 90.0, 90_000, 0);
+            assert_eq!(rig.chan(UID_A).user_sats(), 90_000, "backing is the sats really there, and no more");
+            assert!(rig.cuts().is_empty(), "the cut is closed");
+            // The balance check finds nothing to cut again.
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 90.0, 90_000, 0);
+            assert!(rig.cuts().is_empty());
+            rig.check_reviews(&BTreeSet::from([cut]));
+        }
+
+        #[tokio::test]
+        async fn a_channel_with_no_target_left_is_given_nothing_from_a_reserve_its_balance_sits_under() {
+            let _guard = guard();
+            // The cut left no target at $100,000, and half a cent of one at $99,999.50.
+            for cut_price in [100_000.0, 99_999.5] {
+                let (mut rig, cut) = rig_emptied_by_a_cut_under_the_reserve(cut_price).await;
+                let (left, ..) = rig.saved(UID_A);
+                // With no target the whole balance counts as outside stable: the node lists 50,000 sats for the user's 30,000.
+                assert_nothing_is_given_back_from_the_reserve(&mut rig, cut).await;
+                // 40,000 sats arrive: the node lists the user's 70,000, and they are all that goes back of the 1,000,000 that were cut.
+                rig.receive(UID_A, 40_000).await;
+                let usd = 70_000.0 / SATS * cut_price;
+                assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 70_000, usd);
+                assert_saved(&rig, UID_A, left + usd, 70_000, 0);
+                assert_eq!(rig.chan(UID_A).user_sats(), 70_000, "{cut_price}: backing is the sats really there, and no more");
+                rig.check_reviews(&BTreeSet::from([cut]));
+            }
+        }
+
+        #[tokio::test]
+        async fn a_balance_exactly_at_the_reserve_is_listed_as_one_under_it_and_gives_nothing_back_until_it_is_above() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_emptied_by_a_cut_under_the_reserve(100_000.0).await;
+            // 20,000 sats arrive: the user holds the 50,000 of the reserve to the sat, and the node lists them as it lists any balance under it.
+            rig.receive(UID_A, 20_000).await;
+            assert_eq!((rig.chan(UID_A).user_sats(), rig.chan(UID_A).reserve_sats), (50_000, 50_000));
+            assert_nothing_is_given_back_from_the_reserve(&mut rig, cut).await;
+            // One sat more, and the node lists the balance itself.
+            rig.receive(UID_A, 1).await;
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 50_001, 50.001);
+            assert_saved(&rig, UID_A, 50.001, 50_001, 0);
+        }
+
+        #[tokio::test]
+        async fn a_cut_can_be_confirmed_as_the_users_spend_while_the_reserve_hides_the_balance() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_under_the_reserve().await;
+            let saved = rig.saved(UID_A);
+            let outcome = rig.review(cut, CutChoice::Spend).await;
+            assert!(outcome.ok(), "{}", outcome.status);
+            assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
+            assert!(rig.cuts().is_empty(), "the cut is closed");
+            drop(rig);
+            let (mut rig, cut) = rig_emptied_by_a_cut_under_the_reserve(100_000.0).await;
+            let saved = rig.saved(UID_A);
+            let outcome = rig.review(cut, CutChoice::Spend).await;
+            assert!(outcome.ok(), "{}", outcome.status);
+            assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
+            assert!(rig.cuts().is_empty(), "the cut is closed");
+        }
+
         #[tokio::test]
         async fn the_next_ticks_top_up_is_the_same_before_and_after_a_give_back() {
             let _guard = guard();
@@ -24113,6 +24249,10 @@ pub(crate) mod tests {
             cuts_under_one_cent: usize,
             /// Give-backs refused although sats were on hand for them, because those were worth under one cent.
             refused_under_one_cent: usize,
+            /// Give-backs refused only because the node listed no inbound capacity: its figure for the balance, the reserve, would have covered one.
+            refused_for_a_hidden_reserve: usize,
+            /// Those of them that would have left backing above the sats the user really holds.
+            refused_above_the_real_balance: usize,
         }
 
         /// When the node reports a spend the user made through the LSP.
@@ -24170,9 +24310,12 @@ pub(crate) mod tests {
                 self.rig.mgr.handle_channel_ready(CHAN_B.to_owned(), UID_B.to_string(), Some(funding), &self.rig.fake, self.rig.price).await;
             }
 
-            /// Sats a give-back of `cut` would take at `price` were there no floor of one cent.
+            /// Sats a give-back of `cut` would take at `price` were there no floor of one cent: none while the node lists no inbound capacity, where the hidden reserve is what refuses it.
             fn sats_on_hand_for(&self, cut: &OpenStableCut, price: f64) -> u64 {
                 let Some(chan) = self.rig.chans.iter().find(|chan| chan.uid.to_string() == cut.user_channel_id) else { return 0 };
+                if chan.listed().inbound_capacity_msat == 0 {
+                    return 0;
+                }
                 let (target, backing, _) = self.rig.saved(chan.uid);
                 let released = self.rig.mgr.db.released_top_up_sats(&[cut.user_channel_id.as_str(), cut.channel_id.as_str(), chan.id]).unwrap();
                 cut_give_back(cut, chan.user_sats().saturating_sub(released), backing, target, price).0
@@ -24194,7 +24337,8 @@ pub(crate) mod tests {
                     35..=36 => self.spend(Reported::Later).await,
                     37..=38 => self.report_a_spend().await,
                     39..=40 => self.hold(true),
-                    41..=50 => self.hold(false),
+                    41..=49 => self.hold(false),
+                    50 => self.lsp_splices_in().await,
                     51..=60 => self.resolve_a_held_payment().await,
                     61..=64 => self.receive().await,
                     65..=69 => self.move_price(),
@@ -24446,6 +24590,50 @@ pub(crate) mod tests {
                 self.rig.mgr.handle_channel_ready(chan.id.to_owned(), chan.uid.to_string(), Some(funding), &self.rig.fake, self.rig.price).await;
             }
 
+            /// The LSP splices sats of its own into a channel, and the node keeps 1% of the larger channel back from the user: now and then more than the user holds there.
+            async fn lsp_splices_in(&mut self) {
+                let Some(index) = self.pick_channel() else { return };
+                let sats = self.rng.between(1_000_000, 20_000_000);
+                let funding = format!("{}:{}", self.rng.hex_id(), self.rng.below(2));
+                let uid = self.rig.chans[index].uid;
+                self.rig.lsp_splices_in(uid, sats, funding).await;
+            }
+
+            /// Every sequence ends under the reserve: the user spends all the node lets them, two ticks cut the stable part of it, the LSP splices sats in, and an operator answers every open cut "not a spend".
+            async fn end_under_the_reserve(&mut self, tally: &mut Tally) {
+                // No top-up is left on its way, and the node reports balances, so that the ticks can tell the spends.
+                while self.one_top_up_outcome().await {}
+                self.rig.fake.balances_fail.store(false, Ordering::SeqCst);
+                for index in 0..self.rig.chans.len() {
+                    let (uid, spendable) = (self.rig.chans[index].uid, self.rig.chans[index].spendable_sats());
+                    self.rig.spend(uid, spendable, false).await;
+                }
+                self.rig.ticks(2).await;
+                for index in 0..self.rig.chans.len() {
+                    let uid = self.rig.chans[index].uid;
+                    let (sats, funding) = (self.rng.between(1_000_000, 5_000_000), format!("{}:{}", self.rng.hex_id(), self.rng.below(2)));
+                    self.rig.lsp_splices_in(uid, sats, funding).await;
+                    for cut in self.rig.cuts().into_iter().filter(|cut| cut.user_channel_id == uid.to_string()) {
+                        self.review_cut(cut, CutChoice::NotASpend, tally).await;
+                    }
+                }
+            }
+
+            /// Counts a give-back refused as not covered while the node listed no inbound capacity, when its figure for the balance would have covered one.
+            fn note_a_hidden_reserve(&self, cut: &OpenStableCut, price: f64, tally: &mut Tally) {
+                let Some(chan) = self.rig.chans.iter().find(|chan| chan.uid.to_string() == cut.user_channel_id) else { return };
+                if chan.listed().inbound_capacity_msat > 0 {
+                    return;
+                }
+                let (target, backing, _) = self.rig.saved(chan.uid);
+                let released = self.rig.mgr.db.released_top_up_sats(&[cut.user_channel_id.as_str(), chan.id]).unwrap();
+                // What the same arithmetic gives back from the reserve, the node's only figure for a balance at or under it: a give-back only if it is worth one cent or more.
+                let (sats, usd) = cut_give_back(cut, chan.reserve_sats.saturating_sub(released), backing, target, price);
+                let given = stable_channels::stable::at_least_one_cent(usd);
+                tally.refused_for_a_hidden_reserve += usize::from(given);
+                tally.refused_above_the_real_balance += usize::from(given && backing + sats > chan.user_sats());
+            }
+
             /// An operator edits the channel: a new target, no target, or only a note.
             async fn edit(&mut self) {
                 let Some(index) = self.pick_channel() else { return };
@@ -24503,6 +24691,12 @@ pub(crate) mod tests {
                 // Mostly a cut of a channel that is still open; the others can only ever be refused.
                 let live: Vec<&OpenStableCut> = open.iter().filter(|cut| self.rig.chans.iter().any(|chan| chan.uid.to_string() == cut.user_channel_id)).collect();
                 let cut = if live.is_empty() || self.rng.chance(10) { open[self.rng.below(open.len() as u64) as usize].clone() } else { live[self.rng.below(live.len() as u64) as usize].clone() };
+                self.review_cut(cut, choice, tally).await;
+            }
+
+            /// One answer to an open cut, held against what the list says it will do and against the channel as it really is.
+            async fn review_cut(&mut self, cut: OpenStableCut, choice: CutChoice, tally: &mut Tally) {
+                let seed = self.seed;
                 let context = format!("seed {seed}, cut {} on {}, {choice:?}", cut.id, cut.channel_id);
                 // Now and then a few sats have just reached the user: on a balance with nothing outside the stable part they are worth under one cent.
                 let few_sats = self.rng.between(1, 8);
@@ -24551,6 +24745,9 @@ pub(crate) mod tests {
                         assert_eq!(after, before, "{context}: a refused review changed something");
                         *tally.refused.entry(format!("{refusal:?}")).or_default() += 1;
                         tally.refused_under_one_cent += usize::from(refusal == CutRefusal::NotCovered && self.sats_on_hand_for(&cut, price) > 0);
+                        if choice == CutChoice::NotASpend && refusal == CutRefusal::NotCovered {
+                            self.note_a_hidden_reserve(&cut, price, tally);
+                        }
                         return;
                     }
                     Ok(given) => given,
@@ -24559,7 +24756,8 @@ pub(crate) mod tests {
                 assert_eq!((outcome.given_back_sats, outcome.given_back_usd), (sats, usd), "{context}");
                 assert!(self.reviewed.insert(cut.id), "{context}: reviewed twice");
                 let uid = parse_user_channel_id(&cut.user_channel_id).unwrap();
-                let live_sats = self.rig.chans.iter().find(|chan| chan.uid == uid).expect("a reviewed cut's channel is open").user_sats();
+                // The sats really in the user's balance, not the node's figure for them, which stands above them while its reserve hides them.
+                let real_sats = self.rig.chans.iter().find(|chan| chan.uid == uid).expect("a reviewed cut's channel is open").user_sats();
                 let (target, backing, native) = self.rig.saved(uid);
                 assert_eq!(self.rig.in_memory(uid), (target, backing), "{context}: the manager and the saved row disagree");
                 assert_eq!((outcome.new_expected_usd, outcome.new_backing_sats), (target, backing), "{context}");
@@ -24573,10 +24771,10 @@ pub(crate) mod tests {
                     return;
                 }
                 assert!(sats > 0, "{context}: a give-back of nothing was stored");
-                assert!(backing <= live_sats, "{context}: backing {backing} is above the user's {live_sats} sats");
+                assert!(backing <= real_sats, "{context}: backing {backing} is above the {real_sats} sats the user really holds");
                 let to_book = self.rig.claimed_and_not_booked(uid);
-                assert!(backing + to_book <= live_sats, "{context}: once the {to_book} sats of a claimed top-up are booked, backing {backing} passes the user's {live_sats} sats");
-                assert_eq!(native, live_sats - backing, "{context}");
+                assert!(backing + to_book <= real_sats, "{context}: once the {to_book} sats of a claimed top-up are booked, backing {backing} passes the {real_sats} sats the user really holds");
+                assert_eq!(native, real_sats - backing, "{context}");
                 assert!(self.rig.mgr.startup_sync_pending.contains(&uid), "{context}: no SYNC is queued");
                 let pays_before = pays_before.expect("read before a give-back");
                 let pays_after = self.rig.next_tick_pays().await;
@@ -24597,6 +24795,8 @@ pub(crate) mod tests {
                 sequence.step(tally).await;
                 sequence.rig.check_reviews(&sequence.reviewed);
             }
+            sequence.end_under_the_reserve(tally).await;
+            sequence.rig.check_reviews(&sequence.reviewed);
             let rows = sequence.rig.details("BACKSTOP_STABLE_DEDUCTED");
             for row in &rows {
                 // Every cut has its row; only one that took a cent or more is marked for review.
@@ -24623,14 +24823,17 @@ pub(crate) mod tests {
                 review_sequence(seed, SEQUENCE_STEPS, &mut tally).await;
             }
             eprintln!(
-                "cut review: {sequences} sequences of {SEQUENCE_STEPS} steps from seed {first_seed} in {:?}: {} steps, {} cuts, {} given back ({} in part), {} confirmed, {} replays, refused {:?}, {} of {} trades accepted, top-ups due before a give-back {} and after {}, wakes due before {}, {} given back as the price changed, {} cuts under one cent, {} give-backs refused under one cent",
+                "cut review: {sequences} sequences of {SEQUENCE_STEPS} steps from seed {first_seed} in {:?}: {} steps, {} cuts, {} given back ({} in part), {} confirmed, {} replays, refused {:?}, {} of {} trades accepted, top-ups due before a give-back {} and after {}, wakes due before {}, {} given back as the price changed, {} cuts under one cent, {} give-backs refused under one cent, {} give-backs refused for a hidden reserve ({} of them above the real balance)",
                 started.elapsed(), tally.steps, tally.cuts, tally.given_back, tally.given_back_in_part, tally.confirmed, tally.replays, tally.refused, tally.trades_accepted, tally.trades,
                 tally.top_ups_due_before, tally.top_ups_compared, tally.wakes_due_before, tally.given_back_as_the_price_changed, tally.cuts_under_one_cent, tally.refused_under_one_cent,
+                tally.refused_for_a_hidden_reserve, tally.refused_above_the_real_balance,
             );
             // A batch that never cut, gave back, confirmed, refused or replayed proved nothing.
             assert!(tally.cuts > 0 && tally.given_back > 0 && tally.given_back_in_part > 0 && tally.confirmed > 0 && tally.replays > 0 && tally.refused.len() >= 5, "{tally:?}");
             assert!(tally.trades_accepted > 0 && tally.top_ups_compared > 0 && tally.refused.contains_key("TopUpPending") && tally.given_back_as_the_price_changed > 0, "{tally:?}");
             assert!(tally.cuts_under_one_cent > 0 && tally.refused_under_one_cent > 0, "{tally:?}");
+            // Nor did one that never refused a give-back the node's reserve figure would have carried above the user's real balance.
+            assert!(tally.refused_above_the_real_balance > 0, "{tally:?}");
         }
     }
 }
