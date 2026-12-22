@@ -1617,6 +1617,11 @@ class AppState {
             cancelBackgroundStop()
             return
         }
+        // A restore would wipe the wallet this start opens, so the start waits for the running flow to end.
+        guard nodeService.isRunning || !nodeFlowInProgress else {
+            pendingOnlineRetry = true
+            return
+        }
         nodeFlows.begin()
         defer { finishNodeFlow() }
         // Reload only while holding the wallet dir: the NSE writes the books until then, and the

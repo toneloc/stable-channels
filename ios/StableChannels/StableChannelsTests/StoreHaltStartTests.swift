@@ -1,3 +1,4 @@
+import LDKNode
 import XCTest
 @testable import StableChannels
 
@@ -90,6 +91,40 @@ final class StoreHaltRestoreTests: XCTestCase {
         )
     }
 
+    /// Coming back to the app during the check must not start the old node either; the start waits for the flow to end.
+    func testForegroundDuringTheRestoreCheck_startsNoNode() async throws {
+        let node = try CountingNodeService(dataDir: makeTemporaryDirectory())
+        let appState = AppState(nodeService: node, networkMonitor: MockNetworkMonitor(initialStatus: .online))
+        appState.phase = .wallet
+        ChannelExistsURLProtocol.answer = #"{"exists":true}"#
+        ChannelExistsURLProtocol.onRequest = {
+            let foregrounded = DispatchSemaphore(value: 0)
+            Task { @MainActor in
+                await appState.restartNodeFromForeground()
+                node.startsWhileAsking = node.startCount
+                foregrounded.signal()
+            }
+            _ = foregrounded.wait(timeout: .now() + 10)
+        }
+
+        do {
+            try await appState.restoreWalletFromMnemonic(Self.words)
+            XCTFail("The guard must stop the restore")
+        } catch let error as AppState.WalletRestoreError {
+            XCTAssertEqual(error, .activeChannelDetected)
+        }
+
+        XCTAssertEqual(node.startsWhileAsking, 0, "The restore would wipe the wallet this start opens")
+        // The restore was stopped, so the deferred start brings the old wallet's node back.
+        let deadline = Date().addingTimeInterval(10)
+        while node.startCount == 0, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(node.startCount, 1)
+        appState.nodeStartup.reset()
+        NodeDirLock.shared.release()
+    }
+
     private func assertGuardKeepsHaltScreen(
         answer: String?,
         expected: AppState.WalletRestoreError,
@@ -125,6 +160,22 @@ final class StoreHaltRestoreTests: XCTestCase {
         XCTAssertEqual(appState.phase, startPhase)
         XCTAssertFalse(appState.isSyncing)
         XCTAssertFalse(appState.isNodeFlowInProgress)
+    }
+}
+
+/// Counts starts and cancels each one, so no real node runs.
+private final class CountingNodeService: NodeService {
+    private(set) var startCount = 0
+    var startsWhileAsking: Int?
+
+    override func start(
+        network _: Network,
+        esploraURL _: String,
+        mnemonic _: String,
+        lspConfig _: LSPConfig
+    ) async throws {
+        startCount += 1
+        throw CancellationError()
     }
 }
 
