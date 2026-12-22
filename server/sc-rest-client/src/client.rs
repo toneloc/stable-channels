@@ -43,14 +43,16 @@ use ldk_server_grpc::error::{ErrorCode, ErrorResponse};
 use sc_protos::stable::{
 	CancelQueuedSpliceRequest, CancelQueuedSpliceResponse, EditStableChannelRequest,
 	EditStableChannelResponse, GetPriceRequest, GetPriceResponse, ListChannelLedgerEventsRequest,
-	ListChannelLedgerEventsResponse, ListQueuedSplicesRequest, ListQueuedSplicesResponse,
+	ListChannelLedgerEventsResponse, ListOpenStableCutsRequest, ListOpenStableCutsResponse,
+	ListQueuedSplicesRequest, ListQueuedSplicesResponse,
 	ListSettlementPaymentsRequest, ListSettlementPaymentsResponse, ListStableChannelsRequest,
 	ListStableChannelsResponse, LogRequest, LogResponse, QueueSpliceInRequest,
 	QueueSpliceInResponse, ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse,
+	ReviewStableCutRequest, ReviewStableCutResponse,
 	AUDIT_LOG_PATH, CANCEL_QUEUED_SPLICE_PATH, EDIT_STABLE_CHANNEL_PATH, GET_PRICE_PATH,
-	LDK_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH, LIST_QUEUED_SPLICES_PATH,
-	LIST_SETTLEMENT_PAYMENTS_PATH, LIST_STABLE_CHANNELS_PATH, QUEUE_SPLICE_IN_PATH,
-	RELEASE_STABILITY_PAYMENT_PATH,
+	LDK_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH, LIST_OPEN_STABLE_CUTS_PATH,
+	LIST_QUEUED_SPLICES_PATH, LIST_SETTLEMENT_PAYMENTS_PATH, LIST_STABLE_CHANNELS_PATH,
+	QUEUE_SPLICE_IN_PATH, RELEASE_STABILITY_PAYMENT_PATH, REVIEW_STABLE_CUT_PATH,
 };
 use sc_protos::access::{
 	session_header, session_mac, CreateTokenRequest, CreateTokenResponse, ListTokensRequest,
@@ -650,6 +652,20 @@ impl LspRestClient {
 		&self, request: CancelQueuedSpliceRequest,
 	) -> Result<CancelQueuedSpliceResponse, LspRestError> {
 		self.post_request(&request, CANCEL_QUEUED_SPLICE_PATH).await
+	}
+
+	/// Balance-check cuts no review has closed, with what giving each back would move now.
+	pub async fn list_open_stable_cuts(
+		&self, request: ListOpenStableCutsRequest,
+	) -> Result<ListOpenStableCutsResponse, LspRestError> {
+		self.post_request(&request, LIST_OPEN_STABLE_CUTS_PATH).await
+	}
+
+	/// Confirms one balance-check cut, or gives it back from the user's own balance; once per cut.
+	pub async fn review_stable_cut(
+		&self, request: ReviewStableCutRequest,
+	) -> Result<ReviewStableCutResponse, LspRestError> {
+		self.post_request(&request, REVIEW_STABLE_CUT_PATH).await
 	}
 
 	/// Revenue summary and activity for a window, from the SC daemon's snapshot.

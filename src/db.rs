@@ -19,10 +19,12 @@ use crate::ledger::{
 mod booked_balance;
 mod forward_history;
 mod onchain_audit;
+mod stable_cuts;
 mod stream_checkpoint;
 
 pub use booked_balance::{BookChange, BookOutcome, BookReason, BookedBalance, BooksCheck, CheckState, ForwardCursor, GapDirection, GapKind, KeptPayment, PeerCount};
 pub use forward_history::fingerprint as forward_detail_fingerprint;
+pub use stable_cuts::{OpenStableCut, StableCutReview, StableCutReviewOutcome, STABLE_CUT_EVENT, STABLE_CUT_REVIEWED_EVENT};
 
 /// Outcome of `record_payment_and_maybe_update_backing`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2013,13 +2015,28 @@ impl Database {
         native_sats: u64,
         note: Option<&str>,
     ) -> SqliteResult<()> {
-        self.save_channel_inner(channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, false, false)
+        self.save_channel_inner(channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, false, false, None)
+            .map(|_| ())
+    }
+
+    /// Save a channel's books and `event` in one transaction, so neither is ever stored without the other.
+    pub fn save_channel_with_event(
+        &self,
+        channel_id: &str,
+        user_channel_id: &str,
+        expected_usd: f64,
+        backing_sats: u64,
+        native_sats: u64,
+        note: Option<&str>,
+        event: &LedgerEventDraft,
+    ) -> SqliteResult<()> {
+        self.save_channel_inner(channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, false, false, Some(event))
             .map(|_| ())
     }
 
     /// Record a newly seen channel at a $0 target with all its sats native, unless it already has a row, open or closed, under either notation of its id or under its channel id. True if it was recorded.
     pub fn insert_channel_if_absent(&self, channel_id: &str, user_channel_id: &str, native_sats: u64) -> SqliteResult<bool> {
-        self.save_channel_inner(channel_id, user_channel_id, 0.0, 0, native_sats, None, false, true)
+        self.save_channel_inner(channel_id, user_channel_id, 0.0, 0, native_sats, None, false, true, None)
     }
 
     /// A channel's row, open or closed, keyed under either notation of its id; None when it has none or more than one.
@@ -2046,7 +2063,7 @@ impl Database {
         native_sats: u64,
         note: Option<&str>,
     ) -> SqliteResult<()> {
-        self.save_channel_inner(channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, true, false)
+        self.save_channel_inner(channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, true, false, None)
             .map(|_| ())
     }
 
@@ -2060,6 +2077,7 @@ impl Database {
         note: Option<&str>,
         keep_pending_rollback: bool,
         only_if_absent: bool,
+        with_event: Option<&LedgerEventDraft>,
     ) -> SqliteResult<bool> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -2220,10 +2238,22 @@ impl Database {
             }
             Ok(true)
         })();
+        // The caller's event joins the save's transaction: a failure of either rolls both back.
+        let mut event_id = None;
+        let result = result.and_then(|saved| {
+            if let Some(event) = with_event {
+                let outcome = ledger::append_on_connection(&conn, event)?;
+                event_id = outcome.inserted.then_some(outcome.event_id);
+            }
+            Ok(saved)
+        });
         let committed = finish_transaction(&conn, result);
         if committed.is_ok() {
             if let Some((draft, event_id)) = mirror {
                 crate::audit::mirror_committed_ledger_event(&draft, event_id);
+            }
+            if let (Some(event), Some(event_id)) = (with_event, event_id) {
+                crate::audit::committed_event(event, event_id);
             }
         }
         committed

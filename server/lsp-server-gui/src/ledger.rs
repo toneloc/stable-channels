@@ -172,6 +172,10 @@ pub fn human_summary(event: &ChannelLedgerEvent) -> String {
         "STABILITY_TOP_UP_BOOKING_FAILED" => "Claimed stability payment not booked".to_owned(),
         "STABILITY_TOP_UP_LOOKUP_FAILED" => "Stability payment outcome could not be checked".to_owned(),
         "STABILITY_TOP_UP_RELEASED" => "Stability payment released by operator".to_owned(),
+        "STABLE_CUT_REVIEWED" => match detail_text(event, "choice").as_deref() {
+            Some("not_a_spend") => "Balance-check cut given back by operator".to_owned(),
+            _ => "Balance-check cut confirmed by operator".to_owned(),
+        },
         "STABILITY_TOP_UP_RELEASE_CONFLICT" => "Released stability payment was claimed after all".to_owned(),
         "STABILITY_TOP_UP_FAILED_AFTER_BOOKING" => "Booked stability payment reported failed".to_owned(),
         "STABILITY_PAYMENT_SENT" => "Stability payment sent".to_owned(),
@@ -250,6 +254,9 @@ pub fn event_help(event: &ChannelLedgerEvent) -> String {
         }
         "STABILITY_TOP_UP_RELEASED" => {
             "An operator decided what happened to a stability payment the node would not report on. Counted as arrived, its sats were added to the books; counted as not arrived, it was dropped and the next stability check pays what is still owed. If the node later reports it claimed after all, it is still booked, unless an older LSP version sent it."
+        }
+        "STABLE_CUT_REVIEWED" => {
+            "An operator reviewed a cut the balance check made to this channel's stable target. Confirmed as the user's spend, the cut stands and nothing moved. Counted as not a spend, it went back to stable out of the sats in the user's own balance, at the price of the review."
         }
         "STABILITY_TOP_UP_DEFERRED_STILL_PENDING" => {
             "A stability payment has had no outcome for over an hour, usually because the wallet is offline and has not claimed it, sometimes because the node could not be asked about it. It may still be claimed or fail, so it cannot be released yet. The channel gets no other stability payment until then; if the node still cannot be asked once the payment is 14 days old, it becomes releasable."
@@ -804,6 +811,12 @@ mod tests {
             "Splice completed"
         );
         assert_eq!(human_summary(&event(4, "A_NEW_EVENT")), "A new event");
+        let mut review = event(11, "STABLE_CUT_REVIEWED");
+        review.detail_json = r#"{"cut_id":4117,"choice":"spend"}"#.to_owned();
+        assert_eq!(human_summary(&review), "Balance-check cut confirmed by operator");
+        review.detail_json = r#"{"cut_id":4117,"choice":"not_a_spend","given_back_sats":80000}"#.to_owned();
+        assert_eq!(human_summary(&review), "Balance-check cut given back by operator");
+        assert!(event_help(&review).contains("out of the sats in the user's own balance"));
         assert_eq!(
             human_summary(&event(5, "CHANNEL_PENDING")),
             "Channel opening started"
