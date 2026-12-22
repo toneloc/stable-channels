@@ -22,7 +22,7 @@ private final class ToRemoteMockURLProtocol: URLProtocol {
         defer { Self.lock.unlock() }
         Self.requested.append(url.path)
         if request.httpMethod == "POST" {
-            let data = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
+            let data = request.sentBody ?? Data()
             Self.posted.append(String(decoding: data, as: UTF8.self))
             status = Self.postStatus
             body = "sweep"
@@ -32,26 +32,10 @@ private final class ToRemoteMockURLProtocol: URLProtocol {
             status = Self.missing.contains(url.path) ? 404 : 503
             body = ""
         }
-        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(body.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        respond(url, status, body)
     }
 
     override func stopLoading() {}
-
-    private static func read(_ stream: InputStream) -> Data {
-        stream.open()
-        defer { stream.close() }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 1024)
-        while stream.hasBytesAvailable {
-            let count = stream.read(&buffer, maxLength: buffer.count)
-            if count <= 0 { break }
-            data.append(buffer, count: count)
-        }
-        return data
-    }
 }
 
 /// Vectors come from LDK 0.2.7 `KeysManager::possible_v2_counterparty_closed_balance_spks` for this

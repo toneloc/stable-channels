@@ -28,7 +28,7 @@ private final class OwnForceCloseMockURLProtocol: URLProtocol {
         var hook: (() -> Void)?
         Self.lock.lock()
         if request.httpMethod == "POST" {
-            let data = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
+            let data = request.sentBody ?? Data()
             Self.posted.append(String(decoding: data, as: UTF8.self))
             Self.postedHosts.append(url.host ?? "")
             if Self.rejectingHosts.contains(url.host ?? "") {
@@ -50,26 +50,10 @@ private final class OwnForceCloseMockURLProtocol: URLProtocol {
         }
         Self.lock.unlock()
         hook?()
-        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(body.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        respond(url, status, body)
     }
 
     override func stopLoading() {}
-
-    private static func read(_ stream: InputStream) -> Data {
-        stream.open()
-        defer { stream.close() }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 1024)
-        while stream.hasBytesAvailable {
-            let count = stream.read(&buffer, maxLength: buffer.count)
-            if count <= 0 { break }
-            data.append(buffer, count: count)
-        }
-        return data
-    }
 }
 
 final class OwnForceCloseTests: XCTestCase {

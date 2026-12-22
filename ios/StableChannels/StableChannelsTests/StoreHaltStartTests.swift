@@ -194,10 +194,7 @@ private final class ChannelExistsURLProtocol: URLProtocol {
         Self.onRequest?()
         let url = request.url!
         let status = Self.answer == nil ? 503 : 200
-        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data((Self.answer ?? "").utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        respond(url, status, Self.answer ?? "")
     }
 
     override func stopLoading() {}

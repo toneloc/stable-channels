@@ -37,11 +37,9 @@ final class SeedAccessPolicyTests: XCTestCase {
     }
 
     @MainActor
-    func testAppStatePromptsForSeedAccessOnlyWhenAToggleIsOn() async throws {
-        let suiteName = "SeedAccessPolicyTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        let probe = SeedAuthProbe()
+    func testAppStatePromptsForSeedAccessOnlyWhenAToggleIsOn() async {
+        let defaults = makeIsolatedDefaults()
+        let probe = AuthProbe()
         let appState = AppState(seedAccessDefaults: defaults)
         appState.biometricAuth = probe
 
@@ -50,9 +48,9 @@ final class SeedAccessPolicyTests: XCTestCase {
         XCTAssertEqual(probe.calls, 0)
 
         for key in [Constants.appUnlockEnabledKey, Constants.transactionAuthEnabledKey] {
-            defaults.removePersistentDomain(forName: suiteName)
             defaults.set(true, forKey: key)
             let allowed = await appState.authorizeSeedAccess(reason: "test")
+            defaults.removeObject(forKey: key)
             XCTAssertFalse(allowed, "the probe denies, so a prompt must decide")
         }
         XCTAssertEqual(probe.calls, 2)
@@ -60,18 +58,17 @@ final class SeedAccessPolicyTests: XCTestCase {
 
     /// The halt screen and Settings open the restore sheet only on this answer.
     @MainActor
-    func testSeedScreenOpensOnlyAfterAuthWithTheAppStillInFront() async throws {
-        let suiteName = "SeedAccessPolicyTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    func testSeedScreenOpensOnlyAfterAuthWithTheAppStillInFront() async {
+        let defaults = makeIsolatedDefaults()
         defaults.set(true, forKey: Constants.transactionAuthEnabledKey)
         let appState = AppState(seedAccessDefaults: defaults)
 
-        appState.biometricAuth = SeedAuthProbe()
+        let probe = AuthProbe()
+        appState.biometricAuth = probe
         let denied = await appState.canOpenSeedScreen(reason: "test", lifecycle: { .active })
         XCTAssertFalse(denied)
 
-        appState.biometricAuth = AllowingAuth()
+        probe.allows = true
         let inFront = await appState.canOpenSeedScreen(reason: "test", lifecycle: { .active })
         let inBackground = await appState.canOpenSeedScreen(reason: "test", lifecycle: { .background })
         XCTAssertTrue(inFront)
@@ -80,37 +77,18 @@ final class SeedAccessPolicyTests: XCTestCase {
 
     // Locked means App Access is on and this session has not passed it yet; without App Access nothing locks.
     @MainActor
-    func testAppIsLockedOnlyWhenAppAccessIsOnAndNotYetPassed() async throws {
-        let suiteName = "SeedAccessPolicyTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    func testAppIsLockedOnlyWhenAppAccessIsOnAndNotYetPassed() async {
+        let defaults = makeIsolatedDefaults()
         let appState = AppState(seedAccessDefaults: defaults)
-        appState.biometricAuth = AllowingAuth()
+        let probe = AuthProbe()
+        probe.allows = true
+        appState.biometricAuth = probe
 
         XCTAssertFalse(appState.isAppLocked)
         defaults.set(true, forKey: Constants.appUnlockEnabledKey)
         XCTAssertTrue(appState.isAppLocked)
         _ = await appState.authenticate()
         XCTAssertFalse(appState.isAppLocked)
-    }
-}
-
-/// Stands in for biometrics and always lets the user in.
-@MainActor
-private final class AllowingAuth: BiometricAuthenticating {
-    func authenticate(reason _: String, allowPasscodeFallback _: Bool) async throws -> Bool {
-        true
-    }
-}
-
-/// Stands in for biometrics: counts prompts and always denies.
-@MainActor
-private final class SeedAuthProbe: BiometricAuthenticating {
-    private(set) var calls = 0
-
-    func authenticate(reason _: String, allowPasscodeFallback _: Bool) async throws -> Bool {
-        calls += 1
-        return false
     }
 }
 
