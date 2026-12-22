@@ -4000,7 +4000,7 @@ mod tests {
             return None;
         }
         Some(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-            use crate::stable_manager::tests::{make_channel, make_manager, save_test_connection, seed_persisted_save_test_channel, FakeLdkServer, CHANNEL_ID_HEX, COUNTERPARTY_HEX, USER_CHANNEL_ID_DECIMAL};
+            use crate::stable_manager::tests::{make_channel, make_manager, save_test_connection, seed_persisted_save_test_channel, FakeLdkServer, COUNTERPARTY_HEX, SPLICED_CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL};
             stable_channels::price_feeds::set_cached_price(100_000.0);
             let mut mgr = make_manager();
             seed_persisted_save_test_channel(&mut mgr, 10.0);
@@ -4018,7 +4018,8 @@ mod tests {
             )).unwrap();
             let db = stable_channels::db::Database::open(mgr.data_dir()).unwrap();
             stable_channels::audit::set_audit_ledger(db.clone());
-            let ldk = FakeLdkServer::new(vec![make_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 95_000_000, true)]);
+            // The splice's listing names a new channel id, so its lock has a channel row to save.
+            let ldk = FakeLdkServer::new(vec![make_channel(SPLICED_CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 95_000_000, true)]);
             // The stop comes while the splice's handler reads the channel.
             let stop = Shutdown::default();
             let stopping = stop.clone();

@@ -1006,6 +1006,8 @@ pub const CHANNEL_STATE_EVENTS: &[&str] = &[
     "STABILITY_WAKE_POLL_ONLINE",
     "STABILITY_TOP_UP_DEFERRED_OUTCOME_UNKNOWN",
     "STABILITY_TOP_UP_DEFERRED_STILL_PENDING",
+    // A top-up to a channel whose books are paused below, or cannot be read, held; once a day while it lasts.
+    "STABILITY_TOP_UP_HELD",
     "STABILITY_TOP_UP_BOOKING_FAILED",
     "STABILITY_TOP_UP_LOOKUP_FAILED",
     "STABILITY_TOP_UP_RELEASED",
@@ -1135,8 +1137,10 @@ const DIRECT_STATE_EVENTS: &[&str] = &[
     "BOOKED_BALANCE_CLOSED",
     "BOOKED_BALANCE_MISMATCH",
     "BOOKED_BALANCE_MISMATCH_CLEARED",
-    // Books started again in place from the live balance once a logged gap lasted, booking nothing and moving no money.
+    // Books started again in place from the live balance once a logged surplus lasted, booking it as spare BTC.
     "BOOKED_BALANCE_RESTARTED",
+    // An operator's resolution of a gap below: the choice, who and why, and the books, backing and target before and after.
+    "BOOKED_BALANCE_RESOLVED",
 ];
 
 /// Events that are deliberately JSONL-only: high-volume or transport noise whose durable signal

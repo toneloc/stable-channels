@@ -55,7 +55,7 @@ pub struct StableChannelInfo {
 	/// The user's balance by the LSP's books, in sats, read as 0 while the books are below zero (a spend booked before a missed receipt's catch-up); None until the books start.
 	#[prost(uint64, optional, tag = "11")]
 	pub booked_sats: ::core::option::Option<u64>,
-	/// How the books compare with the live balance: ok, watching or paused (a lasting gap, logged only); None until the books start.
+	/// How the books compare with the live balance: ok, watching or paused (a lasting gap; one below holds top-ups until it closes or an operator resolves it); None until the books start.
 	#[prost(string, optional, tag = "12")]
 	pub books_state: ::core::option::Option<::prost::alloc::string::String>,
 	/// Sats the books' last check found apart from the live balance; None until the books start.
@@ -71,6 +71,9 @@ pub struct StableChannelInfo {
 	/// Unix milliseconds of the books' last check; a pass writes it again at least every ten minutes, so an older one means the books are no longer checked. None before the first check.
 	#[prost(int64, optional, tag = "17")]
 	pub books_checked_at_ms: ::core::option::Option<i64>,
+	/// Sats of a gap below an operator kept, which a later gap below must pass before it pauses top-ups; None until the books start.
+	#[prost(uint64, optional, tag = "18")]
+	pub books_kept_gap_sats: ::core::option::Option<u64>,
 }
 
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -128,6 +131,57 @@ pub struct ReleaseStabilityPaymentResponse {
 	/// True when nothing was done because the answer needs `acknowledged`.
 	#[prost(bool, tag = "3")]
 	pub needs_acknowledgement: bool,
+}
+
+// ResolveBooksGap
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ResolveBooksGapRequest {
+	#[prost(string, tag = "1")]
+	pub channel_id: ::prost::alloc::string::String,
+	/// 1 counts the gap as the user's spend, 2 as a payment to the LSP, 3 keeps the books; anything else is refused.
+	#[prost(int32, tag = "2")]
+	pub choice: i32,
+	/// False returns the figures and changes nothing; true applies the choice to the figures the preview showed.
+	#[prost(bool, tag = "3")]
+	pub acknowledged: bool,
+	/// The operator's note on why, kept with the record.
+	#[prost(string, optional, tag = "4")]
+	pub reason: ::core::option::Option<::prost::alloc::string::String>,
+	/// The live balance and gap the preview showed, in sats; a confirm without both, or with either more than 5 sats from the figures now, changes nothing.
+	#[prost(uint64, optional, tag = "5")]
+	pub expected_actual_sats: ::core::option::Option<u64>,
+	#[prost(uint64, optional, tag = "6")]
+	pub expected_gap_sats: ::core::option::Option<u64>,
+	/// The target and backing the preview showed for a choice that changes them; a confirm without both, or with the target more than $0.01 or the backing more than 5 sats from the figures now, changes nothing.
+	#[prost(double, optional, tag = "7")]
+	pub expected_new_expected_usd: ::core::option::Option<f64>,
+	#[prost(uint64, optional, tag = "8")]
+	pub expected_new_backing_sats: ::core::option::Option<u64>,
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ResolveBooksGapResponse {
+	#[prost(bool, tag = "1")]
+	pub ok: bool,
+	#[prost(string, tag = "2")]
+	pub status: ::prost::alloc::string::String,
+	/// True when nothing was done because the choice needs `acknowledged`.
+	#[prost(bool, tag = "3")]
+	pub needs_acknowledgement: bool,
+	#[prost(uint64, tag = "4")]
+	pub booked_sats: u64,
+	/// The user's live balance, payments still leaving it included.
+	#[prost(uint64, tag = "5")]
+	pub actual_sats: u64,
+	#[prost(uint64, tag = "6")]
+	pub gap_sats: u64,
+	/// The target and backing the choice leaves; None when it leaves them as they are.
+	#[prost(double, optional, tag = "7")]
+	pub new_expected_usd: ::core::option::Option<f64>,
+	#[prost(uint64, optional, tag = "8")]
+	pub new_backing_sats: ::core::option::Option<u64>,
 }
 
 // RegisterPush
@@ -432,6 +486,7 @@ pub const GET_PRICE_PATH: &str = "GetPrice";
 pub const LIST_STABLE_CHANNELS_PATH: &str = "ListStableChannels";
 pub const EDIT_STABLE_CHANNEL_PATH: &str = "EditStableChannel";
 pub const RELEASE_STABILITY_PAYMENT_PATH: &str = "ReleaseStabilityPayment";
+pub const RESOLVE_BOOKS_GAP_PATH: &str = "ResolveBooksGap";
 pub const REGISTER_PUSH_PATH: &str = "RegisterPush";
 pub const AUDIT_LOG_PATH: &str = "AuditLog";
 pub const LDK_LOG_PATH: &str = "LdkLog";
@@ -455,6 +510,32 @@ mod tests {
 	}
 
 	#[test]
+	fn resolve_books_gap_messages_roundtrip() {
+		let request = ResolveBooksGapRequest {
+			channel_id: "7c3e9a".into(),
+			choice: 2,
+			acknowledged: true,
+			reason: Some("paid the LSP's invoice".into()),
+			expected_actual_sats: Some(30_000),
+			expected_gap_sats: Some(20_000),
+			expected_new_expected_usd: Some(50.0),
+			expected_new_backing_sats: Some(29_900),
+		};
+		assert_eq!(ResolveBooksGapRequest::decode(request.encode_to_vec().as_slice()).unwrap(), request);
+		let response = ResolveBooksGapResponse {
+			ok: false,
+			status: "confirm".into(),
+			needs_acknowledgement: true,
+			booked_sats: 50_000,
+			actual_sats: 30_000,
+			gap_sats: 20_000,
+			new_expected_usd: Some(30.0),
+			new_backing_sats: Some(30_000),
+		};
+		assert_eq!(ResolveBooksGapResponse::decode(response.encode_to_vec().as_slice()).unwrap(), response);
+	}
+
+	#[test]
 	fn books_fields_roundtrip() {
 		let info = StableChannelInfo {
 			channel_id: "7c3e9a".into(),
@@ -464,6 +545,7 @@ mod tests {
 			books_gap_since_ms: Some(1_764_200_000_000),
 			books_gap_kind: Some("backing".into()),
 			books_checked_at_ms: Some(1_764_200_060_000),
+			books_kept_gap_sats: Some(12_000),
 			..Default::default()
 		};
 		assert_eq!(StableChannelInfo::decode(info.encode_to_vec().as_slice()).unwrap(), info);

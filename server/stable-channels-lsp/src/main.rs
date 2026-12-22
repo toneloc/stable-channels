@@ -47,7 +47,7 @@ use sc_protos::stable::{
     AUDIT_LOG_PATH, CANCEL_QUEUED_SPLICE_PATH, EDIT_STABLE_CHANNEL_PATH, GET_PRICE_PATH,
     LDK_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH, LIST_QUEUED_SPLICES_PATH,
     LIST_SETTLEMENT_PAYMENTS_PATH, LIST_STABLE_CHANNELS_PATH, QUEUE_SPLICE_IN_PATH,
-    REGISTER_PUSH_PATH, RELEASE_STABILITY_PAYMENT_PATH,
+    REGISTER_PUSH_PATH, RELEASE_STABILITY_PAYMENT_PATH, RESOLVE_BOOKS_GAP_PATH,
 };
 use ldk_server_client::ldk_server_grpc::endpoints::{
     BOLT11_RECEIVE_PATH, BOLT11_SEND_PATH, BOLT12_RECEIVE_PATH, BOLT12_SEND_PATH,
@@ -350,6 +350,7 @@ const ROUTES: &[(&str, fn() -> MethodRouter<AppState>)] = &[
     (LIST_STABLE_CHANNELS_PATH, || post(handlers::stable_channels::list_stable_channels)),
     (EDIT_STABLE_CHANNEL_PATH, || post(handlers::stable_channels::edit_stable_channel)),
     (RELEASE_STABILITY_PAYMENT_PATH, || post(handlers::stable_channels::release_stability_payment)),
+    (RESOLVE_BOOKS_GAP_PATH, || post(handlers::stable_channels::resolve_books_gap)),
     (REGISTER_PUSH_PATH, || post(handlers::register_push::register_push)),
     (AUDIT_LOG_PATH, || post(handlers::audit_log::audit_log)),
     (LIST_CHANNEL_LEDGER_EVENTS_PATH, || post(handlers::channel_ledger::list_channel_ledger_events)),

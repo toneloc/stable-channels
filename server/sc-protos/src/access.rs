@@ -150,7 +150,7 @@ pub fn required(route: &str) -> Option<Requirement> {
 		"ListChannels" | "ListStableChannels" | "ListChannelLedgerEvents"
 		| "ListQueuedSplices" => Permission("channels:read"),
 		"OpenChannel" | "UpdateChannelConfig" | "CloseChannel" | "SpliceIn"
-		| "EditStableChannel" | "QueueSpliceIn" | "CancelQueuedSplice" => {
+		| "EditStableChannel" | "QueueSpliceIn" | "CancelQueuedSplice" | "ResolveBooksGap" => {
 			Permission("channels:manage")
 		},
 		"ForceCloseChannel" => Permission("channels:force_close"),
@@ -275,6 +275,7 @@ mod tests {
 			("EditStableChannel", "channels:manage"),
 			("QueueSpliceIn", "channels:manage"),
 			("CancelQueuedSplice", "channels:manage"),
+			("ResolveBooksGap", "channels:manage"),
 			("ForceCloseChannel", "channels:force_close"),
 			("ListPeers", "peers:read"),
 			("ConnectPeer", "peers:manage"),

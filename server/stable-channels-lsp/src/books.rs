@@ -239,8 +239,9 @@ pub(crate) fn check_books(
     now_ms: i64,
 ) -> (BooksCheck, Option<Transition>) {
     let tol = BOOKS_TOLERANCE_MSAT;
-    let (books_above_live, backing_above_books) = gaps_below(booked_msat, live, backing_msat);
-    let below = books_above_live || backing_above_books;
+    // The books or the backing above the live balance, whichever stands higher: the balance's gap and the backing's together.
+    let raw_gap_msat = raw_gap_below_msat(booked_msat, live, backing_msat);
+    let below = raw_gap_msat > prev.kept_gap_msat.saturating_add(tol);
     let above = !below && msat_above(live.low_msat.into(), booked_msat.into()) > tol;
     let direction = if below {
         Some(GapDirection::Below)
@@ -282,7 +283,7 @@ pub(crate) fn check_books(
     let (state, gap_msat, transition) = match direction {
         Some(direction) => {
             let gap = match direction {
-                GapDirection::Below => balance_gap_msat.max(backing_gap_msat),
+                GapDirection::Below => raw_gap_msat,
                 GapDirection::Above => msat_above(live.low_msat.into(), booked_msat.into()),
             };
             if still_paused || counts && sightings >= BOOKS_SIGHTINGS_TO_PAUSE {
@@ -310,8 +311,24 @@ pub(crate) fn check_books(
         gap_kind,
         // The caller records the books' own figure, which `booked_msat` here may include queued forwards in.
         booked_msat: None,
+        // Only books and a balance that agree again end a kept gap.
+        kept_gap_msat: if raw_gap_msat <= tol { 0 } else { prev.kept_gap_msat },
     };
     (check, transition)
+}
+
+/// How far the books or the backing, whichever stands higher, stand above the live balance: the gap of the balance and the gap of the backing together.
+pub(crate) fn raw_gap_below_msat(booked_msat: i64, live: LiveUserBalance, backing_msat: u64) -> u64 {
+    msat_above(i128::from(booked_msat).max(backing_msat.into()), live.high_msat.into())
+}
+
+/// Whether stability top-ups to channel `uid` are held: its open books are paused on a gap below, or its books row cannot be read; no books, or closed ones, hold nothing.
+pub(crate) fn books_hold(db: &stable_channels::db::Database, uid: u128) -> bool {
+    match db.booked_balance(uid) {
+        Ok(Some(books)) => books.closed_at.is_none() && books.check.state == CheckState::Paused && books.check.direction == Some(GapDirection::Below),
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 /// Sats by which native from the books may differ from the stored native before the shadow log names it.
@@ -346,16 +363,16 @@ pub(crate) fn transition_row(
                 "direction": check.direction.map(GapDirection::as_str),
                 "gap_kind": check.gap_kind.map(GapKind::as_str),
                 "gap_msat": check.gap_msat,
-                "effect": "log_only",
+                "effect": if check.direction == Some(GapDirection::Below) { "holds_top_ups" } else { "logged" },
             })),
         )),
         Transition::Cleared => Some(("BOOKED_BALANCE_MISMATCH_CLEARED", row(serde_json::json!({})))),
     }
 }
 
-/// Whether a pause may start the books again from the live balance: one on a gap of the balance either way that nothing pending could explain; a gap of the backing never may, as books started from the balance would leave it standing.
+/// Whether a pause may start the books again from the live balance: only one on a surplus that nothing pending could explain; a gap below ends only on evidence or by an operator.
 pub(crate) fn restartable(check: &BooksCheck, explained: Explained) -> bool {
-    check.state == CheckState::Paused && matches!(check.gap_kind, Some(GapKind::Balance | GapKind::Surplus)) && !explained.below && !explained.above
+    check.state == CheckState::Paused && check.gap_kind == Some(GapKind::Surplus) && !explained.below && !explained.above
 }
 
 /// Whether a restartable pause was logged on an earlier check, so the books may start again on this one.
@@ -363,12 +380,12 @@ pub(crate) fn restart_due(check: &BooksCheck, transition: Option<Transition>, ex
     transition.is_none() && restartable(check, explained)
 }
 
-/// A fresh check of books started again at `booked_msat` from the live balance at `now_ms`.
-pub(crate) fn restarted_check(booked_msat: i64, now_ms: i64) -> BooksCheck {
-    BooksCheck { checked_at_ms: Some(now_ms), booked_msat: Some(booked_msat), ..BooksCheck::default() }
+/// A fresh check of books started again at `booked_msat` from the live balance at `now_ms`, keeping the gap an operator kept.
+pub(crate) fn restarted_check(booked_msat: i64, kept_gap_msat: u64, now_ms: i64) -> BooksCheck {
+    BooksCheck { checked_at_ms: Some(now_ms), booked_msat: Some(booked_msat), kept_gap_msat, ..BooksCheck::default() }
 }
 
-/// The detail of the row counting books started again over the lasting gap `check` names, with the pass's figures; logged only.
+/// The detail of the row counting books started again over the lasting gap `check` names, with the pass's figures; the books take the balance.
 pub(crate) fn restart_detail(check: &BooksCheck, figures: &serde_json::Value) -> serde_json::Value {
     let detail = serde_json::json!({
         "direction": check.direction.map(GapDirection::as_str),
@@ -376,7 +393,7 @@ pub(crate) fn restart_detail(check: &BooksCheck, figures: &serde_json::Value) ->
         "gap_msat": check.gap_msat,
         "gap_first_seen_ms": check.first_seen_ms,
         "sightings": check.sightings,
-        "effect": "log_only",
+        "effect": "booked",
     });
     with_figures(detail, figures)
 }
@@ -776,11 +793,11 @@ mod tests {
         // The balance covers the books and the backing stands 12,000 sats above both.
         let (c, _) = check_books(50_000_000, live(50_000_000, 50_000_000), 62_000_000, Explained::default(), &fresh, 1);
         assert_eq!((c.gap_kind, c.gap_msat), (Some(GapKind::Backing), 12_000_000));
-        // Both at once: the larger gap is the figure, and names the side.
+        // Both at once: the figure is both gaps together, and the larger names the side.
         let (c, _) = check_books(50_000_000, live(45_000_000, 45_000_000), 70_000_000, Explained::default(), &fresh, 1);
-        assert_eq!((c.gap_kind, c.gap_msat), (Some(GapKind::Backing), 20_000_000));
+        assert_eq!((c.gap_kind, c.gap_msat), (Some(GapKind::Backing), 25_000_000));
         let (c, _) = check_books(50_000_000, live(20_000_000, 20_000_000), 60_000_000, Explained::default(), &fresh, 1);
-        assert_eq!((c.gap_kind, c.gap_msat), (Some(GapKind::Balance), 30_000_000));
+        assert_eq!((c.gap_kind, c.gap_msat), (Some(GapKind::Balance), 40_000_000));
         // A surplus names the balance above the books, and books that agree name no side.
         let (c, _) = check_books(50_000_000, live(70_000_000, 70_000_000), 0, Explained::default(), &fresh, 1);
         assert_eq!((c.direction, c.gap_kind), (Some(GapDirection::Above), Some(GapKind::Surplus)));
@@ -1001,15 +1018,15 @@ mod tests {
     }
 
     #[test]
-    fn a_pause_and_a_lasting_surplus_are_logged_only() {
+    fn a_pause_below_holds_top_ups_and_a_lasting_surplus_is_logged() {
         let figures = serde_json::json!({ "booked_msat": 23_000_000, "live_low_msat": 30_000_000 });
         let check = BooksCheck { state: CheckState::Paused, direction: Some(GapDirection::Below), gap_msat: 20_000_000, ..Default::default() };
         let (name, detail) = transition_row(Some(Transition::Paused), &check, &figures).unwrap();
-        assert_eq!((name, &detail["direction"], &detail["gap_msat"], &detail["effect"]), ("BOOKED_BALANCE_MISMATCH", &"below".into(), &20_000_000.into(), &"log_only".into()));
+        assert_eq!((name, &detail["direction"], &detail["gap_msat"], &detail["effect"]), ("BOOKED_BALANCE_MISMATCH", &"below".into(), &20_000_000.into(), &"holds_top_ups".into()));
         let above = BooksCheck { state: CheckState::Paused, direction: Some(GapDirection::Above), gap_msat: 7_000_000, gap_kind: Some(GapKind::Surplus), ..Default::default() };
         let (name, detail) = transition_row(Some(Transition::Paused), &above, &figures).unwrap();
         assert_eq!((name, &detail["direction"], &detail["gap_kind"], &detail["gap_msat"], &detail["booked_msat"]), ("BOOKED_BALANCE_MISMATCH", &"above".into(), &"surplus".into(), &7_000_000.into(), &23_000_000.into()));
-        assert_eq!((&detail["live_low_msat"], &detail["effect"]), (&30_000_000.into(), &"log_only".into()));
+        assert_eq!((&detail["live_low_msat"], &detail["effect"]), (&30_000_000.into(), &"logged".into()));
         assert_eq!(transition_row(Some(Transition::Cleared), &check, &figures).unwrap().0, "BOOKED_BALANCE_MISMATCH_CLEARED");
         assert!(transition_row(Some(Transition::Watching), &check, &figures).is_none());
         assert!(transition_row(None, &check, &figures).is_none());
@@ -1062,9 +1079,9 @@ mod tests {
 
     #[test]
     fn a_pause_is_due_a_restart_only_once_logged_on_an_earlier_check() {
-        let (l, quiet) = (live(40_000_000, 40_000_000), Explained::default());
+        let (l, quiet) = (live(70_000_000, 70_000_000), Explained::default());
         let (c1, t1) = check_books(50_000_000, l, 0, quiet, &BooksCheck::default(), 1);
-        assert!(!restartable(&c1, quiet) && !restart_due(&c1, t1, quiet), "a gap only watched");
+        assert!(!restartable(&c1, quiet) && !restart_due(&c1, t1, quiet), "a surplus seen once");
         let (c2, t2) = check_books(50_000_000, l, 0, quiet, &c1, 2);
         assert_eq!((c2.state, t2), (CheckState::Paused, Some(Transition::Paused)));
         assert!(restartable(&c2, quiet), "the check that logs the pause takes the first reading");
@@ -1072,9 +1089,9 @@ mod tests {
         let (c3, t3) = check_books(50_000_000, l, 0, quiet, &c2, 3);
         assert!(restart_due(&c3, t3, quiet), "the pause carried on to a later check");
         // Books that agree again, or a pause cleared by a gap the other way, are not due.
-        let (agree, t) = check_books(40_000_000, l, 0, quiet, &c3, 4);
+        let (agree, t) = check_books(70_000_000, l, 0, quiet, &c3, 4);
         assert!(!restartable(&agree, quiet) && !restart_due(&agree, t, quiet));
-        let (cleared, t) = check_books(50_000_000, live(70_000_000, 70_000_000), 0, quiet, &c3, 4);
+        let (cleared, t) = check_books(50_000_000, live(40_000_000, 40_000_000), 0, quiet, &c3, 4);
         assert_eq!(t, Some(Transition::Cleared));
         assert!(!restartable(&cleared, quiet) && !restart_due(&cleared, t, quiet));
     }
@@ -1091,11 +1108,6 @@ mod tests {
             check = next;
         }
         assert_eq!((check.state, check.gap_kind), (CheckState::Paused, Some(GapKind::Backing)));
-        // Gaps of the balance either way are restarted; a pause saved before its side was recorded is not.
-        let paused = |direction, gap_kind| BooksCheck { state: CheckState::Paused, direction: Some(direction), gap_kind, ..BooksCheck::default() };
-        assert!(restart_due(&paused(GapDirection::Below, Some(GapKind::Balance)), None, quiet));
-        assert!(restart_due(&paused(GapDirection::Above, Some(GapKind::Surplus)), None, quiet));
-        assert!(!restart_due(&paused(GapDirection::Below, None), None, quiet));
     }
 
     #[test]
@@ -1110,7 +1122,7 @@ mod tests {
                 assert!(!restartable(&c3, pending) && !restart_due(&c3, t3, pending), "{pending:?} {:?}", c3.direction);
             }
             let (c3, t3) = check_books(booked_msat, l, 0, Explained::default(), &c2, 3);
-            assert!(restart_due(&c3, t3, Explained::default()), "{:?}", c3.direction);
+            assert_eq!(restart_due(&c3, t3, Explained::default()), c3.direction == Some(GapDirection::Above), "{:?}", c3.direction);
         }
     }
 
@@ -1122,7 +1134,7 @@ mod tests {
         let l = live_user_balance(&ch, 0);
         assert_eq!((l.low_msat, l.high_msat), (user_msat, user_msat));
         let booked = i64::try_from(user_msat).unwrap();
-        let fresh = restarted_check(booked, 7);
+        let fresh = restarted_check(booked, 0, 7);
         assert_eq!(fresh, BooksCheck { checked_at_ms: Some(7), booked_msat: Some(booked), ..BooksCheck::default() });
         // Checked on a later pass, they agree with the balance, with any backing it covers.
         for backing_msat in [0, 30_000_000, user_msat] {
@@ -1147,7 +1159,7 @@ mod tests {
         let figures = serde_json::json!({ "booked_msat": 50_000_000, "live_low_msat": 30_000_000, "live_high_msat": 30_000_000, "categories": ["books_above_live"] });
         let detail = restart_detail(&c3, &figures);
         assert_eq!((&detail["direction"], &detail["gap_kind"], &detail["gap_msat"]), (&"below".into(), &"balance".into(), &20_000_000.into()));
-        assert_eq!((&detail["gap_first_seen_ms"], &detail["sightings"], &detail["effect"]), (&1_000.into(), &3.into(), &"log_only".into()));
+        assert_eq!((&detail["gap_first_seen_ms"], &detail["sightings"], &detail["effect"]), (&1_000.into(), &3.into(), &"booked".into()));
         assert_eq!((&detail["booked_msat"], &detail["live_low_msat"], &detail["live_high_msat"]), (&50_000_000.into(), &30_000_000.into(), &30_000_000.into()));
         assert_eq!(detail["categories"], serde_json::json!(["books_above_live"]));
         // A surplus names its own side.
@@ -1155,6 +1167,124 @@ mod tests {
         let (c1, _) = check_books(50_000_000, l, 0, Explained::default(), &BooksCheck::default(), 1_000);
         let (c2, _) = check_books(50_000_000, l, 0, Explained::default(), &c1, 2_000);
         let detail = restart_detail(&c2, &serde_json::json!({}));
-        assert_eq!((&detail["direction"], &detail["gap_kind"], &detail["gap_msat"], &detail["effect"]), (&"above".into(), &"surplus".into(), &20_000_000.into(), &"log_only".into()));
+        assert_eq!((&detail["direction"], &detail["gap_kind"], &detail["gap_msat"], &detail["effect"]), (&"above".into(), &"surplus".into(), &20_000_000.into(), &"booked".into()));
+    }
+
+    #[test]
+    fn a_gap_below_within_the_kept_gap_is_not_a_gap() {
+        // Books of 50,000 sats over a balance of 30,000, and an operator kept the 20,000-sat gap.
+        let kept = BooksCheck { kept_gap_msat: 20_000_000, ..BooksCheck::default() };
+        let mut check = kept.clone();
+        for (now_ms, live_msat) in [(1, 30_000_000), (2, 30_000_000), (3, 29_995_000), (4, 40_000_000)] {
+            let (next, transition) = check_books(50_000_000, live(live_msat, live_msat), 0, Explained::default(), &check, now_ms);
+            assert_eq!((next.state, next.direction, next.gap_msat, next.sightings, transition), (CheckState::Ok, None, 0, 0, None), "{now_ms}");
+            assert_eq!(next.kept_gap_msat, 20_000_000, "{now_ms}");
+            check = next;
+        }
+    }
+
+    #[test]
+    fn a_gap_below_past_the_kept_gap_pauses_again() {
+        let kept = BooksCheck { kept_gap_msat: 20_000_000, ..BooksCheck::default() };
+        // 1,000 sats more leave the user with nothing to book them: the whole gap is the figure.
+        let l = live(29_000_000, 29_000_000);
+        let (c1, t1) = check_books(50_000_000, l, 0, Explained::default(), &kept, 1);
+        assert_eq!((c1.state, c1.direction, c1.gap_msat, c1.kept_gap_msat, t1), (CheckState::Watching, Some(GapDirection::Below), 21_000_000, 20_000_000, Some(Transition::Watching)));
+        let (c2, t2) = check_books(50_000_000, l, 0, Explained::default(), &c1, 2);
+        assert_eq!((c2.state, c2.gap_msat, c2.kept_gap_msat, t2), (CheckState::Paused, 21_000_000, 20_000_000, Some(Transition::Paused)));
+    }
+
+    #[test]
+    fn the_kept_gap_clears_only_when_the_raw_gap_is_within_tolerance() {
+        let kept = BooksCheck { kept_gap_msat: 20_000_000, ..BooksCheck::default() };
+        // Part of the way back, or just past the tolerance, it stays.
+        for live_msat in [40_000_000, 49_994_000] {
+            let (c, _) = check_books(50_000_000, live(live_msat, live_msat), 0, Explained::default(), &kept, 1);
+            assert_eq!(c.kept_gap_msat, 20_000_000, "{live_msat}");
+        }
+        // A check that a pending payment explains still clears it once the books and the balance agree.
+        let (cleared, _) = check_books(50_000_000, live(49_995_000, 49_995_000), 0, Explained { below: true, above: true }, &kept, 2);
+        assert_eq!((cleared.state, cleared.kept_gap_msat), (CheckState::Ok, 0));
+        // A surplus has no gap below, so it clears it as well.
+        let (surplus, _) = check_books(50_000_000, live(70_000_000, 70_000_000), 0, Explained::default(), &kept, 2);
+        assert_eq!((surplus.direction, surplus.kept_gap_msat), (Some(GapDirection::Above), 0));
+        // Once cleared, the same 10,000-sat gap is watched again.
+        let (again, t) = check_books(50_000_000, live(40_000_000, 40_000_000), 0, Explained::default(), &cleared, 3);
+        assert_eq!((again.state, again.gap_msat, t), (CheckState::Watching, 10_000_000, Some(Transition::Watching)));
+    }
+
+    #[test]
+    fn a_kept_backing_gap_does_not_hide_a_later_missed_spend() {
+        // Books and balance at 100,000 sats under 110,000 of backing, and the 10,000-sat gap of the backing kept.
+        let kept = BooksCheck { kept_gap_msat: 10_000_000, ..BooksCheck::default() };
+        let (c, _) = check_books(100_000_000, live(100_000_000, 100_000_000), 110_000_000, Explained::default(), &kept, 1);
+        assert_eq!((c.state, c.direction, c.kept_gap_msat), (CheckState::Ok, None, 10_000_000));
+        // A spend of 8,000 sats the books never see: 18,000 sats are missing in all, past the 10,000 kept.
+        let l = live(92_000_000, 92_000_000);
+        let (c1, _) = check_books(100_000_000, l, 110_000_000, Explained::default(), &c, 2);
+        let (c2, t2) = check_books(100_000_000, l, 110_000_000, Explained::default(), &c1, 3);
+        assert_eq!((c2.state, c2.direction, c2.gap_kind, c2.gap_msat, t2), (CheckState::Paused, Some(GapDirection::Below), Some(GapKind::Backing), 18_000_000, Some(Transition::Paused)));
+    }
+
+    #[test]
+    fn only_a_surplus_pause_may_restart() {
+        let quiet = Explained::default();
+        let paused = |direction, gap_kind| BooksCheck { state: CheckState::Paused, direction: Some(direction), gap_kind, ..BooksCheck::default() };
+        assert!(restartable(&paused(GapDirection::Above, Some(GapKind::Surplus)), quiet));
+        assert!(restart_due(&paused(GapDirection::Above, Some(GapKind::Surplus)), None, quiet));
+        for gap_kind in [Some(GapKind::Balance), Some(GapKind::Backing), None] {
+            assert!(!restartable(&paused(GapDirection::Below, gap_kind), quiet), "{gap_kind:?}");
+            assert!(!restart_due(&paused(GapDirection::Below, gap_kind), None, quiet), "{gap_kind:?}");
+        }
+        // A gap of the balance below that lasts stays paused and is never due.
+        let mut check = BooksCheck::default();
+        for now_ms in 1..=5 {
+            let (next, transition) = check_books(50_000_000, live(40_000_000, 40_000_000), 0, quiet, &check, now_ms);
+            assert!(!restart_due(&next, transition, quiet), "{now_ms}");
+            check = next;
+        }
+        assert_eq!((check.state, check.gap_kind), (CheckState::Paused, Some(GapKind::Balance)));
+    }
+
+    #[test]
+    fn a_surplus_restart_keeps_the_kept_gap() {
+        let quiet = Explained::default();
+        // Books of 30,000 sats under a balance of 50,000 and 60,000 of backing, whose 10,000-sat gap an operator kept.
+        let kept = BooksCheck { kept_gap_msat: 10_000_000, ..BooksCheck::default() };
+        let l = live(50_000_000, 50_000_000);
+        let (c1, _) = check_books(30_000_000, l, 60_000_000, quiet, &kept, 1);
+        let (c2, t2) = check_books(30_000_000, l, 60_000_000, quiet, &c1, 2);
+        assert_eq!((c2.state, c2.gap_kind, c2.kept_gap_msat, t2), (CheckState::Paused, Some(GapKind::Surplus), 10_000_000, Some(Transition::Paused)));
+        assert!(restartable(&c2, quiet));
+        let fresh = restarted_check(50_000_000, c2.kept_gap_msat, 3);
+        assert_eq!(fresh, BooksCheck { checked_at_ms: Some(3), booked_msat: Some(50_000_000), kept_gap_msat: 10_000_000, ..BooksCheck::default() });
+        // The books started again hold the balance, and the backing's gap stays kept.
+        let (c3, t3) = check_books(50_000_000, l, 60_000_000, quiet, &fresh, 4);
+        assert_eq!((c3.state, c3.direction, c3.kept_gap_msat, t3), (CheckState::Ok, None, 10_000_000, None));
+    }
+
+    #[test]
+    fn top_ups_are_held_only_by_a_pause_below_or_unreadable_books() {
+        use stable_channels::db::{Database, DB_FILENAME};
+        const UID: u128 = 274_877_906_944_000_000_000_000_000_000_000_000_017;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        assert!(!books_hold(&db, UID), "no books");
+        assert!(db.anchor_booked_balance(UID, "5e1d", 50_000_000, 100_000, ForwardCursor::default(), serde_json::json!({})).unwrap());
+        let held = |check: BooksCheck| {
+            db.save_books_check(UID, &check, None).unwrap();
+            books_hold(&db, UID)
+        };
+        assert!(!held(BooksCheck::default()));
+        assert!(!held(BooksCheck { state: CheckState::Watching, direction: Some(GapDirection::Below), ..BooksCheck::default() }));
+        assert!(!held(BooksCheck { state: CheckState::Paused, direction: Some(GapDirection::Above), gap_kind: Some(GapKind::Surplus), ..BooksCheck::default() }));
+        assert!(held(BooksCheck { state: CheckState::Paused, direction: Some(GapDirection::Below), gap_kind: Some(GapKind::Backing), ..BooksCheck::default() }));
+        // A row that cannot be read may be paused, so it holds them too.
+        let conn = rusqlite::Connection::open(dir.path().join(DB_FILENAME)).unwrap();
+        conn.execute("UPDATE booked_balances SET gap_sightings = 'many' WHERE user_channel_id = ?1", [UID.to_string()]).unwrap();
+        assert!(books_hold(&db, UID));
+        // Closed books hold nothing, paused or not.
+        conn.execute("UPDATE booked_balances SET gap_sightings = 2, closed_at = 1 WHERE user_channel_id = ?1", [UID.to_string()]).unwrap();
+        assert!(!books_hold(&db, UID));
     }
 }

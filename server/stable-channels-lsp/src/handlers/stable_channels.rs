@@ -8,15 +8,15 @@ use axum::response::Response;
 use sc_protos::stable::{
     EditStableChannelRequest, EditStableChannelResponse, ListSettlementPaymentsRequest,
     ListSettlementPaymentsResponse, ListStableChannelsRequest, ListStableChannelsResponse,
-    ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse, SettlementPayment,
-    StableChannelInfo,
+    ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse, ResolveBooksGapRequest,
+    ResolveBooksGapResponse, SettlementPayment, StableChannelInfo,
 };
-use stable_channels::db::BookedBalance;
+use stable_channels::db::{BookedBalance, GapChoice};
 use stable_channels::price_feeds::get_fresh_cached_price_no_fetch;
 
 use crate::access::sessions::Caller;
 use crate::handlers::{decode_body, error_response, ok_response};
-use crate::stable_manager::{EditOutcome, ReleaseOutcome};
+use crate::stable_manager::{EditOutcome, ReleaseOutcome, ResolveOutcome};
 use crate::state::AppState;
 
 fn to_proto_locations(rows: Vec<stable_channels::db::PeerLocationRecord>) -> Vec<sc_protos::stable::PeerLocation> {
@@ -50,6 +50,7 @@ fn add_books(info: &mut StableChannelInfo, books: Option<&BookedBalance>) {
     info.books_gap_since_ms = check.first_seen_ms;
     info.books_gap_kind = check.gap_kind.map(|kind| kind.as_str().to_owned());
     info.books_checked_at_ms = check.checked_at_ms;
+    info.books_kept_gap_sats = Some(check.kept_gap_msat / 1000);
 }
 
 /// One read for every row's books; books that cannot be read are left out, so the list still answers, and the tick reports the failure.
@@ -166,6 +167,52 @@ pub async fn release_stability_payment(
     ok_response(ReleaseStabilityPaymentResponse { ok, status, needs_acknowledgement })
 }
 
+/// The resolution a request's choice names; None for anything but the three numbered choices.
+fn gap_choice(choice: i32) -> Option<GapChoice> {
+    match choice {
+        1 => Some(GapChoice::Spend),
+        2 => Some(GapChoice::PaymentToLsp),
+        3 => Some(GapChoice::Keep),
+        _ => None,
+    }
+}
+
+/// Operator's resolution of a channel's gap below its books, recorded with the token that asked.
+pub async fn resolve_books_gap(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    body: Bytes,
+) -> Response {
+    let req: ResolveBooksGapRequest = match decode_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+
+    let Some(choice) = gap_choice(req.choice) else {
+        let status = format!("Unknown choice {}; send 1 (spend), 2 (payment to the LSP) or 3 (keep the books)", req.choice);
+        return ok_response(ResolveBooksGapResponse { ok: false, status, ..Default::default() });
+    };
+    let btc_price = get_fresh_cached_price_no_fetch();
+
+    let ResolveOutcome { ok, status, needs_acknowledgement, booked_sats, actual_sats, gap_sats, new_expected_usd, new_backing_sats } = {
+        let mut mgr = state.stable_manager.lock().await;
+        mgr.resolve_books_gap(
+            &req.channel_id,
+            choice,
+            req.acknowledged,
+            (req.expected_actual_sats, req.expected_gap_sats),
+            (req.expected_new_expected_usd, req.expected_new_backing_sats),
+            &caller.token_id,
+            req.reason,
+            state.ldk_server.as_ref() as &dyn crate::stable_manager::LdkServerCalls,
+            btc_price,
+        )
+        .await
+    };
+
+    ok_response(ResolveBooksGapResponse { ok, status, needs_acknowledgement, booked_sats, actual_sats, gap_sats, new_expected_usd, new_backing_sats })
+}
+
 pub async fn list_settlement_payments(
     State(state): State<AppState>,
     body: Bytes,
@@ -208,6 +255,16 @@ mod tests {
     }
 
     #[test]
+    fn a_resolution_needs_a_known_choice() {
+        assert_eq!(gap_choice(1), Some(GapChoice::Spend));
+        assert_eq!(gap_choice(2), Some(GapChoice::PaymentToLsp));
+        assert_eq!(gap_choice(3), Some(GapChoice::Keep));
+        for unknown in [0, 4, -1, i32::MAX] {
+            assert_eq!(gap_choice(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
     fn the_list_reports_each_channels_books() {
         use stable_channels::db::{BooksCheck, CheckState, ForwardCursor, GapDirection, GapKind};
         let mut info = StableChannelInfo { channel_id: "c".into(), ..Default::default() };
@@ -229,11 +286,13 @@ mod tests {
                 checked_at_ms: Some(1_764_200_060_000),
                 gap_kind: Some(GapKind::Backing),
                 booked_msat: Some(50_000_700),
+                kept_gap_msat: 12_000_900,
             },
             closed_at: None,
         };
         add_books(&mut info, Some(&books));
         assert_eq!((info.booked_sats, info.books_state.as_deref(), info.books_gap_sats), (Some(50_000), Some("paused"), Some(20_000)));
+        assert_eq!(info.books_kept_gap_sats, Some(12_000));
         assert_eq!(info.books_gap_since_ms, Some(1_764_200_000_000));
         assert_eq!(info.books_gap_kind.as_deref(), Some("backing"));
         assert_eq!(info.books_checked_at_ms, Some(1_764_200_060_000), "so a reader can tell books no longer checked");

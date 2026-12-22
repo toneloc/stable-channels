@@ -47,10 +47,10 @@ use sc_protos::stable::{
 	ListSettlementPaymentsRequest, ListSettlementPaymentsResponse, ListStableChannelsRequest,
 	ListStableChannelsResponse, LogRequest, LogResponse, QueueSpliceInRequest,
 	QueueSpliceInResponse, ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse,
-	AUDIT_LOG_PATH, CANCEL_QUEUED_SPLICE_PATH, EDIT_STABLE_CHANNEL_PATH, GET_PRICE_PATH,
-	LDK_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH, LIST_QUEUED_SPLICES_PATH,
-	LIST_SETTLEMENT_PAYMENTS_PATH, LIST_STABLE_CHANNELS_PATH, QUEUE_SPLICE_IN_PATH,
-	RELEASE_STABILITY_PAYMENT_PATH,
+	ResolveBooksGapRequest, ResolveBooksGapResponse, AUDIT_LOG_PATH, CANCEL_QUEUED_SPLICE_PATH,
+	EDIT_STABLE_CHANNEL_PATH, GET_PRICE_PATH, LDK_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH,
+	LIST_QUEUED_SPLICES_PATH, LIST_SETTLEMENT_PAYMENTS_PATH, LIST_STABLE_CHANNELS_PATH,
+	QUEUE_SPLICE_IN_PATH, RELEASE_STABILITY_PAYMENT_PATH, RESOLVE_BOOKS_GAP_PATH,
 };
 use sc_protos::access::{
 	session_header, session_mac, CreateTokenRequest, CreateTokenResponse, ListTokensRequest,
@@ -629,6 +629,13 @@ impl LspRestClient {
 		&self, request: ReleaseStabilityPaymentRequest,
 	) -> Result<ReleaseStabilityPaymentResponse, LspRestError> {
 		self.post_request(&request, RELEASE_STABILITY_PAYMENT_PATH).await
+	}
+
+	/// Resolves a channel's gap below its books as the user's spend, a payment to the LSP, or by keeping the books; the first call returns the figures to confirm.
+	pub async fn resolve_books_gap(
+		&self, request: ResolveBooksGapRequest,
+	) -> Result<ResolveBooksGapResponse, LspRestError> {
+		self.post_request(&request, RESOLVE_BOOKS_GAP_PATH).await
 	}
 
 	/// Queues an LSP splice-in that the daemon finishes once the phone is online, waking it by push first.

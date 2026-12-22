@@ -191,6 +191,18 @@ pub fn reconcile_forwarded(
     total_forwarded_sats: u64,
     price: f64,
 ) -> Option<f64> {
+    let usd_deducted = cut_forwarded(sc, user_sats, total_forwarded_sats, price)?;
+    set_forwarded_cooldown(sc);
+    Some(usd_deducted)
+}
+
+/// The cut `reconcile_forwarded` makes to the target and backing, with no cooldown and no log line, so a caller can preview it.
+pub fn cut_forwarded(
+    sc: &mut StableChannel,
+    user_sats: u64,
+    total_forwarded_sats: u64,
+    price: f64,
+) -> Option<f64> {
     if (sc.expected_usd.0 <= 0.0 && sc.backing_sats == 0) || price <= 0.0 {
         return None;
     }
@@ -220,6 +232,12 @@ pub fn reconcile_forwarded(
     sc.native_sats = 0;
     recompute_native(sc);
 
+    // Report the target drop only: past the zero boundary the rest of the overflow is surplus.
+    Some(old_expected - new_expected)
+}
+
+/// The cooldown and log line that go with a cut `cut_forwarded` made, once it is applied.
+pub fn set_forwarded_cooldown(sc: &mut StableChannel) {
     // Set cooldown so stability check doesn't immediately re-fire on a price micro-tick
     let cooldown_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -237,9 +255,6 @@ pub fn reconcile_forwarded(
             "new_native_sats": sc.native_sats,
         }),
     );
-
-    // Report the target drop only: past the zero boundary the rest of the overflow is surplus.
-    Some(old_expected - new_expected)
 }
 
 /// Pre-deduct stable balance for a known outgoing amount (e.g. splice-out).

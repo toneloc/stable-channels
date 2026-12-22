@@ -21,7 +21,7 @@ mod forward_history;
 mod onchain_audit;
 mod stream_checkpoint;
 
-pub use booked_balance::{BookChange, BookOutcome, BookReason, BookedBalance, BooksCheck, CheckState, ForwardCursor, GapDirection, GapKind, KeptPayment, PeerCount};
+pub use booked_balance::{BookChange, BookOutcome, BookReason, BookedBalance, BooksCheck, BooksRewrite, CheckState, ForwardCursor, GapChoice, GapDirection, GapKind, GapResolution, KeptPayment, PeerCount};
 pub use forward_history::fingerprint as forward_detail_fingerprint;
 
 /// Outcome of `record_payment_and_maybe_update_backing`.
@@ -676,6 +676,176 @@ fn finish_transaction<T>(conn: &Connection, result: SqliteResult<T>) -> SqliteRe
     }
 }
 
+/// The channel row write `Database::save_channel_inner` makes, on `conn` inside the caller's transaction: whether the row was written, and its accounting row for mirroring after the commit.
+#[allow(clippy::too_many_arguments)]
+fn save_channel_on(
+    conn: &Connection,
+    channel_id: &str,
+    user_channel_id: &str,
+    expected_usd: f64,
+    backing_sats: u64,
+    native_sats: u64,
+    note: Option<&str>,
+    keep_pending_rollback: bool,
+    only_if_absent: bool,
+) -> SqliteResult<(bool, Option<(LedgerEventDraft, i64)>)> {
+    let mut mirror = None;
+    if only_if_absent {
+        let wanted = user_channel_id_value(user_channel_id);
+        let mut stmt = conn.prepare("SELECT user_channel_id, channel_id FROM channels")?;
+        let taken = stmt
+            .query_map([], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<SqliteResult<Vec<_>>>()?
+            .into_iter()
+            .any(|(row_id, row_channel)| {
+                row_channel == channel_id
+                    || row_id.is_some_and(|id| id == user_channel_id || (wanted.is_some() && user_channel_id_value(&id) == wanted))
+            });
+        if taken {
+            return Ok((false, None));
+        }
+    }
+    let before: Option<(f64, i64, i64, String, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT expected_usd, stable_sats, native_sats, channel_id, closed_at, note
+             FROM channels WHERE user_channel_id = ?1",
+            params![user_channel_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let accounting_changed = before.as_ref().map_or(true, |previous| {
+        previous.0.to_bits() != expected_usd.to_bits()
+            || previous.1 != backing_sats as i64
+            || previous.2 != native_sats as i64
+            || previous.3 != channel_id
+            || previous.4.is_some()
+    });
+    let row_changed = accounting_changed
+        || before
+            .as_ref()
+            .map_or(true, |previous| previous.5.as_deref() != note);
+    if !row_changed {
+        return Ok((false, None));
+    }
+    if let (true, Some((old_expected, old_backing, old_native, ..))) = (keep_pending_rollback, &before) {
+        // Move the snapshot by the same spend, only where it matched the row being replaced.
+        conn.execute(
+            "UPDATE settlement_payments
+             SET backing_sats_before = backing_sats_before + ?1 - ?2,
+                 backing_sats_after = ?1, native_sats_before = ?3, expected_usd = ?4
+             WHERE user_channel_id = ?5 AND kind = 'stability' AND outcome = 'pending'
+               AND backing_sats_after = ?2 AND native_sats_before = ?6 AND expected_usd = ?7
+               AND backing_sats_before + ?1 - ?2 >= 0",
+            params![
+                backing_sats as i64,
+                old_backing,
+                native_sats as i64,
+                expected_usd,
+                user_channel_id,
+                old_native,
+                old_expected
+            ],
+        )?;
+    }
+    // Try to update by user_channel_id first (handles channel_id changes from splices)
+    let updated = conn.execute(
+    "UPDATE channels SET channel_id = ?1, expected_usd = ?2, stable_sats = ?3,
+                         note = ?4, user_channel_id = ?5, native_sats = ?6,
+                         closed_at = NULL,
+                         updated_at = strftime('%s', 'now')
+     WHERE user_channel_id = ?5",
+    params![
+        channel_id,
+        expected_usd,
+        backing_sats as i64,
+        note,
+        user_channel_id,
+        native_sats as i64
+    ],
+    )?;
+    if updated == 0 {
+        // No existing row — insert new
+        conn.execute(
+        "INSERT INTO channels (channel_id, user_channel_id, expected_usd, stable_sats, native_sats, note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(channel_id) DO UPDATE SET
+            user_channel_id = ?2,
+            expected_usd = ?3,
+            stable_sats = ?4,
+            native_sats = ?5,
+            note = ?6,
+            closed_at = NULL,
+            updated_at = strftime('%s', 'now')",
+        params![channel_id, user_channel_id, expected_usd, backing_sats as i64, native_sats as i64, note],
+        )?;
+    }
+    if !accounting_changed {
+        return Ok((true, None));
+    }
+    let live_receiver_sats = backing_sats.saturating_add(native_sats);
+    let draft = LedgerEventDraft {
+        event_type: "CHANNEL_ACCOUNTING_STATE_COMMITTED".to_owned(),
+        category: "channel".to_owned(),
+        severity: "info".to_owned(),
+        status: "completed".to_owned(),
+        source: "database".to_owned(),
+        completeness: LedgerCompleteness::Observed,
+        occurred_at_ms: Utc::now().timestamp_millis(),
+        dedup_key: None,
+        before: before
+            .as_ref()
+            .map(|(expected, backing, native, _, _, _)| AccountingSnapshot {
+            expected_usd: Some(*expected),
+            backing_sats: u64::try_from(*backing).ok(),
+            native_sats: u64::try_from(*native).ok(),
+            live_receiver_sats: u64::try_from(backing.saturating_add(*native)).ok(),
+            ..Default::default()
+        }),
+        after: Some(AccountingSnapshot {
+            expected_usd: Some(expected_usd),
+            backing_sats: Some(backing_sats),
+            native_sats: Some(native_sats),
+            live_receiver_sats: Some(live_receiver_sats),
+            ..Default::default()
+        }),
+        detail: serde_json::json!({
+            "user_channel_id": user_channel_id,
+            "channel_id": channel_id,
+            "previous_channel_id": before.as_ref().map(|row| row.3.as_str()),
+            "expected_usd": expected_usd,
+            "backing_sats": backing_sats,
+            "native_sats": native_sats,
+            "live_receiver_sats": live_receiver_sats,
+        }),
+        refs: {
+            let mut refs = vec![
+                LedgerRef::new("user_channel_id", user_channel_id),
+                LedgerRef::new("channel_id", channel_id),
+            ];
+            if let Some((_, _, _, previous_channel_id, _, _)) = &before {
+                if previous_channel_id != channel_id {
+                    refs.push(LedgerRef::new("channel_id", previous_channel_id));
+                }
+            }
+            refs
+        },
+    };
+    let outcome = ledger::append_on_connection(&conn, &draft)?;
+    if outcome.inserted {
+        mirror = Some((draft, outcome.event_id));
+    }
+    Ok((true, mirror))
+}
+
 /// Make `payments.payment_id` unique without discarding legacy retry rows.
 ///
 /// Older databases may contain one row per attempt for the same payment id. Preserve the
@@ -1183,6 +1353,7 @@ impl Database {
 
         // Append-only operator history. There is intentionally no pruning path.
         ledger::init_schema(&conn)?;
+        booked_balance::add_kept_gap_column(&conn)?;
         let set_aside = booked_balance::set_aside_incomplete_table(&conn)?;
         booked_balance::create_reads_table(&conn)?;
         drop(conn);
@@ -2063,170 +2234,12 @@ impl Database {
     ) -> SqliteResult<bool> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let mut mirror = None;
-        let result = (|| {
-            if only_if_absent {
-                let wanted = user_channel_id_value(user_channel_id);
-                let mut stmt = conn.prepare("SELECT user_channel_id, channel_id FROM channels")?;
-                let taken = stmt
-                    .query_map([], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)))?
-                    .collect::<SqliteResult<Vec<_>>>()?
-                    .into_iter()
-                    .any(|(row_id, row_channel)| {
-                        row_channel == channel_id
-                            || row_id.is_some_and(|id| id == user_channel_id || (wanted.is_some() && user_channel_id_value(&id) == wanted))
-                    });
-                if taken {
-                    return Ok(false);
-                }
-            }
-            let before: Option<(f64, i64, i64, String, Option<i64>, Option<String>)> = conn
-                .query_row(
-                    "SELECT expected_usd, stable_sats, native_sats, channel_id, closed_at, note
-                     FROM channels WHERE user_channel_id = ?1",
-                    params![user_channel_id],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let accounting_changed = before.as_ref().map_or(true, |previous| {
-                previous.0.to_bits() != expected_usd.to_bits()
-                    || previous.1 != backing_sats as i64
-                    || previous.2 != native_sats as i64
-                    || previous.3 != channel_id
-                    || previous.4.is_some()
-            });
-            let row_changed = accounting_changed
-                || before
-                    .as_ref()
-                    .map_or(true, |previous| previous.5.as_deref() != note);
-            if !row_changed {
-                return Ok(false);
-            }
-            if let (true, Some((old_expected, old_backing, old_native, ..))) = (keep_pending_rollback, &before) {
-                // Move the snapshot by the same spend, only where it matched the row being replaced.
-                conn.execute(
-                    "UPDATE settlement_payments
-                     SET backing_sats_before = backing_sats_before + ?1 - ?2,
-                         backing_sats_after = ?1, native_sats_before = ?3, expected_usd = ?4
-                     WHERE user_channel_id = ?5 AND kind = 'stability' AND outcome = 'pending'
-                       AND backing_sats_after = ?2 AND native_sats_before = ?6 AND expected_usd = ?7
-                       AND backing_sats_before + ?1 - ?2 >= 0",
-                    params![
-                        backing_sats as i64,
-                        old_backing,
-                        native_sats as i64,
-                        expected_usd,
-                        user_channel_id,
-                        old_native,
-                        old_expected
-                    ],
-                )?;
-            }
-            // Try to update by user_channel_id first (handles channel_id changes from splices)
-            let updated = conn.execute(
-            "UPDATE channels SET channel_id = ?1, expected_usd = ?2, stable_sats = ?3,
-                                 note = ?4, user_channel_id = ?5, native_sats = ?6,
-                                 closed_at = NULL,
-                                 updated_at = strftime('%s', 'now')
-             WHERE user_channel_id = ?5",
-            params![
-                channel_id,
-                expected_usd,
-                backing_sats as i64,
-                note,
-                user_channel_id,
-                native_sats as i64
-            ],
-            )?;
-            if updated == 0 {
-                // No existing row — insert new
-                conn.execute(
-                "INSERT INTO channels (channel_id, user_channel_id, expected_usd, stable_sats, native_sats, note)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(channel_id) DO UPDATE SET
-                    user_channel_id = ?2,
-                    expected_usd = ?3,
-                    stable_sats = ?4,
-                    native_sats = ?5,
-                    note = ?6,
-                    closed_at = NULL,
-                    updated_at = strftime('%s', 'now')",
-                params![channel_id, user_channel_id, expected_usd, backing_sats as i64, native_sats as i64, note],
-                )?;
-            }
-            if !accounting_changed {
-                return Ok(true);
-            }
-            let live_receiver_sats = backing_sats.saturating_add(native_sats);
-            let draft = LedgerEventDraft {
-                event_type: "CHANNEL_ACCOUNTING_STATE_COMMITTED".to_owned(),
-                category: "channel".to_owned(),
-                severity: "info".to_owned(),
-                status: "completed".to_owned(),
-                source: "database".to_owned(),
-                completeness: LedgerCompleteness::Observed,
-                occurred_at_ms: Utc::now().timestamp_millis(),
-                dedup_key: None,
-                before: before
-                    .as_ref()
-                    .map(|(expected, backing, native, _, _, _)| AccountingSnapshot {
-                    expected_usd: Some(*expected),
-                    backing_sats: u64::try_from(*backing).ok(),
-                    native_sats: u64::try_from(*native).ok(),
-                    live_receiver_sats: u64::try_from(backing.saturating_add(*native)).ok(),
-                    ..Default::default()
-                }),
-                after: Some(AccountingSnapshot {
-                    expected_usd: Some(expected_usd),
-                    backing_sats: Some(backing_sats),
-                    native_sats: Some(native_sats),
-                    live_receiver_sats: Some(live_receiver_sats),
-                    ..Default::default()
-                }),
-                detail: serde_json::json!({
-                    "user_channel_id": user_channel_id,
-                    "channel_id": channel_id,
-                    "previous_channel_id": before.as_ref().map(|row| row.3.as_str()),
-                    "expected_usd": expected_usd,
-                    "backing_sats": backing_sats,
-                    "native_sats": native_sats,
-                    "live_receiver_sats": live_receiver_sats,
-                }),
-                refs: {
-                    let mut refs = vec![
-                        LedgerRef::new("user_channel_id", user_channel_id),
-                        LedgerRef::new("channel_id", channel_id),
-                    ];
-                    if let Some((_, _, _, previous_channel_id, _, _)) = &before {
-                        if previous_channel_id != channel_id {
-                            refs.push(LedgerRef::new("channel_id", previous_channel_id));
-                        }
-                    }
-                    refs
-                },
-            };
-            let outcome = ledger::append_on_connection(&conn, &draft)?;
-            if outcome.inserted {
-                mirror = Some((draft, outcome.event_id));
-            }
-            Ok(true)
-        })();
-        let committed = finish_transaction(&conn, result);
-        if committed.is_ok() {
-            if let Some((draft, event_id)) = mirror {
-                crate::audit::mirror_committed_ledger_event(&draft, event_id);
-            }
+        let result = save_channel_on(&conn, channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, keep_pending_rollback, only_if_absent);
+        let (saved, mirror) = finish_transaction(&conn, result)?;
+        if let Some((draft, event_id)) = mirror {
+            crate::audit::mirror_committed_ledger_event(&draft, event_id);
         }
-        committed
+        Ok(saved)
     }
 
     /// Save channel settings without touching `stable_sats`.

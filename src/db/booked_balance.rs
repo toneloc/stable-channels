@@ -102,6 +102,8 @@ pub struct BooksCheck {
     pub gap_kind: Option<GapKind>,
     /// The booked figure this check was made against, so a reader can tell when a booking has moved the books since; None before the first check.
     pub booked_msat: Option<i64>,
+    /// The gap below an operator kept, which a later gap below must pass before it counts; 0 when none is kept.
+    pub kept_gap_msat: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +218,52 @@ impl BookOutcome {
         }
     }
 }
+/// How an operator resolves a gap below: it was the user's spend, a payment to the LSP, or the books are kept as they stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapChoice {
+    Spend,
+    PaymentToLsp,
+    Keep,
+}
+
+impl GapChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spend => "spend",
+            Self::PaymentToLsp => "payment_to_lsp",
+            Self::Keep => "keep",
+        }
+    }
+}
+
+/// What a resolution writes: the books with a fresh check and the gap it keeps, and the channel's allocation when it changes.
+#[derive(Debug, Clone)]
+pub struct GapResolution {
+    pub choice: GapChoice,
+    /// The books the resolution was worked out from; None for a row that could not be read, which is written again whole.
+    pub booked_before_msat: Option<i64>,
+    pub booked_after_msat: i64,
+    pub kept_gap_msat: u64,
+    /// How a row that could not be read is written again; None for open books paused below.
+    pub rewrite: Option<BooksRewrite>,
+    /// The channel's target, backing and native to save with the books; None leaves its row as it is.
+    pub channel: Option<(f64, u64, u64)>,
+    /// The channel's note, saved unchanged with its row.
+    pub note: Option<String>,
+    /// The figures the resolution was worked out from, written into its ledger row.
+    pub detail: serde_json::Value,
+}
+
+/// A books row that could not be read, written again as an anchor writes one, from the same reads as the resolution.
+#[derive(Debug, Clone)]
+pub struct BooksRewrite {
+    pub channel_id: String,
+    pub channel_value_sats: u64,
+    pub cursor: ForwardCursor,
+    /// Payments from the LSP that landed in the balance the books start from without a key, each refused for good under its key so nothing books it again.
+    pub landed: Vec<BookChange>,
+}
+
 /// A ledger row appended in a transaction, to be mirrored to the audit log after the commit.
 type Committed = Option<(LedgerEventDraft, i64)>;
 
@@ -227,7 +275,7 @@ const REFUSED_EVENT: &str = "BOOKED_BALANCE_REFUSED";
 const COLUMNS: &str = "user_channel_id, channel_id, booked_user_msat, channel_value_sats,
     fwd_spent_msat, fwd_received_msat, fwd_spent_count, fwd_received_count,
     check_state, gap_direction, gap_msat, gap_first_seen_ms, gap_sightings,
-    checked_at_ms, closed_at, gap_kind, checked_booked_msat";
+    checked_at_ms, closed_at, gap_kind, checked_booked_msat, kept_gap_msat";
 fn create_table(conn: &Connection) -> SqliteResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS booked_balances (
@@ -249,7 +297,8 @@ fn create_table(conn: &Connection) -> SqliteResult<()> {
             updated_at_ms INTEGER NOT NULL,
             closed_at INTEGER,
             gap_kind TEXT,
-            checked_booked_msat INTEGER
+            checked_booked_msat INTEGER,
+            kept_gap_msat INTEGER NOT NULL DEFAULT 0
         );",
     )
 }
@@ -379,6 +428,7 @@ fn read_row(row: &Row) -> SqliteResult<BookedBalance> {
             checked_at_ms: row.get(13)?,
             gap_kind: row.get::<_, Option<String>>(15)?.as_deref().and_then(GapKind::parse),
             booked_msat: row.get(16)?,
+            kept_gap_msat: to_u64(row.get(17)?),
         },
         closed_at: row.get(14)?,
     })
@@ -463,7 +513,7 @@ fn write_check(conn: &Connection, uid: &str, check: &BooksCheck, now_ms: i64) ->
     conn.execute(
         "UPDATE booked_balances SET check_state = ?2, gap_direction = ?3, gap_msat = ?4,
              gap_first_seen_ms = ?5, gap_sightings = ?6,
-             checked_at_ms = ?7, updated_at_ms = ?8, gap_kind = ?9, checked_booked_msat = ?10
+             checked_at_ms = ?7, updated_at_ms = ?8, gap_kind = ?9, checked_booked_msat = ?10, kept_gap_msat = ?11
          WHERE user_channel_id = ?1",
         params![
             uid,
@@ -475,7 +525,8 @@ fn write_check(conn: &Connection, uid: &str, check: &BooksCheck, now_ms: i64) ->
             check.checked_at_ms,
             now_ms,
             check.gap_kind.map(GapKind::as_str),
-            check.booked_msat
+            check.booked_msat,
+            to_i64(check.kept_gap_msat)
         ],
     )?;
     Ok(())
@@ -725,6 +776,94 @@ pub(super) fn mirror(entry: Committed) {
     if let Some((draft, event_id)) = entry {
         crate::audit::mirror_committed_ledger_event(&draft, event_id);
     }
+}
+
+/// Adds the kept gap to a books table an earlier build made, before the open checks its columns; a fresh database has no table yet, and a table that has the column keeps it.
+pub(super) fn add_kept_gap_column(conn: &Connection) -> SqliteResult<()> {
+    if !table_exists(conn)? {
+        return Ok(());
+    }
+    match conn.execute_batch("ALTER TABLE booked_balances ADD COLUMN kept_gap_msat INTEGER NOT NULL DEFAULT 0") {
+        Err(rusqlite::Error::SqliteFailure(_, Some(message))) if message.starts_with("duplicate column name") => Ok(()),
+        added => added,
+    }
+}
+
+/// Resolves the books of `uid` as `resolution` says and appends its ledger row, with the rows refusing the landed payments a rewrite names, all for mirroring after the commit; None when the books are no longer as the resolution read them: open books paused below at the figure it read, or a row that still cannot be read.
+fn resolve_and_capture(conn: &Connection, uid: &str, resolution: &GapResolution, now_ms: i64) -> SqliteResult<Option<Vec<Committed>>> {
+    if !table_exists(conn)? {
+        return Ok(None);
+    }
+    let read = conn.query_row(&format!("SELECT {COLUMNS} FROM booked_balances WHERE user_channel_id = ?1"), params![uid], read_row).optional();
+    let after = resolution.booked_after_msat;
+    let check = BooksCheck { checked_at_ms: Some(now_ms), booked_msat: Some(after), kept_gap_msat: resolution.kept_gap_msat, ..BooksCheck::default() };
+    let mut entries = Vec::new();
+    let mut body = serde_json::json!({});
+    merge_detail(&mut body, &resolution.detail);
+    let (channel_id, before, cursor) = match (&resolution.rewrite, read) {
+        (None, Ok(Some(books)))
+            if books.closed_at.is_none()
+                && books.check.state == CheckState::Paused
+                && books.check.direction == Some(GapDirection::Below)
+                && resolution.booked_before_msat == Some(books.booked_user_msat) =>
+        {
+            conn.execute("UPDATE booked_balances SET booked_user_msat = ?2 WHERE user_channel_id = ?1", params![uid, after])?;
+            write_check(conn, uid, &check, now_ms)?;
+            (books.channel_id, Some(books.booked_user_msat), books.cursor)
+        }
+        // A row that still cannot be read is never parsed: it is written again whole, as an anchor writes one.
+        (Some(rewrite), Err(_)) => {
+            conn.execute("DELETE FROM booked_balances WHERE user_channel_id = ?1", params![uid])?;
+            conn.execute(
+                "INSERT INTO booked_balances
+                    (user_channel_id, channel_id, booked_user_msat, channel_value_sats,
+                     fwd_spent_msat, fwd_received_msat, fwd_spent_count, fwd_received_count,
+                     anchored_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                params![
+                    uid,
+                    rewrite.channel_id,
+                    after,
+                    to_i64(rewrite.channel_value_sats),
+                    to_i64(rewrite.cursor.spent_msat),
+                    to_i64(rewrite.cursor.received_msat),
+                    to_i64(rewrite.cursor.spent_count),
+                    to_i64(rewrite.cursor.received_count),
+                    now_ms
+                ],
+            )?;
+            write_check(conn, uid, &check, now_ms)?;
+            // The channel's kept payments landed in the balance the books start from, so none of them is booked again.
+            let let_go = let_go_unchecked_pay_backs_of(conn, uid)?;
+            let cleared: Vec<String> = {
+                let mut stmt = conn.prepare("DELETE FROM books_lsp_payment_deferred WHERE user_channel_id = ?1 RETURNING payment_id")?;
+                let rows = stmt.query_map(params![uid], |row| row.get(0))?;
+                rows.collect::<SqliteResult<_>>()?
+            };
+            body["unchecked_pay_backs_let_go"] = serde_json::json!(let_go);
+            body["kept_payments_cleared"] = serde_json::json!(cleared);
+            for change in &rewrite.landed {
+                let key = format!("{}{}", key_prefix(uid, change.reason), change.evidence);
+                entries.push(refuse(conn, change, key, uid, &rewrite.channel_id, "books_rewritten", now_ms)?);
+            }
+            (rewrite.channel_id.clone(), None, rewrite.cursor)
+        }
+        _ => return Ok(None),
+    };
+    // The books' own figures are written over any the detail names, so the rows always add up to the books; a rewritten row starts the sum again.
+    let own = serde_json::json!({
+        "choice": resolution.choice.as_str(),
+        "booked_before_msat": before,
+        "booked_after_msat": after,
+        "delta_msat": before.map(|before| after.saturating_sub(before)),
+        "kept_gap_msat": resolution.kept_gap_msat,
+        "cursor": cursor_json(&cursor),
+    });
+    merge_detail(&mut body, &own);
+    let row = draft("BOOKED_BALANCE_RESOLVED", "info", now_ms, None, uid, &channel_id, body);
+    let appended = ledger::append_on_connection(conn, &row)?;
+    entries.push(appended.inserted.then_some((row, appended.event_id)));
+    Ok(Some(entries))
 }
 
 /// Renames a books table an earlier build made without a column these books read, so the next anchor starts a fresh one, and returns its ledger row for mirroring; extra columns are kept, and the old keys still stop a payment the new books hold from booking again.
@@ -1025,6 +1164,27 @@ impl Database {
         tx.commit()?;
         mirror(entry);
         Ok(())
+    }
+
+    /// Resolves a gap below in one transaction: the books with a fresh check and the gap kept, the channel row when given, and the ledger row; false when the books are no longer as the resolution read them, so nothing is written.
+    pub fn resolve_booked_gap(&self, uid: u128, channel_id: &str, resolution: &GapResolution) -> SqliteResult<bool> {
+        let uid = uid.to_string();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let Some(entries) = resolve_and_capture(&tx, &uid, resolution, now_ms)? else {
+            return Ok(false);
+        };
+        // Saved as a spend is, so the undo record of a top-up still on its way moves with the channel.
+        let saved = match resolution.channel {
+            Some((expected_usd, backing_sats, native_sats)) => super::save_channel_on(&tx, channel_id, &uid, expected_usd, backing_sats, native_sats, resolution.note.as_deref(), true, false)?.1,
+            None => None,
+        };
+        tx.commit()?;
+        drop(conn);
+        mirror(saved);
+        entries.into_iter().for_each(mirror);
+        Ok(true)
     }
 
     /// Starts the open books of `uid` again in place from `user_msat`, the live balance, with the fresh `check`, while they still stand at `expected_booked_msat`, and appends a row counting it with `detail`; the cursor, value, anchor time and every key stay, and pay-backs still unchecked, which landed in that balance, are let go. False when the books moved or closed since they were read.
@@ -1357,6 +1517,7 @@ mod tests {
             checked_at_ms: Some(2_000),
             gap_kind: Some(GapKind::Balance),
             booked_msat: Some(50_000_000),
+            kept_gap_msat: 0,
         };
         db.save_books_check(UID, &watching, None).unwrap();
         assert_eq!(db.booked_balance(UID).unwrap().unwrap().check, watching);
@@ -1673,6 +1834,7 @@ mod tests {
             checked_at_ms: Some(3_000),
             gap_kind: Some(GapKind::Balance),
             booked_msat: Some(49_990_000),
+            kept_gap_msat: 0,
         };
         db.save_books_check(UID, &paused, None).unwrap();
         let before = db.booked_balance(UID).unwrap().unwrap();
@@ -1821,5 +1983,193 @@ mod tests {
         db.mark_channel_closed(&UID.to_string()).unwrap();
         assert!(db.load_all_channels().unwrap().is_empty());
         assert_eq!(db.booked_balance(UID).unwrap().unwrap().closed_at, None);
+    }
+
+    #[test]
+    fn a_fresh_database_opens_without_a_books_table() {
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            let db = Database::open(dir.path()).unwrap();
+            assert!(!table_exists(&db.conn.lock().unwrap()).unwrap(), "the first anchor makes it");
+            assert!(events(&db, "BOOKED_BALANCE_TABLE_SET_ASIDE").is_empty());
+        }
+        let db = Database::open(dir.path()).unwrap();
+        assert!(anchor(&db, 50_000_000));
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap().check.kept_gap_msat, 0);
+    }
+
+    #[test]
+    fn a_log_only_books_table_gains_the_kept_gap_without_being_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = Database::open(dir.path()).unwrap();
+            anchor(&db, 50_000_000);
+            db.book(&change(-10_000, "p1")).unwrap();
+            // The table as the log-only books made it.
+            db.conn.lock().unwrap().execute_batch("ALTER TABLE booked_balances DROP COLUMN kept_gap_msat;").unwrap();
+        }
+        for _ in 0..2 {
+            let db = Database::open(dir.path()).unwrap();
+            assert!(events(&db, "BOOKED_BALANCE_TABLE_SET_ASIDE").is_empty());
+            let books = db.booked_balance(UID).unwrap().unwrap();
+            assert_eq!((books.booked_user_msat, books.check.kept_gap_msat), (49_990_000, 0));
+            assert_eq!(db.book(&change(-10_000, "p1")).unwrap(), BookOutcome::AlreadyBooked);
+        }
+    }
+
+    /// Open books paused on a gap below of 20,000 sats, against books of `booked_msat`.
+    fn pause_below(db: &Database, booked_msat: i64) {
+        let paused = BooksCheck {
+            state: CheckState::Paused,
+            direction: Some(GapDirection::Below),
+            gap_msat: 20_000_000,
+            first_seen_ms: Some(1_000),
+            sightings: 2,
+            checked_at_ms: Some(2_000),
+            gap_kind: Some(GapKind::Balance),
+            booked_msat: Some(booked_msat),
+            kept_gap_msat: 0,
+        };
+        db.save_books_check(UID, &paused, None).unwrap();
+    }
+
+    fn resolution(choice: GapChoice, before_msat: Option<i64>, after_msat: i64) -> GapResolution {
+        GapResolution {
+            choice,
+            booked_before_msat: before_msat,
+            booked_after_msat: after_msat,
+            kept_gap_msat: 0,
+            rewrite: None,
+            channel: None,
+            note: None,
+            detail: serde_json::json!({ "token_id": "9f2c41d7", "reason": "matched the wallet's history" }),
+        }
+    }
+
+    fn saved_channel(db: &Database) -> (f64, u64, u64) {
+        let row = db.load_channel(&UID.to_string()).unwrap().unwrap();
+        (row.expected_usd, row.backing_sats, row.native_sats)
+    }
+
+    #[test]
+    fn a_spend_resolution_writes_books_channel_and_row_in_one_transaction() {
+        let (_dir, db) = open();
+        db.save_channel("abcd", &UID.to_string(), 50.0, 50_000, 0, Some("vip")).unwrap();
+        anchor(&db, 50_000_000);
+        pause_below(&db, 50_000_000);
+        let paused = db.booked_balance(UID).unwrap().unwrap();
+        let spend = GapResolution { channel: Some((30.0, 30_000, 0)), note: Some("vip".to_owned()), ..resolution(GapChoice::Spend, Some(50_000_000), 30_000_000) };
+        // A ledger row that cannot be written leaves the books and the channel as they were.
+        db.conn.lock().unwrap().execute_batch("CREATE TRIGGER refuse_resolved BEFORE INSERT ON ledger_events WHEN NEW.event_type = 'BOOKED_BALANCE_RESOLVED' BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        assert!(db.resolve_booked_gap(UID, "abcd", &spend).is_err());
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap(), paused);
+        assert_eq!(saved_channel(&db), (50.0, 50_000, 0));
+        db.conn.lock().unwrap().execute_batch("DROP TRIGGER refuse_resolved;").unwrap();
+        assert!(db.resolve_booked_gap(UID, "abcd", &spend).unwrap());
+        let books = db.booked_balance(UID).unwrap().unwrap();
+        assert_eq!((books.booked_user_msat, books.cursor, books.channel_value_sats), (30_000_000, cursor(), 100_000));
+        assert_eq!((books.check.state, books.check.direction, books.check.gap_msat, books.check.sightings, books.check.kept_gap_msat), (CheckState::Ok, None, 0, 0, 0));
+        assert_eq!(saved_channel(&db), (30.0, 30_000, 0));
+        assert_eq!(db.load_channel(&UID.to_string()).unwrap().unwrap().note.as_deref(), Some("vip"));
+        let resolved = rows(&db, "BOOKED_BALANCE_RESOLVED");
+        assert_eq!(resolved.len(), 1);
+        let row = &resolved[0];
+        assert_eq!((&row["choice"], &row["token_id"], &row["reason"]), (&serde_json::json!("spend"), &serde_json::json!("9f2c41d7"), &serde_json::json!("matched the wallet's history")));
+        assert_eq!((&row["booked_before_msat"], &row["booked_after_msat"], &row["delta_msat"]), (&serde_json::json!(50_000_000), &serde_json::json!(30_000_000), &serde_json::json!(-20_000_000)));
+        assert_eq!((row["channel_id"].as_str(), row["user_channel_id"].as_str()), (Some("abcd"), Some(UID.to_string().as_str())));
+        assert_eq!(rows(&db, "CHANNEL_ACCOUNTING_STATE_COMMITTED").last().unwrap()["expected_usd"], serde_json::json!(30.0));
+        // The books are no longer paused, so the same resolution again writes nothing.
+        assert!(!db.resolve_booked_gap(UID, "abcd", &spend).unwrap());
+        assert_eq!(rows(&db, "BOOKED_BALANCE_RESOLVED").len(), 1);
+    }
+
+    #[test]
+    fn keeping_stores_the_gap_and_lifts_the_pause() {
+        let (dir, db) = open();
+        db.save_channel("abcd", &UID.to_string(), 50.0, 50_000, 0, None).unwrap();
+        anchor(&db, 50_000_000);
+        let keep = GapResolution { kept_gap_msat: 20_000_000, ..resolution(GapChoice::Keep, Some(50_000_000), 50_000_000) };
+        // Books not paused below have nothing to resolve.
+        assert!(!db.resolve_booked_gap(UID, "abcd", &keep).unwrap());
+        db.save_books_check(UID, &BooksCheck { state: CheckState::Paused, direction: Some(GapDirection::Above), gap_kind: Some(GapKind::Surplus), ..Default::default() }, None).unwrap();
+        assert!(!db.resolve_booked_gap(UID, "abcd", &keep).unwrap());
+        pause_below(&db, 50_000_000);
+        // Books that moved since the resolution read them are left for a fresh preview.
+        assert!(!db.resolve_booked_gap(UID, "abcd", &GapResolution { booked_before_msat: Some(49_000_000), ..keep.clone() }).unwrap());
+        assert!(db.resolve_booked_gap(UID, "abcd", &keep).unwrap());
+        let books = db.booked_balance(UID).unwrap().unwrap();
+        assert_eq!((books.booked_user_msat, books.check.state, books.check.direction, books.check.gap_msat, books.check.kept_gap_msat), (50_000_000, CheckState::Ok, None, 0, 20_000_000));
+        assert_eq!(saved_channel(&db), (50.0, 50_000, 0), "the channel is left as it is");
+        let row = &rows(&db, "BOOKED_BALANCE_RESOLVED")[0];
+        assert_eq!((&row["choice"], &row["delta_msat"], &row["kept_gap_msat"]), (&serde_json::json!("keep"), &serde_json::json!(0), &serde_json::json!(20_000_000)));
+        // A later check carries the kept gap, and a reopened database still reads it.
+        db.save_books_check(UID, &BooksCheck { checked_at_ms: Some(9_000), ..books.check.clone() }, None).unwrap();
+        assert_eq!(Database::open(dir.path()).unwrap().booked_balance(UID).unwrap().unwrap().check.kept_gap_msat, 20_000_000);
+    }
+
+    #[test]
+    fn an_unreadable_row_is_rewritten_as_an_anchor_and_clears_its_kept_marks() {
+        let (_dir, db) = open();
+        const OTHER_UID: u128 = 987_654_321_098_765_432_109_876_543_210;
+        let pay_back = |uid: u128, id: &str| BookChange { user_channel_id: uid, reason: BookReason::SignedPayBack, peer_channels: None, ..change(-1_000, id) };
+        let (own, other) = ("3d6a9c2f5b8e1d4a7c0f3b6e9d2a5c8f1b4e7a0d3c6f9b2e5d8a1c4f7b0e3d6a", "b8e1d4a7c0f3b6e9d2a5c8f1b4e7a0d3c6f9b2e5d8a1c4f7b0e3d6a9c2f5b8e1");
+        let (kept, landed) = ("5c8f1e4b7d0a3c6f9e2b5d8a1c4f7e0b3d6a9c2f5e8b1d4a7c0f3e6b9d2a5c8f", "e0b3d6a9c2f5e8b1d4a7c0f3e6b9d2a5c8f1e4b7d0a3c6f9e2b5d8a1c4f7e0b3");
+        db.save_channel("abcd", &UID.to_string(), 50.0, 50_000, 0, None).unwrap();
+        anchor(&db, 50_000_000);
+        assert!(db.keep_proven_change(&pay_back(UID, own), "{}", 4, 64).unwrap());
+        assert!(db.keep_proven_change(&pay_back(OTHER_UID, other), "{}", 4, 64).unwrap());
+        db.defer_lsp_payment_booking(kept, Some(UID), Some(2_150_000)).unwrap();
+        // A check column an earlier write left unreadable, so the row is never parsed.
+        db.conn.lock().unwrap().execute("UPDATE booked_balances SET gap_sightings = 'many', booked_user_msat = 1 WHERE user_channel_id = ?1", params![UID.to_string()]).unwrap();
+        assert!(db.booked_balance(UID).is_err());
+        let totals = ForwardCursor { spent_msat: 91_000, received_msat: 43_000, spent_count: 6, received_count: 4 };
+        let rewrite = BooksRewrite { channel_id: "abcd".to_owned(), channel_value_sats: 120_000, cursor: totals, landed: vec![change(1_500_000, landed)] };
+        let spend = GapResolution { rewrite: Some(rewrite), channel: Some((30.0, 30_000, 0)), ..resolution(GapChoice::Spend, None, 30_000_000) };
+        assert!(db.resolve_booked_gap(UID, "abcd", &spend).unwrap());
+        let books = db.booked_balance(UID).unwrap().unwrap();
+        assert_eq!(books, BookedBalance { user_channel_id: UID, channel_id: "abcd".to_owned(), booked_user_msat: 30_000_000, channel_value_sats: 120_000, cursor: totals, check: books.check.clone(), closed_at: None });
+        assert_eq!((books.check.state, books.check.direction, books.check.gap_msat, books.check.sightings, books.check.kept_gap_msat), (CheckState::Ok, None, 0, 0, 0));
+        assert_eq!(saved_channel(&db), (30.0, 30_000, 0));
+        // The channel's kept marks landed in the balance the books start from, so they are cleared; another channel's stay.
+        assert_eq!(db.unchecked_pay_backs(10).unwrap().iter().map(|kept| kept.payment_id.as_str()).collect::<Vec<_>>(), [other]);
+        assert!(db.deferred_lsp_payment_bookings(10).unwrap().is_empty());
+        // A payment that landed with no key is refused for good, so nothing books it on books that hold it.
+        assert_eq!(db.book(&change(1_500_000, landed)).unwrap(), BookOutcome::AlreadyBooked);
+        let refused = rows(&db, "BOOKED_BALANCE_REFUSED");
+        assert_eq!((refused.len(), &refused[0]["evidence"], &refused[0]["refused"]), (1, &serde_json::json!(landed), &serde_json::json!("books_rewritten")));
+        let row = &rows(&db, "BOOKED_BALANCE_RESOLVED")[0];
+        assert_eq!((&row["booked_before_msat"], &row["booked_after_msat"], &row["cursor"]), (&serde_json::Value::Null, &serde_json::json!(30_000_000), &cursor_json(&totals)));
+        assert_eq!((&row["unchecked_pay_backs_let_go"], &row["kept_payments_cleared"]), (&serde_json::json!([own]), &serde_json::json!([kept])));
+        assert_eq!(db.book(&change(-10_000, "p1")).unwrap(), BookOutcome::Applied { before_msat: 30_000_000, after_msat: 29_990_000 });
+        // A row that reads is never written over as one that cannot.
+        assert!(!db.resolve_booked_gap(UID, "abcd", &spend).unwrap());
+        assert_eq!(rows(&db, "BOOKED_BALANCE_RESOLVED").len(), 1);
+    }
+
+    #[test]
+    fn the_books_stay_the_sum_of_their_rows_across_a_resolution() {
+        let (_dir, db) = open();
+        db.save_channel("abcd", &UID.to_string(), 50.0, 50_000, 0, None).unwrap();
+        anchor(&db, 50_000_000);
+        db.book(&change(-10_000, "p1")).unwrap();
+        pause_below(&db, 49_990_000);
+        assert!(db.resolve_booked_gap(UID, "abcd", &GapResolution { channel: Some((30.0, 30_000, 0)), ..resolution(GapChoice::Spend, Some(49_990_000), 30_000_000) }).unwrap());
+        db.book(&change(-1_000_000, "p2")).unwrap();
+        pause_below(&db, 29_000_000);
+        assert!(db.resolve_booked_gap(UID, "abcd", &GapResolution { kept_gap_msat: 4_000_000, ..resolution(GapChoice::Keep, Some(29_000_000), 29_000_000) }).unwrap());
+        db.book(&change(7_000, "r2")).unwrap();
+        let anchored = rows(&db, "BOOKED_BALANCE_ANCHORED")[0]["booked_user_msat"].as_i64().unwrap();
+        let (changed, resolved) = (rows(&db, "BOOKED_BALANCE_CHANGED"), rows(&db, "BOOKED_BALANCE_RESOLVED"));
+        assert_eq!(resolved.iter().map(|row| row["delta_msat"].as_i64().unwrap()).collect::<Vec<_>>(), [-19_990_000, 0]);
+        let deltas: i64 = changed.iter().chain(&resolved).map(|row| row["delta_msat"].as_i64().unwrap()).sum();
+        assert_eq!((anchored + deltas, db.booked_balance(UID).unwrap().unwrap().booked_user_msat), (29_007_000, 29_007_000));
+        // A row rewritten from the balance starts the sum again at its resolution.
+        db.conn.lock().unwrap().execute("UPDATE booked_balances SET gap_sightings = 'many' WHERE user_channel_id = ?1", params![UID.to_string()]).unwrap();
+        let rewrite = BooksRewrite { channel_id: "abcd".to_owned(), channel_value_sats: 100_000, cursor: cursor(), landed: Vec::new() };
+        assert!(db.resolve_booked_gap(UID, "abcd", &GapResolution { rewrite: Some(rewrite), ..resolution(GapChoice::Keep, None, 28_000_000) }).unwrap());
+        db.book(&change(-2_000, "p3")).unwrap();
+        let restarted = rows(&db, "BOOKED_BALANCE_RESOLVED").last().unwrap()["booked_after_msat"].as_i64().unwrap();
+        let later: i64 = rows(&db, "BOOKED_BALANCE_CHANGED").last().unwrap()["delta_msat"].as_i64().unwrap();
+        assert_eq!((restarted + later, db.booked_balance(UID).unwrap().unwrap().booked_user_msat), (27_998_000, 27_998_000));
     }
 }
