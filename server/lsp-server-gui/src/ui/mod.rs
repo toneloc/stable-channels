@@ -1675,7 +1675,7 @@ mod tests {
 	#[test]
 	fn the_dialog_never_offers_a_give_back_the_list_did_not_allow() {
 		// Confirm-only: the give-back cannot be picked or sent, its reason reads in plain words, and no figure is previewed.
-		for reason in [CutRefusal::TradeAfterCut, CutRefusal::EditAfterCut, CutRefusal::TopUpPending, CutRefusal::NodeUnavailable, CutRefusal::NotCovered, CutRefusal::Failed] {
+		for reason in [CutRefusal::TradeAfterCut, CutRefusal::EditAfterCut, CutRefusal::TopUpPending, CutRefusal::NodeUnavailable, CutRefusal::ReserveHidden, CutRefusal::SpliceSuspected, CutRefusal::NotCovered, CutRefusal::Failed] {
 			let listed = || Some(vec![confirm_only_cut(4_117, reason)]);
 			let html = render_cut_dialog(Some(4_117), None, listed(), &CUT_MANAGER);
 			assert_eq!((control_disabled(&html, "input", CONFIRM_RADIO), control_disabled(&html, "input", GIVE_BACK_RADIO)), (Some(false), Some(true)), "{reason:?}");

@@ -2761,7 +2761,7 @@ NHhGIw==
 		assert_eq!(sent(&form, &free), Some((4_117, "spend".into(), "the user confirmed it".into())));
 		assert_eq!(sent(&cut_form(Some(CutChoice::NotASpend)), &free), Some((4_117, "not_a_spend".into(), String::new())), "the reason is optional");
 		// A cut the list marks confirm-only is never sent as a give-back, whatever the dialog holds.
-		for reason in [CutRefusal::TradeAfterCut, CutRefusal::EditAfterCut, CutRefusal::TopUpPending, CutRefusal::NodeUnavailable, CutRefusal::NotCovered, CutRefusal::Failed] {
+		for reason in [CutRefusal::TradeAfterCut, CutRefusal::EditAfterCut, CutRefusal::TopUpPending, CutRefusal::NodeUnavailable, CutRefusal::ReserveHidden, CutRefusal::SpliceSuspected, CutRefusal::NotCovered, CutRefusal::Failed] {
 			let listed = [confirm_only_cut(4_117, reason)];
 			assert_eq!(sent(&cut_form(Some(CutChoice::NotASpend)), &listed), None, "{reason:?}");
 			assert_eq!(sent(&cut_form(Some(CutChoice::Spend)), &listed), Some((4_117, "spend".into(), String::new())), "{reason:?}");
@@ -2867,6 +2867,13 @@ NHhGIw==
 		let (_dom, ctx) = answered_in_session(refused, 4_130);
 		assert_eq!(shown(ctx), Some((CutRefusal::NotCovered.sentence().into(), true)));
 		assert!(ctx.forms.peek().review_stable_cut.notice.is_none());
+		// A balance the node hides under the reserve, and a listing short of the channel's value, each read as their own reason.
+		for kind in [CutRefusal::ReserveHidden, CutRefusal::SpliceSuspected] {
+			let refused = ReviewStableCutResponse { ok: false, status: kind.daemon_words().into(), ..Default::default() };
+			let (_dom, ctx) = answered_in_session(refused, 4_117);
+			assert_eq!(ctx.forms.peek().review_stable_cut.notice.as_deref(), Some(kind.sentence()), "{kind:?}");
+			assert!(ctx.forms.peek().review_stable_cut.result.is_none(), "{kind:?}");
+		}
 	}
 
 	#[test]
