@@ -1204,16 +1204,7 @@ class AppState {
                     refreshBalances()
                     updateStableBalances()
                 }
-                Task {
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
-                    await MainActor.run {
-                        if phase == .syncing {
-                            withAnimation(.easeInOut(duration: 0.35)) {
-                                phase = .wallet
-                            }
-                        }
-                    }
-                }
+                showWalletAfterFirstStart()
                 // Ensure LSP connection shortly after startup — initial connect may not have completed
                 Task {
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -1253,16 +1244,7 @@ class AppState {
                     refreshBalances()
                     updateStableBalances()
                 }
-                Task {
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
-                    await MainActor.run {
-                        if phase == .syncing {
-                            withAnimation(.easeInOut(duration: 0.35)) {
-                                phase = .wallet
-                            }
-                        }
-                    }
-                }
+                showWalletAfterFirstStart()
                 startStabilityTimer()
                 lspService.reregisterPushTokenIfNeeded(nodeId: nodeService.nodeId)
                 replayPendingTxidWork()
@@ -1272,6 +1254,20 @@ class AppState {
                 await startFailures.handle(error, failPrefix: "Wallet creation failed") {
                     AuditService.log("WALLET_CREATE_OFFLINE", data: ["error": error.localizedDescription])
                     await transitionToOfflineAfterSplash(since: prologueStart)
+                }
+            }
+        }
+    }
+
+    /// Leaves the syncing screen for the wallet shortly after a first start.
+    private func showWalletAfterFirstStart() {
+        Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await MainActor.run {
+                if phase == .syncing {
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        phase = .wallet
+                    }
                 }
             }
         }
