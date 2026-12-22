@@ -12,7 +12,7 @@ use sc_rest_client::ldk_server_grpc::api::{
 use sc_rest_client::sc_protos::access::{allows, required, ListTokensResponse, Requirement};
 use sc_rest_client::sc_protos::revenue::{GetRevenueResponse, RevenueItem};
 use sc_rest_client::sc_protos::stable::{
-	GetPriceResponse, ListChannelLedgerEventsResponse, ListQueuedSplicesResponse,
+	GetPriceResponse, ListChannelLedgerEventsResponse, ListOpenStableCutsResponse, ListQueuedSplicesResponse,
 	ListStableChannelsResponse, LogResponse, QueuedSpliceInfo,
 };
 
@@ -470,6 +470,72 @@ pub struct ReleaseStabilityPaymentForm {
 	pub notice: String,
 }
 
+/// What an operator decides about one balance-check cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutChoice {
+	/// The cut was the user's spend: it stands, and nothing moves.
+	Spend,
+	/// It was not a spend: it goes back to stable out of the user's own balance.
+	NotASpend,
+}
+
+impl CutChoice {
+	/// The choice as the daemon spells it.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Spend => "spend",
+			Self::NotASpend => "not_a_spend",
+		}
+	}
+}
+
+/// The daemon's figures for a review it stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutReviewResult {
+	pub choice: CutChoice,
+	pub given_back_sats: u64,
+	pub given_back_usd: f64,
+	/// The channel's target and backing after the review.
+	pub new_expected_usd: f64,
+	pub new_backing_sats: u64,
+}
+
+/// The channel whose open cuts the review dialog lists, the cut and choice picked there, and the daemon's last answer.
+#[derive(Default, Clone, PartialEq)]
+pub struct ReviewStableCutForm {
+	pub user_channel_id: String,
+	/// The user's node id.
+	pub user: String,
+	/// The cut under review; None while the dialog lists the channel's cuts.
+	pub cut_id: Option<u64>,
+	/// None until the operator picks one.
+	pub choice: Option<CutChoice>,
+	pub reason: String,
+	/// Why the last review of this cut changed nothing.
+	pub notice: Option<String>,
+	/// What the daemon answered once it stored the review of this cut.
+	pub result: Option<CutReviewResult>,
+}
+
+impl ReviewStableCutForm {
+	/// Open one of the channel's cuts, with nothing picked, typed or answered yet.
+	pub fn open_cut(&mut self, cut_id: u64) {
+		self.back_to_list();
+		self.cut_id = Some(cut_id);
+	}
+
+	/// Back to the channel's list of cuts.
+	pub fn back_to_list(&mut self) {
+		*self = Self { user_channel_id: std::mem::take(&mut self.user_channel_id), user: std::mem::take(&mut self.user), ..Default::default() };
+	}
+
+	/// Pick a choice; a refusal of the last try no longer applies.
+	pub fn choose(&mut self, choice: CutChoice) {
+		self.choice = Some(choice);
+		self.notice = None;
+	}
+}
+
 /// The rejected trade fee the refund dialog is about to send back.
 #[derive(Default, Clone)]
 pub struct RefundTradeFeeForm {
@@ -543,6 +609,7 @@ pub struct Forms {
 	pub chain_source: ChainSourceForm,
 	pub refund_trade_fee: RefundTradeFeeForm,
 	pub release_stability_payment: ReleaseStabilityPaymentForm,
+	pub review_stable_cut: ReviewStableCutForm,
 	pub access: AccessForm,
 }
 
@@ -688,6 +755,8 @@ pub struct Data {
 	pub forwarded_payments_page_token: Option<String>,
 	pub payment_details: Option<GetPaymentDetailsResponse>,
 	pub stable_channels: Option<ListStableChannelsResponse>,
+	/// Balance-check cuts no operator has reviewed, with what a review of each would do now; None until the daemon answered.
+	pub open_stable_cuts: Option<ListOpenStableCutsResponse>,
 	/// Every channel's queued LSP splice-in and where it got to; None until the daemon answered.
 	pub queued_splices: Option<ListQueuedSplicesResponse>,
 	/// payment_id (hex) -> settlement classification, fetched alongside payments.
@@ -954,6 +1023,8 @@ pub enum Op {
 	CancelQueuedSplice,
 	EditStableChannel,
 	ReleaseStabilityPayment,
+	ListOpenStableCuts,
+	ReviewStableCut,
 	ListSettlementPayments,
 	GetRevenue,
 	RefundTradeFee,
@@ -995,6 +1066,7 @@ impl Op {
 			| Op::UpdateChannelConfig
 			| Op::EditStableChannel
 			| Op::ReleaseStabilityPayment
+			| Op::ReviewStableCut
 			| Op::RefundTradeFee
 			| Op::CreateToken
 			| Op::RevokeToken => true,
@@ -1020,6 +1092,7 @@ impl Op {
 			| Op::GetPrice
 			| Op::ListStableChannels
 			| Op::ListQueuedSplices
+			| Op::ListOpenStableCuts
 			| Op::ListSettlementPayments
 			| Op::GetRevenue
 			| Op::LdkLog
@@ -1070,6 +1143,8 @@ pub enum Dialog {
 	RefundTradeFee,
 	/// Operator's decision about a stability payment the node will not report on.
 	ReleaseStabilityPayment,
+	/// A channel's open balance-check cuts and the review of one; the channel and the cut are in the form.
+	ReviewStableCuts,
 	/// Confirm step before a token is revoked.
 	RevokeToken,
 }
@@ -1237,7 +1312,7 @@ mod tests {
 	}
 
 	/// Every route the GUI calls; each must be in the shared table with a permission.
-	const GUI_ROUTES: [&str; 39] = [
+	const GUI_ROUTES: [&str; 41] = [
 		GET_NODE_INFO_PATH, GET_BALANCES_PATH, LIST_CHANNELS_PATH, LIST_PAYMENTS_PATH, LIST_PEERS_PATH,
 		LIST_FORWARDED_PAYMENTS_PATH, GET_PAYMENT_DETAILS_PATH, ONCHAIN_RECEIVE_PATH, ONCHAIN_SEND_PATH,
 		BOLT11_RECEIVE_PATH, BOLT11_SEND_PATH, BOLT12_RECEIVE_PATH, BOLT12_SEND_PATH, OPEN_CHANNEL_PATH,
@@ -1246,7 +1321,7 @@ mod tests {
 		GRAPH_LIST_CHANNELS_PATH, GRAPH_GET_CHANNEL_PATH, GRAPH_LIST_NODES_PATH, GRAPH_GET_NODE_PATH,
 		EXPORT_PATHFINDING_SCORES_PATH, GET_PRICE_PATH, LIST_STABLE_CHANNELS_PATH, EDIT_STABLE_CHANNEL_PATH,
 		RELEASE_STABILITY_PAYMENT_PATH, LIST_SETTLEMENT_PAYMENTS_PATH, GET_REVENUE_PATH, REFUND_TRADE_FEE_PATH,
-		LDK_LOG_PATH, AUDIT_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH,
+		LDK_LOG_PATH, AUDIT_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH, LIST_OPEN_STABLE_CUTS_PATH, REVIEW_STABLE_CUT_PATH,
 	];
 
 	#[test]
@@ -1255,6 +1330,36 @@ mod tests {
 			assert!(matches!(required(route), Some(Requirement::Permission(_))), "{route} has no permission in the table");
 			assert_eq!(Some(Requirement::Permission(permission_for(route))), required(route));
 		}
+	}
+
+	#[test]
+	fn cuts_are_listed_with_channels_read_and_reviewed_with_channels_manage() {
+		assert_eq!(permission_for(LIST_OPEN_STABLE_CUTS_PATH), "channels:read");
+		assert_eq!(permission_for(REVIEW_STABLE_CUT_PATH), "channels:manage");
+		assert!(route_allowed(&owned(&READONLY_PERMISSIONS), LIST_OPEN_STABLE_CUTS_PATH), "a read-only token sees the cuts");
+		assert!(!route_allowed(&owned(&READONLY_PERMISSIONS), REVIEW_STABLE_CUT_PATH), "and cannot review them");
+		assert!(route_allowed(&owned(&["channels:manage"]), REVIEW_STABLE_CUT_PATH));
+	}
+
+	#[test]
+	fn the_review_dialog_starts_each_cut_with_nothing_picked_or_typed() {
+		let mut form = ReviewStableCutForm { user_channel_id: "201866329415087326954011873260549137612".into(), user: "02ab".into(), ..Default::default() };
+		form.open_cut(4_117);
+		form.choose(CutChoice::NotASpend);
+		form.reason = "the payment failed back".into();
+		form.notice = Some("refused".into());
+		// Picking the other choice drops the notice about the last one, and keeps the reason.
+		form.choose(CutChoice::Spend);
+		assert_eq!((form.choice, form.notice.as_deref(), form.reason.as_str()), (Some(CutChoice::Spend), None, "the payment failed back"));
+		// Another cut never inherits the choice, the reason or the answer of the last.
+		form.result = Some(CutReviewResult { choice: CutChoice::Spend, given_back_sats: 0, given_back_usd: 0.0, new_expected_usd: 900.0, new_backing_sats: 900_000 });
+		form.open_cut(4_130);
+		assert_eq!((form.cut_id, form.choice, form.reason.as_str(), form.notice.as_deref(), form.result.as_ref()), (Some(4_130), None, "", None, None));
+		form.choose(CutChoice::NotASpend);
+		form.back_to_list();
+		assert_eq!((form.cut_id, form.choice), (None, None));
+		assert_eq!((form.user_channel_id.as_str(), form.user.as_str()), ("201866329415087326954011873260549137612", "02ab"), "the list stays on its channel");
+		assert_eq!((CutChoice::Spend.as_str(), CutChoice::NotASpend.as_str()), ("spend", "not_a_spend"), "the daemon's two words");
 	}
 
 	#[test]

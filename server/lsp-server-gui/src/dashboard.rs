@@ -177,9 +177,12 @@ pub struct Ctx<'a> {
 	pub aliases: &'a HashMap<String, Option<String>>,
 }
 
+/// How a daemon with token logins refuses a route it does not have: its session check answers before routing can say 404.
+const ROUTE_NOT_OPEN: &str = "this route is not open to GUI sessions";
+
 /// The daemon (or the nginx in front of it) does not know the request: an older deployment.
 pub fn needs_newer_daemon(error: &str) -> bool {
-	error.contains("identifier is required") || error.contains("HTTP 404")
+	error.contains("identifier is required") || error.contains("HTTP 404") || error.contains(ROUTE_NOT_OPEN)
 }
 
 impl Ctx<'_> {
@@ -895,6 +898,10 @@ mod tests {
 	fn an_old_daemon_is_recognised_by_its_refusal_or_a_missing_route() {
 		assert!(needs_newer_daemon("Error: [InvalidRequestError]: An exact ledger identifier is required"));
 		assert!(needs_newer_daemon("Error: [InternalError]: HTTP 404 Not Found"), "an empty 404 body carries its status");
+		assert!(needs_newer_daemon("Error: [AuthError]: this route is not open to GUI sessions"), "a daemon with token logins refuses a route it lacks before routing");
+		assert!(!needs_newer_daemon("Error: [AuthError]: this token lacks channels:read"), "a missing permission is the token's, not an older daemon");
+		assert!(!needs_newer_daemon("Error: [AuthError]: token revoked or expired"));
+		assert!(!needs_newer_daemon("Error: [InternalServerError]: DB read failed: disk I/O error"));
 		assert!(!needs_newer_daemon("HTTP request failed: connection reset"));
 		assert!(!needs_newer_daemon("Error: [InvalidRequestError]: unknown channel 4041"), "a 404 inside other text is not a missing route");
 	}
