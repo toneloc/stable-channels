@@ -154,38 +154,11 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
     private func registerTokenWithLSP(_ token: String) async {
         guard let url = URL(string: Constants.lspPushRegisterURL) else { return }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
         // Include node_id so LSP can send targeted push notifications
         let nodeId = UserDefaults(suiteName: Constants.appGroupIdentifier)?
             .string(forKey: "node_id") ?? ""
 
-        #if DEBUG
-            let apnsEnvironment = "sandbox"
-        #else
-            let apnsEnvironment = "production"
-        #endif
-
-        let body: [String: String] = [
-            "device_token": token,
-            "platform": "ios",
-            "node_id": nodeId,
-            "environment": apnsEnvironment
-        ]
-
-        guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else { return }
-        request.httpBody = httpBody
-
-        do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            if response is HTTPURLResponse {
-                print("[Push] Re-registered with node_id: \(nodeId.prefix(16))...")
-            }
-        } catch {
-            print("[Push] Re-registration failed: \(error.localizedDescription)")
-        }
+        await LSPService.registerPushToken(token, nodeId: nodeId, url: url)
     }
 }
 
