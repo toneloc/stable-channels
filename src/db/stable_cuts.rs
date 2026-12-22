@@ -39,6 +39,8 @@ pub struct OpenStableCut {
     /// Backing before the cut less backing after it.
     pub sats_deducted: u64,
     pub usd_deducted: f64,
+    /// The BTC price the cut was made at; 0 where the row stored none.
+    pub btc_price: f64,
     /// The channel's target and backing as the cut left them.
     pub expected_usd_after: f64,
     pub backing_sats_after: u64,
@@ -55,6 +57,7 @@ fn cut_from_row(id: i64, occurred_at_ms: i64, json: &str) -> Option<OpenStableCu
         user_channel_id: detail.get("user_channel_id")?.as_str()?.to_owned(),
         sats_deducted: detail.get("sats_deducted")?.as_u64()?,
         usd_deducted,
+        btc_price: detail.get("btc_price").and_then(Value::as_f64).filter(|price| price.is_finite() && *price > 0.0).unwrap_or(0.0),
         expected_usd_after: detail.get("new_expected_usd")?.as_f64()?,
         backing_sats_after: detail.get("new_backing_sats")?.as_u64()?,
     })
@@ -486,6 +489,28 @@ mod tests {
         assert_eq!(db.target_set_after_stable_cut(id, &ids).unwrap().as_deref(), Some("TRADE_ACCEPTED"));
         assert_eq!(db.target_set_after_stable_cut(id, &[UID]).unwrap().as_deref(), Some("TRADE_ACCEPTED"));
         assert_eq!(db.target_set_after_stable_cut(id, &[CHANNEL]).unwrap().as_deref(), Some("TRADE_ACCEPTED"));
+    }
+
+    #[test]
+    fn a_cut_lists_the_btc_price_its_row_stored_and_zero_for_a_row_without_one() {
+        let db = Database::open_in_memory().unwrap();
+        db.save_channel(CHANNEL, UID, 512.37, 600_000, 0, None).unwrap();
+        // The cut took the last $512.37 of the target with all 600,000 sats at $93,500; its dollars over its sats would say $85,395.
+        let mut detail = cut_detail(CHANNEL, UID, 600_000, 512.37, 0.0, 0);
+        detail["btc_price"] = serde_json::json!(93_500.0);
+        db.save_channel_with_event(CHANNEL, UID, 0.0, 0, 0, None, &LedgerEventDraft::from_audit_event(STABLE_CUT_EVENT, detail)).unwrap();
+        let cut = db.open_stable_cuts().unwrap().remove(0);
+        assert_eq!((cut.btc_price, cut.sats_deducted, cut.usd_deducted), (93_500.0, 600_000, 512.37));
+        assert_eq!(db.open_stable_cut(cut.id).unwrap().unwrap().btc_price, 93_500.0);
+        // A row with no price, or with one that is no price, lists none.
+        let (db, id) = db_with_a_cut();
+        assert_eq!(db.open_stable_cut(id).unwrap().unwrap().btc_price, 0.0);
+        for no_price in [serde_json::json!(null), serde_json::json!("93500"), serde_json::json!(-93_500.0), serde_json::json!(0.0)] {
+            let mut detail = cut_detail(OTHER_CHANNEL, OTHER_UID, 40_000, 37.4, 430.0, 460_000);
+            detail["btc_price"] = no_price.clone();
+            db.save_channel_with_event(OTHER_CHANNEL, OTHER_UID, 430.0, 460_000, 0, None, &LedgerEventDraft::from_audit_event(STABLE_CUT_EVENT, detail)).unwrap();
+            assert_eq!(db.open_stable_cuts().unwrap().last().unwrap().btc_price, 0.0, "{no_price}");
+        }
     }
 
     #[test]
