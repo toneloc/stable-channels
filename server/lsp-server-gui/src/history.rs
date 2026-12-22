@@ -613,6 +613,22 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn a_balance_check_cut_reads_the_same_with_the_price_its_row_stores() {
+		// The row as the daemon fills it: the cut took 100,000 sats ($100) at $100,000 and left $900 on 900,000 sats.
+		let detail = serde_json::json!({
+			"channel_id": "5d0c3e7a91b2f46c8e1a37d905bf62c4a8e3d17f6b09c25e4f8a1d3c7b6e9052", "user_channel_id": "7",
+			"their_sats": 880_000, "received_msat": 0, "usd_deducted": 100.0, "sats_deducted": 100_000, "reviewable": true,
+			"btc_price": 100_000.0, "new_expected_usd": 900.0, "new_backing_sats": 900_000,
+		});
+		let cut = build_entries(&[ev(1, "BACKSTOP_STABLE_DEDUCTED", detail, &[("user_channel_id", "7")])], "7").remove(0);
+		// The price is the cut's own; the row names no amount, so none is priced with it.
+		assert_eq!(
+			(cut.summary.as_str(), cut.kind, cut.btc_price, cut.amount_msat, cut.target_after),
+			("Balance fell below the stable target: target lowered to $900.00", EntryKind::Target, Some(100_000.0), None, Some(900.0))
+		);
+	}
+
 	/// The row a review of cut 4117 writes on a channel the cut left at $900 on 900,000 sats, as the daemon fills it.
 	fn cut_review(choice: &str, given_back: (u64, f64), after: (f64, u64), reason: &str) -> serde_json::Value {
 		serde_json::json!({

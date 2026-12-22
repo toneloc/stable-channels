@@ -26,8 +26,10 @@ const CONFIRM_TITLE: &str = "Confirm as the user's spend";
 const CONFIRM_EFFECT: &str = "Nothing changes: the cut stands, the target and the backing stay as they are, and confirming sends nothing to the user's wallet. The cut leaves this list and cannot be given back later.";
 const GIVE_BACK_TITLE: &str = "Give back: not a spend";
 const GIVE_BACK_EFFECT: &str = "The stable target and its backing go up again, out of sats in the user's own balance outside the stable part, valued at today's BTC price and never by more than the cut took. No funds move, apart from the 1 msat that carries the next balance sync to tell the user's wallet the new target.";
-const GIVE_BACK_AGAIN: &str = "The LSP works this out again at the moment of the review. If the user's balance or the BTC price has changed by then, the result can be smaller than this preview, or the give-back can be refused. It is never more than the cut took.";
+const GIVE_BACK_AGAIN: &str = "The LSP prices the give-back at the moment of the review, once it has read the user's balance from its node. If the user's balance or the BTC price has changed by then, the result can differ from this preview: smaller, or larger up to the whole cut, or the give-back can be refused. It is never more than the cut took.";
 const GIVEN_BACK_NEXT: &str = "No funds moved. The user's wallet is told the new target with the next balance sync, which carries 1 msat.";
+/// Put before a refusal kept from the last review: the list read since may no longer give its reason.
+const LAST_REVIEW_REFUSED: &str = "The last review was refused:";
 const CUT_GONE: &str = "This cut is no longer in the LSP's list of cuts to review: it was already reviewed, or its channel is closed.";
 const CUTS_NOT_LOADED: &str = "The list of cuts is not loaded.";
 /// Shown for a refusal that arrives as a bare code and not as one of the daemon's sentences.
@@ -247,21 +249,22 @@ fn cut_when(cut: &OpenStableCut) -> String {
 	local_datetime(u64::try_from(cut.cut_at_ms / 1000).unwrap_or(0))
 }
 
-/// The BTC price at the cut; a floor when the cut took the whole target, since its dollars were capped there. None when the list has no price.
+/// The BTC price the cut's row stored, exact also for a cut that took the whole target. None for a row that stored none, which the list sends as 0.
 fn cut_price_text(cut: &OpenStableCut) -> Option<String> {
-	if !cut.price_at_cut.is_finite() || cut.price_at_cut <= 0.0 {
-		return None;
-	}
-	let price = format_usd(cut.price_at_cut);
-	Some(if cut.expected_usd_after > 0.0 { price } else { format!("at least {price}") })
+	(cut.price_at_cut.is_finite() && cut.price_at_cut > 0.0).then(|| format_usd(cut.price_at_cut))
 }
 
-/// What the cut took, and at which price.
+/// The cut's BTC price as the review view shows it: the stored price, or that none was recorded.
+fn cut_price_shown(cut: &OpenStableCut) -> String {
+	cut_price_text(cut).unwrap_or_else(|| "Not recorded".to_owned())
+}
+
+/// What the cut took, and at which price; a row without a price says so and shows none.
 fn cut_taken_line(cut: &OpenStableCut) -> String {
 	let took = format!("Took {}", sats_and_usd(cut.sats_deducted, cut.usd_deducted));
 	match cut_price_text(cut) {
 		Some(price) => format!("{took} at a BTC price of {price}"),
-		None => took,
+		None => format!("{took}; the BTC price was not recorded"),
 	}
 }
 
@@ -732,9 +735,9 @@ pub fn ReviewStableCutsDialog() -> Element {
 	let blocked = blocked_text(&cut);
 	let refusal = give_back_refusal(&cut);
 	let preview = give_back_preview(&cut);
-	// The last refusal, unless the list now gives the same reason, which already reads below.
+	// The last refusal, read as past since the list may allow the choice again; left out when the list now gives the same reason, which already reads below.
 	let notice = form.notice.clone().filter(|notice| Some(notice) != blocked.as_ref() && Some(notice) != refusal.as_ref());
-	let price = cut_price_text(&cut);
+	let price = cut_price_shown(&cut);
 	let reason_chars = form.reason.trim().chars().count();
 	let reason_hint = if reason_chars > actions::MAX_CUT_REVIEW_REASON_CHARS {
 		format!("Too long: {reason_chars} characters, and the LSP takes {} at most", actions::MAX_CUT_REVIEW_REASON_CHARS)
@@ -774,9 +777,7 @@ pub fn ReviewStableCutsDialog() -> Element {
 				Kv { label: "User", Peer { node_id: form.user.clone() } }
 				Kv { label: "Cut made", "{cut_when(&cut)}" }
 				Kv { label: "Taken by the cut", "{sats_and_usd(cut.sats_deducted, cut.usd_deducted)}" }
-				if let Some(price) = price {
-					Kv { label: "BTC price at the cut", "{price}" }
-				}
+				Kv { label: "BTC price at the cut", "{price}" }
 				Kv { label: "Left by the cut", "{target_and_backing(cut.expected_usd_after, cut.backing_sats_after)}" }
 				if let Some(now) = channel_now {
 					Kv { label: "Channel now", "{now}" }
@@ -789,7 +790,7 @@ pub fn ReviewStableCutsDialog() -> Element {
 				div { class: "notice warning", Icon { name: "alert", size: 16 } span { "{blocked}" } }
 			}
 			if let Some(notice) = notice {
-				div { class: "notice warning", Icon { name: "alert", size: 16 } span { "{notice}" } }
+				div { class: "notice warning", Icon { name: "alert", size: 16 } span { "{LAST_REVIEW_REFUSED} {notice}" } }
 			}
 			div { class: "stack tight",
 				label { class: "toggle-row", style: "justify-content: flex-start; align-items: flex-start; cursor: {cursor(confirm_off)};",
@@ -1167,15 +1168,27 @@ mod tests {
 		assert_eq!(cut_when(&listed), local_datetime((CUT_AT_MS / 1000) as u64));
 		assert_eq!(cut_taken_line(&listed), "Took 100,000 sats ($100.00) at a BTC price of $100,000.00");
 		assert_eq!(cut_left_line(&listed), "Left a target of $900.00 on 900,000 sats of backing");
-		// A cut that took the whole target capped its dollars, so the price the daemon works out from them is a floor.
-		let emptied = OpenStableCut { usd_deducted: 50.0, price_at_cut: 50_000.0, expected_usd_after: 0.0, backing_sats_after: 0, ..open_cut(4_118) };
-		assert_eq!(cut_price_text(&emptied).as_deref(), Some("at least $50,000.00"));
-		assert_eq!(cut_taken_line(&emptied), "Took 100,000 sats ($50.00) at a BTC price of at least $50,000.00");
+	}
+
+	#[test]
+	fn a_cut_that_took_the_whole_target_shows_the_exact_price_its_row_stored() {
+		// The cut took the last $512.37 of the target with all 600,000 sats at $93,500; its dollars over its sats would say $85,395.
+		let emptied = OpenStableCut { sats_deducted: 600_000, usd_deducted: 512.37, price_at_cut: 93_500.0, expected_usd_after: 0.0, backing_sats_after: 0, ..open_cut(4_118) };
+		assert_eq!(cut_price_text(&emptied).as_deref(), Some("$93,500.00"));
+		assert_eq!(cut_taken_line(&emptied), "Took 600,000 sats ($512.37) at a BTC price of $93,500.00");
 		assert_eq!(cut_left_line(&emptied), "Left a target of $0.00 on 0 sats of backing");
-		// A list without a price claims none.
-		let priceless = OpenStableCut { price_at_cut: 0.0, ..open_cut(4_119) };
-		assert_eq!(cut_price_text(&priceless), None);
-		assert_eq!(cut_taken_line(&priceless), "Took 100,000 sats ($100.00)");
+	}
+
+	#[test]
+	fn a_cut_whose_row_stored_no_price_says_so_and_never_shows_a_price_of_zero() {
+		// The list sends 0 for a row without a price; no other figure that is no price reads as one either.
+		for no_price in [0.0, -93_500.0, f64::NAN, f64::INFINITY] {
+			let priceless = OpenStableCut { price_at_cut: no_price, ..open_cut(4_119) };
+			assert_eq!(cut_price_text(&priceless), None, "{no_price}");
+			assert_eq!(cut_price_shown(&priceless), "Not recorded", "{no_price}");
+			assert_eq!(cut_taken_line(&priceless), "Took 100,000 sats ($100.00); the BTC price was not recorded", "{no_price}");
+		}
+		assert_eq!(cut_price_shown(&open_cut(4_117)), "$100,000.00");
 	}
 
 	#[test]

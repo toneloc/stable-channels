@@ -1606,8 +1606,8 @@ mod tests {
 			"The stable target and its backing go up again, out of sats in the user's own balance outside the stable part, valued at today's BTC price and never by more than the cut took.",
 			"No funds move, apart from the 1 msat that carries the next balance sync to tell the user's wallet the new target.",
 			"Giving it back now returns the whole cut: 100,000 sats ($100.00).",
-			"The LSP works this out again at the moment of the review.",
-			"If the user's balance or the BTC price has changed by then, the result can be smaller than this preview, or the give-back can be refused.",
+			"The LSP prices the give-back at the moment of the review, once it has read the user's balance from its node.",
+			"If the user's balance or the BTC price has changed by then, the result can differ from this preview: smaller, or larger up to the whole cut, or the give-back can be refused.",
 			"It is never more than the cut took.",
 			"Optional, up to 500 characters",
 		] {
@@ -1615,6 +1615,8 @@ mod tests {
 		}
 		// A give-back is told to the wallet by a sync that carries 1 msat, so the dialog never says that no payment is sent.
 		assert!(!html.to_lowercase().contains("no payment") && !html.contains("differ slightly"), "{html}");
+		// The preview is no ceiling: a price that rose or sats that arrived can make the result larger, so the note does not say it can only shrink.
+		assert!(!html.contains("can be smaller than this preview") && !html.contains("works this out again"), "{html}");
 		// Nothing is picked for the operator, and nothing can be sent before a choice.
 		assert!(!html.contains("checked"), "{html}");
 		assert_eq!((control_disabled(&html, "input", CONFIRM_RADIO), control_disabled(&html, "input", GIVE_BACK_RADIO)), (Some(false), Some(false)));
@@ -1630,12 +1632,44 @@ mod tests {
 		let part = OpenStableCut { give_back_sats: 40_000, give_back_usd: 40.0, ..open_cut(4_117) };
 		let html = render_cut_dialog(Some(4_117), None, Some(vec![part]), &CUT_MANAGER);
 		assert!(html.contains("Giving it back now returns 40,000 sats ($40.00). That is part of the cut, which took 100,000 sats ($100.00)."), "{html}");
-		assert!(!html.contains("the whole"));
+		// The note under it names the whole cut only as the most a review can give back.
+		assert!(!html.contains("returns the whole") && html.contains("larger up to the whole cut"), "{html}");
 		// All the cut's dollars on fewer sats is the whole amount, as for a cut that emptied the target.
 		let dearer = OpenStableCut { give_back_sats: 80_000, give_back_usd: 100.0, ..open_cut(4_117) };
 		let html = render_cut_dialog(Some(4_117), None, Some(vec![dearer]), &CUT_MANAGER);
 		assert!(html.contains(&in_html("Giving it back now returns the whole $100.00 the cut took, on 80,000 sats at today's BTC price.")), "{html}");
 		assert!(!html.contains("part of the cut") && !html.contains("left out"), "{html}");
+	}
+
+	#[test]
+	fn the_dialog_shows_the_price_a_cut_stored_and_says_when_none_was_recorded() {
+		// The cut took the last $512.37 of the target with all 600,000 sats at $93,500: the price reads as stored, with no "at least".
+		let emptied = OpenStableCut {
+			sats_deducted: 600_000,
+			usd_deducted: 512.37,
+			price_at_cut: 93_500.0,
+			expected_usd_after: 0.0,
+			backing_sats_after: 0,
+			give_back_sats: 547_989,
+			give_back_usd: 512.37,
+			..open_cut(4_117)
+		};
+		let list = render_cut_dialog(None, None, Some(vec![emptied.clone()]), &CUT_MANAGER);
+		assert!(list.contains("Took 600,000 sats ($512.37) at a BTC price of $93,500.00"), "{list}");
+		let review = render_cut_dialog(Some(4_117), None, Some(vec![emptied]), &CUT_MANAGER);
+		assert_eq!(kv_value(&review, "BTC price at the cut").as_deref(), Some("$93,500.00"), "{review}");
+		assert!(!list.contains("at least") && !review.contains("at least"), "{list} {review}");
+		// A row that stored no price lists 0: both views say it was not recorded, and neither shows a price of $0.00.
+		for no_price in [0.0, f64::NAN] {
+			let priceless = OpenStableCut { price_at_cut: no_price, ..open_cut(4_117) };
+			let list = render_cut_dialog(None, None, Some(vec![priceless.clone()]), &CUT_MANAGER);
+			assert!(list.contains("Took 100,000 sats ($100.00); the BTC price was not recorded"), "{no_price}: {list}");
+			let review = render_cut_dialog(Some(4_117), None, Some(vec![priceless]), &CUT_MANAGER);
+			assert_eq!(kv_value(&review, "BTC price at the cut").as_deref(), Some("Not recorded"), "{no_price}: {review}");
+			for html in [&list, &review] {
+				assert!(!html.contains("$0.00") && !html.contains("NaN") && !html.contains("BTC price of"), "{no_price}: {html}");
+			}
+		}
 	}
 
 	#[test]
@@ -1649,7 +1683,7 @@ mod tests {
 			let words = if reason == CutRefusal::Failed { LIST_FAILED_GIVE_BACK } else { reason.sentence() };
 			assert!(html.contains(&in_html(words)), "{reason:?}: {html}");
 			assert!(!html.contains(&in_html(reason.daemon_words())) && !html.contains("nothing was changed"), "{reason:?}: the daemon's own wording is not shown beside this app's");
-			assert!(!html.contains("Giving it back now") && !html.contains("works this out again"), "{reason:?}: nothing is previewed");
+			assert!(!html.contains("Giving it back now") && !html.contains("this preview"), "{reason:?}: nothing is previewed");
 			// A give-back picked before the list changed is not sent, and the button no longer names it; confirming still is.
 			let stale = render_cut_dialog(Some(4_117), Some(CutChoice::NotASpend), listed(), &CUT_MANAGER);
 			assert_eq!(control_disabled(&stale, "button", SEND_BUTTON), Some(true), "{reason:?}");
@@ -1734,23 +1768,33 @@ mod tests {
 			notice: Some(refusal.sentence().into()),
 			..Default::default()
 		};
+		// The sentence a kept refusal reads as: about the last review, not about what the list allows now.
+		let as_past = |refusal: CutRefusal| in_html(&format!("The last review was refused: {}", refusal.sentence()));
 		// The daemon's refusal of the last try stays above the choices.
 		let refused = refused_with(CutChoice::NotASpend, CutRefusal::NotCovered);
 		let html = render_cut_form(refused.clone(), Some(vec![open_cut(4_117)]), &CUT_MANAGER);
 		assert_eq!(html.matches(&in_html(CutRefusal::NotCovered.sentence())).count(), 1, "{html}");
+		assert!(html.contains(&as_past(CutRefusal::NotCovered)), "{html}");
 		// Once the list read after it gives the same reason, the sentence reads once, where the list puts it.
 		let html = render_cut_form(refused, Some(vec![confirm_only_cut(4_117, CutRefusal::NotCovered)]), &CUT_MANAGER);
 		assert_eq!(html.matches(&in_html(CutRefusal::NotCovered.sentence())).count(), 1, "{html}");
-		assert!(html.contains("Not available: </strong>"), "{html}");
+		assert!(html.contains("Not available: </strong>") && !html.contains("The last review was refused"), "{html}");
 		let held = refused_with(CutChoice::Spend, CutRefusal::CheckOpen);
 		let html = render_cut_form(held.clone(), Some(vec![blocked_cut(4_117, CutRefusal::CheckOpen)]), &CUT_MANAGER);
 		assert_eq!(html.matches(CutRefusal::CheckOpen.sentence()).count(), 1, "{html}");
-		// A refusal the list does not repeat still reads beside the list's own reason.
+		assert!(!html.contains("The last review was refused"), "{html}");
+		// A refusal the list does not repeat still reads beside the list's own reason, as past.
 		let html = render_cut_form(held.clone(), Some(vec![confirm_only_cut(4_117, CutRefusal::TradeAfterCut)]), &CUT_MANAGER);
-		assert!(html.contains(CutRefusal::CheckOpen.sentence()) && html.contains(CutRefusal::TradeAfterCut.sentence()), "{html}");
+		assert!(html.contains(&as_past(CutRefusal::CheckOpen)) && html.contains(CutRefusal::TradeAfterCut.sentence()), "{html}");
+		assert_eq!(html.matches("The last review was refused").count(), 1, "the list's own reason holds now: {html}");
+		// A refusal whose cause has cleared never reads as holding now beside the choices the newer list allows.
+		let settled = render_cut_form(refused_with(CutChoice::NotASpend, CutRefusal::TopUpPending), Some(vec![open_cut(4_117)]), &CUT_MANAGER);
+		assert!(settled.contains(&as_past(CutRefusal::TopUpPending)), "{settled}");
+		assert_eq!(settled.matches(CutRefusal::TopUpPending.sentence()).count(), 1, "{settled}");
+		assert_eq!((control_disabled(&settled, "input", GIVE_BACK_RADIO), control_disabled(&settled, "button", SEND_BUTTON)), (Some(false), Some(false)));
 		// A refusal about a cut the list has since dropped no longer holds: only that the cut is gone reads.
 		let html = render_cut_form(held, Some(Vec::new()), &CUT_MANAGER);
-		assert!(html.contains("no longer in the LSP") && !html.contains(CutRefusal::CheckOpen.sentence()), "{html}");
+		assert!(html.contains("no longer in the LSP") && !html.contains(CutRefusal::CheckOpen.sentence()) && !html.contains("The last review was refused"), "{html}");
 		// A cut someone else reviewed meanwhile has nothing left to send.
 		let gone = render_cut_dialog(Some(4_117), Some(CutChoice::Spend), Some(vec![open_cut(4_130)]), &CUT_MANAGER);
 		assert!(gone.contains(&in_html("This cut is no longer in the LSP's list of cuts to review: it was already reviewed, or its channel is closed.")), "{gone}");
