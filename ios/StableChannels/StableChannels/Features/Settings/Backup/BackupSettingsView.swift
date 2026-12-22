@@ -2,7 +2,6 @@ import SwiftUI
 
 struct BackupSettingsView: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.scenePhase) private var scenePhase
     let backupService: any BackupServiceProtocol
 
     // MARK: - UI State
@@ -21,7 +20,6 @@ struct BackupSettingsView: View {
     @State private var showingOverwriteAlert = false
     @State private var isCheckingRemote = false
     @State private var showingRevealPhraseSheet = false
-    /// Mirrors `scenePhase` in state: the auth task reads it after an await, when an environment copy would be stale.
     @State private var lifecyclePhase = AppLifecyclePhase.active
 
     // MARK: - Actions
@@ -148,8 +146,7 @@ struct BackupSettingsView: View {
                 Color.clear.onAppear { showingRevealPhraseSheet = false }
             }
         }
-        .closesSeedScreenOnBackground { closeSeedScreens() }
-        .onChange(of: scenePhase, initial: true) { _, phase in lifecyclePhase = AppLifecyclePhase(phase) }
+        .closesSeedScreenOnBackground(tracking: $lifecyclePhase) { closeSeedScreens() }
         .alert("Delete Backup?", isPresented: $showingDeleteConfirmation) {
             Button("Cancel", role: .cancel) {}
             Button("Delete", role: .destructive) {

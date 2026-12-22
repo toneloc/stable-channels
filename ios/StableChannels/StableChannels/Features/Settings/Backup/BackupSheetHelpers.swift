@@ -33,19 +33,25 @@ extension AppState {
 // MARK: - Background Close
 
 extension View {
-    /// Runs `close` when the app goes to the background, per `SeedAccessPolicy`.
-    func closesSeedScreenOnBackground(_ close: @escaping () -> Void) -> some View {
-        modifier(SeedScreenBackgroundCloser(close: close))
+    /// Runs `close` when the app goes to the background, per `SeedAccessPolicy`, and keeps `phase` current: an auth
+    /// task reads it after an await, when an environment copy would be stale.
+    func closesSeedScreenOnBackground(
+        tracking phase: Binding<AppLifecyclePhase>,
+        _ close: @escaping () -> Void
+    ) -> some View {
+        modifier(SeedScreenBackgroundCloser(lifecyclePhase: phase, close: close))
     }
 }
 
 private struct SeedScreenBackgroundCloser: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
+    @Binding var lifecyclePhase: AppLifecyclePhase
     let close: () -> Void
 
     func body(content: Content) -> some View {
-        content.onChange(of: scenePhase) { _, phase in
-            if SeedAccessPolicy.shouldCloseSeedScreens(for: AppLifecyclePhase(phase)) { close() }
+        content.onChange(of: scenePhase, initial: true) { _, phase in
+            lifecyclePhase = AppLifecyclePhase(phase)
+            if SeedAccessPolicy.shouldCloseSeedScreens(for: lifecyclePhase) { close() }
         }
     }
 }
