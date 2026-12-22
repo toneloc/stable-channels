@@ -110,7 +110,7 @@ pub(crate) async fn regular_tick(
     if !plan.notifications.is_empty() && wakes.send(plan.notifications).is_err() {
         warn!("[stability_tick] wake watcher stopped; notifications dropped");
     }
-    manager.lock().await.run_books_tick(ldk).await;
+    manager.lock().await.run_books_tick(ldk, btc_price).await;
 }
 
 /// Tell the push service which nodes this tick wants to wake, before their pushes go out, so a queued splice's push yields to a stability wake instead of taking the node's one push slot.

@@ -1049,6 +1049,18 @@ impl Database {
         conn.query_row("SELECT occurred_at_ms FROM ledger_events WHERE dedup_key = ?1", params![key], |row| row.get(0)).optional()
     }
 
+    /// The msat the books of `user_channel_id` moved by when they booked `reason` with `evidence`; None while it is free or was refused.
+    pub fn booked_delta_msat(&self, user_channel_id: u128, reason: BookReason, evidence: &str) -> SqliteResult<Option<i64>> {
+        let key = format!("{}{evidence}", key_prefix(&user_channel_id.to_string(), reason));
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT json_extract(detail_json, '$.delta_msat') FROM ledger_events WHERE dedup_key = ?1 AND event_type = ?2",
+            params![key, BOOKED_EVENT],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
     /// Notes that LDK found payment `payment_id` from the LSP final, `status` failed or unknown, under the claim made at `claimed_at` with its send `recorded` or not, so the books stop asking about it until a retake or a recorded send; it replaces the note of an earlier claim.
     pub fn note_lsp_payment_final(&self, payment_id: &str, claimed_at: i64, recorded: bool, status: &str) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();

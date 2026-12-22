@@ -322,6 +322,13 @@ pub(crate) fn raw_gap_below_msat(booked_msat: i64, live: LiveUserBalance, backin
     msat_above(i128::from(booked_msat).max(backing_msat.into()), live.high_msat.into())
 }
 
+/// The sats of a booked spend of `spend_msat` that spare BTC above `backing_sats` cannot cover, with the sats it is weighed against: the books after it less the gap an operator kept, never below the user's live side `live_floor_msat`, which can lower a cut but never start one.
+pub(crate) fn booked_spend_overflow(spend_msat: u64, backing_sats: u64, booked_after_msat: i64, kept_gap_msat: u64, live_floor_msat: u64) -> (u64, u64) {
+    let weighed_msat = (i128::from(booked_after_msat) - i128::from(kept_gap_msat)).max(live_floor_msat.into());
+    let weighed_sats = u64::try_from(weighed_msat.max(0) / 1000).unwrap_or(u64::MAX);
+    (spend_msat.div_ceil(1000).min(backing_sats.saturating_sub(weighed_sats)), weighed_sats)
+}
+
 /// Whether stability top-ups to channel `uid` are held: its open books are paused on a gap below, or its books row cannot be read; no books, or closed ones, hold nothing.
 pub(crate) fn books_hold(db: &stable_channels::db::Database, uid: u128) -> bool {
     match db.booked_balance(uid) {
@@ -545,6 +552,29 @@ mod tests {
         let (booked, after) = book_forward_event(cursor, Some(totals), ForwardSide::OutOfUser, 2_000_500);
         assert_eq!((booked, after), (2_000_500, totals));
         assert_eq!(catch_up(after, totals, ForwardCursor::default()), None);
+    }
+
+    #[test]
+    fn the_overflow_is_the_spend_beyond_the_weighed_books() {
+        // (spend msat, backing sats, books after msat, kept gap msat, live floor msat) -> (overflow sats, weighed sats)
+        let cases: [(&str, (u64, u64, i64, u64, u64), (u64, u64)); 8] = [
+            ("covered by spare BTC", (20_000_000, 10_000, 30_000_000, 0, 30_000_000), (0, 30_000)),
+            ("partly covered", (10_000_000, 50_000, 45_000_000, 0, 45_000_000), (5_000, 45_000)),
+            ("books below backing", (10_000_000, 50_000, 40_000_000, 0, 40_000_000), (10_000, 40_000)),
+            ("a sub-sat spend rounds up", (10_000_500, 50_000, 39_999_500, 0, 39_999_000), (10_001, 39_999)),
+            ("kept gap", (10_000_000, 50_000, 40_000_000, 20_000_000, 20_000_000), (10_000, 20_000)),
+            ("live above the books", (30_000_000, 50_000, 20_000_000, 0, 35_000_000), (15_000, 35_000)),
+            ("send max into the reserve while the books lag a receipt", (44_000_000, 50_000, -14_000_000, 0, 1_000_000), (44_000, 1_000)),
+            ("no backing", (10_000_000, 0, 40_000_000, 0, 40_000_000), (0, 40_000)),
+        ];
+        for (case, (spend_msat, backing_sats, booked_after_msat, kept_gap_msat, live_floor_msat), expected) in cases {
+            assert_eq!(booked_spend_overflow(spend_msat, backing_sats, booked_after_msat, kept_gap_msat, live_floor_msat), expected, "{case}");
+        }
+        // Never more than the live rule cuts: the spend less the spare BTC the user held before it.
+        for (case, (spend_msat, backing_sats, booked_after_msat, kept_gap_msat, live_floor_msat), _) in cases {
+            let live_rule = stable_channels::stable::stable_overflow_sats(live_floor_msat / 1000 + spend_msat.div_ceil(1000), spend_msat.div_ceil(1000), backing_sats);
+            assert!(booked_spend_overflow(spend_msat, backing_sats, booked_after_msat, kept_gap_msat, live_floor_msat).0 <= live_rule, "{case}");
+        }
     }
 
     fn stats(id: &str, n: u64) -> ChannelForwardingStats {
