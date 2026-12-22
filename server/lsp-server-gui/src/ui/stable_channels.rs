@@ -118,7 +118,7 @@ impl CutRefusal {
 			Self::TradeAfterCut => "A trade was accepted on this channel after the cut, so the cut can only be confirmed",
 			Self::EditAfterCut => "The channel was edited after the cut, so the cut can only be confirmed",
 			Self::TopUpPending => "A stability payment to this channel is not settled yet, so nothing is given back until it is; the cut can still be confirmed",
-			Self::NotCovered => "The user's balance holds no sats outside the stable part, so nothing can be given back now",
+			Self::NotCovered => "Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back",
 			Self::BooksChanged => "The channel's saved books are not the ones this review read; retry the review",
 			Self::Failed => "The review could not be read or saved; nothing was changed",
 		}
@@ -137,7 +137,7 @@ impl CutRefusal {
 			Self::TradeAfterCut => "A trade was accepted on this channel after the cut, so the cut can no longer be given back and can only be confirmed.",
 			Self::EditAfterCut => "This stable channel was edited after the cut, so the cut can no longer be given back and can only be confirmed.",
 			Self::TopUpPending => "A stability payment to this channel has no outcome yet, so nothing can be given back until it has one.",
-			Self::NotCovered => "The LSP finds no sats in the user's balance outside the stable part, so nothing can be given back now.",
+			Self::NotCovered => "The LSP can give back less than one cent of this cut out of the user's balance outside the stable part right now, so it gives nothing back.",
 			Self::BooksChanged => "The channel's saved target and backing do not match what the LSP is working with, so the cut cannot be reviewed right now.",
 			Self::Failed => "The LSP could not read or save what this review needs, so nothing was changed.",
 		}
@@ -1045,8 +1045,8 @@ mod tests {
 		),
 		(
 			CutRefusal::NotCovered,
-			"The user's balance holds no sats outside the stable part, so nothing can be given back now",
-			"The LSP finds no sats in the user's balance outside the stable part, so nothing can be given back now.",
+			"Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back",
+			"The LSP can give back less than one cent of this cut out of the user's balance outside the stable part right now, so it gives nothing back.",
 		),
 		(
 			CutRefusal::BooksChanged,

@@ -46,10 +46,10 @@ pub struct OpenStableCut {
     pub backing_sats_after: u64,
 }
 
-/// A row whose figures cannot be read is no open cut.
+/// A row whose figures cannot be read is no open cut, nor is one that took under one cent, whatever its mark.
 fn cut_from_row(id: i64, occurred_at_ms: i64, json: &str) -> Option<OpenStableCut> {
     let detail: Value = serde_json::from_str(json).ok()?;
-    let usd_deducted = detail.get("usd_deducted")?.as_f64().filter(|usd| usd.is_finite() && *usd >= 0.0)?;
+    let usd_deducted = detail.get("usd_deducted")?.as_f64().filter(|usd| crate::stable::at_least_one_cent(*usd))?;
     Some(OpenStableCut {
         id,
         occurred_at_ms,
@@ -489,6 +489,38 @@ mod tests {
         assert_eq!(db.target_set_after_stable_cut(id, &ids).unwrap().as_deref(), Some("TRADE_ACCEPTED"));
         assert_eq!(db.target_set_after_stable_cut(id, &[UID]).unwrap().as_deref(), Some("TRADE_ACCEPTED"));
         assert_eq!(db.target_set_after_stable_cut(id, &[CHANNEL]).unwrap().as_deref(), Some("TRADE_ACCEPTED"));
+    }
+
+    #[test]
+    fn a_marked_cut_that_took_under_one_cent_is_no_open_cut_and_one_of_one_cent_is() {
+        let db = Database::open_in_memory().unwrap();
+        db.save_channel(CHANNEL, UID, 0.0, 100_000, 0, None).unwrap();
+        // Rows a build that marked every cut would have left: a dip that took no dollars, and two that took a fraction of a cent.
+        for (sats, usd, backing_after) in [(40_000, 0.0, 60_000), (9, 0.009, 59_991), (10, 0.009999999999990905, 59_981)] {
+            let cut = LedgerEventDraft::from_audit_event(STABLE_CUT_EVENT, cut_detail(CHANNEL, UID, sats, usd, 0.0, backing_after));
+            db.save_channel_with_event(CHANNEL, UID, 0.0, backing_after, 0, None, &cut).unwrap();
+        }
+        assert_eq!(count(&db, STABLE_CUT_EVENT), 3, "each row is written all the same");
+        assert!(db.open_stable_cuts().unwrap().is_empty());
+        let ids: Vec<i64> = {
+            let conn = db.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT id FROM ledger_events WHERE event_type = 'BACKSTOP_STABLE_DEDUCTED' ORDER BY id").unwrap();
+            let ids = stmt.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+            ids
+        };
+        for id in ids {
+            assert_eq!(db.open_stable_cut(id).unwrap(), None);
+            assert_eq!(db.review_stable_cut(&confirm(id)).unwrap(), StableCutReviewOutcome::NotOpen);
+            assert_eq!(db.review_stable_cut(&give_back(id, (0.0, 59_981, 0), (0.009, 59_990, 0))).unwrap(), StableCutReviewOutcome::NotOpen);
+        }
+        assert_eq!((books(&db, UID), count(&db, STABLE_CUT_REVIEWED_EVENT)), ((0.0, 59_981, 0), 0));
+        // One cent is the least a cut takes to be one for review.
+        let cut = LedgerEventDraft::from_audit_event(STABLE_CUT_EVENT, cut_detail(OTHER_CHANNEL, OTHER_UID, 10, 0.01, 99.99, 99_990));
+        db.save_channel_with_event(OTHER_CHANNEL, OTHER_UID, 99.99, 99_990, 0, None, &cut).unwrap();
+        let open = db.open_stable_cuts().unwrap();
+        assert_eq!(open.iter().map(|cut| (cut.sats_deducted, cut.usd_deducted)).collect::<Vec<_>>(), [(10, 0.01)]);
+        let review = StableCutReview { user_channel_id: OTHER_UID, ..confirm(open[0].id) };
+        assert!(matches!(db.review_stable_cut(&review).unwrap(), StableCutReviewOutcome::Reviewed(_)));
     }
 
     #[test]
