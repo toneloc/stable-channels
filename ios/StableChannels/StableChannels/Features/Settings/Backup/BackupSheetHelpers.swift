@@ -19,6 +19,17 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_: UIActivityViewController, context _: Context) {}
 }
 
+// MARK: - Seed Screen Access
+
+extension AppState {
+    /// Whether a screen that shows the seed or replaces the wallet may open: the user passed the auth they turned
+    /// on, and the app is still in front. `lifecycle` is read after the prompt, which can answer late.
+    func canOpenSeedScreen(reason: String, lifecycle: () -> AppLifecyclePhase) async -> Bool {
+        guard await authorizeSeedAccess(reason: reason) else { return false }
+        return SeedAccessPolicy.canOpenSeedScreen(after: lifecycle())
+    }
+}
+
 // MARK: - Background Close
 
 extension View {

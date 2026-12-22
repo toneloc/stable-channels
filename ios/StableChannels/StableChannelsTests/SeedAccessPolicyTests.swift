@@ -58,6 +58,26 @@ final class SeedAccessPolicyTests: XCTestCase {
         XCTAssertEqual(probe.calls, 2)
     }
 
+    /// The halt screen and Settings open the restore sheet only on this answer.
+    @MainActor
+    func testSeedScreenOpensOnlyAfterAuthWithTheAppStillInFront() async throws {
+        let suiteName = "SeedAccessPolicyTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(true, forKey: Constants.transactionAuthEnabledKey)
+        let appState = AppState(seedAccessDefaults: defaults)
+
+        appState.biometricAuth = SeedAuthProbe()
+        let denied = await appState.canOpenSeedScreen(reason: "test", lifecycle: { .active })
+        XCTAssertFalse(denied)
+
+        appState.biometricAuth = AllowingAuth()
+        let inFront = await appState.canOpenSeedScreen(reason: "test", lifecycle: { .active })
+        let inBackground = await appState.canOpenSeedScreen(reason: "test", lifecycle: { .background })
+        XCTAssertTrue(inFront)
+        XCTAssertFalse(inBackground, "A reply that lands after leaving the app opens nothing")
+    }
+
     // Locked means App Access is on and this session has not passed it yet; without App Access nothing locks.
     @MainActor
     func testAppIsLockedOnlyWhenAppAccessIsOnAndNotYetPassed() async throws {

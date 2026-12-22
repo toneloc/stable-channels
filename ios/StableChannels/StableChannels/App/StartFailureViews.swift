@@ -30,9 +30,12 @@ struct ErrorDisplayView: View {
 /// the same start stops again, and starting without the check would lose the channel.
 struct StoreHaltView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.scenePhase) private var scenePhase
     @State private var confirmsRestore = false
     @State private var showsRestore = false
     @State private var entry = RecoveryPhraseEntry()
+    /// Mirrors `scenePhase` in state: the auth task reads it after an await, when an environment copy would be stale.
+    @State private var lifecyclePhase = AppLifecyclePhase.active
 
     var body: some View {
         ScrollView {
@@ -74,7 +77,7 @@ struct StoreHaltView: View {
         ) {
             Button(String(localized: "button_cancel", defaultValue: "Cancel"), role: .cancel) {}
             Button(String(localized: "button_continue", defaultValue: "Continue"), role: .destructive) {
-                showsRestore = true
+                openRestore()
             }
         } message: {
             Text(String(
@@ -84,6 +87,21 @@ struct StoreHaltView: View {
         }
         .sheet(isPresented: $showsRestore) {
             RestoreSeedSheet(entry: $entry, warnsAboutReplacing: false, onCancel: {}, onSuccess: {})
+        }
+        .closesSeedScreenOnBackground {
+            showsRestore = false
+            entry = RecoveryPhraseEntry()
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in lifecyclePhase = AppLifecyclePhase(phase) }
+    }
+
+    /// Replacing the wallet asks for the same Face ID or passcode here as in Settings.
+    private func openRestore() {
+        Task {
+            showsRestore = await appState.canOpenSeedScreen(
+                reason: "Authenticate to restore from a recovery phrase",
+                lifecycle: { lifecyclePhase }
+            )
         }
     }
 }

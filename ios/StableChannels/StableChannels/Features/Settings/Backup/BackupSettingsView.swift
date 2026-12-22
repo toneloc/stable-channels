@@ -53,8 +53,7 @@ struct BackupSettingsView: View {
     private func authorizeSeedAccess(reason: String, then action: @escaping () -> Void) {
         Task {
             // LocalAuthentication cancels on backgrounding (systemCancel); this guards a late reply.
-            if await appState.authorizeSeedAccess(reason: reason),
-               SeedAccessPolicy.canOpenSeedScreen(after: lifecyclePhase) {
+            if await appState.canOpenSeedScreen(reason: reason, lifecycle: { lifecyclePhase }) {
                 action()
             }
         }
