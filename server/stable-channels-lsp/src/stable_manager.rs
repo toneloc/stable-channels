@@ -951,6 +951,11 @@ impl CutReviewOutcome {
     }
 }
 
+/// Whether a reading of the feed is a price to account at: the feed answers 0 while it has no fresh one.
+fn price_is_usable(price: f64) -> bool {
+    price.is_finite() && price > 0.0
+}
+
 /// Whole sats that `usd` is worth at `price`, rounded down; a thousandth of a sat allows for the division's rounding.
 fn whole_sats_worth(usd: f64, price: f64) -> u64 {
     let sats = usd / price * 100_000_000.0 + 1e-3;
@@ -2053,8 +2058,10 @@ impl StableChannelManager {
         reviewer: &str,
         reason: &str,
         ldk: &dyn LdkServerCalls,
-        btc_price: f64,
+        price: impl Fn() -> f64,
     ) -> CutReviewOutcome {
+        // Read here, with the manager's lock held: a reading taken before the wait for the lock may be one the feed has since withdrawn.
+        let mut btc_price = price();
         let cut = match self.db.open_stable_cut(cut_id) {
             Ok(Some(cut)) => cut,
             Ok(None) => return CutReviewOutcome::refused(CutRefusal::NotOpen),
@@ -2072,6 +2079,11 @@ impl StableChannelManager {
             CutChoice::Spend => None,
             CutChoice::NotASpend => {
                 let listed = Self::listed_channels(ldk).await;
+                // The feed may have moved or withdrawn its price while the node answered: the give-back, its row and the manager's copy all use a reading taken now.
+                btc_price = price();
+                if !price_is_usable(btc_price) {
+                    return CutReviewOutcome::refused(CutRefusal::NoPrice);
+                }
                 match self.give_back_now(&cut, &channel, listed.as_deref(), btc_price) {
                     Ok(give_back) => Some(give_back),
                     Err(refusal) => return CutReviewOutcome::refused(refusal),
@@ -2180,7 +2192,7 @@ impl StableChannelManager {
         if self.spend_debounce.contains_key(&uid) {
             return Err(CutRefusal::CheckOpen);
         }
-        if !btc_price.is_finite() || btc_price <= 0.0 {
+        if !price_is_usable(btc_price) {
             return Err(CutRefusal::NoPrice);
         }
         let row = match self.db.load_channel_any_notation(&cut.user_channel_id) {
@@ -3939,6 +3951,7 @@ impl StableChannelManager {
                             "channel_id": c.channel_id, "user_channel_id": uid.to_string(),
                             "their_sats": their_sats, "received_msat": received_msat, "usd_deducted": usd_deducted,
                             "sats_deducted": sc.backing_sats.saturating_sub(proposed.backing_sats), "reviewable": true,
+                            "btc_price": btc_price,
                             "new_expected_usd": proposed.expected_usd.0,
                             "new_backing_sats": proposed.backing_sats,
                         });
@@ -10956,6 +10969,7 @@ pub(crate) mod tests {
         assert_eq!(cuts.len(), 1);
         assert_eq!((cuts[0]["sats_deducted"].as_u64(), cuts[0]["reviewable"].as_bool(), cuts[0]["new_backing_sats"].as_u64()), (Some(5_000), Some(true), Some(5_000)));
         assert!((cuts[0]["usd_deducted"].as_f64().unwrap() - 4.0).abs() < 1e-9);
+        assert_eq!(cuts[0]["btc_price"].as_f64(), Some(80_000.0), "the price of the cut, not of the tick that saved it");
         assert_eq!(mgr.db.open_stable_cuts().unwrap().len(), 1);
         mgr.run_tick(&fake, &push, 100_000.0).await;
         assert_saved_books(&mgr, 6.0, 5_000, 0);
@@ -11430,6 +11444,7 @@ pub(crate) mod tests {
         assert_eq!(cuts.len(), 1);
         assert_eq!((cuts[0]["sats_deducted"].as_u64(), cuts[0]["reviewable"].as_bool(), cuts[0]["new_backing_sats"].as_u64()), (Some(5_000), Some(true), Some(5_000)));
         assert!((cuts[0]["usd_deducted"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+        assert_eq!(cuts[0]["btc_price"].as_f64(), Some(100_000.0));
         assert_eq!(mgr.db.open_stable_cuts().unwrap().len(), 1);
     }
 
@@ -22855,7 +22870,21 @@ pub(crate) mod tests {
             }
 
             async fn review(&mut self, cut_id: i64, choice: CutChoice) -> CutReviewOutcome {
-                self.mgr.review_stable_cut(cut_id, choice, OPERATOR, "checked against the node's payments", &self.fake, self.price).await
+                let price = self.price;
+                self.mgr.review_stable_cut(cut_id, choice, OPERATOR, "checked against the node's payments", &self.fake, || price).await
+            }
+
+            /// A review during which the feed's price is `early` until the node is asked for its channels, and this rig's price from then on.
+            async fn review_as_the_price_changes(&mut self, cut_id: i64, choice: CutChoice, early: f64) -> CutReviewOutcome {
+                let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let hook = asked.clone();
+                *self.fake.list_channels_hook.lock().unwrap() = Some(Box::new(move || hook.store(true, Ordering::SeqCst)));
+                let late = self.price;
+                let price = || if asked.load(Ordering::SeqCst) { late } else { early };
+                let outcome = self.mgr.review_stable_cut(cut_id, choice, OPERATOR, "checked against the node's payments", &self.fake, price).await;
+                // A review that never asked the node leaves the hook behind.
+                *self.fake.list_channels_hook.lock().unwrap() = None;
+                outcome
             }
 
             /// The stability top-ups the node still holds as pending: payment id and msat.
@@ -23481,6 +23510,69 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
+        async fn a_price_withdrawn_while_the_node_answers_refuses_the_give_back_and_stores_nothing() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            let before = rig.snapshot();
+            // Fresh at $100,000 when the review starts, and no fresh price once the node has listed its channels.
+            for withdrawn in [0.0, f64::NAN] {
+                rig.price = withdrawn;
+                assert_eq!(rig.review_as_the_price_changes(cut, CutChoice::NotASpend, 100_000.0).await.refusal, Some(CutRefusal::NoPrice));
+                assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            }
+            assert_eq!(rig.cuts().len(), 1, "the cut is still open");
+            rig.price = 100_000.0;
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 100.0);
+        }
+
+        #[tokio::test]
+        async fn a_price_that_moves_while_the_node_answers_prices_the_give_back_at_the_new_figure() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            // $100,000 when the review starts and $98,000 once the node has answered: the 100,000 sats are worth $98 now.
+            rig.price = 98_000.0;
+            let pays_before = rig.next_tick_pays().await;
+            let outcome = rig.review_as_the_price_changes(cut, CutChoice::NotASpend, 100_000.0).await;
+            assert_given_back(&outcome, 100_000, 98.0);
+            assert!(close(outcome.new_expected_usd, 998.0) && outcome.new_backing_sats == 1_000_000, "the answer carries the same figures: {}", outcome.status);
+            assert_saved(&rig, UID_A, 998.0, 1_000_000, 0);
+            let review = rig.details("STABLE_CUT_REVIEWED").remove(0);
+            assert_eq!((review["btc_price"].as_f64(), review["given_back_sats"].as_u64()), (Some(98_000.0), Some(100_000)));
+            assert!(close(review["given_back_usd"].as_f64().unwrap(), 98.0) && close(review["new_expected_usd"].as_f64().unwrap(), 998.0), "{review}");
+            let sc = rig.mgr.stable_channels.iter().find(|sc| sc.user_channel_id == UID_A).unwrap();
+            assert_eq!(sc.latest_price, 98_000.0, "the manager's copy is priced at the same reading");
+            // Priced at the figure it is stored at, the give-back adds nothing to what the next tick pays.
+            assert_pays_no_more(&pays_before, &rig.next_tick_pays().await, "a give-back while the price moved");
+        }
+
+        #[tokio::test]
+        async fn confirming_a_cut_reads_the_price_once_and_does_not_wait_for_the_node() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            let saved = rig.saved(UID_A);
+            // No node call is made, so the price that would follow one is never read.
+            rig.price = 0.0;
+            let listings = rig.fake.list_channels_calls.load(Ordering::SeqCst);
+            assert!(rig.review_as_the_price_changes(cut, CutChoice::Spend, 100_000.0).await.ok());
+            assert_eq!(rig.fake.list_channels_calls.load(Ordering::SeqCst), listings);
+            assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
+            assert_eq!(rig.details("STABLE_CUT_REVIEWED")[0]["btc_price"].as_f64(), Some(100_000.0));
+        }
+
+        #[tokio::test]
+        async fn a_cut_that_takes_the_whole_target_lists_the_price_it_was_made_at() {
+            let _guard = guard();
+            // At $110,000 the user's 1,000,000 sats back a $1,000 target: the cut takes all of them and no more than the $1,000.
+            let (rig, cut) = rig_emptied_by_a_cut(110_000.0).await;
+            let cut = rig.cuts().into_iter().find(|open| open.id == cut).unwrap();
+            assert_eq!((cut.sats_deducted, cut.expected_usd_after), (1_000_000, 0.0));
+            assert!(close(cut.usd_deducted, 1_000.0), "{cut:?}");
+            assert_eq!(cut.btc_price, 110_000.0, "not the $100,000 that its dollars over its sats would give");
+            assert_eq!(rig.details("BACKSTOP_STABLE_DEDUCTED")[0]["btc_price"].as_f64(), Some(110_000.0));
+            assert_eq!(rig.listed_cuts().await[0].cut.btc_price, 110_000.0);
+        }
+
+        #[tokio::test]
         async fn confirming_a_cut_does_not_need_the_node() {
             let _guard = guard();
             let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
@@ -23723,6 +23815,7 @@ pub(crate) mod tests {
             assert_eq!(rows.len(), 1, "the retry writes the row once");
             assert_eq!((rows[0]["sats_deducted"].as_u64(), rows[0]["reviewable"].as_bool(), rows[0]["new_backing_sats"].as_u64()), (Some(100_000), Some(true), Some(900_000)));
             assert!(close(rows[0]["usd_deducted"].as_f64().unwrap(), 100.0));
+            assert_eq!(rows[0]["btc_price"].as_f64(), Some(100_000.0));
             let syncs = rig.syncs();
             assert_eq!(syncs.len(), 1, "the saved cut is published");
             assert_eq!((syncs[0].0.as_str(), syncs[0].2), (CHAN_A, 900_000));
@@ -23809,6 +23902,8 @@ pub(crate) mod tests {
             top_ups_due_before: usize,
             wakes_due_before: usize,
             top_ups_compared: usize,
+            /// Give-backs made while the feed's price changed between the start of the review and the node's answer.
+            given_back_as_the_price_changed: usize,
         }
 
         /// When the node reports a spend the user made through the LSP.
@@ -24214,7 +24309,12 @@ pub(crate) mod tests {
                 };
                 let before = self.rig.snapshot();
                 let pays_before = if expected.is_ok() && choice == CutChoice::NotASpend { Some(self.rig.next_tick_pays().await) } else { None };
-                let outcome = self.rig.review(cut.id, choice).await;
+                // Now and then the feed's price at the start of a give-back is not the one it has once the node has answered; the list above is priced at the later one.
+                let early = (choice == CutChoice::NotASpend && self.rng.chance(30)).then(|| price * (0.9 + self.rng.below(200) as f64 / 1000.0));
+                let outcome = match early {
+                    Some(early) => self.rig.review_as_the_price_changes(cut.id, choice, early).await,
+                    None => self.rig.review(cut.id, choice).await,
+                };
                 self.rig.fake.list_channels_fails.store(false, Ordering::SeqCst);
                 self.rig.price = price;
                 let after = self.rig.snapshot();
@@ -24259,6 +24359,7 @@ pub(crate) mod tests {
                 tally.wakes_due_before += pays_before.1;
                 tally.top_ups_compared += pays_after.0.len();
                 tally.given_back += 1;
+                tally.given_back_as_the_price_changed += usize::from(early.is_some());
                 tally.given_back_in_part += usize::from(sats < cut.sats_deducted);
             }
         }
@@ -24289,13 +24390,13 @@ pub(crate) mod tests {
                 review_sequence(seed, SEQUENCE_STEPS, &mut tally).await;
             }
             eprintln!(
-                "cut review: {sequences} sequences of {SEQUENCE_STEPS} steps from seed {first_seed} in {:?}: {} steps, {} cuts, {} given back ({} in part), {} confirmed, {} replays, refused {:?}, {} of {} trades accepted, top-ups due before a give-back {} and after {}, wakes due before {}",
+                "cut review: {sequences} sequences of {SEQUENCE_STEPS} steps from seed {first_seed} in {:?}: {} steps, {} cuts, {} given back ({} in part), {} confirmed, {} replays, refused {:?}, {} of {} trades accepted, top-ups due before a give-back {} and after {}, wakes due before {}, {} given back as the price changed",
                 started.elapsed(), tally.steps, tally.cuts, tally.given_back, tally.given_back_in_part, tally.confirmed, tally.replays, tally.refused, tally.trades_accepted, tally.trades,
-                tally.top_ups_due_before, tally.top_ups_compared, tally.wakes_due_before,
+                tally.top_ups_due_before, tally.top_ups_compared, tally.wakes_due_before, tally.given_back_as_the_price_changed,
             );
             // A batch that never cut, gave back, confirmed, refused or replayed proved nothing.
             assert!(tally.cuts > 0 && tally.given_back > 0 && tally.given_back_in_part > 0 && tally.confirmed > 0 && tally.replays > 0 && tally.refused.len() >= 5, "{tally:?}");
-            assert!(tally.trades_accepted > 0 && tally.top_ups_compared > 0 && tally.refused.contains_key("TopUpPending"), "{tally:?}");
+            assert!(tally.trades_accepted > 0 && tally.top_ups_compared > 0 && tally.refused.contains_key("TopUpPending") && tally.given_back_as_the_price_changed > 0, "{tally:?}");
         }
     }
 }

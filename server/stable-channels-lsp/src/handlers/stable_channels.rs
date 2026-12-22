@@ -184,8 +184,8 @@ fn open_cut_to_proto(open: OpenCutNow) -> sc_protos::stable::OpenStableCut {
         cut_at_ms: cut.occurred_at_ms,
         sats_deducted: cut.sats_deducted,
         usd_deducted: cut.usd_deducted,
-        // The row keeps no price; what it took in dollars over what it took in sats is the price it used.
-        price_at_cut: if cut.sats_deducted > 0 { cut.usd_deducted / cut.sats_deducted as f64 * 100_000_000.0 } else { 0.0 },
+        // The price the cut's row stored; a row without one lists 0, never a figure worked out from what the cut took.
+        price_at_cut: cut.btc_price,
         expected_usd_after: cut.expected_usd_after,
         backing_sats_after: cut.backing_sats_after,
         give_back_sats: open.give_back_sats,
@@ -218,6 +218,7 @@ pub async fn list_open_stable_cuts(
     if let Err(resp) = decode_body::<ListOpenStableCutsRequest>(&body) {
         return resp;
     }
+    // A preview moves nothing, so it may be priced at a reading taken before the lock.
     let btc_price = get_fresh_cached_price_no_fetch();
     let open = {
         let mgr = state.stable_manager.lock().await;
@@ -243,17 +244,17 @@ pub async fn review_stable_cut(
         Ok(request) => request,
         Err(status) => return ok_response(ReviewStableCutResponse { ok: false, status, ..Default::default() }),
     };
-    let btc_price = get_fresh_cached_price_no_fetch();
 
     let outcome = {
         let mut mgr = state.stable_manager.lock().await;
+        // The manager reads the price itself, with the lock held and again once the node has answered.
         mgr.review_stable_cut(
             cut_id,
             choice,
             &caller.token_id,
             reason,
             state.ldk_server.as_ref() as &dyn crate::stable_manager::LdkServerCalls,
-            btc_price,
+            get_fresh_cached_price_no_fetch,
         )
         .await
     };
@@ -322,6 +323,7 @@ mod tests {
             user_channel_id: "201866329415087326954011873260549137612".into(),
             sats_deducted: 80_000,
             usd_deducted: 100.0,
+            btc_price: 125_000.0,
             expected_usd_after: 900.0,
             backing_sats_after: 720_000,
         };
@@ -337,6 +339,26 @@ mod tests {
         let blocked = open_cut_to_proto(open(0, 0.0, Some(CutRefusal::CheckOpen), Some(CutRefusal::CheckOpen)));
         assert!(!blocked.confirm_only, "neither answer is taken, so it is not confirm-only");
         assert_eq!((blocked.confirm_only_reason.as_str(), blocked.blocked_reason.as_str()), ("", CutRefusal::CheckOpen.status()));
+    }
+
+    #[test]
+    fn the_list_reports_the_price_a_cut_stored_and_never_one_worked_out_from_its_figures() {
+        // The cut took the last $512.37 of the target with all 600,000 sats at $93,500; its dollars over its sats would say $85,395.
+        let cut = stable_channels::db::OpenStableCut {
+            id: 4_118,
+            occurred_at_ms: 1_766_400_060_000,
+            channel_id: "5d0c3e7a91b2f46c8e1a37d905bf62c4a8e3d17f6b09c25e4f8a1d3c7b6e9052".into(),
+            user_channel_id: "201866329415087326954011873260549137612".into(),
+            sats_deducted: 600_000,
+            usd_deducted: 512.37,
+            btc_price: 93_500.0,
+            expected_usd_after: 0.0,
+            backing_sats_after: 0,
+        };
+        let listed = |cut: stable_channels::db::OpenStableCut| open_cut_to_proto(OpenCutNow { cut, give_back_sats: 0, give_back_usd: 0.0, give_back_refusal: None, blocked: None });
+        assert_eq!(listed(cut.clone()).price_at_cut, 93_500.0);
+        // A row that stored no price lists none.
+        assert_eq!(listed(stable_channels::db::OpenStableCut { btc_price: 0.0, ..cut }).price_at_cut, 0.0);
     }
 
     #[test]
