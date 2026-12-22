@@ -458,6 +458,36 @@ fn open_books(conn: &Connection, uid: &str) -> SqliteResult<Option<BookedBalance
         .optional()
 }
 
+/// Writes `check` into the check columns of the books of `uid`.
+fn write_check(conn: &Connection, uid: &str, check: &BooksCheck, now_ms: i64) -> SqliteResult<()> {
+    conn.execute(
+        "UPDATE booked_balances SET check_state = ?2, gap_direction = ?3, gap_msat = ?4,
+             gap_first_seen_ms = ?5, gap_sightings = ?6,
+             checked_at_ms = ?7, updated_at_ms = ?8, gap_kind = ?9, checked_booked_msat = ?10
+         WHERE user_channel_id = ?1",
+        params![
+            uid,
+            check.state.as_str(),
+            check.direction.map(GapDirection::as_str),
+            to_i64(check.gap_msat),
+            check.first_seen_ms,
+            i64::from(check.sightings),
+            check.checked_at_ms,
+            now_ms,
+            check.gap_kind.map(GapKind::as_str),
+            check.booked_msat
+        ],
+    )?;
+    Ok(())
+}
+
+/// Lets go the pay-backs of channel `uid` kept with their signature unchecked, returning their ids.
+fn let_go_unchecked_pay_backs_of(conn: &Connection, uid: &str) -> SqliteResult<Vec<String>> {
+    let mut stmt = conn.prepare("DELETE FROM books_lsp_payment_deferred WHERE user_channel_id = ?1 AND proof IS NOT NULL RETURNING payment_id")?;
+    let rows = stmt.query_map(params![uid], |row| row.get(0))?;
+    rows.collect()
+}
+
 /// The start of every ledger key a change of `reason` to these books is written under.
 fn key_prefix(uid: &str, reason: BookReason) -> String {
     format!("booked:{uid}:{}:", reason.as_str())
@@ -774,11 +804,7 @@ impl Database {
             "cursor": cursor_json(&cursor),
         });
         // A pay-back still unchecked landed in the balance the books start from, so it is let go rather than booked again.
-        let let_go: Vec<String> = {
-            let mut stmt = tx.prepare("DELETE FROM books_lsp_payment_deferred WHERE user_channel_id = ?1 AND proof IS NOT NULL RETURNING payment_id")?;
-            let rows = stmt.query_map(params![uid], |row| row.get(0))?;
-            rows.collect::<SqliteResult<_>>()?
-        };
+        let let_go = let_go_unchecked_pay_backs_of(&tx, &uid)?;
         if !let_go.is_empty() {
             body["unchecked_pay_backs_let_go"] = serde_json::json!(let_go);
         }
@@ -988,24 +1014,7 @@ impl Database {
             return Ok(());
         };
         let now_ms = chrono::Utc::now().timestamp_millis();
-        tx.execute(
-            "UPDATE booked_balances SET check_state = ?2, gap_direction = ?3, gap_msat = ?4,
-                 gap_first_seen_ms = ?5, gap_sightings = ?6,
-                 checked_at_ms = ?7, updated_at_ms = ?8, gap_kind = ?9, checked_booked_msat = ?10
-             WHERE user_channel_id = ?1",
-            params![
-                uid,
-                check.state.as_str(),
-                check.direction.map(GapDirection::as_str),
-                to_i64(check.gap_msat),
-                check.first_seen_ms,
-                i64::from(check.sightings),
-                check.checked_at_ms,
-                now_ms,
-                check.gap_kind.map(GapKind::as_str),
-                check.booked_msat
-            ],
-        )?;
+        write_check(&tx, &uid, check, now_ms)?;
         let mut entry = None;
         if let Some((event_type, detail)) = transition {
             let severity = if event_type == "BOOKED_BALANCE_MISMATCH" { "warning" } else { "info" };
@@ -1016,6 +1025,33 @@ impl Database {
         tx.commit()?;
         mirror(entry);
         Ok(())
+    }
+
+    /// Starts the open books of `uid` again in place from `user_msat`, the live balance, with the fresh `check`, while they still stand at `expected_booked_msat`, and appends a row counting it with `detail`; the cursor, value, anchor time and every key stay, and pay-backs still unchecked, which landed in that balance, are let go. False when the books moved or closed since they were read.
+    pub fn restart_booked_balance(&self, uid: u128, expected_booked_msat: i64, user_msat: u64, check: &BooksCheck, detail: serde_json::Value) -> SqliteResult<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let uid = uid.to_string();
+        let Some(books) = open_books(&tx, &uid)?.filter(|books| books.booked_user_msat == expected_booked_msat) else {
+            return Ok(false);
+        };
+        let (now_ms, after) = (chrono::Utc::now().timestamp_millis(), to_i64(user_msat));
+        tx.execute("UPDATE booked_balances SET booked_user_msat = ?2 WHERE user_channel_id = ?1", params![uid, after])?;
+        write_check(&tx, &uid, check, now_ms)?;
+        // The books' own figures and cursor are written over any the detail names, so the rows always add up to the books.
+        let mut body = serde_json::json!({});
+        merge_detail(&mut body, &detail);
+        let own = serde_json::json!({ "booked_before_msat": books.booked_user_msat, "booked_after_msat": after, "delta_msat": after.saturating_sub(books.booked_user_msat), "cursor": cursor_json(&books.cursor) });
+        merge_detail(&mut body, &own);
+        let let_go = let_go_unchecked_pay_backs_of(&tx, &uid)?;
+        if !let_go.is_empty() {
+            body["unchecked_pay_backs_let_go"] = serde_json::json!(let_go);
+        }
+        let row = draft("BOOKED_BALANCE_RESTARTED", "info", now_ms, None, &uid, &books.channel_id, body);
+        let appended = ledger::append_on_connection(&tx, &row)?;
+        tx.commit()?;
+        mirror(appended.inserted.then_some((row, appended.event_id)));
+        Ok(true)
     }
 }
 
@@ -1612,6 +1648,124 @@ mod tests {
         assert_eq!(db.booked_balance(UID).unwrap().unwrap().booked_user_msat, 49_990_000);
         // A channel anchored on such a table writes only the columns these books use.
         assert!(db.anchor_booked_balance(UID + 1, "efgh", 1_000, 100_000, cursor(), serde_json::json!({})).unwrap());
+    }
+
+    /// A fresh check of books started again at `booked_msat`.
+    fn fresh(booked_msat: i64) -> BooksCheck {
+        BooksCheck { checked_at_ms: Some(4_000), booked_msat: Some(booked_msat), ..BooksCheck::default() }
+    }
+
+    fn rows(db: &Database, event_type: &str) -> Vec<serde_json::Value> {
+        events(db, event_type).iter().map(|row| serde_json::from_str(row).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_restart_starts_open_books_again_in_place() {
+        let (_dir, db) = open();
+        anchor(&db, 50_000_000);
+        db.book(&change(-10_000, "p1")).unwrap();
+        let paused = BooksCheck {
+            state: CheckState::Paused,
+            direction: Some(GapDirection::Below),
+            gap_msat: 19_990_000,
+            first_seen_ms: Some(1_000),
+            sightings: 3,
+            checked_at_ms: Some(3_000),
+            gap_kind: Some(GapKind::Balance),
+            booked_msat: Some(49_990_000),
+        };
+        db.save_books_check(UID, &paused, None).unwrap();
+        let before = db.booked_balance(UID).unwrap().unwrap();
+        let anchored_at_ms = |db: &Database| -> i64 {
+            db.conn.lock().unwrap().query_row("SELECT anchored_at_ms FROM booked_balances WHERE user_channel_id = ?1", params![UID.to_string()], |row| row.get(0)).unwrap()
+        };
+        let anchored_at = anchored_at_ms(&db);
+        assert!(db.restart_booked_balance(UID, 49_990_000, 30_000_000, &fresh(30_000_000), serde_json::json!({ "gap_kind": "balance", "effect": "log_only" })).unwrap());
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap(), BookedBalance { booked_user_msat: 30_000_000, check: fresh(30_000_000), ..before }, "the same open row, with its channel, value and cursor");
+        assert_eq!(anchored_at_ms(&db), anchored_at);
+        let restarted = rows(&db, "BOOKED_BALANCE_RESTARTED");
+        assert_eq!(restarted.len(), 1);
+        let row = &restarted[0];
+        assert_eq!((&row["booked_before_msat"], &row["booked_after_msat"], &row["delta_msat"]), (&serde_json::json!(49_990_000), &serde_json::json!(30_000_000), &serde_json::json!(-19_990_000)));
+        assert_eq!((&row["gap_kind"], &row["effect"], &row["cursor"]), (&serde_json::json!("balance"), &serde_json::json!("log_only"), &cursor_json(&cursor())));
+        assert_eq!((row["channel_id"].as_str(), row["user_channel_id"].as_str()), (Some("abcd"), Some(UID.to_string().as_str())));
+        assert!(row.get("unchecked_pay_backs_let_go").is_none());
+        // Every key stays, so what the books took is never taken again, and the restart books nothing.
+        assert_eq!(db.book(&change(-10_000, "p1")).unwrap(), BookOutcome::AlreadyBooked);
+        assert_eq!((events(&db, "BOOKED_BALANCE_ANCHORED").len(), events(&db, "BOOKED_BALANCE_CHANGED").len()), (1, 1));
+        assert_eq!(db.book(&change(5_000, "p2")).unwrap(), BookOutcome::Applied { before_msat: 30_000_000, after_msat: 30_005_000 });
+    }
+
+    #[test]
+    fn a_restart_against_books_that_moved_or_closed_writes_nothing() {
+        let (_dir, db) = open();
+        assert!(!db.restart_booked_balance(UID, 50_000_000, 30_000_000, &fresh(30_000_000), serde_json::json!({})).unwrap(), "no books");
+        assert!(!table_exists(&db.conn.lock().unwrap()).unwrap(), "and none are made");
+        db.save_channel("abcd", &UID.to_string(), 10.0, 1_000, 0, None).unwrap();
+        anchor(&db, 50_000_000);
+        // A booking since the books were read moved them, so the restart read for them is left to the next check.
+        db.book(&change(-10_000, "p1")).unwrap();
+        let moved = db.booked_balance(UID).unwrap().unwrap();
+        assert!(!db.restart_booked_balance(UID, 50_000_000, 30_000_000, &fresh(30_000_000), serde_json::json!({})).unwrap());
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap(), moved);
+        db.mark_channel_closed(&UID.to_string()).unwrap();
+        let closed = db.booked_balance(UID).unwrap().unwrap();
+        assert!(!db.restart_booked_balance(UID, 49_990_000, 30_000_000, &fresh(30_000_000), serde_json::json!({})).unwrap(), "closed books");
+        assert_eq!(db.booked_balance(UID).unwrap().unwrap(), closed);
+        assert!(events(&db, "BOOKED_BALANCE_RESTARTED").is_empty());
+    }
+
+    #[test]
+    fn a_restart_lets_go_the_unchecked_pay_backs_its_balance_holds() {
+        let (_dir, db) = open();
+        const OTHER_UID: u128 = 987_654_321_098_765_432_109_876_543_210;
+        let pay_back = |uid: u128, id: &str| BookChange { user_channel_id: uid, reason: BookReason::SignedPayBack, peer_channels: None, ..change(-1_000, id) };
+        let (own, other) = ("7b0e3d6a9c2f5b8e1d4a7c0f3b6e9d2a5c8f1b4e7a0d3c6f9b2e5d8a1c4f7b0e", "c2f5b8e1d4a7c0f3b6e9d2a5c8f1b4e7a0d3c6f9b2e5d8a1c4f7b0e3d6a9c2f5");
+        let refund = "1e4b7d0a3c6f9e2b5d8a1c4f7e0b3d6a9c2f5e8b1d4a7c0f3e6b9d2a5c8f1e4b";
+        anchor(&db, 50_000_000);
+        assert!(db.keep_proven_change(&pay_back(UID, own), "{}", 4, 64).unwrap());
+        assert!(db.keep_proven_change(&pay_back(OTHER_UID, other), "{}", 4, 64).unwrap());
+        db.defer_lsp_payment_booking(refund, Some(UID), Some(2_150_000)).unwrap();
+        // A restart refused for books that moved lets nothing go.
+        assert!(!db.restart_booked_balance(UID, 1, 48_000_000, &fresh(48_000_000), serde_json::json!({})).unwrap());
+        assert_eq!(db.unchecked_pay_backs(10).unwrap().len(), 2);
+        assert!(db.restart_booked_balance(UID, 50_000_000, 48_000_000, &fresh(48_000_000), serde_json::json!({})).unwrap());
+        assert_eq!(db.unchecked_pay_backs(10).unwrap().iter().map(|kept| kept.payment_id.as_str()).collect::<Vec<_>>(), [other], "another channel's stays");
+        assert_eq!(db.deferred_lsp_payment_bookings(10).unwrap().iter().map(|kept| kept.payment_id.as_str()).collect::<Vec<_>>(), [refund], "a payment kept for a pass is no unchecked pay-back");
+        assert_eq!(rows(&db, "BOOKED_BALANCE_RESTARTED")[0]["unchecked_pay_backs_let_go"], serde_json::json!([own]));
+    }
+
+    #[test]
+    fn the_books_stay_the_sum_of_their_rows_across_a_restart() {
+        let (_dir, db) = open();
+        anchor(&db, 50_000_000);
+        db.book(&change(-10_000, "p1")).unwrap();
+        db.book(&change(2_150_000, "r1")).unwrap();
+        assert!(db.restart_booked_balance(UID, 52_140_000, 30_000_000, &fresh(30_000_000), serde_json::json!({})).unwrap());
+        db.book(&change(-1_000_000, "p2")).unwrap();
+        // Again, up to a balance above the books, with a detail whose own figure never replaces the books' one.
+        assert!(db.restart_booked_balance(UID, 29_000_000, 45_500_000, &fresh(45_500_000), serde_json::json!({ "delta_msat": 0 })).unwrap());
+        db.book(&change(7_000, "r2")).unwrap();
+        let anchored = rows(&db, "BOOKED_BALANCE_ANCHORED")[0]["booked_user_msat"].as_i64().unwrap();
+        let (changed, restarted) = (rows(&db, "BOOKED_BALANCE_CHANGED"), rows(&db, "BOOKED_BALANCE_RESTARTED"));
+        assert_eq!(restarted.iter().map(|row| row["delta_msat"].as_i64().unwrap()).collect::<Vec<_>>(), [-22_140_000, 16_500_000]);
+        let deltas: i64 = changed.iter().chain(&restarted).map(|row| row["delta_msat"].as_i64().unwrap()).sum();
+        let booked = db.booked_balance(UID).unwrap().unwrap().booked_user_msat;
+        assert_eq!((anchored + deltas, booked), (45_507_000, 45_507_000));
+    }
+
+    #[test]
+    fn a_restart_keeps_the_anchor_time_a_splice_note_is_weighed_against() {
+        let (_dir, db) = open();
+        anchor(&db, 50_000_000);
+        // Books anchored a minute ago, and a splice note made half a minute ago.
+        let now_secs = chrono::Utc::now().timestamp();
+        db.conn.lock().unwrap().execute("UPDATE booked_balances SET anchored_at_ms = ?2 WHERE user_channel_id = ?1", params![UID.to_string(), (now_secs - 60) * 1000]).unwrap();
+        let noted = |db: &Database, made_at: i64| noted_since_books(&db.conn.lock().unwrap(), &UID.to_string(), made_at).unwrap();
+        assert!(noted(&db, now_secs - 30) && !noted(&db, now_secs - 61));
+        assert!(db.restart_booked_balance(UID, 50_000_000, 30_000_000, &fresh(30_000_000), serde_json::json!({})).unwrap());
+        assert!(noted(&db, now_secs - 30), "a note made since the anchor is still weighed against the books started again");
+        assert!(!noted(&db, now_secs - 61));
     }
 
     #[test]

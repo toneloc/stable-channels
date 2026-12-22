@@ -814,7 +814,7 @@ pub struct StableChannelManager {
     books_log_throttle: std::collections::HashMap<u128, String>,
     /// Per-channel sats by which native from the books last differed from the stored native, so it is logged once until it changes.
     books_native_throttle: std::collections::HashMap<u128, u64>,
-    /// The settled reading each channel without books had on the last books pass; the next pass anchors only if it reads the same.
+    /// The settled reading each channel had on the last books pass, without books or with a lasting pause on them; the next pass anchors, or starts the books again, only if it reads the same.
     books_anchor_candidates: std::collections::HashMap<u128, (u64, ForwardCursor)>,
     /// Regular ticks each tracked channel has gone without books, for the alarm when they never start.
     books_waiting_ticks: std::collections::HashMap<u128, u32>,
@@ -4069,7 +4069,7 @@ impl StableChannelManager {
         true
     }
 
-    /// Anchors, catches up and checks each stable channel's books against the channel reads just made, the listing at `listed_at_ms`, and logs where they disagree; it writes books rows and log lines only and moves no money. LDK's totals are read after those reads, by `deadline`.
+    /// Anchors, catches up and checks each stable channel's books against the channel reads just made, the listing at `listed_at_ms`, logs where they disagree, and starts again from the balance books whose logged gap lasts; it writes books rows and log lines only and moves no money. LDK's totals are read after those reads, by `deadline`.
     #[allow(clippy::too_many_arguments)]
     async fn run_books_pass(
         &mut self,
@@ -4305,7 +4305,7 @@ impl StableChannelManager {
                     || paying.as_ref().is_none_or(|paying| paying.contains(&uid))
                     || kept.above,
             };
-            // Money above the books that nothing pending explains is logged once it lasts, never booked: only a payment id or splice proves what it is.
+            // Money above the books that nothing pending explains is never booked as a receipt, as only a payment id or splice proves what it is: it is logged once it lasts, and a logged surplus that lasts starts the books again from the live balance.
             let mut checked_msat = crate::books::booked_with_queued(booked_msat, queued);
             let (mut check, mut transition) = crate::books::check_books(checked_msat, live, backing_msat, explained, &books.check, now_ms);
             // A refund on open books with no key landed after the anchor, since the gate keys one that landed before it, so money above the books that nothing explains has such refunds booked now, as their events would, and is checked again.
@@ -4354,6 +4354,29 @@ impl StableChannelManager {
             if !held_for_splice && !unchanged {
                 if let Err(e) = self.db.save_books_check(uid, &check, row) {
                     books_db_failed(false, "save_books_check", uid, &c.channel_id, &e);
+                }
+            }
+            // A logged gap of the balance that lasts with nothing on the way starts the books again from the balance, read the same on two passes in a row as an anchor is.
+            let quiet = !value_changed
+                && !splice_suspected
+                && held == 0
+                && paying_user == 0
+                && c.inbound_capacity_msat > 0
+                && settling.is_some_and(|(count, _)| count == 0)
+                && crate::books::catch_up(books.cursor, totals.unwrap_or(books.cursor), queued).is_none()
+                && !seen.totals_behind_cursor;
+            if quiet && crate::books::restartable(&check, explained) {
+                let user_msat = c.inbound_capacity_msat.saturating_add(c.counterparty_unspendable_punishment_reserve.saturating_mul(1000));
+                let reading = (user_msat, totals.unwrap_or_default());
+                if !crate::books::restart_due(&check, transition, explained) || candidates.get(&uid) != Some(&reading) {
+                    self.books_anchor_candidates.insert(uid, reading);
+                } else if self.lsp_payments_blocking_anchor(ldk, &lookups, uid, listed_at_ms).await.is_none() {
+                    let fresh = crate::books::restarted_check(i64::try_from(user_msat).unwrap_or(i64::MAX), now_ms);
+                    // Books that moved since they were read write nothing and wait for the next check; a write that failed is tried again on the next pass.
+                    if let Err(e) = self.db.restart_booked_balance(uid, booked_msat, user_msat, &fresh, crate::books::restart_detail(&check, &row_figures)) {
+                        books_db_failed(false, "restart_booked_balance", uid, &c.channel_id, &e);
+                        self.books_anchor_candidates.insert(uid, reading);
+                    }
                 }
             }
             // Today's stored native lags receipts and the splices it covers, so it has its own line, logged when the difference changes.
@@ -5216,7 +5239,7 @@ impl StableChannelManager {
         LspMoneyState::Gone
     }
 
-    /// Why channel `uid`, still without books, cannot anchor from a listing made at `listed_at_ms` (unix milliseconds) for a payment of money from the LSP of any age: one that can still land, one `lookups` left unasked, or one keyed at or after the listing, which may have landed after it. One that landed with no key is refused for good now, so no later outcome books it on books that already hold it, and waits a tick. None when none stands in the way.
+    /// Why channel `uid` cannot start its books, or start them again, from a listing made at `listed_at_ms` (unix milliseconds) for a payment of money from the LSP of any age: one that can still land, one `lookups` left unasked, or one keyed at or after the listing, which may have landed after it. One that landed with no key is refused for good now on a channel without books, or kept for a books pass on open ones, so no later outcome books it on books that already hold it, and waits a tick. None when none stands in the way.
     async fn lsp_payments_blocking_anchor(&self, ldk: &dyn LdkServerCalls, lookups: &LspPaymentLookups, uid: u128, listed_at_ms: i64) -> Option<&'static str> {
         let stable_channels::db::LspMoneyPayments { mut payments, more } = match lookups.payments_of(&self.db, uid) {
             Ok(payments) => payments,
@@ -16381,13 +16404,15 @@ pub(crate) mod tests {
             assert_eq!(booked(&mgr).unwrap().booked_user_msat, 50_000_000, "neither copy is booked");
             assert!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").is_empty());
 
-            // The surplus lasts two checks and is logged once, never booked: nothing proves what it is.
+            // The surplus lasts two checks and is logged once, never booked as a receipt: nothing proves what it is; it lasts, so the books start again from the balance.
             ticks(&mut mgr, &fake, 4).await;
             assert!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").is_empty());
             let books = booked(&mgr).unwrap();
-            assert_eq!((books.booked_user_msat, books.check.state, books.check.gap_msat), (50_000_000, CheckState::Paused, 15_000_000));
+            assert_eq!((books.booked_user_msat, books.check.state, books.check.gap_msat), (65_000_000, CheckState::Ok, 0));
             let mismatches: Vec<_> = ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH").iter().map(|row| (row["direction"].clone(), row["gap_kind"].clone(), row["effect"].clone())).collect();
             assert_eq!(mismatches, [(serde_json::json!("above"), serde_json::json!("surplus"), serde_json::json!("log_only"))]);
+            let restarts: Vec<_> = ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED").iter().map(|row| row["delta_msat"].clone()).collect();
+            assert_eq!(restarts, [serde_json::json!(15_000_000)]);
         }
 
         #[tokio::test]
@@ -16699,11 +16724,11 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        async fn a_refund_whose_event_was_missed_is_logged_until_its_event_books_it_once() {
+        async fn a_refund_whose_event_was_missed_is_booked_once_and_the_books_start_again_on_each_side_of_it() {
             let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (mut mgr, fake, _inbox) = fixture(50.0).await;
             anchor(&mut mgr, &fake).await;
-            // A refund claimed more than an hour ago, so the books no longer wait on it; its success event was missed.
+            // A refund claimed more than an hour ago, so the books no longer wait on it; its success event was missed and LDK holds no record of it.
             let trade_payment_id = "3f9a6c1e8b2d7f4a0c5e9b3d1f6a8c2e4b7d0f9a3c6e1b8d5f2a7c4e0b9d6f13";
             assert!(mgr.db.persist_trade_rejection(trade_payment_id, "trade-1", "hash", CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, "quote_expired", 100, "{}").unwrap());
             let (_, refund_id) = stable_channels::trade::trade_fee_refund_preimage(trade_payment_id);
@@ -16711,14 +16736,14 @@ pub(crate) mod tests {
             assert!(mgr.db.claim_trade_fee_refund(trade_payment_id, 2_150_000, COUNTERPARTY_HEX, claimed_at, Some(&refund_id)).unwrap().is_none());
             mgr.db.record_trade_fee_refund_payment(trade_payment_id, &refund_id).unwrap();
             user_holds(&fake, 50_000_000 + 2_150_000);
-            // The surplus is seen on every tick: logged once, never booked.
+            // The surplus is seen on every tick: logged once, never booked as a receipt, and once it lasts the books start again from the balance that holds it.
             ticks(&mut mgr, &fake, 4).await;
             assert!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").is_empty());
             let mismatches = ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH");
             assert_eq!(mismatches.len(), 1);
             assert_eq!((&mismatches[0]["direction"], &mismatches[0]["gap_msat"], &mismatches[0]["effect"]), (&serde_json::json!("above"), &serde_json::json!(2_150_000), &serde_json::json!("log_only")));
-            assert_eq!((booked(&mgr).unwrap().booked_user_msat, booked(&mgr).unwrap().check.state), (50_000_000, CheckState::Paused));
-            // The event arrives, then the backfill finds the same payment: it is booked once and the books equal the channel.
+            assert_eq!((booked(&mgr).unwrap().booked_user_msat, booked(&mgr).unwrap().check.state), (50_000_000 + 2_150_000, CheckState::Ok));
+            // The event arrives, then the backfill finds the same payment: it is booked once, on books that already hold it.
             outcome(&mut mgr, &fake, &refund_id, Some(2_150_000), true).await;
             StableChannelManager::keep_lsp_payment(&mgr.db, &refund_id, Some(2_150_000));
             mgr.book_kept_payment_now(&fake, &refund_id).await;
@@ -16726,10 +16751,16 @@ pub(crate) mod tests {
             let changes = ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED");
             assert_eq!(changes.len(), 1);
             assert_eq!((&changes[0]["reason"], &changes[0]["evidence"], &changes[0]["delta_msat"]), (&serde_json::json!("lsp_payment"), &serde_json::json!(refund_id), &serde_json::json!(2_150_000)));
-            ticks(&mut mgr, &fake, 1).await;
+            // The late booking leaves the books above the channel by the refund, which is logged, then started again from the balance; no money moves either way.
+            ticks(&mut mgr, &fake, 3).await;
             let books = booked(&mgr).unwrap();
             assert_eq!((books.booked_user_msat, books.check.state, books.check.direction), (50_000_000 + 2_150_000, CheckState::Ok, None));
-            assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH_CLEARED").len(), 1);
+            let gaps: Vec<_> = ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH").iter().map(|row| row["direction"].clone()).collect();
+            assert_eq!(gaps, [serde_json::json!("above"), serde_json::json!("below")]);
+            let restarts: Vec<_> = ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED").iter().map(|row| row["delta_msat"].clone()).collect();
+            assert_eq!(restarts, [serde_json::json!(2_150_000), serde_json::json!(-2_150_000)]);
+            assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").len(), 1);
+            assert!(ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH_CLEARED").is_empty());
         }
 
         #[tokio::test]
@@ -17381,15 +17412,17 @@ pub(crate) mod tests {
                 let changes = ledger_rows(mgr, "BOOKED_BALANCE_CHANGED");
                 (changes.len(), changes[0]["made_by"].clone(), changes[0]["delta_msat"].clone())
             };
-            // A 2,150-sat surplus is paused on, then the user splices 30,000 sats in: booked, and only the surplus is left.
+            // A 2,150-sat surplus is paused on, then the user splices 30,000 sats in: booked, and only the surplus is left, which lasts, so the books start again over it alone.
             let (mut mgr, fake, _inbox) = surplus_paused(2_150_000).await;
             spliced(&fake, 130_000, 82_150_000, SPLICE_IN_TXID);
             splice_locked(&mut mgr, &fake, &format!("{SPLICE_IN_TXID}:1")).await;
             assert_eq!(made_by(&mgr), (1, serde_json::json!("user"), serde_json::json!(30_000_000)));
             ticks(&mut mgr, &fake, 2).await;
             let books = booked(&mgr).unwrap();
-            assert_eq!((books.booked_user_msat, books.check.state, books.check.direction, books.check.gap_msat), (80_000_000, CheckState::Paused, Some(GapDirection::Above), 2_150_000));
+            assert_eq!((books.booked_user_msat, books.check.state, books.check.direction, books.check.gap_msat), (82_150_000, CheckState::Ok, None, 0));
             assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH").len(), 1);
+            let restarts: Vec<_> = ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED").iter().map(|row| (row["booked_before_msat"].clone(), row["delta_msat"].clone())).collect();
+            assert_eq!(restarts, [(serde_json::json!(80_000_000), serde_json::json!(2_150_000))]);
             // A 1,000-sat surplus is paused on, then the user splices 20,000 sats out: booked, with no gap below in its place.
             let (mut mgr, fake, _inbox) = surplus_paused(1_000_000).await;
             spliced(&fake, 80_000, 31_000_000, SPLICE_OUT_TXID);
@@ -18052,7 +18085,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        async fn a_lasting_surplus_is_logged_and_paused_on_never_booked() {
+        async fn a_lasting_surplus_is_logged_once_and_restarted_moving_no_money() {
             let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // $10 on 10,000 sats of backing, with 40,000 spare; 20,000 sats reach the user with nothing the LSP can attribute them to.
             let surplus = |stats_fail: bool| async move {
@@ -18063,33 +18096,136 @@ pub(crate) mod tests {
                 ticks(&mut mgr, &fake, 1).await;
                 let first = booked(&mgr).map(|books| (books.booked_user_msat, books.check.state));
                 ticks(&mut mgr, &fake, 1).await;
-                (mgr, fake, inbox, first)
+                let logged = booked(&mgr).map(|books| (books.booked_user_msat, books.check.state, books.check.gap_kind));
+                ticks(&mut mgr, &fake, 3).await;
+                (mgr, fake, inbox, first, logged)
             };
-            let (mut mgr, fake, _inbox, first) = surplus(false).await;
+            let (mgr, fake, _inbox, first, logged) = surplus(false).await;
             assert_eq!(first, Some((50_000_000, CheckState::Ok)), "one sighting logs nothing");
-            let books = booked(&mgr).unwrap();
-            assert_eq!(books.booked_user_msat, 50_000_000, "nothing proves what the money is, so none of it is booked");
-            assert_eq!((books.check.state, books.check.direction, books.check.gap_kind), (CheckState::Paused, Some(GapDirection::Above), Some(GapKind::Surplus)));
-            assert!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").is_empty());
+            assert_eq!(logged, Some((50_000_000, CheckState::Paused, Some(GapKind::Surplus))), "the second logs the pause, and nothing proves what the money is, so none of it is booked");
             let mismatches = ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH");
-            assert_eq!(mismatches.len(), 1);
+            assert_eq!(mismatches.len(), 1, "logged once");
             assert_eq!(
                 (&mismatches[0]["direction"], &mismatches[0]["gap_msat"], &mismatches[0]["effect"]),
                 (&serde_json::json!("above"), &serde_json::json!(20_000_000), &serde_json::json!("log_only"))
             );
             assert_eq!(mismatches[0]["categories"], serde_json::json!(["books_below_live"]));
+            // The pause lasted, so the books started again from the balance once, never taking the money as a receipt.
+            let books = booked(&mgr).unwrap();
+            assert_eq!((books.booked_user_msat, books.check.state, books.check.direction), (70_000_000, CheckState::Ok, None));
+            assert!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").is_empty());
+            let restarts = ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED");
+            assert_eq!(restarts.len(), 1);
+            assert_eq!(
+                (&restarts[0]["direction"], &restarts[0]["gap_kind"], &restarts[0]["delta_msat"], &restarts[0]["effect"]),
+                (&serde_json::json!("above"), &serde_json::json!("surplus"), &serde_json::json!(20_000_000), &serde_json::json!("log_only"))
+            );
+            assert!(ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH_CLEARED").is_empty());
             // The books move no money: the same run without books leaves the same target, backing, native and sends.
-            let (without_books, fake_without, _inbox_without, _) = surplus(true).await;
+            let (without_books, fake_without, _inbox_without, _, _) = surplus(true).await;
             assert!(booked(&without_books).is_none());
             assert_eq!(money(&mgr), money(&without_books));
             assert_eq!(fake.sends.lock().unwrap().len(), fake_without.sends.lock().unwrap().len());
-            for _ in 0..3 {
-                ticks(&mut mgr, &fake, 1).await;
-                assert_eq!(booked(&mgr).unwrap().check.state, CheckState::Paused, "it reads Disagrees until a payment explains it");
-            }
+        }
+
+        #[tokio::test]
+        async fn a_lasting_gap_below_is_logged_once_then_the_books_start_again_from_the_balance() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // $10 on 10,000 sats of backing, so the 20,000 sats that leave with nothing to book them leave the user above backing.
+            let (mut mgr, fake, _inbox) = fixture(10.0).await;
+            anchor(&mut mgr, &fake).await;
+            let anchored = booked(&mgr).unwrap();
+            user_holds(&fake, 30_000_000);
+            ticks(&mut mgr, &fake, 2).await;
+            assert_eq!((booked(&mgr).unwrap().booked_user_msat, booked(&mgr).unwrap().check.state), (50_000_000, CheckState::Paused), "watched, then logged");
+            assert!(ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED").is_empty(), "the pass that logs the pause starts nothing again");
+            // The next pass reads the same quiet balance, so the books start again from it, in place.
+            ticks(&mut mgr, &fake, 1).await;
+            let books = booked(&mgr).unwrap();
+            assert_eq!((books.booked_user_msat, books.cursor, books.channel_value_sats, books.closed_at), (30_000_000, anchored.cursor, anchored.channel_value_sats, None));
+            assert_eq!((books.check.state, books.check.direction, books.check.gap_msat, books.check.sightings, books.check.booked_msat), (CheckState::Ok, None, 0, 0, Some(30_000_000)));
+            let restarts = ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED");
+            assert_eq!(restarts.len(), 1);
+            let row = &restarts[0];
+            assert_eq!((&row["direction"], &row["gap_kind"], &row["gap_msat"], &row["effect"]), (&serde_json::json!("below"), &serde_json::json!("balance"), &serde_json::json!(20_000_000), &serde_json::json!("log_only")));
+            assert_eq!((&row["booked_before_msat"], &row["booked_after_msat"], &row["delta_msat"]), (&serde_json::json!(50_000_000), &serde_json::json!(30_000_000), &serde_json::json!(-20_000_000)));
+            assert_eq!((&row["live_low_msat"], &row["live_high_msat"], &row["categories"]), (&serde_json::json!(30_000_000), &serde_json::json!(30_000_000), &serde_json::json!(["books_above_live"])));
+            assert_eq!((&row["channel_id"], &row["user_channel_id"]), (&serde_json::json!(CHANNEL_ID_HEX), &serde_json::json!(USER_CHANNEL_ID_DECIMAL)));
+            // Later passes find the books and the balance agree, so nothing more is logged, booked or started again.
+            ticks(&mut mgr, &fake, 3).await;
+            assert_eq!(booked(&mgr).unwrap().check.state, CheckState::Ok);
+            assert_eq!((ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH").len(), ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED").len()), (1, 1));
             assert!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").is_empty());
-            assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH").len(), 1, "logged once however long it lasts");
-            assert!(ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH_CLEARED").is_empty());
+            assert!(ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH_CLEARED").is_empty(), "the restart row ends the pause");
+        }
+
+        #[tokio::test]
+        async fn nothing_on_its_way_is_restarted_over() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            type OnItsWay = fn(&StableChannelManager, &FakeLdkServer, &Inbox);
+            let on_its_way: [(&str, OnItsWay); 9] = [
+                ("an event waiting in the inbox", |_, _, inbox| inbox.save(&[(unrelated_event(), 0)]).unwrap()),
+                ("a payment from the user the node holds", |_, fake, _| *fake.lightning_balances.lock().unwrap() = monitor_balances(CHANNEL_ID_HEX, 70_000, &[1_500_000], &[])),
+                ("a payment to the user the node holds", |_, fake, _| *fake.lightning_balances.lock().unwrap() = monitor_balances(CHANNEL_ID_HEX, 70_000, &[], &[2_000_000])),
+                ("a pay-back still to be applied", |mgr, _, _| {
+                    mgr.db.register_inbound_stability_settlement(&"5e".repeat(32), &"9c".repeat(32), &CHANNEL_ID_HEX.to_uppercase(), 1_250_000, "user_to_lsp", "{}").unwrap();
+                }),
+                ("a top-up on its way", |mgr, fake, _| {
+                    top_up_on_the_way(mgr, "fake-payment-id");
+                    node_reports(fake, "fake-payment-id", PaymentStatus::Pending);
+                }),
+                ("a splice-out confirming", |_, fake, _| sent_to_the_user(fake, 5_000_000)),
+                ("LDK's totals behind the books", |_, fake, _| *fake.forwarding_stats.lock().unwrap() = vec![totals(CHANNEL_ID_HEX, 0, 0, 0, 0)]),
+                ("a refund LDK still shows pending, claimed past the hour", |mgr, fake, _| {
+                    refund_landed_with_its_event_lost(mgr, fake, SYNC_PENDING_TIMEOUT_SECS as i64 + 60);
+                    fake.payments.lock().unwrap().last_mut().unwrap().status = PaymentStatus::Pending as i32;
+                }),
+                ("a balance inside the reserve", |_, fake, _| user_holds(fake, 600_000)),
+            ];
+            for (what, put_on_its_way) in on_its_way {
+                // $10 on 10,000 sats of backing; 20,000 sats leave with nothing to book them, and the pause is logged.
+                let (mut mgr, fake, inbox) = fixture(10.0).await;
+                anchor(&mut mgr, &fake).await;
+                user_holds(&fake, 30_000_000);
+                ticks(&mut mgr, &fake, 2).await;
+                assert_eq!(booked(&mgr).unwrap().check.state, CheckState::Paused, "{what}");
+                put_on_its_way(&mgr, &fake, &inbox);
+                ticks(&mut mgr, &fake, 3).await;
+                let books = booked(&mgr).unwrap();
+                assert_eq!((books.booked_user_msat, books.check.state), (50_000_000, CheckState::Paused), "{what}");
+                assert!(ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED").is_empty(), "{what}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_restart_waits_for_the_same_reading_twice_and_books_no_forward_twice() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // $10 on 10,000 sats of backing; 20,000 sats leave with nothing to book them, and the pause is logged.
+            let (mut mgr, fake, _inbox) = fixture(10.0).await;
+            anchor(&mut mgr, &fake).await;
+            user_holds(&fake, 30_000_000);
+            ticks(&mut mgr, &fake, 2).await;
+            assert_eq!(booked(&mgr).unwrap().check.state, CheckState::Paused);
+            // A forward out of the user leaves the balance before LDK counts it, so the next reading is not the one the pause was logged on.
+            user_holds(&fake, 30_000_000 - 10_500);
+            ticks(&mut mgr, &fake, 1).await;
+            assert!(ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED").is_empty(), "a reading that changed is not one of the two");
+            // LDK counts it: the catch-up books it, and the next reading is the first of two.
+            *fake.forwarding_stats.lock().unwrap() = totals_after_a_forward_out();
+            ticks(&mut mgr, &fake, 2).await;
+            assert!(ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED").is_empty(), "the catch-up's own pass takes no reading");
+            ticks(&mut mgr, &fake, 1).await;
+            let books = booked(&mgr).unwrap();
+            assert_eq!((books.booked_user_msat, books.cursor), (30_000_000 - 10_500, ForwardCursor { spent_msat: 7_360_500, spent_count: 4, ..cursor_so_far() }));
+            let restarts = ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED");
+            assert_eq!(restarts.len(), 1);
+            assert_eq!((&restarts[0]["booked_before_msat"], &restarts[0]["booked_after_msat"]), (&serde_json::json!(50_000_000 - 10_500), &serde_json::json!(30_000_000 - 10_500)));
+            // The forward was booked once, by the catch-up, and nothing more is booked or logged.
+            ticks(&mut mgr, &fake, 3).await;
+            let changes = ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED");
+            assert_eq!((changes.len(), &changes[0]["reason"], &changes[0]["delta_msat"]), (1, &serde_json::json!("forward_catch_up"), &serde_json::json!(-10_500)));
+            assert_eq!(booked(&mgr).unwrap().booked_user_msat, 30_000_000 - 10_500);
+            assert_eq!((ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH").len(), ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED").len()), (1, 1));
         }
 
         #[tokio::test]
@@ -18504,11 +18640,12 @@ pub(crate) mod tests {
                     assert_eq!(skipped, [(serde_json::json!("splice"), serde_json::json!("user_part_unattributed"))], "{value_sats} {by_tick}");
                     let parts = [serde_json::json!("unattributed"), serde_json::json!(0), serde_json::json!(50_000), serde_json::json!(beyond_sats)];
                     assert_eq!(splice_parts(&mgr), parts, "{value_sats} {by_tick}");
-                    // Nor is it booked later: the check reads what the user's side holds as a gap.
+                    // Nor is it booked later: the check reads what the user's side holds as a gap, and once it lasts the books start again from that side, booking nothing.
                     ticks(&mut mgr, &fake, 3).await;
                     let books = booked(&mgr).unwrap();
-                    assert_eq!((books.booked_user_msat, books.channel_value_sats), (50_000_000, value_sats), "{value_sats} {by_tick}");
+                    assert_eq!((books.booked_user_msat, books.channel_value_sats), (i64::try_from(user_msat).unwrap(), value_sats), "{value_sats} {by_tick}");
                     assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").len(), 1, "{value_sats} {by_tick}");
+                    assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED").len(), usize::from(user_msat != 50_000_000), "{value_sats} {by_tick}");
                 }
             }
         }
@@ -19056,7 +19193,7 @@ pub(crate) mod tests {
             let payment_id = "4b7e0a3d6c9f2b5e8a1d4c7f0b3e6a9d2c5f8b1e4a7d0c3f6b9e2a5d8c1f4b7e";
             let proof = serde_json::json!({ "channel_id": CHANNEL_ID_HEX, "envelope": { "payload": "{}", "signature": "signed" } }).to_string();
             let change = BookChange { peer_channels: None, ..paid_to_lsp_change(UID, BookReason::SignedPayBack, payment_id, 909_000, 1, serde_json::json!({})) };
-            // The user's side is 909 sats below the books for three passes; the books read it the same with the unchecked pay-back kept as with nothing kept.
+            // The user's side is 909 sats below the books for the two passes that log the pause; the books read it the same with the unchecked pay-back kept as with nothing kept.
             let mut seen = Vec::new();
             for keep in [true, false] {
                 let mut mgr = anchored_at_par().await;
@@ -19067,7 +19204,8 @@ pub(crate) mod tests {
                 }
                 // The pass lists, but the kept pay-back's own listing fails, so it stays kept.
                 *fake.listings_fail_from.lock().unwrap() = Some(1);
-                for _ in 0..3 {
+                // A third quiet pass would start the books again from the balance and let the pay-back go, as its money already left it.
+                for _ in 0..2 {
                     fake.calls.lock().unwrap().clear();
                     one_books_pass(&mut mgr, &fake).await;
                 }

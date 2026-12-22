@@ -1135,6 +1135,8 @@ const DIRECT_STATE_EVENTS: &[&str] = &[
     "BOOKED_BALANCE_CLOSED",
     "BOOKED_BALANCE_MISMATCH",
     "BOOKED_BALANCE_MISMATCH_CLEARED",
+    // Books started again in place from the live balance once a logged gap lasted, booking nothing and moving no money.
+    "BOOKED_BALANCE_RESTARTED",
 ];
 
 /// Events that are deliberately JSONL-only: high-volume or transport noise whose durable signal
