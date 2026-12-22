@@ -35,14 +35,17 @@ import com.stablechannels.app.AppState
 import com.stablechannels.app.domain.EmailPromptPolicy
 import com.stablechannels.app.domain.EmailPromptStoring
 import com.stablechannels.app.domain.balance.ChannelAllocation
+import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.PaymentRecord
 import com.stablechannels.app.models.TradeRecord
+import com.stablechannels.app.models.USD
 import com.stablechannels.app.services.ChannelOpenMessages
 import com.stablechannels.app.services.ChannelOpenOffer
 import com.stablechannels.app.services.EmailPromptStore
 import com.stablechannels.app.services.SellLimit
 import com.stablechannels.app.services.StabilizationPolicy
 import com.stablechannels.app.ui.ConfirmationLabels
+import com.stablechannels.app.ui.collateral.HomeCollateralBadge
 import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.components.StatusCapsule
 import com.stablechannels.app.ui.email.rememberEmailSettingsModel
@@ -200,7 +203,7 @@ fun HomeScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val totalUSD = (totalSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice
+    val totalUSD = USD.fromBitcoin(Bitcoin(totalSats), btcPrice).amount
     // How much BTC can move to USD now, and whether the LSP's side of the channel limits it.
     val sellLimit =
         appState.tradeService?.sellLimit(sc, appState.priceService.accountingPrice.value)
@@ -288,6 +291,7 @@ fun HomeScreen(
                 showBtcFormat = showBTC,
                 modifier = Modifier.padding(horizontal = 18.dp),
                 stableSats = allocation.stableSats,
+                labelsBadge = { HomeCollateralBadge(appState) },
                 onDragStarted = { appState.ensureLSPConnected() },
                 onTradeRequest =
                     if (hasReadyChannel && isOnline)

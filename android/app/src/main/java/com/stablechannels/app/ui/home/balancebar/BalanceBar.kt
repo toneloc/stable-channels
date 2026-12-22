@@ -22,8 +22,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.stablechannels.app.models.Bitcoin
+import com.stablechannels.app.models.USD
 import com.stablechannels.app.services.StabilizationPolicy
-import com.stablechannels.app.util.Constants
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -46,13 +47,13 @@ fun BalanceBar(
     isOnline: Boolean = true,
     showBtcFormat: Boolean = false,
     modifier: Modifier = Modifier,
-    stableSats: Long =
-        if (btcPrice > 0) (stableUSD / btcPrice * Constants.SATS_IN_BTC).toLong() else 0L,
+    stableSats: Long,
+    labelsBadge: @Composable () -> Unit = {},
     onDragStarted: (() -> Unit)? = null,
     onTradeRequest: ((TradeRequest) -> Unit)? = null,
     onEmptyInteraction: (() -> Unit)? = null,
 ) {
-    val nativeUSD = (nativeSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice
+    val nativeUSD = USD.fromBitcoin(Bitcoin(nativeSats), btcPrice).amount
     val totalUSD = stableUSD + nativeUSD
     val isEmpty = BalanceBarDefaults.isChannelEmpty(totalSats = totalSats, stableUSD = stableUSD)
 
@@ -336,6 +337,7 @@ fun BalanceBar(
             stableColor = stableColor,
             nativeColor = nativeColor,
             stableSats = stableSats,
+            leadingBadge = labelsBadge,
         )
     }
 }
