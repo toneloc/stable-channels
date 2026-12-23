@@ -748,8 +748,7 @@ mod tests {
 		std::fs::create_dir_all(&dir).unwrap();
 		crate::setup::write_script(&dir.join("fakenode"), "echo ran-by-fakenode");
 		let cli = dir.join("codex");
-		std::fs::write(&cli, "#!/usr/bin/env fakenode\n").unwrap();
-		std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+		crate::setup::write_program(&cli, "#!/usr/bin/env fakenode\n");
 		let run = |env: Vec<(String, String)>| std::process::Command::new(&cli).env_clear().envs(env).output().unwrap();
 		let short = || [("PATH".to_string(), "/usr/bin:/bin".to_string())].into_iter();
 		assert!(!run(child_env(short())).status.success(), "without its folder on PATH, env can't find the interpreter");

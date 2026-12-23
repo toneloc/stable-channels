@@ -226,13 +226,19 @@ pub async fn codex_version(cli: Option<PathBuf>, work: Option<PathBuf>) -> Optio
 	run(&cli?, &["--version"], &work?, CHECK_TIMEOUT).await.as_deref().and_then(parse_codex_version)
 }
 
-/// Writes an executable test script from a separate `sh`, so no thread here holds it open for writing when another test's child execs it (ETXTBSY).
+/// Writes an executable test file as given, from a separate `sh`, so no thread here holds it open for writing when another test's child execs it (ETXTBSY).
 #[cfg(all(test, unix))]
-pub(crate) fn write_script(path: &Path, body: &str) {
+pub(crate) fn write_program(path: &Path, text: &str) {
 	use std::io::Write;
 	let mut sh = std::process::Command::new("/bin/sh").args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"]).arg(path).stdin(Stdio::piped()).spawn().unwrap();
-	sh.stdin.take().unwrap().write_all(format!("#!/bin/sh\n{body}\n").as_bytes()).unwrap();
+	sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
 	assert!(sh.wait().unwrap().success());
+}
+
+/// `write_program` for a plain `sh` script.
+#[cfg(all(test, unix))]
+pub(crate) fn write_script(path: &Path, body: &str) {
+	write_program(path, &format!("#!/bin/sh\n{body}\n"));
 }
 
 #[cfg(test)]
