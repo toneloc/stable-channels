@@ -753,7 +753,7 @@ pub enum TopUpSettlement {
     ChannelMissing,
 }
 
-/// Whether a received payment is dealt with, or must be handled again because LDK Server didn't answer a call its decision needs.
+/// Whether a received payment is dealt with, or must be handled again because LDK Server didn't answer a call its decision needs or the decision couldn't be saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handled {
     Done,
@@ -1460,14 +1460,18 @@ impl StableChannelManager {
                 }),
             ),
             Ok(false) => {}
-            Err(error) => stable_channels::audit::audit_event(
-                "DB_WRITE_FAILED",
-                serde_json::json!({
-                    "op": "persist_trade_rejection",
-                    "trade_id": trade_id,
-                    "error": error.to_string(),
-                }),
-            ),
+            Err(error) => {
+                stable_channels::audit::audit_event(
+                    "DB_WRITE_FAILED",
+                    serde_json::json!({
+                        "op": "persist_trade_rejection",
+                        "trade_id": trade_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                // Nothing is decided yet, so the request is handled again once the database takes the write.
+                return Handled::Retry;
+            }
         }
         Handled::Done
     }
@@ -6211,7 +6215,7 @@ impl StableChannelManager {
         handled
     }
 
-    /// Sets `handled` to Retry, deciding nothing, when LDK Server didn't answer a read the decision needs.
+    /// Sets `handled` to Retry, deciding nothing, when LDK Server didn't answer a read the decision needs or the decision couldn't be saved.
     async fn decide_trade(
         &mut self,
         raw: &str,
@@ -6351,7 +6355,7 @@ impl StableChannelManager {
 
         let Some(trade_id) = payload.trade_id.as_deref() else {
             let request_hash = stable_channels::trade::request_hash(envelope.payload.as_bytes());
-            self.refuse_old_format_trade(ldk, &chan, inbound_payment_id, amount_msat, &request_hash).await;
+            *handled = self.refuse_old_format_trade(ldk, &chan, inbound_payment_id, amount_msat, &request_hash).await;
             return;
         };
         if !stable_channels::trade::is_trade_id(trade_id)
@@ -6665,7 +6669,7 @@ impl StableChannelManager {
         }
     }
 
-    /// Refuses a signed trade without a trade id, saves it as rejected so its fee can be refunded, and queues a SYNC of the LSP's books, so a wallet that applied it goes back.
+    /// Refuses a signed trade without a trade id, saves it as rejected so its fee can be refunded, and queues a SYNC of the LSP's books, so a wallet that applied it goes back; Retry when the refusal couldn't be saved.
     async fn refuse_old_format_trade(
         &mut self,
         ldk: &dyn LdkServerCalls,
@@ -6673,7 +6677,8 @@ impl StableChannelManager {
         inbound_payment_id: Option<&str>,
         amount_msat: Option<u64>,
         request_hash: &str,
-    ) {
+    ) -> Handled {
+        let mut handled = Handled::Done;
         if let Some(payment_id) = inbound_payment_id.filter(|id| stable_channels::trade::is_payment_id(id)) {
             let saved = self.db.record_old_format_trade_refusal(
                 payment_id,
@@ -6688,6 +6693,8 @@ impl StableChannelManager {
                     "DB_WRITE_FAILED",
                     serde_json::json!({ "op": "record_old_format_trade_refusal", "payment_id": payment_id, "channel_id": chan.channel_id.clone(), "user_channel_id": chan.user_channel_id.clone(), "error": e.to_string() }),
                 );
+                // Its fee can't be refunded without the saved refusal, so the request is handled again, as one delivered twice is.
+                handled = Handled::Retry;
             }
         }
         stable_channels::audit::audit_event(
@@ -6702,7 +6709,7 @@ impl StableChannelManager {
             }),
         );
         let Some(uid) = parse_user_channel_id(&chan.user_channel_id) else {
-            return;
+            return handled;
         };
         let Some(live_sats) = self
             .stable_channels
@@ -6710,13 +6717,14 @@ impl StableChannelManager {
             .find(|sc| sc.user_channel_id == uid)
             .map(|sc| sc.stable_receiver_btc.sats)
         else {
-            return;
+            return handled;
         };
         // Queued like any SYNC: a held or unusable channel waits for the retry queue, and only saved books are sent.
         self.startup_sync_pending.insert(uid);
         if !self.sync_held(uid) && carries_sync(chan) {
             self.send_saved_sync(ldk, uid, &chan.channel_id, live_sats, &chan.counterparty_node_id).await;
         }
+        handled
     }
 }
 
@@ -14006,6 +14014,240 @@ pub(crate) mod tests {
         fake.payment_lookup_failures.store(1, Ordering::SeqCst);
         assert_eq!(mgr.handle_trade_payment(&request, Some(&payment_id), Some(fee), &fake, 100_000.0).await, Handled::Done);
         assert!(mgr.db.trade_decision_by_payment(&payment_id).unwrap().is_some(), "decided once LDK Server answers");
+    }
+
+    /// Refuses every new trade decision from now on, as a database that can't be written does.
+    pub(crate) fn refuse_trade_decisions(mgr: &StableChannelManager) -> rusqlite::Connection {
+        let conn = save_test_connection(mgr);
+        conn.execute_batch("CREATE TRIGGER refuse_trade_decisions BEFORE INSERT ON trade_decisions BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;").unwrap();
+        conn
+    }
+
+    /// Lets trade decisions be saved again.
+    pub(crate) fn accept_trade_decisions(conn: &rusqlite::Connection) {
+        conn.execute_batch("DROP TRIGGER refuse_trade_decisions").unwrap();
+    }
+
+    /// Every saved trade decision as its payment, outcome, reason and signed answer, read as a restarted process would.
+    fn saved_trade_decisions(mgr: &StableChannelManager) -> Vec<(String, String, Option<String>, Option<String>)> {
+        let conn = save_test_connection(mgr);
+        let mut stmt = conn.prepare("SELECT inbound_payment_id, outcome, reason_code, response_envelope FROM trade_decisions ORDER BY rowid").unwrap();
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    /// How often a payment's trade fee is on the books and how often it is labelled, which handling its request again must not add to.
+    fn trade_fee_writes(mgr: &StableChannelManager, payment_id: &str) -> (usize, usize) {
+        let booked = books_pass::ledger_rows(mgr, "BOOKED_BALANCE_CHANGED").iter().filter(|row| row["reason"] == "trade_fee" && row["evidence"] == payment_id).count();
+        let labelled = mgr.db.list_settlements().unwrap().iter().filter(|(id, kind)| id == payment_id && kind == "trade").count();
+        (booked, labelled)
+    }
+
+    /// As `trade_request`, on a channel whose books are open, so the fee is booked.
+    fn trade_request_on_open_books(mgr: &mut StableChannelManager) -> (FakeLdkServer, String, u64) {
+        let (fake, request, fee) = trade_request(mgr);
+        let uid = mgr.stable_channels[0].user_channel_id;
+        assert!(mgr.db.anchor_booked_balance(uid, CHANNEL_ID_HEX, 299_900_000, 300_000, stable_channels::db::ForwardCursor::default(), serde_json::json!({})).unwrap());
+        (fake, request, fee)
+    }
+
+    /// The node holds the trade's fee as received, as the refund looks it up.
+    fn node_received_fee(fake: &FakeLdkServer, payment_id: &str, amount_msat: u64) {
+        fake.payments.lock().unwrap().push(GrpcPayment {
+            payment_id: payment_id.to_owned(),
+            direction: ldk_server_client::ldk_server_grpc::types::PaymentDirection::Inbound as i32,
+            status: PaymentStatus::Succeeded as i32,
+            amount_msat: Some(amount_msat),
+            ..Default::default()
+        });
+    }
+
+    /// The target and backing in memory and as saved, and the saved sync version.
+    fn trade_books(mgr: &StableChannelManager) -> ((f64, u64), (f64, u64), Option<u64>) {
+        let row = mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+        (
+            (mgr.stable_channels[0].expected_usd.0, mgr.stable_channels[0].backing_sats),
+            (row.expected_usd, row.backing_sats),
+            mgr.db.get_sync_version(USER_CHANNEL_ID_DECIMAL).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_rejection_that_cannot_be_saved_is_tried_again_and_then_saved_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let (fake, request, _) = trade_request_on_open_books(&mut mgr);
+        let uid = mgr.stable_channels[0].user_channel_id;
+        // The request underpays its fee, so it is rejected.
+        let (payment_id, underpaid_msat) = ("2752ba2695e1cb15bf662321743538c20c95f3c4c21a7804b40d3aebe7d26a41", 2_000);
+        let refusing = refuse_trade_decisions(&mgr);
+        stable_channels::audit::enable_test_capture();
+        for attempt in 1..=2 {
+            assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(underpaid_msat), &fake, 100_000.0).await, Handled::Retry, "attempt {attempt}");
+        }
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert_eq!(rows.iter().filter(|(name, data)| name == "DB_WRITE_FAILED" && data["op"] == "persist_trade_rejection").count(), 2, "each failed save is recorded");
+        assert_eq!(count_events(&rows, "TRADE_REJECTION_QUEUED"), 0);
+        assert!(saved_trade_decisions(&mgr).is_empty(), "nothing is decided while the save fails");
+        StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
+        assert!(fake.sends.lock().unwrap().is_empty(), "and no answer is sent");
+        node_received_fee(&fake, payment_id, underpaid_msat);
+        assert_eq!(crate::revenue::refund_trade_fee(&mgr.db, &fake, payment_id, test_unix_now() as i64).await, Err(crate::revenue::RefundError::NotRejectedTradeFee));
+
+        // The database takes writes again, the request is handled again, and then once more as after a stop before its row was deleted.
+        accept_trade_decisions(&refusing);
+        for _ in 0..2 {
+            assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(underpaid_msat), &fake, 100_000.0).await, Handled::Done);
+        }
+        let decisions = saved_trade_decisions(&mgr);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        let (decided_payment, outcome, reason, answer) = decisions[0].clone();
+        assert_eq!((decided_payment.as_str(), outcome.as_str(), reason.as_deref()), (payment_id, "rejected", Some("invalid_fee")));
+        let answer = crate::messages::parse_envelope(&answer.expect("saved with its answer")).unwrap();
+        assert_eq!(answer.signature, "fake-sig");
+        let rejected: stable_channels::trade::TradeRejectedV1 = serde_json::from_str(&answer.payload).unwrap();
+        assert_eq!((rejected.trade_id, rejected.trade_payment_id.as_str(), rejected.reason_code), ("b".repeat(64), payment_id, TradeRejectionReason::InvalidFee));
+        StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
+        assert_eq!(fake.sends.lock().unwrap().len(), 1, "the wallet gets its answer once");
+        // The fee is booked and labelled once, and the trade itself changed nothing.
+        assert_eq!(trade_fee_writes(&mgr, payment_id), (1, 1));
+        assert_eq!(mgr.db.booked_balance(uid).unwrap().unwrap().booked_user_msat, 299_900_000 - underpaid_msat as i64);
+        assert_eq!(trade_books(&mgr), ((50.0, 50_000), (50.0, 50_000), Some(0)));
+        let (_, refunded) = crate::revenue::refund_trade_fee(&mgr.db, &fake, payment_id, test_unix_now() as i64).await.expect("a saved rejection can be refunded");
+        assert_eq!(refunded, underpaid_msat);
+    }
+
+    #[tokio::test]
+    async fn an_acceptance_that_cannot_be_saved_is_tried_again_and_then_decided_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // What the next try finds: the request still valid, or the LSP's price moved away from its quote meanwhile.
+        for (price_at_retry, outcome, reason, target, version, answer_type) in [
+            (100_000.0, "accepted", None, 60.0, 1, "SYNC_V1"),
+            (101_000.0, "rejected", Some("quote_deviation"), 50.0, 0, "TRADE_REJECTED_V1"),
+        ] {
+            let mut mgr = make_manager();
+            let (fake, request, fee) = trade_request_on_open_books(&mut mgr);
+            let uid = mgr.stable_channels[0].user_channel_id;
+            let payment_id = "c958c5502ecaf9cffa409b624fbd733a1fd7a29a05d514bca4ff91739c490920";
+            let refusing = refuse_trade_decisions(&mgr);
+            stable_channels::audit::enable_test_capture();
+            assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(fee), &fake, 100_000.0).await, Handled::Retry, "{outcome}");
+            let rows = stable_channels::audit::drain_test_capture();
+            stable_channels::audit::disable_test_capture();
+            assert_eq!(count_events(&rows, "TRADE_ACCEPTED"), 0);
+            assert_eq!(rows.iter().filter(|(name, data)| name == "DB_WRITE_FAILED" && data["op"] == "persist_trade_rejection").count(), 1, "the refusal that follows could not be saved either");
+            assert!(saved_trade_decisions(&mgr).is_empty(), "nothing is decided while the save fails");
+            // Nothing of the acceptance is left behind: the target, the backing and the sync version are as before.
+            assert_eq!(trade_books(&mgr), ((50.0, 50_000), (50.0, 50_000), Some(0)), "{outcome}");
+            StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
+            assert!(fake.sends.lock().unwrap().is_empty(), "and no answer is sent");
+
+            // The database takes writes again, the request is handled again, and then once more as after a stop before its row was deleted.
+            accept_trade_decisions(&refusing);
+            for _ in 0..2 {
+                assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(fee), &fake, price_at_retry).await, Handled::Done, "{outcome}");
+            }
+            let decisions = saved_trade_decisions(&mgr);
+            assert_eq!(decisions.len(), 1, "{decisions:?}");
+            assert_eq!((decisions[0].0.as_str(), decisions[0].1.as_str(), decisions[0].2.as_deref()), (payment_id, outcome, reason));
+            let (in_memory, saved, saved_version) = trade_books(&mgr);
+            assert_eq!((in_memory.0, saved_version), (target, Some(version)), "applied once, or not at all");
+            assert_eq!(in_memory, saved, "and memory holds what was saved");
+            assert_eq!(saved.1 == 50_000, outcome == "rejected", "only an accepted trade moves the backing");
+            StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
+            assert_eq!(fake.sends.lock().unwrap().len(), 1, "the wallet gets its answer once");
+            let answer = sent_sync_payload(&fake, 0);
+            assert_eq!((answer["type"].as_str(), answer["trade_id"].as_str()), (Some(answer_type), Some("b".repeat(64).as_str())));
+            assert_eq!(trade_fee_writes(&mgr, payment_id), (1, 1));
+            assert_eq!(mgr.db.booked_balance(uid).unwrap().unwrap().booked_user_msat, 299_900_000 - fee as i64);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_acceptance_that_cannot_be_saved_is_refused_and_refundable_when_its_refusal_saves() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let (fake, request, fee) = trade_request_on_open_books(&mut mgr);
+        let payment_id = "b6fd191acd5a0c96f44dbdb8c33242863fa4ad3833150ba7cc826d29ebadef4d";
+        save_test_connection(&mgr)
+            .execute_batch("CREATE TRIGGER refuse_acceptances BEFORE INSERT ON trade_decisions WHEN NEW.outcome = 'accepted' BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;")
+            .unwrap();
+        assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(fee), &fake, 100_000.0).await, Handled::Done);
+        let decisions = saved_trade_decisions(&mgr);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!((decisions[0].0.as_str(), decisions[0].1.as_str(), decisions[0].2.as_deref()), (payment_id, "rejected", Some("internal_failure")));
+        assert_eq!(trade_books(&mgr), ((50.0, 50_000), (50.0, 50_000), Some(0)), "nothing of the acceptance is left behind");
+        StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
+        assert_eq!(fake.sends.lock().unwrap().len(), 1, "the wallet gets its answer once");
+        assert_eq!(sent_sync_payload(&fake, 0)["reason_code"], "internal_failure");
+        node_received_fee(&fake, payment_id, fee);
+        let (_, refunded) = crate::revenue::refund_trade_fee(&mgr.db, &fake, payment_id, test_unix_now() as i64).await.expect("a saved rejection can be refunded");
+        assert_eq!(refunded, fee);
+    }
+
+    #[tokio::test]
+    async fn a_trade_whose_decisions_can_be_neither_read_nor_saved_is_tried_again_and_then_decided_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let (fake, request, fee) = trade_request_on_open_books(&mut mgr);
+        let payment_id = "930ce34e819456b1d2f9e80f991d8ac51b953bad9b74b8ed8f6955d3dbf22c06";
+        // Every read and write of the decisions fails, as with a table the database cannot reach.
+        let conn = save_test_connection(&mgr);
+        conn.execute_batch("ALTER TABLE trade_decisions RENAME TO trade_decisions_away").unwrap();
+        assert!(mgr.db.trade_decision_by_payment(payment_id).is_err());
+        assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(fee), &fake, 100_000.0).await, Handled::Retry);
+        assert_eq!(trade_books(&mgr), ((50.0, 50_000), (50.0, 50_000), Some(0)));
+        conn.execute_batch("ALTER TABLE trade_decisions_away RENAME TO trade_decisions").unwrap();
+        assert!(saved_trade_decisions(&mgr).is_empty(), "nothing was decided meanwhile");
+        // Handled again, the valid request is accepted rather than refused for the failure.
+        assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(fee), &fake, 100_000.0).await, Handled::Done);
+        let decisions = saved_trade_decisions(&mgr);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!((decisions[0].0.as_str(), decisions[0].1.as_str()), (payment_id, "accepted"));
+        let (in_memory, saved, saved_version) = trade_books(&mgr);
+        assert_eq!((in_memory.0, saved_version), (60.0, Some(1)));
+        assert_eq!(in_memory, saved, "and memory holds what was saved");
+        assert_eq!(trade_fee_writes(&mgr, payment_id), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn an_old_format_refusal_that_cannot_be_saved_is_tried_again_and_then_saved_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let (fake, _, fee) = trade_request_on_open_books(&mut mgr);
+        let uid = mgr.stable_channels[0].user_channel_id;
+        let envelope = legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None);
+        let payment_id = "4cf10a3a89252d622362d370e9ee10e9828c5a87b6b3f73c590fd3d15594c726";
+        let refusing = refuse_trade_decisions(&mgr);
+        stable_channels::audit::enable_test_capture();
+        assert_eq!(mgr.handle_trade_payment(&envelope, Some(payment_id), Some(fee), &fake, 100_000.0).await, Handled::Retry);
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert_eq!(rows.iter().filter(|(name, data)| name == "DB_WRITE_FAILED" && data["op"] == "record_old_format_trade_refusal").count(), 1);
+        assert!(saved_trade_decisions(&mgr).is_empty(), "nothing is saved while the save fails");
+        node_received_fee(&fake, payment_id, fee);
+        assert_eq!(crate::revenue::refund_trade_fee(&mgr.db, &fake, payment_id, test_unix_now() as i64).await, Err(crate::revenue::RefundError::NotRejectedTradeFee));
+
+        // The database takes writes again, the request is handled again, and then once more as after a stop before its row was deleted.
+        accept_trade_decisions(&refusing);
+        for _ in 0..2 {
+            assert_eq!(mgr.handle_trade_payment(&envelope, Some(payment_id), Some(fee), &fake, 100_000.0).await, Handled::Done);
+        }
+        let decisions = saved_trade_decisions(&mgr);
+        assert_eq!(decisions, [(payment_id.to_owned(), "rejected".to_owned(), Some("legacy_format".to_owned()), None)], "saved once, with no trade response");
+        assert_eq!(trade_fee_writes(&mgr, payment_id), (1, 1));
+        assert_eq!(mgr.db.booked_balance(uid).unwrap().unwrap().booked_user_msat, 299_900_000 - fee as i64);
+        assert_eq!((mgr.stable_channels[0].expected_usd.0, mgr.stable_channels[0].backing_sats), (50.0, 50_000));
+        // Each time it is handled the wallet is sent the saved books, as for a request delivered twice.
+        let syncs = fake.sends.lock().unwrap().len();
+        assert_eq!(syncs, 3);
+        for sent in 0..syncs {
+            assert_eq!((sent_sync_payload(&fake, sent)["type"].as_str(), sent_sync_payload(&fake, sent)["expected_usd"].as_f64()), (Some("SYNC_V1"), Some(50.0)));
+        }
+        let (_, refunded) = crate::revenue::refund_trade_fee(&mgr.db, &fake, payment_id, test_unix_now() as i64).await.expect("a saved refusal can be refunded");
+        assert_eq!(refunded, fee);
+        assert!(crate::revenue::refund_trade_fee(&mgr.db, &fake, payment_id, test_unix_now() as i64).await.is_err(), "refunded once");
     }
 
     #[tokio::test]
