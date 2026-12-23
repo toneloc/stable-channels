@@ -340,6 +340,12 @@ mod tests {
         let under_one_cent = open_cut_to_proto(open(0, 0.0, Some(CutRefusal::NotCovered), None));
         assert_eq!((under_one_cent.confirm_only, under_one_cent.give_back_sats, under_one_cent.give_back_usd), (true, 0, 0.0));
         assert_eq!(under_one_cent.confirm_only_reason, "Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back");
+        // A balance the node hides under the reserve, and a listing short of the channel's value, are confirm-only for reasons of their own.
+        for (refusal, names) in [(CutRefusal::ReserveHidden, "at or under the channel reserve"), (CutRefusal::SpliceSuspected, "a splice is not locked yet or a payment is still settling")] {
+            let listed = open_cut_to_proto(open(0, 0.0, Some(refusal), None));
+            assert_eq!((listed.confirm_only, listed.give_back_sats, listed.blocked_reason.as_str()), (true, 0, ""), "{refusal:?}");
+            assert!(listed.confirm_only_reason.contains(names) && !listed.confirm_only_reason.contains("one cent"), "{refusal:?}: {}", listed.confirm_only_reason);
+        }
         let blocked = open_cut_to_proto(open(0, 0.0, Some(CutRefusal::CheckOpen), Some(CutRefusal::CheckOpen)));
         assert!(!blocked.confirm_only, "neither answer is taken, so it is not confirm-only");
         assert_eq!((blocked.confirm_only_reason.as_str(), blocked.blocked_reason.as_str()), ("", CutRefusal::CheckOpen.status()));

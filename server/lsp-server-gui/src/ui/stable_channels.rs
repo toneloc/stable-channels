@@ -83,13 +83,15 @@ pub(crate) enum CutRefusal {
 	TradeAfterCut,
 	EditAfterCut,
 	TopUpPending,
+	ReserveHidden,
+	SpliceSuspected,
 	NotCovered,
 	BooksChanged,
 	Failed,
 }
 
 impl CutRefusal {
-	pub(crate) const ALL: [Self; 13] = [
+	pub(crate) const ALL: [Self; 15] = [
 		Self::Loading,
 		Self::NotOpen,
 		Self::ChannelClosed,
@@ -100,6 +102,8 @@ impl CutRefusal {
 		Self::TradeAfterCut,
 		Self::EditAfterCut,
 		Self::TopUpPending,
+		Self::ReserveHidden,
+		Self::SpliceSuspected,
 		Self::NotCovered,
 		Self::BooksChanged,
 		Self::Failed,
@@ -118,6 +122,8 @@ impl CutRefusal {
 			Self::TradeAfterCut => "A trade was accepted on this channel after the cut, so the cut can only be confirmed",
 			Self::EditAfterCut => "The channel was edited after the cut, so the cut can only be confirmed",
 			Self::TopUpPending => "A stability payment to this channel is not settled yet, so nothing is given back until it is; the cut can still be confirmed",
+			Self::ReserveHidden => "The node does not show the user's balance while it is at or under the channel reserve, so nothing is given back until it is above the reserve; the cut can still be confirmed",
+			Self::SpliceSuspected => "The node's balances for this channel do not add up to its value, as happens while a splice is not locked yet or a payment is still settling, so nothing is given back until they do; the cut can still be confirmed",
 			Self::NotCovered => "Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back",
 			Self::BooksChanged => "The channel's saved books are not the ones this review read; retry the review",
 			Self::Failed => "The review could not be read or saved; nothing was changed",
@@ -137,6 +143,8 @@ impl CutRefusal {
 			Self::TradeAfterCut => "A trade was accepted on this channel after the cut, so the cut can no longer be given back and can only be confirmed.",
 			Self::EditAfterCut => "This stable channel was edited after the cut, so the cut can no longer be given back and can only be confirmed.",
 			Self::TopUpPending => "A stability payment to this channel has no outcome yet, so nothing can be given back until it has one.",
+			Self::ReserveHidden => "The node does not show the user's balance while it is at or under the channel reserve, so nothing can be given back until the balance is above the reserve.",
+			Self::SpliceSuspected => "This channel's balances do not add up to its value, as happens while a splice is not locked yet or a payment is still settling, so nothing can be given back until they do.",
 			Self::NotCovered => "The LSP can give back less than one cent of this cut out of the user's balance outside the stable part right now, so it gives nothing back.",
 			Self::BooksChanged => "The channel's saved target and backing do not match what the LSP is working with, so the cut cannot be reviewed right now.",
 			Self::Failed => "The LSP could not read or save what this review needs, so nothing was changed.",
@@ -1008,7 +1016,7 @@ mod tests {
 	}
 
 	/// Every refusal the daemon returns, in its own words, with the one sentence the operator reads for it.
-	const REFUSALS: [(CutRefusal, &str, &str); 13] = [
+	const REFUSALS: [(CutRefusal, &str, &str); 15] = [
 		(CutRefusal::Loading, "Channels are still loading; retry the review shortly", "The LSP is still loading its channels, so no cut can be reviewed until it has finished."),
 		(CutRefusal::NotOpen, "No open cut has this id: it is unknown or was reviewed already", "This cut is no longer open: it was already reviewed, or the LSP does not know it."),
 		(CutRefusal::ChannelClosed, "The cut's channel is closed, so the cut cannot be reviewed", "The LSP finds no open channel for this cut, so the cut cannot be reviewed."),
@@ -1042,6 +1050,16 @@ mod tests {
 			CutRefusal::TopUpPending,
 			"A stability payment to this channel is not settled yet, so nothing is given back until it is; the cut can still be confirmed",
 			"A stability payment to this channel has no outcome yet, so nothing can be given back until it has one.",
+		),
+		(
+			CutRefusal::ReserveHidden,
+			"The node does not show the user's balance while it is at or under the channel reserve, so nothing is given back until it is above the reserve; the cut can still be confirmed",
+			"The node does not show the user's balance while it is at or under the channel reserve, so nothing can be given back until the balance is above the reserve.",
+		),
+		(
+			CutRefusal::SpliceSuspected,
+			"The node's balances for this channel do not add up to its value, as happens while a splice is not locked yet or a payment is still settling, so nothing is given back until they do; the cut can still be confirmed",
+			"This channel's balances do not add up to its value, as happens while a splice is not locked yet or a payment is still settling, so nothing can be given back until they do.",
 		),
 		(
 			CutRefusal::NotCovered,
@@ -1093,13 +1111,28 @@ mod tests {
 	}
 
 	#[test]
+	fn a_hidden_balance_and_a_listing_short_of_the_channels_value_each_read_as_their_own_reason() {
+		for (kind, names) in [(CutRefusal::ReserveHidden, "at or under the channel reserve"), (CutRefusal::SpliceSuspected, "a splice is not locked yet or a payment is still settling")] {
+			let sentence = cut_refusal_text(kind.daemon_words());
+			assert_eq!(sentence, kind.sentence(), "{kind:?}");
+			// Each names its own cause and what ends it, and neither says that under one cent is left to give back.
+			assert!(sentence.contains(names) && sentence.contains("nothing can be given back until") && !sentence.contains("one cent"), "{kind:?}: {sentence}");
+			assert!(kind.daemon_words().contains(names) && kind.daemon_words().ends_with("the cut can still be confirmed"), "{kind:?}");
+			// The list shows such a cut as one that can only be confirmed, with that sentence.
+			let cut = confirm_only_cut(4_117, kind);
+			assert!(confirm_allowed(&cut) && !give_back_allowed(&cut), "{kind:?}");
+			assert_eq!((give_back_refusal(&cut).as_deref(), blocked_text(&cut)), (Some(kind.sentence()), None), "{kind:?}");
+		}
+	}
+
+	#[test]
 	fn only_the_list_decides_which_choices_a_cut_takes() {
 		let free = open_cut(4_117);
 		assert!(confirm_allowed(&free) && give_back_allowed(&free));
 		assert_eq!((blocked_text(&free), give_back_refusal(&free)), (None, None));
 		assert_eq!(cut_state(&free), ("Can be given back", "success"));
 		// What the daemon lists as confirm-only: for good after a trade or an edit, for now while nothing can be given back.
-		for reason in [CutRefusal::TradeAfterCut, CutRefusal::EditAfterCut, CutRefusal::TopUpPending, CutRefusal::NodeUnavailable, CutRefusal::NotCovered, CutRefusal::Failed] {
+		for reason in [CutRefusal::TradeAfterCut, CutRefusal::EditAfterCut, CutRefusal::TopUpPending, CutRefusal::NodeUnavailable, CutRefusal::ReserveHidden, CutRefusal::SpliceSuspected, CutRefusal::NotCovered, CutRefusal::Failed] {
 			let cut = confirm_only_cut(4_117, reason);
 			assert!(confirm_allowed(&cut) && !give_back_allowed(&cut), "{reason:?}");
 			// A read that failed behind the list attempted nothing, so it does not say that nothing was changed.

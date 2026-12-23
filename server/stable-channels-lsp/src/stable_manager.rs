@@ -903,6 +903,8 @@ pub enum CutRefusal {
     TradeAfterCut,
     EditAfterCut,
     TopUpPending,
+    ReserveHidden,
+    SpliceSuspected,
     NotCovered,
     BooksChanged,
     Failed,
@@ -921,6 +923,8 @@ impl CutRefusal {
             Self::TradeAfterCut => "A trade was accepted on this channel after the cut, so the cut can only be confirmed",
             Self::EditAfterCut => "The channel was edited after the cut, so the cut can only be confirmed",
             Self::TopUpPending => "A stability payment to this channel is not settled yet, so nothing is given back until it is; the cut can still be confirmed",
+            Self::ReserveHidden => "The node does not show the user's balance while it is at or under the channel reserve, so nothing is given back until it is above the reserve; the cut can still be confirmed",
+            Self::SpliceSuspected => "The node's balances for this channel do not add up to its value, as happens while a splice is not locked yet or a payment is still settling, so nothing is given back until they do; the cut can still be confirmed",
             Self::NotCovered => "Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back",
             Self::BooksChanged => "The channel's saved books are not the ones this review read; retry the review",
             Self::Failed => "The review could not be read or saved; nothing was changed",
@@ -992,6 +996,18 @@ struct CutGiveBack {
     usd: f64,
     lsp_sats: u64,
     live_sats: u64,
+}
+
+/// What the node says for a give-back: its channels, None when it cannot be asked, and the msat in flight from and to each user once a listing short of its channel's value had them read, None inside for a read that failed.
+struct NodeReading {
+    channels: Option<Vec<Channel>>,
+    in_flight: Option<Option<(std::collections::HashMap<String, u64>, std::collections::HashMap<String, u64>)>>,
+}
+
+impl NodeReading {
+    fn channel(&self, uid: u128) -> Option<&Channel> {
+        self.channels.as_deref()?.iter().find(|c| parse_user_channel_id(&c.user_channel_id) == Some(uid))
+    }
 }
 
 /// An open cut with what a review of it would do right now.
@@ -2078,13 +2094,14 @@ impl StableChannelManager {
         let give_back = match choice {
             CutChoice::Spend => None,
             CutChoice::NotASpend => {
-                let listed = Self::listed_channels(ldk).await;
+                let mut node = NodeReading { channels: Self::listed_channels(ldk).await, in_flight: None };
+                Self::read_in_flight_if_short(&mut node, channel.uid, ldk).await;
                 // The feed may have moved or withdrawn its price while the node answered: the give-back, its row and the manager's copy all use a reading taken now.
                 btc_price = price();
                 if !price_is_usable(btc_price) {
                     return CutReviewOutcome::refused(CutRefusal::NoPrice);
                 }
-                match self.give_back_now(&cut, &channel, listed.as_deref(), btc_price) {
+                match self.give_back_now(&cut, &channel, &node, btc_price) {
                     Ok(give_back) => Some(give_back),
                     Err(refusal) => return CutReviewOutcome::refused(refusal),
                 }
@@ -2144,10 +2161,10 @@ impl StableChannelManager {
         CutReviewOutcome { refusal: None, status, given_back_sats, given_back_usd, new_expected_usd, new_backing_sats }
     }
 
-    /// Every open cut with what a review of it would do now, from one listing of the node's channels; a cut whose channel is gone is left out.
+    /// Every open cut with what a review of it would do now, from one listing of the node's channels and at most one reading of its payments in flight; a cut whose channel is gone is left out.
     pub async fn open_stable_cuts_now(&self, ldk: &dyn LdkServerCalls, btc_price: f64) -> Result<Vec<OpenCutNow>, String> {
         let cuts = self.db.open_stable_cuts().map_err(|e| format!("DB read failed: {}", e))?;
-        let mut listed = None;
+        let mut node = None;
         let mut open = Vec::with_capacity(cuts.len());
         for cut in cuts {
             let channel = match self.cut_channel(&cut, btc_price) {
@@ -2158,10 +2175,12 @@ impl StableChannelManager {
                     continue;
                 }
             };
-            if listed.is_none() {
-                listed = Some(Self::listed_channels(ldk).await);
-            }
-            let give_back = self.give_back_now(&cut, &channel, listed.as_ref().and_then(|listed| listed.as_deref()), btc_price);
+            let node = match &mut node {
+                Some(node) => node,
+                unread => unread.insert(NodeReading { channels: Self::listed_channels(ldk).await, in_flight: None }),
+            };
+            Self::read_in_flight_if_short(node, channel.uid, ldk).await;
+            let give_back = self.give_back_now(&cut, &channel, node, btc_price);
             let (give_back_sats, give_back_usd) = give_back.as_ref().map_or((0, 0.0), |give_back| (give_back.sats, give_back.usd));
             open.push(OpenCutNow { cut, give_back_sats, give_back_usd, give_back_refusal: give_back.err(), blocked: None });
         }
@@ -2177,6 +2196,20 @@ impl StableChannelManager {
                 None
             }
         }
+    }
+
+    /// Reads the node's payments in flight for a give-back on this channel, once for the whole reading and only when the channel's listing falls short of its value, as a splice that is not locked and a payment in flight both make it.
+    async fn read_in_flight_if_short(node: &mut NodeReading, uid: u128, ldk: &dyn LdkServerCalls) {
+        if node.in_flight.is_some() || !node.channel(uid).is_some_and(|c| crate::books::splice_suspected(c, 0, 0)) {
+            return;
+        }
+        node.in_flight = Some(match ldk.get_balances(GetBalancesRequest {}).await {
+            Ok(r) => Some((unresolved_user_payments_msat(&r.lightning_balances), unresolved_payments_to_user_msat(&r.lightning_balances))),
+            Err(e) => {
+                error!("[stable] get_balances gRPC failed during a cut review: {}", e);
+                None
+            }
+        });
     }
 
     /// The cut's channel and its saved row, or why no review of the cut is taken now, whatever the choice.
@@ -2211,9 +2244,9 @@ impl StableChannelManager {
         Ok(CutChannel { index, uid, row })
     }
 
-    /// What "not a spend" would give back right now, or why it would be refused: the target was set again since the cut, a top-up is not settled, the node cannot be read, it lists no inbound capacity and so hides the balance under the channel reserve, or under one cent of the cut can come from the user's own balance outside stable.
-    fn give_back_now(&self, cut: &stable_channels::db::OpenStableCut, channel: &CutChannel, listed: Option<&[Channel]>, btc_price: f64) -> Result<CutGiveBack, CutRefusal> {
-        let listed_channel = listed.and_then(|channels| channels.iter().find(|c| parse_user_channel_id(&c.user_channel_id) == Some(channel.uid)));
+    /// What "not a spend" would give back right now, or why it would be refused: the target was set again since the cut, a top-up is not settled, the node cannot be read, it lists no inbound capacity and so hides the balance under the channel reserve, under one cent of the cut can come from the user's own balance outside stable, or the listing falls short of the channel's value by more than its payments in flight.
+    fn give_back_now(&self, cut: &stable_channels::db::OpenStableCut, channel: &CutChannel, node: &NodeReading, btc_price: f64) -> Result<CutGiveBack, CutRefusal> {
+        let listed_channel = node.channel(channel.uid);
         // Every id the channel's rows may be filed under: its own, the cut's, the saved row's and the node's.
         let mut ids = vec![
             channel.uid.to_string(),
@@ -2254,13 +2287,22 @@ impl StableChannelManager {
         let c = listed_channel.ok_or(CutRefusal::NodeUnavailable)?;
         // With no inbound capacity the node shows the reserve for any balance at or under it: a ceiling on the user's sats, and nothing is given back from a ceiling.
         if c.inbound_capacity_msat == 0 {
-            return Err(CutRefusal::NotCovered);
+            return Err(CutRefusal::ReserveHidden);
         }
         let (lsp_sats, live_sats) = channel_peer_balances(c);
         let (sats, usd) = cut_give_back(cut, live_sats.saturating_sub(released_sats), channel.row.backing_sats, channel.row.expected_usd, btc_price);
         // A wallet reads a target of under one cent as none, so a give-back worth less, or of no sats, is not made and the cut stays open.
         if !stable_channels::stable::at_least_one_cent(usd) {
             return Err(CutRefusal::NotCovered);
+        }
+        // While a splice is not locked the node lists the user above what the new funding leaves them, and its listing falls short of the channel's value by more than its payments in flight.
+        if crate::books::splice_suspected(c, 0, 0) {
+            // No reading of them, or one without this channel, explains nothing: the listing stays unmeasured.
+            let (held, paying) = node.in_flight.as_ref().and_then(Option::as_ref).ok_or(CutRefusal::NodeUnavailable)?;
+            let held_msat = held.get(&c.channel_id).copied().ok_or(CutRefusal::NodeUnavailable)?;
+            if crate::books::splice_suspected(c, held_msat, paying.get(&c.channel_id).copied().unwrap_or(0)) {
+                return Err(CutRefusal::SpliceSuspected);
+            }
         }
         Ok(CutGiveBack { sats, usd, lsp_sats, live_sats })
     }
@@ -22639,16 +22681,36 @@ pub(crate) mod tests {
             reserve_sats: u64,
             /// Payments the user sent that have not resolved, in msat, and whether the node lists each.
             held: Vec<(u64, bool)>,
+            /// Payments to the user that have not resolved, in msat: out of the LSP's side, not yet in the user's, and listed by the node.
+            paying: Vec<u64>,
+            /// A splice both nodes have signed that has not locked.
+            splice: Option<Splice>,
+            /// Sats the user's node keeps back from the LSP; none unless a test sets them.
+            lsp_reserve_sats: u64,
             usable: bool,
+        }
+
+        /// A negotiated splice: the sats it adds to each side, or takes from it when negative, and the reserves kept back from the user and from the LSP once it locks.
+        #[derive(Clone, Copy, Debug)]
+        struct Splice {
+            user_sats: i64,
+            lsp_sats: i64,
+            reserve_sats: u64,
+            lsp_reserve_sats: u64,
+        }
+
+        /// The reserve LDK keeps back from a side once a splice to `value_sats` locks: none on a channel without one, else 1% and no less than its 354-sat dust limit.
+        fn reserve_after_a_splice(reserve_sats: u64, value_sats: u64) -> u64 {
+            if reserve_sats == 0 { 0 } else { (value_sats / 100).max(354) }
         }
 
         impl Chan {
             fn new(id: &'static str, uid: u128, value_sats: u64, user_sats: u64) -> Self {
-                Self { id, uid, value_sats, user_msat: user_sats * 1000, reserve_sats: 0, held: Vec::new(), usable: true }
+                Self { id, uid, value_sats, user_msat: user_sats * 1000, reserve_sats: 0, held: Vec::new(), paying: Vec::new(), splice: None, lsp_reserve_sats: 0, usable: true }
             }
 
             fn lsp_msat(&self) -> u64 {
-                self.value_sats * 1000 - self.user_msat - self.held.iter().map(|held| held.0).sum::<u64>()
+                self.value_sats * 1000 - self.user_msat - self.held.iter().map(|held| held.0).sum::<u64>() - self.paying.iter().sum::<u64>()
             }
 
             /// The sats really in the user's balance, whatever the node lists for it.
@@ -22656,8 +22718,15 @@ pub(crate) mod tests {
                 self.user_msat / 1000
             }
 
+            /// The sats the user really holds now and will still hold once a splice that is not locked has locked.
+            fn user_sats_to_come(&self) -> u64 {
+                self.splice.map_or(self.user_msat, |splice| self.user_msat.min(self.user_msat.saturating_add_signed(splice.user_sats * 1000))) / 1000
+            }
+
             fn spendable_sats(&self) -> u64 {
-                self.user_sats().saturating_sub(self.reserve_sats)
+                let now = self.user_sats().saturating_sub(self.reserve_sats);
+                // While a splice is not locked, a payment must fit the funding to come as well.
+                self.splice.map_or(now, |splice| now.min((self.user_msat.saturating_add_signed(splice.user_sats * 1000) / 1000).saturating_sub(splice.reserve_sats)))
             }
 
             fn listed(&self) -> GrpcChannel {
@@ -22665,7 +22734,34 @@ pub(crate) mod tests {
                 channel.counterparty_unspendable_punishment_reserve = self.reserve_sats;
                 // A balance at or under the reserve is listed with no inbound capacity, as the node lists it: the reserve is then all its figures show.
                 channel.inbound_capacity_msat = self.user_msat.saturating_sub(self.reserve_sats * 1000);
+                channel.unspendable_punishment_reserve = Some(self.lsp_reserve_sats);
+                channel.outbound_capacity_msat = self.lsp_msat().saturating_sub(self.lsp_reserve_sats * 1000);
+                // While a splice is not locked LDK lists the lesser of each side's capacity on the two fundings, beside the value and the reserves of the funding in use.
+                if let Some(splice) = self.splice {
+                    let user_to_come_msat = self.user_msat.saturating_add_signed(splice.user_sats * 1000);
+                    let lsp_to_come_msat = self.lsp_msat().saturating_add_signed(splice.lsp_sats * 1000);
+                    channel.inbound_capacity_msat = channel.inbound_capacity_msat.min(user_to_come_msat.saturating_sub(splice.reserve_sats * 1000));
+                    channel.outbound_capacity_msat = channel.outbound_capacity_msat.min(lsp_to_come_msat.saturating_sub(splice.lsp_reserve_sats * 1000));
+                }
+                channel.next_outbound_htlc_limit_msat = channel.outbound_capacity_msat;
                 channel
+            }
+
+            /// The user and the LSP sign a splice that adds `user_sats` and `lsp_sats` to their sides, or takes them when negative; it does not lock yet.
+            fn negotiate(&mut self, user_sats: i64, lsp_sats: i64) {
+                assert!(self.splice.is_none(), "one splice at a time");
+                let value_to_come = self.value_sats.saturating_add_signed(user_sats + lsp_sats);
+                let (reserve_sats, lsp_reserve_sats) = (reserve_after_a_splice(self.reserve_sats, value_to_come), reserve_after_a_splice(self.lsp_reserve_sats, value_to_come));
+                self.splice = Some(Splice { user_sats, lsp_sats, reserve_sats, lsp_reserve_sats });
+            }
+
+            /// The negotiated splice locks: the channel has its new value, each side its part, and the node the new reserve. False when none was negotiated.
+            fn lock(&mut self) -> bool {
+                let Some(splice) = self.splice.take() else { return false };
+                self.value_sats = self.value_sats.saturating_add_signed(splice.user_sats + splice.lsp_sats);
+                self.user_msat = self.user_msat.saturating_add_signed(splice.user_sats * 1000);
+                (self.reserve_sats, self.lsp_reserve_sats) = (splice.reserve_sats, splice.lsp_reserve_sats);
+                true
             }
         }
 
@@ -22676,7 +22772,7 @@ pub(crate) mod tests {
                 .iter()
                 .flat_map(|chan| {
                     let listed: Vec<u64> = chan.held.iter().filter(|held| held.1).map(|held| held.0).collect();
-                    monitor_balances(chan.id, chan.lsp_msat() / 1000, &listed, &[])
+                    monitor_balances(chan.id, chan.lsp_msat() / 1000, &listed, &chan.paying)
                 })
                 .collect();
         }
@@ -22838,9 +22934,37 @@ pub(crate) mod tests {
                 self.mgr.handle_channel_ready(channel_id.to_owned(), uid.to_string(), Some(funding), &self.fake, self.price).await;
             }
 
+            /// The user and the LSP sign a splice on the channel that adds `user_sats` and `lsp_sats` to their sides, or takes them when negative; it is not locked, so the daemon hears nothing.
+            fn negotiate_splice(&mut self, uid: u128, user_sats: i64, lsp_sats: i64) {
+                self.chan(uid).negotiate(user_sats, lsp_sats);
+                self.show();
+            }
+
+            /// The channel's negotiated splice locks under the funding `funding`, and the daemon hears of it.
+            async fn splice_locks(&mut self, uid: u128, funding: String) {
+                let chan = self.chan(uid);
+                assert!(chan.lock(), "a splice was negotiated");
+                let channel_id = chan.id;
+                self.show();
+                self.mgr.handle_channel_ready(channel_id.to_owned(), uid.to_string(), Some(funding), &self.fake, self.price).await;
+            }
+
+            /// A payment to the user that does not resolve: out of the LSP's side, not yet in the user's, and listed by the node.
+            fn pay_unresolved(&mut self, uid: u128, sats: u64) {
+                self.chan(uid).paying.push(sats * 1000);
+                self.show();
+            }
+
+            /// How often the node was asked for its balances, where it reports the payments in flight.
+            fn balance_reads(&self) -> usize {
+                self.fake.calls.lock().unwrap().iter().filter(|call| **call == "get_balances").count()
+            }
+
             /// Whether main's trade rules accept a fresh, correctly paid request for `wanted` on the saved books and the listed balance.
             fn main_would_accept(&self, chan: &Chan, row: &ChannelRecord, wanted: f64, fee_msat: u64) -> bool {
                 let new = stable_channels::stable::normalize_trade_expected_usd(wanted);
+                // Main reads the balance the node lists, which is not the user's own while a splice is not locked.
+                let listed_sats = if chan.splice.is_some() { channel_peer_balances(&chan.listed()).1 } else { chan.user_sats() };
                 let too_small = new != 0.0
                     && ((new - row.expected_usd).abs() / self.price * SATS < MIN_TRADE_CHANGE_SATS - 0.001 || fee_msat < MIN_TRADE_FEE_MSAT);
                 let top_up_on_the_way = self.mgr.db.channels_with_pending_stability_payment().unwrap().iter().any(|id| parse_user_channel_id(id) == Some(chan.uid));
@@ -22848,7 +22972,7 @@ pub(crate) mod tests {
                     && !stable_channels::trade::target_matches(row.expected_usd, new)
                     && !too_small
                     && !(new < 0.01 && top_up_on_the_way)
-                    && stable_channels::stable::trade_backing_after_delta(chan.user_sats(), row.backing_sats, row.expected_usd, new, self.price).is_some()
+                    && stable_channels::stable::trade_backing_after_delta(listed_sats, row.backing_sats, row.expected_usd, new, self.price).is_some()
             }
 
             /// The wallet asks for a new target and pays the fee for it; None when it cannot pay one. Returns whether main's rules accept the request and whether it was accepted.
@@ -23883,13 +24007,13 @@ pub(crate) mod tests {
             let listed = rig.fake.channels.lock().unwrap()[0].clone();
             assert_eq!((listed.inbound_capacity_msat, listed.counterparty_unspendable_punishment_reserve), (0, rig.chan(UID_A).reserve_sats), "all the node lists of the balance is the reserve");
             let entry = rig.listed_cuts().await.remove(0);
-            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, Some(CutRefusal::NotCovered), 0, 0.0));
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, Some(CutRefusal::ReserveHidden), 0, 0.0));
             let before = rig.snapshot();
             let outcome = rig.review(cut, CutChoice::NotASpend).await;
-            assert_eq!((outcome.refusal, outcome.given_back_sats), (Some(CutRefusal::NotCovered), 0), "{}", outcome.status);
-            // The list's reason and the refusal are worded as any give-back of under one cent is: nothing can come out of a balance the node does not show.
-            let under_one_cent = "Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back";
-            assert_eq!((entry.give_back_refusal.map(CutRefusal::status), outcome.status.as_str()), (Some(under_one_cent), under_one_cent));
+            assert_eq!((outcome.refusal, outcome.given_back_sats), (Some(CutRefusal::ReserveHidden), 0), "{}", outcome.status);
+            // The list's reason and the refusal say that the node hides the balance, never that under one cent of it is left to give back.
+            let hidden = "The node does not show the user's balance while it is at or under the channel reserve, so nothing is given back until it is above the reserve; the cut can still be confirmed";
+            assert_eq!((entry.give_back_refusal.map(CutRefusal::status), outcome.status.as_str()), (Some(hidden), hidden));
             assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
             assert_eq!(rig.cuts().iter().map(|open| open.id).collect::<Vec<_>>(), [cut], "the cut stays open");
         }
@@ -23964,6 +24088,236 @@ pub(crate) mod tests {
             assert!(outcome.ok(), "{}", outcome.status);
             assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
             assert!(rig.cuts().is_empty(), "the cut is closed");
+        }
+
+        /// An $800 channel on 800,000 of the user's 1,000,000 sats, cut by 300,000 sats and $300 for a payment of 500,000 that no tick saw listed and that then failed back; the node keeps 20,000 sats back from the user, 1% of the channel's 2,000,000.
+        async fn rig_with_a_cut_on_a_channel_with_a_reserve() -> (Rig, i64) {
+            let mut chan = Chan::new(CHAN_A, UID_A, 2_000_000, 1_000_000);
+            chan.reserve_sats = 20_000;
+            let mut rig = Rig::new(vec![chan], 100_000.0);
+            rig.make_stable(CHAN_A, 800.0).await;
+            assert_eq!(rig.saved(UID_A), (800.0, 800_000, 200_000));
+            rig.hold(UID_A, 500_000, false);
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 500.0, 500_000, 0);
+            let cuts = rig.cuts();
+            assert_eq!(cuts.iter().map(|cut| cut.sats_deducted).collect::<Vec<_>>(), [300_000]);
+            rig.fail_back(UID_A);
+            rig.tick().await;
+            (rig, cuts[0].id)
+        }
+
+        const UNSETTLED: &str = "The node's balances for this channel do not add up to its value, as happens while a splice is not locked yet or a payment is still settling, so nothing is given back until they do; the cut can still be confirmed";
+
+        #[tokio::test]
+        async fn a_give_back_waits_while_a_splice_out_of_the_channel_is_not_locked() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+            // The whole cut could go back: the user holds 500,000 sats outside the stable part.
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, None, 300_000));
+            // The user signs a splice of 490,000 sats out. Until it locks the node lists the lesser inbound capacity of the two fundings, 510,000 - 15,100, beside the 20,000 reserve of the funding in use: 514,900 sats for a user who will hold 510,000.
+            rig.negotiate_splice(UID_A, -490_000, 0);
+            let listed = rig.fake.channels.lock().unwrap()[0].clone();
+            assert_eq!((listed.channel_value_sats, listed.inbound_capacity_msat, listed.counterparty_unspendable_punishment_reserve), (2_000_000, 494_900_000, 20_000));
+            assert_eq!((channel_peer_balances(&listed).1, rig.chan(UID_A).user_sats_to_come()), (514_900, 510_000));
+            let reads = rig.balance_reads();
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, Some(CutRefusal::SpliceSuspected), 0, 0.0), "the list previews nothing out of figures that stand above the balance to come");
+            assert_eq!(rig.balance_reads(), reads + 1, "one reading of the payments in flight tells a splice from a payment");
+            let before = rig.snapshot();
+            let outcome = rig.review(cut, CutChoice::NotASpend).await;
+            assert_eq!((outcome.refusal, outcome.given_back_sats, outcome.given_back_usd), (Some(CutRefusal::SpliceSuspected), 0, 0.0), "{}", outcome.status);
+            assert_eq!((entry.give_back_refusal.map(CutRefusal::status), outcome.status.as_str()), (Some(UNSETTLED), UNSETTLED));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert!(rig.details("STABLE_CUT_REVIEWED").is_empty(), "nothing is stored");
+            assert_eq!(rig.cuts().iter().map(|open| open.id).collect::<Vec<_>>(), [cut], "the cut stays open");
+            // The splice locks: the user holds 510,000 sats, 10,000 of them outside the stable part, and those are all that goes back.
+            rig.splice_locks(UID_A, format!("{}:0", fresh_hex_id())).await;
+            assert_eq!((rig.chan(UID_A).user_sats(), rig.chan(UID_A).reserve_sats), (510_000, 15_100));
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, None, 10_000));
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 10_000, 10.0);
+            assert_saved(&rig, UID_A, 510.0, 510_000, 0);
+            assert_eq!(rig.chan(UID_A).user_sats(), 510_000, "backing is the sats the user holds after the splice, and no more");
+            // The balance check finds nothing to cut again.
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 510.0, 510_000, 0);
+            assert!(rig.cuts().is_empty());
+            rig.check_reviews(&BTreeSet::from([cut]));
+        }
+
+        #[tokio::test]
+        async fn a_cut_can_be_confirmed_while_a_splice_is_not_locked_and_the_node_is_not_asked() {
+            let _guard = guard();
+            // A cut that stands is measured against nothing: neither the node's channels nor its payments in flight are read, so it is confirmed whether the node answers or not.
+            for node_fails in [false, true] {
+                let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+                rig.negotiate_splice(UID_A, -490_000, 0);
+                assert_eq!(rig.listed_cuts().await[0].give_back_refusal, Some(CutRefusal::SpliceSuspected));
+                let saved = rig.saved(UID_A);
+                rig.fake.list_channels_fails.store(node_fails, Ordering::SeqCst);
+                rig.fake.balances_fail.store(node_fails, Ordering::SeqCst);
+                let (listings, reads) = (rig.fake.list_channels_calls.load(Ordering::SeqCst), rig.balance_reads());
+                let outcome = rig.review(cut, CutChoice::Spend).await;
+                assert!(outcome.ok(), "the node fails {node_fails}: {}", outcome.status);
+                assert_eq!((rig.fake.list_channels_calls.load(Ordering::SeqCst), rig.balance_reads()), (listings, reads), "the node fails {node_fails}");
+                assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
+                assert!(rig.cuts().is_empty(), "the cut is closed");
+            }
+        }
+
+        #[tokio::test]
+        async fn payments_in_flight_on_the_channel_do_not_hold_a_give_back() {
+            let _guard = guard();
+            // 30,000 sats the user sent, or 40,000 sats on their way to the user: unresolved, listed by the node, and far more than a listing may leave out unexplained.
+            for (to_user, native) in [(false, 170_000), (true, 200_000)] {
+                let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+                if to_user {
+                    rig.pay_unresolved(UID_A, 40_000);
+                } else {
+                    rig.hold(UID_A, 30_000, true);
+                }
+                let listed = rig.fake.channels.lock().unwrap()[0].clone();
+                assert!(crate::books::splice_suspected(&listed, 0, 0), "to the user {to_user}: the listing alone reads as a splice");
+                let reads = rig.balance_reads();
+                let entry = rig.listed_cuts().await.remove(0);
+                assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, None, 300_000), "to the user {to_user}");
+                assert_eq!(rig.balance_reads(), reads + 1, "to the user {to_user}");
+                assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 300_000, 300.0);
+                assert_eq!(rig.balance_reads(), reads + 2, "to the user {to_user}: the review reads them once as well");
+                assert_saved(&rig, UID_A, 800.0, 800_000, native);
+                assert!(rig.cuts().is_empty(), "the cut is closed");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_payments_in_flight_are_read_only_for_a_listing_that_falls_short_and_once_for_all_its_cuts() {
+            let _guard = guard();
+            // Two open cuts on the channel, of 100,000 and 50,000 sats, whose payments have failed back.
+            let (mut rig, first) = rig_with_a_cut().await;
+            rig.hold(UID_A, 50_000, false);
+            rig.ticks(2).await;
+            let cuts = rig.cuts();
+            assert_eq!(cuts.iter().map(|cut| cut.sats_deducted).collect::<Vec<_>>(), [100_000, 50_000]);
+            rig.fail_back(UID_A);
+            // The listing makes up the channel's value, so nothing more is asked of the node.
+            let reads = rig.balance_reads();
+            assert_eq!(rig.listed_cuts().await.iter().map(|entry| (entry.give_back_refusal, entry.give_back_sats)).collect::<Vec<_>>(), [(None, 100_000), (None, 50_000)]);
+            assert_eq!(rig.balance_reads(), reads, "no payment is in flight, and none is asked for");
+            // A payment of 20,000 sats from the user is in flight: one reading serves both cuts.
+            rig.hold(UID_A, 20_000, true);
+            assert_eq!(rig.listed_cuts().await.iter().map(|entry| (entry.give_back_refusal, entry.give_back_sats)).collect::<Vec<_>>(), [(None, 100_000), (None, 50_000)]);
+            assert_eq!(rig.balance_reads(), reads + 1);
+            rig.fail_back(UID_A);
+            assert_given_back(&rig.review(first, CutChoice::NotASpend).await, 100_000, 100.0);
+            assert_eq!(rig.balance_reads(), reads + 1, "nor does a review ask for them when the listing makes up the channel's value");
+        }
+
+        #[tokio::test]
+        async fn a_give_back_waits_when_the_payments_in_flight_cannot_be_read_for_a_listing_that_falls_short() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+            rig.hold(UID_A, 30_000, true);
+            let before = rig.snapshot();
+            // The node lists its channels, and then fails to report its balances or reports them without this channel: nothing explains the listing.
+            for report_fails in [true, false] {
+                if report_fails {
+                    rig.fake.balances_fail.store(true, Ordering::SeqCst);
+                } else {
+                    rig.fake.lightning_balances.lock().unwrap().clear();
+                    rig.fake.balances_incomplete.store(true, Ordering::SeqCst);
+                }
+                let entry = rig.listed_cuts().await.remove(0);
+                assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, Some(CutRefusal::NodeUnavailable), 0, 0.0), "the report fails: {report_fails}");
+                let outcome = rig.review(cut, CutChoice::NotASpend).await;
+                assert_eq!((outcome.refusal, outcome.given_back_sats), (Some(CutRefusal::NodeUnavailable), 0), "the report fails: {report_fails}");
+                assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+                assert!(rig.details("STABLE_CUT_REVIEWED").is_empty(), "nothing is stored");
+                assert_eq!(rig.cuts().iter().map(|open| open.id).collect::<Vec<_>>(), [cut], "the cut stays open");
+                rig.fake.balances_fail.store(false, Ordering::SeqCst);
+            }
+            // Once the node reports the channel again, its payment in flight explains the listing and the cut goes back.
+            rig.fake.balances_incomplete.store(false, Ordering::SeqCst);
+            rig.show();
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 300_000, 300.0);
+            assert_saved(&rig, UID_A, 800.0, 800_000, 170_000);
+        }
+
+        #[tokio::test]
+        async fn a_give_back_waits_while_a_splice_in_by_the_lsp_is_not_locked_if_it_raises_the_reserve_by_more_than_a_listing_may_leave_out() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+            // The LSP signs a splice of 1,000,000 sats in. The reserve to come is 30,000, so until it locks the node lists 990,000 sats for the user's 1,000,000 and leaves 10,000 of the channel out.
+            rig.negotiate_splice(UID_A, 0, 1_000_000);
+            let listed = rig.fake.channels.lock().unwrap()[0].clone();
+            assert_eq!((channel_peer_balances(&listed).1, rig.chan(UID_A).user_sats_to_come()), (990_000, 1_000_000));
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, Some(CutRefusal::SpliceSuspected), 0));
+            let before = rig.snapshot();
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::SpliceSuspected));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            // Locked, the node lists the balance itself again and the whole cut goes back.
+            rig.splice_locks(UID_A, format!("{}:0", fresh_hex_id())).await;
+            assert_eq!((rig.chan(UID_A).value_sats, rig.chan(UID_A).reserve_sats), (3_000_000, 30_000));
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 300_000, 300.0);
+            assert_saved(&rig, UID_A, 800.0, 800_000, 200_000);
+            drop(rig);
+            // A splice of 100,000 sats in raises the reserve by 1,000 sats, no more than a listing may leave out anyway: the give-back goes through on the 749,000 sats the node lists for a user who holds 750,000.
+            let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+            rig.spend(UID_A, 250_000, true).await;
+            rig.negotiate_splice(UID_A, 0, 100_000);
+            let listed = rig.fake.channels.lock().unwrap()[0].clone();
+            assert_eq!((channel_peer_balances(&listed).1, rig.chan(UID_A).user_sats_to_come()), (749_000, 750_000));
+            let reads = rig.balance_reads();
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 249_000, 249.0);
+            assert_eq!(rig.balance_reads(), reads, "a listing short by no more than that asks for no payments in flight");
+            assert_saved(&rig, UID_A, 749.0, 749_000, 0);
+            assert!(rig.saved(UID_A).1 <= rig.chan(UID_A).user_sats_to_come(), "never more than the user holds");
+        }
+
+        #[tokio::test]
+        async fn a_give_back_waits_while_a_splice_in_by_the_user_is_not_locked_if_it_raises_the_lsps_reserve_by_more_than_a_listing_may_leave_out() {
+            let _guard = guard();
+            // The user's node keeps 20,000 sats back from the LSP as well. A splice of 500,000 sats in by the user raises that to 25,000, one of 100,000 to 21,000; the user's own 1,000,000 sats are listed as they are.
+            for (sats, short_sats, held) in [(500_000, 5_000, true), (100_000, 1_000, false)] {
+                let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+                rig.chan(UID_A).lsp_reserve_sats = 20_000;
+                rig.negotiate_splice(UID_A, sats, 0);
+                let listed = rig.fake.channels.lock().unwrap()[0].clone();
+                let (lsp_sats, user_sats) = channel_peer_balances(&listed);
+                assert_eq!((user_sats, listed.channel_value_sats - lsp_sats - user_sats), (1_000_000, short_sats), "{sats}");
+                let entry = rig.listed_cuts().await.remove(0);
+                if held {
+                    assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, Some(CutRefusal::SpliceSuspected), 0), "{sats}");
+                    let before = rig.snapshot();
+                    assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::SpliceSuspected), "{sats}");
+                    assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+                    rig.splice_locks(UID_A, format!("{}:0", fresh_hex_id())).await;
+                } else {
+                    assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, None, 300_000), "{sats}");
+                }
+                // The cut goes back out of sats the user holds before the splice locks and after it.
+                assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 300_000, 300.0);
+                assert!(close(rig.saved(UID_A).0, 800.0) && rig.saved(UID_A).1 == 800_000 && rig.saved(UID_A).1 <= rig.chan(UID_A).user_sats_to_come(), "{sats}: {:?}", rig.saved(UID_A));
+            }
+        }
+
+        #[tokio::test]
+        async fn a_give_back_is_priced_once_the_payments_in_flight_have_been_read() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+            rig.hold(UID_A, 30_000, true);
+            // The feed's price is $100,000 until the node is asked for its balances, the last thing a give-back asks of it, and $125,000 from then on.
+            let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook = asked.clone();
+            *rig.fake.balances_hook.lock().unwrap() = Some(Box::new(move || hook.store(true, Ordering::SeqCst)));
+            let price = || if asked.load(Ordering::SeqCst) { 125_000.0 } else { 100_000.0 };
+            let outcome = rig.mgr.review_stable_cut(cut, CutChoice::NotASpend, OPERATOR, "checked against the node's payments", &rig.fake, price).await;
+            // The cut's $300 are 240,000 sats at the later price, and that price is the one stored.
+            assert_given_back(&outcome, 240_000, 300.0);
+            assert_eq!(rig.details("STABLE_CUT_REVIEWED")[0]["btc_price"].as_f64(), Some(125_000.0));
+            assert_eq!(rig.mgr.stable_channels[0].latest_price, 125_000.0);
         }
 
         #[tokio::test]
@@ -24253,6 +24607,14 @@ pub(crate) mod tests {
             refused_for_a_hidden_reserve: usize,
             /// Those of them that would have left backing above the sats the user really holds.
             refused_above_the_real_balance: usize,
+            /// Give-backs refused only because the channel's listing fell short of its value by more than its payments in flight, and those of them refused while a splice was not locked.
+            refused_for_a_short_listing: usize,
+            refused_before_a_splice_locked: usize,
+            /// Those of them that would have left backing above the sats the user holds once the splice has locked.
+            refused_above_the_balance_to_come: usize,
+            /// Give-backs made while the node listed a payment in flight on the channel, and while a splice of it was not locked.
+            given_back_with_payments_in_flight: usize,
+            given_back_before_a_splice_locked: usize,
         }
 
         /// When the node reports a spend the user made through the LSP.
@@ -24318,7 +24680,8 @@ pub(crate) mod tests {
                 }
                 let (target, backing, _) = self.rig.saved(chan.uid);
                 let released = self.rig.mgr.db.released_top_up_sats(&[cut.user_channel_id.as_str(), cut.channel_id.as_str(), chan.id]).unwrap();
-                cut_give_back(cut, chan.user_sats().saturating_sub(released), backing, target, price).0
+                // The node's figure for the balance, which is the balance itself unless a splice is not locked.
+                cut_give_back(cut, channel_peer_balances(&chan.listed()).1.saturating_sub(released), backing, target, price).0
             }
 
             fn pick_channel(&mut self) -> Option<usize> {
@@ -24328,7 +24691,9 @@ pub(crate) mod tests {
             async fn step(&mut self, tally: &mut Tally) {
                 tally.steps += 1;
                 match self.rng.below(100) {
-                    0..=24 => self.tick().await,
+                    0..=22 => self.tick().await,
+                    23 => self.negotiate_a_splice(),
+                    24 => self.pay_unresolved(),
                     25..=26 => {
                         self.rig.mgr.run_tick_plan(&self.rig.fake, self.rig.price, TickScope::WokenPeer(COUNTERPARTY_HEX)).await;
                     }
@@ -24368,6 +24733,10 @@ pub(crate) mod tests {
                 self.rig.tick().await;
                 if self.rng.chance(40) {
                     self.rig.fake.balances_fail.store(false, Ordering::SeqCst);
+                }
+                // A splice that waits has mostly locked within a few minutes.
+                if self.rng.chance(25) {
+                    self.a_splice_locks().await;
                 }
                 // A wallet that went offline is mostly back within minutes.
                 if self.rng.chance(35) && !self.rig.chans.iter().all(|chan| chan.usable) {
@@ -24423,13 +24792,44 @@ pub(crate) mod tests {
                 self.rig.show();
             }
 
-            /// A held payment fails back to the user, or settles with or without a report of its forward.
+            /// A payment to the user stays unresolved: out of the LSP's side, not yet in the user's, and listed by the node.
+            fn pay_unresolved(&mut self) {
+                let Some(index) = self.pick_channel() else { return };
+                let available = self.rig.chans[index].lsp_msat() / 1000;
+                if available < 2_000 {
+                    return;
+                }
+                let sats = self.rng.between(1_000, available.min(400_000));
+                self.rig.chans[index].paying.push(sats * 1000);
+                self.rig.show();
+            }
+
+            /// A payment to the user is claimed, with or without a report of its forward, or fails back to the LSP.
+            async fn resolve_a_payment_to_the_user(&mut self, index: usize) {
+                let which = self.rng.below(self.rig.chans[index].paying.len() as u64) as usize;
+                let msat = self.rig.chans[index].paying.remove(which);
+                let uid = self.rig.chans[index].uid;
+                let claimed = self.rng.chance(70);
+                if claimed {
+                    self.rig.chans[index].user_msat += msat;
+                }
+                self.rig.show();
+                if claimed && self.rng.chance(65) {
+                    let counted = self.rng.chance(50);
+                    self.rig.forward_in(uid, msat, counted).await;
+                }
+            }
+
+            /// A held payment fails back to the user, or settles with or without a report of its forward; so does one to the user.
             async fn resolve_a_held_payment(&mut self) {
-                let holding: Vec<usize> = (0..self.rig.chans.len()).filter(|index| !self.rig.chans[*index].held.is_empty()).collect();
+                let holding: Vec<usize> = (0..self.rig.chans.len()).filter(|index| !self.rig.chans[*index].held.is_empty() || !self.rig.chans[*index].paying.is_empty()).collect();
                 if holding.is_empty() {
                     return;
                 }
                 let index = holding[self.rng.below(holding.len() as u64) as usize];
+                if self.rig.chans[index].held.is_empty() || (!self.rig.chans[index].paying.is_empty() && self.rng.chance(50)) {
+                    return self.resolve_a_payment_to_the_user(index).await;
+                }
                 let which = self.rng.below(self.rig.chans[index].held.len() as u64) as usize;
                 let (msat, _) = self.rig.chans[index].held.remove(which);
                 let uid = self.rig.chans[index].uid;
@@ -24569,9 +24969,36 @@ pub(crate) mod tests {
                 assert!(accepted || !main_accepts, "seed {}: main accepts a trade to ${wanted} on channel {} and it was refused", self.seed, chan.id);
             }
 
-            /// The user splices sats into the channel or out of it, and the new funding locks.
+            /// The user or the LSP signs a splice on a channel where none waits, and it does not lock yet: mostly the user takes sats out, else the user or the LSP adds some.
+            fn negotiate_a_splice(&mut self) {
+                let Some(index) = self.pick_channel() else { return };
+                if self.rig.chans[index].splice.is_some() {
+                    return;
+                }
+                let spendable = self.rig.chans[index].spendable_sats();
+                let (user_sats, lsp_sats) = match self.rng.below(4) {
+                    0 => (self.rng.between(20_000, 300_000) as i64, 0),
+                    1 => (0, self.rng.between(1_000_000, 5_000_000) as i64),
+                    _ if spendable >= 20_000 => (-(self.rng.between(10_000, spendable / 2) as i64), 0),
+                    _ => return,
+                };
+                let uid = self.rig.chans[index].uid;
+                self.rig.negotiate_splice(uid, user_sats, lsp_sats);
+            }
+
+            /// A splice that waits locks, and the daemon hears of it.
+            async fn a_splice_locks(&mut self) {
+                let Some(uid) = self.rig.chans.iter().find(|chan| chan.splice.is_some()).map(|chan| chan.uid) else { return };
+                let funding = format!("{}:{}", self.rng.hex_id(), self.rng.below(2));
+                self.rig.splice_locks(uid, funding).await;
+            }
+
+            /// The user splices sats into the channel or out of it, and the new funding locks; not while another splice of the channel waits.
             async fn splice(&mut self) {
                 let Some(index) = self.pick_channel() else { return };
+                if self.rig.chans[index].splice.is_some() {
+                    return;
+                }
                 let spendable = self.rig.chans[index].spendable_sats();
                 if self.rng.chance(50) {
                     let sats = self.rng.between(20_000, 300_000);
@@ -24593,16 +25020,61 @@ pub(crate) mod tests {
             /// The LSP splices sats of its own into a channel, and the node keeps 1% of the larger channel back from the user: now and then more than the user holds there.
             async fn lsp_splices_in(&mut self) {
                 let Some(index) = self.pick_channel() else { return };
+                if self.rig.chans[index].splice.is_some() {
+                    return;
+                }
                 let sats = self.rng.between(1_000_000, 20_000_000);
                 let funding = format!("{}:{}", self.rng.hex_id(), self.rng.below(2));
                 let uid = self.rig.chans[index].uid;
                 self.rig.lsp_splices_in(uid, sats, funding).await;
             }
 
-            /// Every sequence ends under the reserve: the user spends all the node lets them, two ticks cut the stable part of it, the LSP splices sats in, and an operator answers every open cut "not a spend".
-            async fn end_under_the_reserve(&mut self, tally: &mut Tally) {
-                // No top-up is left on its way, and the node reports balances, so that the ticks can tell the spends.
+            /// Every sequence then takes sats out by a splice: on each channel the user is paid above the reserve again and signs a splice of all the node lets them take out, an operator answers "not a spend" to a cut the node's figures would cover, the splice locks, and the operator answers again.
+            async fn end_with_a_splice_out(&mut self, tally: &mut Tally) {
                 while self.one_top_up_outcome().await {}
+                for index in 0..self.rig.chans.len() {
+                    let chan = self.rig.chans[index].clone();
+                    let paid = chan.reserve_sats.saturating_sub(chan.user_sats()) + self.rng.between(20_000, 200_000);
+                    if chan.lsp_msat() / 1000 < paid {
+                        continue;
+                    }
+                    self.rig.receive(chan.uid, paid).await;
+                    let sats = self.rig.chans[index].spendable_sats();
+                    self.rig.negotiate_splice(chan.uid, -(sats as i64), 0);
+                    // Until it locks the node lists the user above the sats the splice leaves them, by what its reserve falls: a give-back out of that figure would be one out of sats the user will not hold.
+                    let covered = |entry: &OpenCutNow| entry.cut.user_channel_id == chan.uid.to_string() && entry.blocked.is_none() && matches!(entry.give_back_refusal, None | Some(CutRefusal::SpliceSuspected));
+                    let listed = self.rig.listed_cuts().await.into_iter().find(covered);
+                    if let Some(entry) = &listed {
+                        self.review_cut(entry.cut.clone(), CutChoice::NotASpend, tally).await;
+                    }
+                    let funding = format!("{}:{}", self.rng.hex_id(), self.rng.below(2));
+                    self.rig.splice_locks(chan.uid, funding).await;
+                    // Locked, the same cut goes back out of the sats the splice left the user, and no more.
+                    if let Some(cut) = listed.map(|entry| entry.cut).filter(|cut| self.rig.cuts().iter().any(|open| open.id == cut.id)) {
+                        self.review_cut(cut, CutChoice::NotASpend, tally).await;
+                    }
+                }
+            }
+
+            /// Counts a give-back refused because the channel's listing fell short of its value, and whether the node's figure for the balance would have carried it above what a splice leaves the user.
+            fn note_a_short_listing(&self, cut: &OpenStableCut, price: f64, tally: &mut Tally) {
+                let Some(chan) = self.rig.chans.iter().find(|chan| chan.uid.to_string() == cut.user_channel_id) else { return };
+                let (target, backing, _) = self.rig.saved(chan.uid);
+                let released = self.rig.mgr.db.released_top_up_sats(&[cut.user_channel_id.as_str(), chan.id]).unwrap();
+                // What the same arithmetic gives back from the node's figure for the balance; it is worth a cent or more, or the refusal would have been that it is not.
+                let (sats, _) = cut_give_back(cut, channel_peer_balances(&chan.listed()).1.saturating_sub(released), backing, target, price);
+                tally.refused_for_a_short_listing += 1;
+                tally.refused_before_a_splice_locked += usize::from(chan.splice.is_some());
+                tally.refused_above_the_balance_to_come += usize::from(chan.splice.is_some() && backing + sats > chan.user_sats_to_come());
+            }
+
+            /// Near its end every sequence comes under the reserve: the user spends all the node lets them, two ticks cut the stable part of it, the LSP splices sats in, and an operator answers every open cut "not a spend".
+            async fn end_under_the_reserve(&mut self, tally: &mut Tally) {
+                // No top-up is left on its way and no splice waits, and the node reports balances, so that the ticks can tell the spends.
+                while self.one_top_up_outcome().await {}
+                while self.rig.chans.iter().any(|chan| chan.splice.is_some()) {
+                    self.a_splice_locks().await;
+                }
                 self.rig.fake.balances_fail.store(false, Ordering::SeqCst);
                 for index in 0..self.rig.chans.len() {
                     let (uid, spendable) = (self.rig.chans[index].uid, self.rig.chans[index].spendable_sats());
@@ -24619,7 +25091,7 @@ pub(crate) mod tests {
                 }
             }
 
-            /// Counts a give-back refused as not covered while the node listed no inbound capacity, when its figure for the balance would have covered one.
+            /// Counts a give-back refused because the node listed no inbound capacity, when its figure for the balance would have covered one.
             fn note_a_hidden_reserve(&self, cut: &OpenStableCut, price: f64, tally: &mut Tally) {
                 let Some(chan) = self.rig.chans.iter().find(|chan| chan.uid.to_string() == cut.user_channel_id) else { return };
                 if chan.listed().inbound_capacity_msat > 0 {
@@ -24706,6 +25178,13 @@ pub(crate) mod tests {
                         self.rig.show();
                     }
                 }
+                // By the time an operator reviews, the node mostly lists the payments still in flight on the channel.
+                if self.rng.chance(60) {
+                    if let Some(chan) = self.rig.chans.iter_mut().find(|chan| chan.uid.to_string() == cut.user_channel_id) {
+                        chan.held.iter_mut().for_each(|held| held.1 = true);
+                        self.rig.show();
+                    }
+                }
                 // The price has often moved since the last tick, so a top-up may be due as the review is made.
                 if self.rng.chance(60) {
                     self.move_price();
@@ -24745,8 +25224,11 @@ pub(crate) mod tests {
                         assert_eq!(after, before, "{context}: a refused review changed something");
                         *tally.refused.entry(format!("{refusal:?}")).or_default() += 1;
                         tally.refused_under_one_cent += usize::from(refusal == CutRefusal::NotCovered && self.sats_on_hand_for(&cut, price) > 0);
-                        if choice == CutChoice::NotASpend && refusal == CutRefusal::NotCovered {
+                        if choice == CutChoice::NotASpend && refusal == CutRefusal::ReserveHidden {
                             self.note_a_hidden_reserve(&cut, price, tally);
+                        }
+                        if choice == CutChoice::NotASpend && refusal == CutRefusal::SpliceSuspected {
+                            self.note_a_short_listing(&cut, price, tally);
                         }
                         return;
                     }
@@ -24756,8 +25238,9 @@ pub(crate) mod tests {
                 assert_eq!((outcome.given_back_sats, outcome.given_back_usd), (sats, usd), "{context}");
                 assert!(self.reviewed.insert(cut.id), "{context}: reviewed twice");
                 let uid = parse_user_channel_id(&cut.user_channel_id).unwrap();
-                // The sats really in the user's balance, not the node's figure for them, which stands above them while its reserve hides them.
-                let real_sats = self.rig.chans.iter().find(|chan| chan.uid == uid).expect("a reviewed cut's channel is open").user_sats();
+                // The sats really in the user's balance that are still there once a splice has locked, not the node's figure for them, which stands above them while its reserve hides them or a splice out is not locked.
+                let chan = self.rig.chans.iter().find(|chan| chan.uid == uid).expect("a reviewed cut's channel is open").clone();
+                let real_sats = chan.user_sats_to_come();
                 let (target, backing, native) = self.rig.saved(uid);
                 assert_eq!(self.rig.in_memory(uid), (target, backing), "{context}: the manager and the saved row disagree");
                 assert_eq!((outcome.new_expected_usd, outcome.new_backing_sats), (target, backing), "{context}");
@@ -24783,6 +25266,8 @@ pub(crate) mod tests {
                 tally.wakes_due_before += pays_before.1;
                 tally.top_ups_compared += pays_after.0.len();
                 tally.given_back += 1;
+                tally.given_back_with_payments_in_flight += usize::from(chan.held.iter().any(|held| held.1) || !chan.paying.is_empty());
+                tally.given_back_before_a_splice_locked += usize::from(chan.splice.is_some());
                 tally.given_back_as_the_price_changed += usize::from(early.is_some());
                 tally.given_back_in_part += usize::from(sats < cut.sats_deducted);
             }
@@ -24796,6 +25281,8 @@ pub(crate) mod tests {
                 sequence.rig.check_reviews(&sequence.reviewed);
             }
             sequence.end_under_the_reserve(tally).await;
+            sequence.rig.check_reviews(&sequence.reviewed);
+            sequence.end_with_a_splice_out(tally).await;
             sequence.rig.check_reviews(&sequence.reviewed);
             let rows = sequence.rig.details("BACKSTOP_STABLE_DEDUCTED");
             for row in &rows {
@@ -24823,10 +25310,11 @@ pub(crate) mod tests {
                 review_sequence(seed, SEQUENCE_STEPS, &mut tally).await;
             }
             eprintln!(
-                "cut review: {sequences} sequences of {SEQUENCE_STEPS} steps from seed {first_seed} in {:?}: {} steps, {} cuts, {} given back ({} in part), {} confirmed, {} replays, refused {:?}, {} of {} trades accepted, top-ups due before a give-back {} and after {}, wakes due before {}, {} given back as the price changed, {} cuts under one cent, {} give-backs refused under one cent, {} give-backs refused for a hidden reserve ({} of them above the real balance)",
+                "cut review: {sequences} sequences of {SEQUENCE_STEPS} steps from seed {first_seed} in {:?}: {} steps, {} cuts, {} given back ({} in part), {} confirmed, {} replays, refused {:?}, {} of {} trades accepted, top-ups due before a give-back {} and after {}, wakes due before {}, {} given back as the price changed, {} cuts under one cent, {} give-backs refused under one cent, {} give-backs refused for a hidden reserve ({} of them above the real balance), {} refused for a short listing ({} before a splice locked, {} of them above the balance to come), {} given back with payments in flight and {} before a splice locked",
                 started.elapsed(), tally.steps, tally.cuts, tally.given_back, tally.given_back_in_part, tally.confirmed, tally.replays, tally.refused, tally.trades_accepted, tally.trades,
                 tally.top_ups_due_before, tally.top_ups_compared, tally.wakes_due_before, tally.given_back_as_the_price_changed, tally.cuts_under_one_cent, tally.refused_under_one_cent,
                 tally.refused_for_a_hidden_reserve, tally.refused_above_the_real_balance,
+                tally.refused_for_a_short_listing, tally.refused_before_a_splice_locked, tally.refused_above_the_balance_to_come, tally.given_back_with_payments_in_flight, tally.given_back_before_a_splice_locked,
             );
             // A batch that never cut, gave back, confirmed, refused or replayed proved nothing.
             assert!(tally.cuts > 0 && tally.given_back > 0 && tally.given_back_in_part > 0 && tally.confirmed > 0 && tally.replays > 0 && tally.refused.len() >= 5, "{tally:?}");
@@ -24834,6 +25322,9 @@ pub(crate) mod tests {
             assert!(tally.cuts_under_one_cent > 0 && tally.refused_under_one_cent > 0, "{tally:?}");
             // Nor did one that never refused a give-back the node's reserve figure would have carried above the user's real balance.
             assert!(tally.refused_above_the_real_balance > 0, "{tally:?}");
+            // Nor one that never refused for a hidden balance or a short listing by those names, never refused a give-back above what a splice out leaves the user, or never gave back beside a payment in flight.
+            assert!(tally.refused.contains_key("ReserveHidden") && tally.refused.contains_key("SpliceSuspected"), "{tally:?}");
+            assert!(tally.refused_above_the_balance_to_come > 0 && tally.given_back_with_payments_in_flight > 0, "{tally:?}");
         }
     }
 }
