@@ -357,6 +357,22 @@ final class StabilityServiceTests: XCTestCase {
         XCTAssertEqual(result.action, .pay)
     }
 
+    func testPegStatusNeedsAPriceAndAStablePosition() throws {
+        let sc = testSC(expectedUSD: 100.0, price: 100_000.0, receiverSats: 200_000)
+        XCTAssertNil(StabilityService.pegStatus(sc, price: 0))
+        XCTAssertNil(StabilityService.pegStatus(
+            testSC(expectedUSD: 0, price: 100_000.0, receiverSats: 0),
+            price: 100_000
+        ))
+
+        let status = try XCTUnwrap(StabilityService.pegStatus(sc, price: 200_000.0))
+        XCTAssertEqual(status.action, .pay)
+        XCTAssertEqual(
+            status.percentFromPar,
+            StabilityService.checkStabilityAction(sc, price: 200_000.0).percentFromPar
+        )
+    }
+
     // MARK: - StabilityFreshness (chain-freshness gate for stability sends)
 
     private let freshnessNow: UInt64 = 1_000_000

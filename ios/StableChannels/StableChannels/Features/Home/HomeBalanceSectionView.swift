@@ -5,6 +5,9 @@ struct HomeBalanceSectionView: View {
     @Binding var showBTC: Bool
     let flashScale: CGFloat
 
+    /// The USD headline font; the BTC row reserves its height so the toggle moves nothing below it.
+    static let headlineFont = Font.system(size: 42, weight: .bold, design: .rounded)
+
     private var displaySats: UInt64 {
         appState.totalBalanceSats > 0
             ? appState.totalBalanceSats
@@ -33,23 +36,26 @@ struct HomeBalanceSectionView: View {
 
             if !hasBalance && appState.isSyncing {
                 Text(String(localized: "label_dash", defaultValue: "—"))
-                    .font(.system(size: 42, weight: .bold, design: .rounded))
+                    .font(Self.headlineFont)
                     .foregroundStyle(.secondary)
 
                 Text(String(localized: "loading_balance", defaultValue: "Loading balance..."))
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             } else if showBTC {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    RollingDigitLabel(
-                        text: displaySats.btcSpacedFormatted,
-                        value: Double(displaySats),
-                        font: .system(size: 32, weight: .bold, design: .monospaced),
-                        baseColor: appState.paymentFlash ? .green : .primary
-                    )
-                    Text(String(localized: "label_btc", defaultValue: "BTC"))
-                        .font(.system(size: 18, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.secondary)
+                ZStack {
+                    Text(verbatim: "$0").font(Self.headlineFont).hidden()
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        RollingDigitLabel(
+                            text: displaySats.btcSpacedFormatted,
+                            value: Double(displaySats),
+                            font: .system(size: 32, weight: .bold, design: .monospaced),
+                            baseColor: appState.paymentFlash ? .green : .primary
+                        )
+                        Text(String(localized: "label_btc", defaultValue: "BTC"))
+                            .font(.system(size: 18, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 RollingDigitLabel(
@@ -63,7 +69,7 @@ struct HomeBalanceSectionView: View {
                     RollingDigitLabel(
                         text: displayUSD.usdFormatted,
                         value: displayUSD,
-                        font: .system(size: 42, weight: .bold, design: .rounded),
+                        font: Self.headlineFont,
                         baseColor: appState.paymentFlash ? .green : .primary
                     )
                     Text(String(localized: "label_usd", defaultValue: "USD"))

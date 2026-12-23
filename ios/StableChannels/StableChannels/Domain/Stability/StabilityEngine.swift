@@ -222,3 +222,11 @@ enum StabilityEngine {
         ))
     }
 }
+
+extension StabilityService {
+    /// The peg check Stable Position shows, nil while there is no price or no stable position to check.
+    static func pegStatus(_ sc: StableChannel, price: Double) -> StabilityCheckResult? {
+        guard price > 0, sc.expectedUSD.amount > 0 else { return nil }
+        return checkStabilityAction(sc, price: price)
+    }
+}
