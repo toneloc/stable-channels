@@ -16,12 +16,14 @@ enum LspBackingPolicy {
             .max() ?? 0
     }
 
+    /// The ready stable channel's two sides, nil until it is ready.
+    static func stableSides(channels: [ChannelSnapshot], stableChannelId: String) -> ChannelSides? {
+        ChannelSnapshot.readyStable(in: channels, userChannelId: stableChannelId).map { ChannelSides($0) }
+    }
+
     /// The LSP side that backs the stable position: the stable channel's only, 0 until it is ready.
     static func backingSats(channels: [ChannelSnapshot], stableChannelId: String) -> UInt64 {
-        guard let channel = ChannelSnapshot.readyStable(in: channels, userChannelId: stableChannelId) else {
-            return 0
-        }
-        return lspSpendableSats(inboundCapacityMsat: channel.inboundCapacityMsat)
+        stableSides(channels: channels, stableChannelId: stableChannelId)?.providerSats ?? 0
     }
 
     /// The largest stable amount the LSP side can back: the one it holds `minLspShareOfStable` of.
@@ -96,10 +98,13 @@ struct LspLiquidity: Equatable {
     let backingSats: UInt64
     /// A ready channel whose stable side the LSP has not funded yet, as after opening one from on-chain funds.
     let isLspSideUnfunded: Bool
+    /// Both sides of the ready stable channel, nil until it is ready.
+    let stableSides: ChannelSides?
 
     init(channels: [ChannelSnapshot], stableChannelId: String) {
         receivableSats = LspBackingPolicy.receivableSats(channels: channels)
-        backingSats = LspBackingPolicy.backingSats(channels: channels, stableChannelId: stableChannelId)
+        stableSides = LspBackingPolicy.stableSides(channels: channels, stableChannelId: stableChannelId)
+        backingSats = stableSides?.providerSats ?? 0
         isLspSideUnfunded = ChannelPresence.of(channels).hasReadyChannel && backingSats == 0
     }
 
@@ -107,5 +112,25 @@ struct LspLiquidity: Equatable {
     /// stabilized yet, since a drained side under an existing position is not "turning on".
     func showsUnfundedNote(stabilityShown: Bool, stableUSD: Double) -> Bool {
         stabilityShown && isLspSideUnfunded && stableUSD <= 0
+    }
+}
+
+/// The two sides of one channel: what the user can send and what the LSP can send.
+struct ChannelSides: Equatable {
+    let userSats: UInt64
+    let providerSats: UInt64
+
+    /// Share of the channel's liquidity on the user's side in `[0, 1]`, nil when the channel holds nothing.
+    var userShare: Double? {
+        let total = Double(userSats) + Double(providerSats)
+        guard total > 0 else { return nil }
+        return Double(userSats) / total
+    }
+}
+
+extension ChannelSides {
+    init(_ channel: ChannelSnapshot) {
+        userSats = channel.outboundCapacityMsat / 1_000
+        providerSats = LspBackingPolicy.lspSpendableSats(inboundCapacityMsat: channel.inboundCapacityMsat)
     }
 }
