@@ -6,17 +6,18 @@ use axum::Extension;
 use axum::response::Response;
 
 use sc_protos::stable::{
-    EditStableChannelRequest, EditStableChannelResponse, ListSettlementPaymentsRequest,
+    EditStableChannelRequest, EditStableChannelResponse, ListOpenStableCutsRequest,
+    ListOpenStableCutsResponse, ListSettlementPaymentsRequest,
     ListSettlementPaymentsResponse, ListStableChannelsRequest, ListStableChannelsResponse,
-    ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse, SettlementPayment,
-    StableChannelInfo,
+    ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse, ReviewStableCutRequest,
+    ReviewStableCutResponse, SettlementPayment, StableChannelInfo,
 };
 use stable_channels::db::BookedBalance;
 use stable_channels::price_feeds::get_fresh_cached_price_no_fetch;
 
 use crate::access::sessions::Caller;
 use crate::handlers::{decode_body, error_response, ok_response};
-use crate::stable_manager::{EditOutcome, ReleaseOutcome};
+use crate::stable_manager::{CutChoice, CutRefusal, EditOutcome, OpenCutNow, ReleaseOutcome};
 use crate::state::AppState;
 
 fn to_proto_locations(rows: Vec<stable_channels::db::PeerLocationRecord>) -> Vec<sc_protos::stable::PeerLocation> {
@@ -166,6 +167,108 @@ pub async fn release_stability_payment(
     ok_response(ReleaseStabilityPaymentResponse { ok, status, needs_acknowledgement })
 }
 
+/// The longest reason a review may carry into the ledger.
+const MAX_CUT_REVIEW_REASON_CHARS: usize = 500;
+
+/// One open cut as the list reports it: "confirm only" when a give-back would be refused now and confirming would not.
+fn open_cut_to_proto(open: OpenCutNow) -> sc_protos::stable::OpenStableCut {
+    let confirm_only_reason = match (open.blocked, open.give_back_refusal) {
+        (None, Some(refusal)) => refusal.status().to_owned(),
+        _ => String::new(),
+    };
+    let cut = open.cut;
+    sc_protos::stable::OpenStableCut {
+        cut_id: u64::try_from(cut.id).unwrap_or(0),
+        channel_id: cut.channel_id,
+        user_channel_id: cut.user_channel_id,
+        cut_at_ms: cut.occurred_at_ms,
+        sats_deducted: cut.sats_deducted,
+        usd_deducted: cut.usd_deducted,
+        // The price the cut's row stored; a row without one lists 0, never a figure worked out from what the cut took.
+        price_at_cut: cut.btc_price,
+        expected_usd_after: cut.expected_usd_after,
+        backing_sats_after: cut.backing_sats_after,
+        give_back_sats: open.give_back_sats,
+        give_back_usd: open.give_back_usd,
+        confirm_only: !confirm_only_reason.is_empty(),
+        confirm_only_reason,
+        blocked_reason: open.blocked.map(|refusal| refusal.status().to_owned()).unwrap_or_default(),
+    }
+}
+
+/// What a review request asks for, or the answer that refuses it before anything is read.
+fn cut_review_request(req: &ReviewStableCutRequest) -> Result<(i64, CutChoice, &str), String> {
+    let Some(choice) = CutChoice::parse(&req.choice) else {
+        return Err(format!("Unknown choice {:?}; send \"spend\" or \"not_a_spend\"", req.choice));
+    };
+    let reason = req.reason.trim();
+    if reason.chars().count() > MAX_CUT_REVIEW_REASON_CHARS {
+        return Err(format!("The reason is longer than {MAX_CUT_REVIEW_REASON_CHARS} characters"));
+    }
+    // An id past the ledger's range names no row.
+    let cut_id = i64::try_from(req.cut_id).map_err(|_| CutRefusal::NotOpen.status().to_owned())?;
+    Ok((cut_id, choice, reason))
+}
+
+/// Balance-check cuts no operator has reviewed, each with what a review would do now.
+pub async fn list_open_stable_cuts(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = decode_body::<ListOpenStableCutsRequest>(&body) {
+        return resp;
+    }
+    // A preview moves nothing, so it may be priced at a reading taken before the lock.
+    let btc_price = get_fresh_cached_price_no_fetch();
+    let open = {
+        let mgr = state.stable_manager.lock().await;
+        mgr.open_stable_cuts_now(state.ldk_server.as_ref() as &dyn crate::stable_manager::LdkServerCalls, btc_price).await
+    };
+    match open {
+        Ok(open) => ok_response(ListOpenStableCutsResponse { cuts: open.into_iter().map(open_cut_to_proto).collect() }),
+        Err(e) => error_response(ldk_server_client::ldk_server_grpc::error::ErrorCode::InternalServerError, e),
+    }
+}
+
+/// Operator's review of one balance-check cut: confirm it, or give it back out of the user's own balance.
+pub async fn review_stable_cut(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    body: Bytes,
+) -> Response {
+    let req: ReviewStableCutRequest = match decode_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let (cut_id, choice, reason) = match cut_review_request(&req) {
+        Ok(request) => request,
+        Err(status) => return ok_response(ReviewStableCutResponse { ok: false, status, ..Default::default() }),
+    };
+
+    let outcome = {
+        let mut mgr = state.stable_manager.lock().await;
+        // The manager reads the price itself, with the lock held and again once the node has answered.
+        mgr.review_stable_cut(
+            cut_id,
+            choice,
+            &caller.token_id,
+            reason,
+            state.ldk_server.as_ref() as &dyn crate::stable_manager::LdkServerCalls,
+            get_fresh_cached_price_no_fetch,
+        )
+        .await
+    };
+
+    ok_response(ReviewStableCutResponse {
+        ok: outcome.ok(),
+        status: outcome.status,
+        given_back_sats: outcome.given_back_sats,
+        given_back_usd: outcome.given_back_usd,
+        new_expected_usd: outcome.new_expected_usd,
+        new_backing_sats: outcome.new_backing_sats,
+    })
+}
+
 pub async fn list_settlement_payments(
     State(state): State<AppState>,
     body: Bytes,
@@ -197,6 +300,66 @@ mod tests {
     use super::*;
     use prost::Message;
     use stable_channels::db::PeerLocationRecord;
+
+    #[test]
+    fn a_review_needs_a_spelled_out_choice_and_an_id_the_ledger_could_hold() {
+        let request = |cut_id, choice: &str, reason: &str| ReviewStableCutRequest { cut_id, choice: choice.to_owned(), reason: reason.to_owned() };
+        assert_eq!(cut_review_request(&request(4_117, "spend", " the user confirmed it ")), Ok((4_117, CutChoice::Spend, "the user confirmed it")));
+        assert_eq!(cut_review_request(&request(4_117, "not_a_spend", "")), Ok((4_117, CutChoice::NotASpend, "")));
+        for unclear in ["", "Spend", "not a spend", "give_back", "true"] {
+            assert!(cut_review_request(&request(4_117, unclear, "")).unwrap_err().starts_with("Unknown choice"), "{unclear:?}");
+        }
+        assert_eq!(cut_review_request(&request(u64::MAX, "spend", "")), Err(CutRefusal::NotOpen.status().to_owned()));
+        assert!(cut_review_request(&request(4_117, "spend", &"x".repeat(MAX_CUT_REVIEW_REASON_CHARS))).is_ok());
+        assert!(cut_review_request(&request(4_117, "spend", &"x".repeat(MAX_CUT_REVIEW_REASON_CHARS + 1))).unwrap_err().starts_with("The reason is longer"));
+    }
+
+    #[test]
+    fn the_list_says_when_a_cut_can_only_be_confirmed_and_when_it_cannot_be_reviewed_at_all() {
+        let cut = stable_channels::db::OpenStableCut {
+            id: 4_117,
+            occurred_at_ms: 1_766_400_000_000,
+            channel_id: "5d0c3e7a91b2f46c8e1a37d905bf62c4a8e3d17f6b09c25e4f8a1d3c7b6e9052".into(),
+            user_channel_id: "201866329415087326954011873260549137612".into(),
+            sats_deducted: 80_000,
+            usd_deducted: 100.0,
+            btc_price: 125_000.0,
+            expected_usd_after: 900.0,
+            backing_sats_after: 720_000,
+        };
+        let open = |give_back_sats, give_back_usd, give_back_refusal, blocked| OpenCutNow { cut: cut.clone(), give_back_sats, give_back_usd, give_back_refusal, blocked };
+        let free = open_cut_to_proto(open(80_000, 100.0, None, None));
+        assert_eq!((free.cut_id, free.cut_at_ms, free.sats_deducted, free.backing_sats_after), (4_117, 1_766_400_000_000, 80_000, 720_000));
+        assert_eq!((free.usd_deducted, free.price_at_cut, free.expected_usd_after), (100.0, 125_000.0, 900.0));
+        assert_eq!((free.give_back_sats, free.give_back_usd, free.confirm_only), (80_000, 100.0, false));
+        assert_eq!((free.confirm_only_reason.as_str(), free.blocked_reason.as_str()), ("", ""));
+        let confirm_only = open_cut_to_proto(open(0, 0.0, Some(CutRefusal::TradeAfterCut), None));
+        assert!(confirm_only.confirm_only);
+        assert_eq!((confirm_only.confirm_only_reason.as_str(), confirm_only.blocked_reason.as_str()), (CutRefusal::TradeAfterCut.status(), ""));
+        let blocked = open_cut_to_proto(open(0, 0.0, Some(CutRefusal::CheckOpen), Some(CutRefusal::CheckOpen)));
+        assert!(!blocked.confirm_only, "neither answer is taken, so it is not confirm-only");
+        assert_eq!((blocked.confirm_only_reason.as_str(), blocked.blocked_reason.as_str()), ("", CutRefusal::CheckOpen.status()));
+    }
+
+    #[test]
+    fn the_list_reports_the_price_a_cut_stored_and_never_one_worked_out_from_its_figures() {
+        // The cut took the last $512.37 of the target with all 600,000 sats at $93,500; its dollars over its sats would say $85,395.
+        let cut = stable_channels::db::OpenStableCut {
+            id: 4_118,
+            occurred_at_ms: 1_766_400_060_000,
+            channel_id: "5d0c3e7a91b2f46c8e1a37d905bf62c4a8e3d17f6b09c25e4f8a1d3c7b6e9052".into(),
+            user_channel_id: "201866329415087326954011873260549137612".into(),
+            sats_deducted: 600_000,
+            usd_deducted: 512.37,
+            btc_price: 93_500.0,
+            expected_usd_after: 0.0,
+            backing_sats_after: 0,
+        };
+        let listed = |cut: stable_channels::db::OpenStableCut| open_cut_to_proto(OpenCutNow { cut, give_back_sats: 0, give_back_usd: 0.0, give_back_refusal: None, blocked: None });
+        assert_eq!(listed(cut.clone()).price_at_cut, 93_500.0);
+        // A row that stored no price lists none.
+        assert_eq!(listed(stable_channels::db::OpenStableCut { btc_price: 0.0, ..cut }).price_at_cut, 0.0);
+    }
 
     #[test]
     fn release_needs_a_spelled_out_decision() {

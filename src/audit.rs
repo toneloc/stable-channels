@@ -63,15 +63,20 @@ pub(crate) fn set_thread_audit_ledger(database: Database) {
     THREAD_LEDGER.with(|ledger| *ledger.borrow_mut() = Some(database));
 }
 
-/// Record one event: channel state changes go to the SQLite ledger and are then mirrored to
-/// JSONL; operational events go to JSONL only and come back with `event_id` 0, so a caller
-/// that needs a committed record can tell. A mirror error never changes the SQLite result.
-pub fn record_event(event: &str, data: Value) -> rusqlite::Result<AppendOutcome> {
+/// Hands the event to the test capture when this thread turned it on.
+fn capture_for_test(event: &str, data: &Value) {
     if CAPTURE_ON.load(Ordering::SeqCst)
         && CAPTURE_OWNER.lock().unwrap().as_ref() == Some(&std::thread::current().id())
     {
         CAPTURE.lock().unwrap().push((event.to_owned(), data.clone()));
     }
+}
+
+/// Record one event: channel state changes go to the SQLite ledger and are then mirrored to
+/// JSONL; operational events go to JSONL only and come back with `event_id` 0, so a caller
+/// that needs a committed record can tell. A mirror error never changes the SQLite result.
+pub fn record_event(event: &str, data: Value) -> rusqlite::Result<AppendOutcome> {
+    capture_for_test(event, &data);
     if !crate::ledger::records_channel_state(event) {
         mirror_event(event, data, None);
         return Ok(AppendOutcome { event_id: 0, inserted: true });
@@ -111,6 +116,12 @@ fn mirror_event(event: &str, data: Value, ledger_id: Option<i64>) {
     if let Some(path_str) = get_audit_log_path() {
         let _ = mirror_event_at(std::path::Path::new(path_str), event, data, ledger_id);
     }
+}
+
+/// An event its writer's own transaction committed: captured and mirrored as `record_event` does for the rows it writes.
+pub(crate) fn committed_event(draft: &LedgerEventDraft, ledger_id: i64) {
+    capture_for_test(&draft.event_type, &draft.detail);
+    mirror_committed_ledger_event(draft, ledger_id);
 }
 
 pub(crate) fn mirror_committed_ledger_event(draft: &LedgerEventDraft, ledger_id: i64) {
