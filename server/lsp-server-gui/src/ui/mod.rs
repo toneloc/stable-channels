@@ -378,6 +378,7 @@ fn Dialogs() -> Element {
 		Some(Dialog::RefundTradeFee) => rsx! { revenue::RefundTradeFeeDialog {} },
 		Some(Dialog::RevokeToken) => rsx! { access::RevokeTokenDialog {} },
 		Some(Dialog::ReleaseStabilityPayment) => rsx! { channel_ledger::ReleaseStabilityPaymentDialog {} },
+		Some(Dialog::ReviewStableCuts) => rsx! { stable_channels::ReviewStableCutsDialog {} },
 		None => rsx! {},
 	}
 }
@@ -1414,5 +1415,401 @@ mod tests {
 		assert!(!render_topbar("payer", &["node:read", "payments:send"]).contains("read-only"));
 		assert!(!render_topbar("token-admin", &["node:read", "macaroons:manage"]).contains("read-only"));
 		assert!(!render_topbar("signer", &["node:read", "messages:sign"]).contains("read-only"));
+	}
+
+	use crate::state::{CutChoice, CutReviewResult, ReviewStableCutForm};
+	use crate::ui::stable_channels::cut_fixtures::{blocked_cut, confirm_only_cut, open_cut, CUT_AT_MS, CUT_CHANNEL, CUT_UID, OTHER_CUT_UID};
+	use crate::ui::stable_channels::{CutRefusal, LIST_FAILED_GIVE_BACK, LIST_FAILED_REVIEW};
+	use sc_rest_client::sc_protos::stable::{ListOpenStableCutsResponse, ListStableChannelsResponse, OpenStableCut, StableChannelInfo};
+
+	const CUT_USER: &str = "03d5a1c94f7e2b6803a9e4c17f52d0b8e63a1f9c7d4b2e805a6c3f1e9d7b4a2c68";
+	const OTHER_CUT_USER: &str = "02a7c4e19b3d5f6082e1c7a94b6d3f5081e2c7a94b6d3f5081e2c7a94b6d3f5081";
+
+	/// The stable users of the cut tests: the fixture cut's channel at $900 on 900,000 sats, and another user at $50.
+	fn cut_channels() -> Vec<StableChannelInfo> {
+		vec![
+			StableChannelInfo { channel_id: CUT_CHANNEL.into(), user_channel_id: CUT_UID.into(), counterparty: CUT_USER.into(), expected_usd: 900.0, expected_msats: 900_000_000, ..Default::default() },
+			StableChannelInfo {
+				channel_id: "7c1d0e6b2a9f4c3e8d5b0a1f6e2c9d4b3a8f7e6d5c4b3a2918f7e6d5c4b3a291".into(),
+				user_channel_id: OTHER_CUT_UID.into(),
+				counterparty: OTHER_CUT_USER.into(),
+				expected_usd: 50.0,
+				expected_msats: 50_000_000,
+				..Default::default()
+			},
+		]
+	}
+
+	/// The Stable tab over `channels` and the daemon's list of open cuts, which is None until the daemon sent one.
+	#[component]
+	fn CutsPageHarness(channels: Vec<StableChannelInfo>, cuts: Option<Vec<OpenStableCut>>, permissions: Vec<&'static str>) -> Element {
+		let ctx = use_context_provider(|| {
+			let conn = Connection::signed_in("ops", &permissions);
+			AppCtx::new(conn, Forms::default(), Nav { active_tab: ActiveTab::StableChannels, ..Default::default() }, Prefs::default(), false)
+		});
+		use_hook(move || {
+			let mut data = ctx.data;
+			let mut d = data.write();
+			d.stable_channels = Some(ListStableChannelsResponse { channels: channels.clone() });
+			d.open_stable_cuts = cuts.clone().map(|cuts| ListOpenStableCutsResponse { cuts });
+		});
+		rsx! { CurrentTab {} }
+	}
+
+	fn render_cuts_page(channels: Vec<StableChannelInfo>, cuts: Option<Vec<OpenStableCut>>, permissions: &[&'static str]) -> String {
+		let mut dom = VirtualDom::new_with_props(CutsPageHarness, CutsPageHarnessProps { channels, cuts, permissions: permissions.to_vec() });
+		dom.rebuild_in_place();
+		dioxus_ssr::render(&dom)
+	}
+
+	/// The table row that shows `text`.
+	fn table_row<'a>(html: &'a str, text: &str) -> &'a str {
+		html.split("<tr").find(|row| row.contains(text)).unwrap_or_else(|| panic!("no row shows {text}"))
+	}
+
+	#[test]
+	fn a_channel_with_open_cuts_shows_how_many_wait_for_a_review() {
+		let other = OpenStableCut { user_channel_id: OTHER_CUT_UID.into(), ..open_cut(4_121) };
+		let html = render_cuts_page(cut_channels(), Some(vec![open_cut(4_117), other, open_cut(4_130)]), &["admin"]);
+		assert_eq!(html.matches(" to review</span>").count(), 2, "{html}");
+		assert!(table_row(&html, "$900.00").contains(">2 cuts to review</span>"), "the channel's own count");
+		assert!(table_row(&html, "$50.00").contains(">1 cut to review</span>"));
+		assert_eq!(html.matches("Review cuts</button>").count(), 2);
+		// A channel without an open cut has no marker, and a daemon that sent no list marks nothing.
+		let one = render_cuts_page(cut_channels(), Some(vec![open_cut(4_117)]), &["admin"]);
+		assert!(table_row(&one, "$900.00").contains(">1 cut to review</span>") && !table_row(&one, "$50.00").contains("to review"));
+		assert_eq!(one.matches("Review cuts</button>").count(), 1);
+		for cuts in [Some(Vec::new()), None] {
+			let html = render_cuts_page(cut_channels(), cuts, &["admin"]);
+			assert!(!html.contains("to review") && !html.contains("Review cuts") && !html.contains("See cuts"), "{html}");
+		}
+	}
+
+	#[test]
+	fn the_marker_shows_with_channels_read_and_reviewing_needs_channels_manage() {
+		let read_only = render_cuts_page(cut_channels(), Some(vec![open_cut(4_117)]), &READONLY_PERMISSIONS);
+		assert!(read_only.contains(">1 cut to review</span>"), "a token without channels:manage still sees the marker");
+		assert!(read_only.contains("See cuts</button>") && !read_only.contains("Review cuts</button>"));
+		let manager = render_cuts_page(cut_channels(), Some(vec![open_cut(4_117)]), &["channels:read", "channels:manage"]);
+		assert!(manager.contains(">1 cut to review</span>") && manager.contains("Review cuts</button>") && !manager.contains("See cuts</button>"));
+	}
+
+	#[test]
+	fn a_channel_cut_down_to_no_target_is_still_listed_with_its_marker() {
+		let mut channels = cut_channels();
+		channels[0].expected_usd = 0.0;
+		channels[0].expected_msats = 0;
+		channels.push(StableChannelInfo { user_channel_id: "189476124653200987495269098788434301048".into(), counterparty: "02ff".into(), ..Default::default() });
+		let html = render_cuts_page(channels, Some(vec![open_cut(4_117)]), &["admin"]);
+		assert!(html.contains(">1 cut to review</span>"), "the cut is not hidden with the channels that have no target: {html}");
+		assert!(html.contains("1 channel has no stable position"), "only the channel without a cut is counted as hidden");
+	}
+
+	/// The review dialog for `form`, over the fixture channels and the daemon's list of open cuts.
+	#[component]
+	fn CutDialogHarness(form: ReviewStableCutForm, cuts: Option<Vec<OpenStableCut>>, permissions: Vec<&'static str>) -> Element {
+		let ctx = use_context_provider(|| AppCtx::new(Connection::signed_in("ops", &permissions), Forms::default(), Nav::default(), Prefs::default(), false));
+		use_hook(move || {
+			let mut data = ctx.data;
+			let mut d = data.write();
+			d.stable_channels = Some(ListStableChannelsResponse { channels: cut_channels() });
+			d.open_stable_cuts = cuts.clone().map(|cuts| ListOpenStableCutsResponse { cuts });
+			let mut forms = ctx.forms;
+			forms.write().review_stable_cut = form.clone();
+		});
+		rsx! { crate::ui::stable_channels::ReviewStableCutsDialog {} }
+	}
+
+	const CUT_MANAGER: [&str; 2] = ["channels:read", "channels:manage"];
+
+	/// The dialog as a token with `permissions` sees it: on the fixture channel's list, or on cut `cut_id` with `choice` picked.
+	fn render_cut_dialog(cut_id: Option<u64>, choice: Option<CutChoice>, cuts: Option<Vec<OpenStableCut>>, permissions: &[&'static str]) -> String {
+		render_cut_form(ReviewStableCutForm { user_channel_id: CUT_UID.into(), user: CUT_USER.into(), cut_id, choice, ..Default::default() }, cuts, permissions)
+	}
+
+	fn render_cut_form(form: ReviewStableCutForm, cuts: Option<Vec<OpenStableCut>>, permissions: &[&'static str]) -> String {
+		let mut dom = VirtualDom::new_with_props(CutDialogHarness, CutDialogHarnessProps { form, cuts, permissions: permissions.to_vec() });
+		dom.rebuild_in_place();
+		dioxus_ssr::render(&dom)
+	}
+
+	/// Text as the rendered page holds it.
+	fn in_html(text: &str) -> String {
+		text.replace('\'', "&#39;")
+	}
+
+	/// The value the dialog shows beside `label`.
+	fn kv_value(html: &str, label: &str) -> Option<String> {
+		let at = html.find(&format!(">{label}<"))?;
+		let rest = &html[at..];
+		let value = &rest[rest.find("class=\"v\"")?..];
+		let value = &value[value.find('>')? + 1..];
+		Some(value[..value.find('<')?].to_owned())
+	}
+
+	/// Whether the `tag` whose opening tag holds `marker` is disabled; None when the dialog has no such control.
+	fn control_disabled(html: &str, tag: &str, marker: &str) -> Option<bool> {
+		let opening = html.split(&format!("<{tag}")).skip(1).map(|rest| &rest[..rest.find('>').unwrap_or(rest.len())]).find(|opening| opening.contains(marker))?;
+		Some(opening.contains("disabled"))
+	}
+
+	const CONFIRM_RADIO: &str = "value=\"spend\"";
+	const GIVE_BACK_RADIO: &str = "value=\"not_a_spend\"";
+	const SEND_BUTTON: &str = "btn primary";
+
+	#[test]
+	fn the_cut_list_shows_each_open_cut_of_the_channel_and_no_other() {
+		let other = OpenStableCut { user_channel_id: OTHER_CUT_UID.into(), sats_deducted: 7_000, usd_deducted: 7.0, ..open_cut(4_121) };
+		let later = OpenStableCut {
+			cut_at_ms: CUT_AT_MS + 86_400_000,
+			sats_deducted: 20_000,
+			usd_deducted: 19.0,
+			price_at_cut: 95_000.0,
+			expected_usd_after: 881.0,
+			backing_sats_after: 880_000,
+			..confirm_only_cut(4_130, CutRefusal::TradeAfterCut)
+		};
+		let html = render_cut_dialog(None, None, Some(vec![open_cut(4_117), other, later, blocked_cut(4_140, CutRefusal::CheckOpen)]), &CUT_MANAGER);
+		assert!(html.contains("Cuts to review") && html.contains(&in_html("on two checks in a row")), "{html}");
+		// When, what it took at which price, and what it left.
+		for at_ms in [CUT_AT_MS, CUT_AT_MS + 86_400_000] {
+			assert!(html.contains(&crate::format::local_datetime((at_ms / 1000) as u64)), "{at_ms}");
+		}
+		assert_eq!(html.matches("Took 100,000 sats ($100.00) at a BTC price of $100,000.00").count(), 2);
+		assert_eq!(html.matches("Left a target of $900.00 on 900,000 sats of backing").count(), 2);
+		assert!(html.contains("Took 20,000 sats ($19.00) at a BTC price of $95,000.00") && html.contains("Left a target of $881.00 on 880,000 sats of backing"));
+		assert!(!html.contains("7,000 sats"), "another channel's cut is not listed");
+		// What the daemon's list allows for each, and one way in per cut.
+		for state in [">Can be given back<", ">Can only be confirmed<", ">Cannot be reviewed now<"] {
+			assert_eq!(html.matches(state).count(), 1, "{state}");
+		}
+		assert_eq!(html.matches("Review</button>").count(), 3);
+		// A channel with no open cut left, and a list the daemon has not sent.
+		assert!(render_cut_dialog(None, None, Some(Vec::new()), &CUT_MANAGER).contains("No cuts wait for a review on this channel."));
+		let unloaded = render_cut_dialog(None, None, None, &CUT_MANAGER);
+		assert!(unloaded.contains("The list of cuts is not loaded.") && !unloaded.contains("No cuts wait"), "{unloaded}");
+	}
+
+	#[test]
+	fn the_review_dialog_says_what_each_choice_does_and_previews_the_give_back() {
+		let html = render_cut_dialog(Some(4_117), None, Some(vec![open_cut(4_117)]), &CUT_MANAGER);
+		assert_eq!(kv_value(&html, "Cut made"), Some(crate::format::local_datetime((CUT_AT_MS / 1000) as u64)), "{html}");
+		assert_eq!(kv_value(&html, "Taken by the cut").as_deref(), Some("100,000 sats ($100.00)"));
+		assert_eq!(kv_value(&html, "BTC price at the cut").as_deref(), Some("$100,000.00"));
+		assert_eq!(kv_value(&html, "Left by the cut").as_deref(), Some("Target $900.00, backing 900,000 sats"));
+		assert_eq!(kv_value(&html, "Channel now").as_deref(), Some("Target $900.00, backing 900,000 sats"));
+		for text in [
+			"Confirm as the user's spend",
+			"Nothing changes: the cut stands, the target and the backing stay as they are, and confirming sends nothing to the user's wallet.",
+			"The cut leaves this list and cannot be given back later.",
+			"Give back: not a spend",
+			"The stable target and its backing go up again, out of sats in the user's own balance outside the stable part, valued at today's BTC price and never by more than the cut took.",
+			"No funds move, apart from the 1 msat that carries the next balance sync to tell the user's wallet the new target.",
+			"Giving it back now returns the whole cut: 100,000 sats ($100.00).",
+			"The LSP prices the give-back at the moment of the review, once it has read the user's balance from its node.",
+			"If the user's balance or the BTC price has changed by then, the result can differ from this preview: smaller, or larger up to the whole cut, or the give-back can be refused.",
+			"It is never more than the cut took.",
+			"Optional, up to 500 characters",
+		] {
+			assert!(html.contains(&in_html(text)), "missing {text}: {html}");
+		}
+		// A give-back is told to the wallet by a sync that carries 1 msat, so the dialog never says that no payment is sent.
+		assert!(!html.to_lowercase().contains("no payment") && !html.contains("differ slightly"), "{html}");
+		// The preview is no ceiling: a price that rose or sats that arrived can make the result larger, so the note does not say it can only shrink.
+		assert!(!html.contains("can be smaller than this preview") && !html.contains("works this out again"), "{html}");
+		// Nothing is picked for the operator, and nothing can be sent before a choice.
+		assert!(!html.contains("checked"), "{html}");
+		assert_eq!((control_disabled(&html, "input", CONFIRM_RADIO), control_disabled(&html, "input", GIVE_BACK_RADIO)), (Some(false), Some(false)));
+		assert_eq!(control_disabled(&html, "button", SEND_BUTTON), Some(true));
+		// The send button names the choice it sends.
+		for (choice, label) in [(CutChoice::Spend, "Confirm as the user's spend</button>"), (CutChoice::NotASpend, "Give back: not a spend</button>")] {
+			let html = render_cut_dialog(Some(4_117), Some(choice), Some(vec![open_cut(4_117)]), &CUT_MANAGER);
+			assert!(html.contains(&in_html(label)), "{choice:?}: {html}");
+			assert_eq!(control_disabled(&html, "button", SEND_BUTTON), Some(false), "{choice:?}");
+			assert_eq!(html.matches("checked").count(), 1, "{choice:?}");
+		}
+		// A give-back of less than the cut says so, with both figures.
+		let part = OpenStableCut { give_back_sats: 40_000, give_back_usd: 40.0, ..open_cut(4_117) };
+		let html = render_cut_dialog(Some(4_117), None, Some(vec![part]), &CUT_MANAGER);
+		assert!(html.contains("Giving it back now returns 40,000 sats ($40.00). That is part of the cut, which took 100,000 sats ($100.00)."), "{html}");
+		// The note under it names the whole cut only as the most a review can give back.
+		assert!(!html.contains("returns the whole") && html.contains("larger up to the whole cut"), "{html}");
+		// All the cut's dollars on fewer sats is the whole amount, as for a cut that emptied the target.
+		let dearer = OpenStableCut { give_back_sats: 80_000, give_back_usd: 100.0, ..open_cut(4_117) };
+		let html = render_cut_dialog(Some(4_117), None, Some(vec![dearer]), &CUT_MANAGER);
+		assert!(html.contains(&in_html("Giving it back now returns the whole $100.00 the cut took, on 80,000 sats at today's BTC price.")), "{html}");
+		assert!(!html.contains("part of the cut") && !html.contains("left out"), "{html}");
+	}
+
+	#[test]
+	fn the_dialog_shows_the_price_a_cut_stored_and_says_when_none_was_recorded() {
+		// The cut took the last $512.37 of the target with all 600,000 sats at $93,500: the price reads as stored, with no "at least".
+		let emptied = OpenStableCut {
+			sats_deducted: 600_000,
+			usd_deducted: 512.37,
+			price_at_cut: 93_500.0,
+			expected_usd_after: 0.0,
+			backing_sats_after: 0,
+			give_back_sats: 547_989,
+			give_back_usd: 512.37,
+			..open_cut(4_117)
+		};
+		let list = render_cut_dialog(None, None, Some(vec![emptied.clone()]), &CUT_MANAGER);
+		assert!(list.contains("Took 600,000 sats ($512.37) at a BTC price of $93,500.00"), "{list}");
+		let review = render_cut_dialog(Some(4_117), None, Some(vec![emptied]), &CUT_MANAGER);
+		assert_eq!(kv_value(&review, "BTC price at the cut").as_deref(), Some("$93,500.00"), "{review}");
+		assert!(!list.contains("at least") && !review.contains("at least"), "{list} {review}");
+		// A row that stored no price lists 0: both views say it was not recorded, and neither shows a price of $0.00.
+		for no_price in [0.0, f64::NAN] {
+			let priceless = OpenStableCut { price_at_cut: no_price, ..open_cut(4_117) };
+			let list = render_cut_dialog(None, None, Some(vec![priceless.clone()]), &CUT_MANAGER);
+			assert!(list.contains("Took 100,000 sats ($100.00); the BTC price was not recorded"), "{no_price}: {list}");
+			let review = render_cut_dialog(Some(4_117), None, Some(vec![priceless]), &CUT_MANAGER);
+			assert_eq!(kv_value(&review, "BTC price at the cut").as_deref(), Some("Not recorded"), "{no_price}: {review}");
+			for html in [&list, &review] {
+				assert!(!html.contains("$0.00") && !html.contains("NaN") && !html.contains("BTC price of"), "{no_price}: {html}");
+			}
+		}
+	}
+
+	#[test]
+	fn the_dialog_never_offers_a_give_back_the_list_did_not_allow() {
+		// Confirm-only: the give-back cannot be picked or sent, its reason reads in plain words, and no figure is previewed.
+		for reason in [CutRefusal::TradeAfterCut, CutRefusal::EditAfterCut, CutRefusal::TopUpPending, CutRefusal::NodeUnavailable, CutRefusal::NotCovered, CutRefusal::Failed] {
+			let listed = || Some(vec![confirm_only_cut(4_117, reason)]);
+			let html = render_cut_dialog(Some(4_117), None, listed(), &CUT_MANAGER);
+			assert_eq!((control_disabled(&html, "input", CONFIRM_RADIO), control_disabled(&html, "input", GIVE_BACK_RADIO)), (Some(false), Some(true)), "{reason:?}");
+			// A read that failed behind the list tried no review, so it does not say that nothing was changed.
+			let words = if reason == CutRefusal::Failed { LIST_FAILED_GIVE_BACK } else { reason.sentence() };
+			assert!(html.contains(&in_html(words)), "{reason:?}: {html}");
+			assert!(!html.contains(&in_html(reason.daemon_words())) && !html.contains("nothing was changed"), "{reason:?}: the daemon's own wording is not shown beside this app's");
+			assert!(!html.contains("Giving it back now") && !html.contains("this preview"), "{reason:?}: nothing is previewed");
+			// A give-back picked before the list changed is not sent, and the button no longer names it; confirming still is.
+			let stale = render_cut_dialog(Some(4_117), Some(CutChoice::NotASpend), listed(), &CUT_MANAGER);
+			assert_eq!(control_disabled(&stale, "button", SEND_BUTTON), Some(true), "{reason:?}");
+			assert!(stale.contains("Choose one above</button>") && !stale.contains("Give back: not a spend</button>"), "{reason:?}: {stale}");
+			let confirm = render_cut_dialog(Some(4_117), Some(CutChoice::Spend), listed(), &CUT_MANAGER);
+			assert_eq!(control_disabled(&confirm, "button", SEND_BUTTON), Some(false), "{reason:?}");
+			assert!(confirm.contains(&in_html("Confirm as the user's spend</button>")), "{reason:?}");
+		}
+		// Figures on a cut the list refuses open no give-back and are not previewed.
+		let refused_with_figures = OpenStableCut { give_back_sats: 100_000, give_back_usd: 100.0, ..confirm_only_cut(4_117, CutRefusal::TradeAfterCut) };
+		let html = render_cut_dialog(Some(4_117), Some(CutChoice::NotASpend), Some(vec![refused_with_figures]), &CUT_MANAGER);
+		assert_eq!((control_disabled(&html, "input", GIVE_BACK_RADIO), control_disabled(&html, "button", SEND_BUTTON)), (Some(true), Some(true)));
+		assert!(!html.contains("Giving it back now") && !html.contains("checked"), "{html}");
+		// No review taken at all: neither choice can be picked or sent.
+		for reason in [CutRefusal::Loading, CutRefusal::UpdatePending, CutRefusal::CheckOpen, CutRefusal::NoPrice, CutRefusal::BooksChanged, CutRefusal::Failed] {
+			for choice in [None, Some(CutChoice::Spend), Some(CutChoice::NotASpend)] {
+				let html = render_cut_dialog(Some(4_117), choice, Some(vec![blocked_cut(4_117, reason)]), &CUT_MANAGER);
+				assert_eq!((control_disabled(&html, "input", CONFIRM_RADIO), control_disabled(&html, "input", GIVE_BACK_RADIO)), (Some(true), Some(true)), "{reason:?}");
+				assert_eq!(control_disabled(&html, "button", SEND_BUTTON), Some(true), "{reason:?} {choice:?}");
+				let words = if reason == CutRefusal::Failed { LIST_FAILED_REVIEW } else { reason.sentence() };
+				assert!(html.contains(&in_html(words)) && !html.contains("Giving it back now") && !html.contains("nothing was changed"), "{reason:?}: {html}");
+				// The button names no choice the list does not take.
+				assert!(html.contains("Choose one above</button>"), "{reason:?} {choice:?}: {html}");
+			}
+		}
+		// A list that names nothing to give back and no reason offers none either.
+		let nothing = OpenStableCut { give_back_sats: 0, give_back_usd: 0.0, ..open_cut(4_117) };
+		let html = render_cut_dialog(Some(4_117), Some(CutChoice::NotASpend), Some(vec![nothing]), &CUT_MANAGER);
+		assert_eq!((control_disabled(&html, "input", GIVE_BACK_RADIO), control_disabled(&html, "button", SEND_BUTTON)), (Some(true), Some(true)));
+		assert!(html.contains(&in_html("The LSP's list shows nothing to give back for this cut right now.")), "{html}");
+	}
+
+	#[test]
+	fn without_channels_manage_the_dialog_only_reads() {
+		let list = render_cut_dialog(None, None, Some(vec![open_cut(4_117)]), &READONLY_PERMISSIONS);
+		assert!(list.contains("Took 100,000 sats ($100.00) at a BTC price of $100,000.00"), "the list still reads");
+		assert!(list.contains("View</button>") && !list.contains("Review</button>"));
+		for choice in [None, Some(CutChoice::Spend), Some(CutChoice::NotASpend)] {
+			let html = render_cut_dialog(Some(4_117), choice, Some(vec![open_cut(4_117)]), &READONLY_PERMISSIONS);
+			assert!(html.contains("This token can read cuts but cannot review them (needs channels:manage)."), "{html}");
+			assert_eq!((control_disabled(&html, "input", CONFIRM_RADIO), control_disabled(&html, "input", GIVE_BACK_RADIO)), (Some(true), Some(true)), "{choice:?}");
+			assert_eq!(control_disabled(&html, "button", SEND_BUTTON), None, "{choice:?}: nothing to send with");
+			assert!(!html.contains(">Reason<"), "{choice:?}: no reason to type");
+			// What each choice would do still reads.
+			assert!(html.contains("Giving it back now returns the whole cut: 100,000 sats ($100.00).") && html.contains(&in_html("Confirm as the user's spend")), "{choice:?}");
+		}
+		let manager = render_cut_dialog(Some(4_117), None, Some(vec![open_cut(4_117)]), &CUT_MANAGER);
+		assert!(!manager.contains("cannot review them") && manager.contains(">Reason<"));
+	}
+
+	#[test]
+	fn after_a_review_the_dialog_shows_what_the_daemon_answered() {
+		let given_back = CutReviewResult { choice: CutChoice::NotASpend, given_back_sats: 79_950, given_back_usd: 99.94, new_expected_usd: 999.94, new_backing_sats: 979_950 };
+		let form = |result: CutReviewResult| ReviewStableCutForm { user_channel_id: CUT_UID.into(), user: CUT_USER.into(), cut_id: Some(4_117), choice: Some(result.choice), result: Some(result), ..Default::default() };
+		// The result reads the same whether the refreshed list still holds the cut or no longer does.
+		for cuts in [Some(vec![open_cut(4_117)]), Some(Vec::new()), None] {
+			let html = render_cut_form(form(given_back.clone()), cuts, &CUT_MANAGER);
+			assert!(html.contains("Cut given back: 79,950 sats ($99.94). The target is now $999.94 and the backing 979,950 sats."), "{html}");
+			assert!(html.contains(&in_html("No funds moved. The user's wallet is told the new target with the next balance sync, which carries 1 msat.")), "{html}");
+			assert_eq!(kv_value(&html, "Given back").as_deref(), Some("79,950 sats ($99.94)"));
+			assert_eq!(kv_value(&html, "Target after the review").as_deref(), Some("$999.94"));
+			assert_eq!(kv_value(&html, "Backing after the review").as_deref(), Some("979,950 sats"));
+			assert_eq!(control_disabled(&html, "button", SEND_BUTTON), None, "a reviewed cut cannot be sent again");
+			assert!(!html.contains("type=\"radio\"") && html.contains("Back to the list</button>"));
+		}
+		let confirmed = CutReviewResult { choice: CutChoice::Spend, given_back_sats: 0, given_back_usd: 0.0, new_expected_usd: 900.0, new_backing_sats: 900_000 };
+		let html = render_cut_form(form(confirmed), Some(Vec::new()), &CUT_MANAGER);
+		assert!(html.contains(&in_html("Cut confirmed as the user's spend. The target stays at $900.00 and the backing at 900,000 sats.")), "{html}");
+		assert!(!html.contains("balance sync"), "a confirmed cut sends the wallet nothing: {html}");
+		assert_eq!(kv_value(&html, "Given back").as_deref(), Some("Nothing"));
+		assert_eq!((kv_value(&html, "Target after the review").as_deref(), kv_value(&html, "Backing after the review").as_deref()), (Some("$900.00"), Some("900,000 sats")));
+	}
+
+	#[test]
+	fn a_refusal_and_a_cut_that_left_the_list_read_in_the_dialog() {
+		// The dialog on cut 4117 after the daemon refused its last review with `refusal`.
+		let refused_with = |choice: CutChoice, refusal: CutRefusal| ReviewStableCutForm {
+			user_channel_id: CUT_UID.into(),
+			user: CUT_USER.into(),
+			cut_id: Some(4_117),
+			choice: Some(choice),
+			notice: Some(refusal.sentence().into()),
+			..Default::default()
+		};
+		// The sentence a kept refusal reads as: about the last review, not about what the list allows now.
+		let as_past = |refusal: CutRefusal| in_html(&format!("The last review was refused: {}", refusal.sentence()));
+		// The daemon's refusal of the last try stays above the choices.
+		let refused = refused_with(CutChoice::NotASpend, CutRefusal::NotCovered);
+		let html = render_cut_form(refused.clone(), Some(vec![open_cut(4_117)]), &CUT_MANAGER);
+		assert_eq!(html.matches(&in_html(CutRefusal::NotCovered.sentence())).count(), 1, "{html}");
+		assert!(html.contains(&as_past(CutRefusal::NotCovered)), "{html}");
+		// Once the list read after it gives the same reason, the sentence reads once, where the list puts it.
+		let html = render_cut_form(refused, Some(vec![confirm_only_cut(4_117, CutRefusal::NotCovered)]), &CUT_MANAGER);
+		assert_eq!(html.matches(&in_html(CutRefusal::NotCovered.sentence())).count(), 1, "{html}");
+		assert!(html.contains("Not available: </strong>") && !html.contains("The last review was refused"), "{html}");
+		let held = refused_with(CutChoice::Spend, CutRefusal::CheckOpen);
+		let html = render_cut_form(held.clone(), Some(vec![blocked_cut(4_117, CutRefusal::CheckOpen)]), &CUT_MANAGER);
+		assert_eq!(html.matches(CutRefusal::CheckOpen.sentence()).count(), 1, "{html}");
+		assert!(!html.contains("The last review was refused"), "{html}");
+		// A refusal the list does not repeat still reads beside the list's own reason, as past.
+		let html = render_cut_form(held.clone(), Some(vec![confirm_only_cut(4_117, CutRefusal::TradeAfterCut)]), &CUT_MANAGER);
+		assert!(html.contains(&as_past(CutRefusal::CheckOpen)) && html.contains(CutRefusal::TradeAfterCut.sentence()), "{html}");
+		assert_eq!(html.matches("The last review was refused").count(), 1, "the list's own reason holds now: {html}");
+		// A refusal whose cause has cleared never reads as holding now beside the choices the newer list allows.
+		let settled = render_cut_form(refused_with(CutChoice::NotASpend, CutRefusal::TopUpPending), Some(vec![open_cut(4_117)]), &CUT_MANAGER);
+		assert!(settled.contains(&as_past(CutRefusal::TopUpPending)), "{settled}");
+		assert_eq!(settled.matches(CutRefusal::TopUpPending.sentence()).count(), 1, "{settled}");
+		assert_eq!((control_disabled(&settled, "input", GIVE_BACK_RADIO), control_disabled(&settled, "button", SEND_BUTTON)), (Some(false), Some(false)));
+		// A refusal about a cut the list has since dropped no longer holds: only that the cut is gone reads.
+		let html = render_cut_form(held, Some(Vec::new()), &CUT_MANAGER);
+		assert!(html.contains("no longer in the LSP") && !html.contains(CutRefusal::CheckOpen.sentence()) && !html.contains("The last review was refused"), "{html}");
+		// A cut someone else reviewed meanwhile has nothing left to send.
+		let gone = render_cut_dialog(Some(4_117), Some(CutChoice::Spend), Some(vec![open_cut(4_130)]), &CUT_MANAGER);
+		assert!(gone.contains(&in_html("This cut is no longer in the LSP's list of cuts to review: it was already reviewed, or its channel is closed.")), "{gone}");
+		assert_eq!(control_disabled(&gone, "button", SEND_BUTTON), None);
+		assert!(!gone.contains("type=\"radio\"") && gone.contains("Back to the list</button>"));
+		// When the daemon refused the last try because the cut is gone, its reason is what reads.
+		for said_gone in [CutRefusal::NotOpen, CutRefusal::ChannelClosed] {
+			let html = render_cut_form(refused_with(CutChoice::Spend, said_gone), Some(Vec::new()), &CUT_MANAGER);
+			assert!(html.contains(said_gone.sentence()) && !html.contains("no longer in the LSP"), "{said_gone:?}: {html}");
+			assert_eq!(control_disabled(&html, "button", SEND_BUTTON), None, "{said_gone:?}");
+		}
+		// A reason longer than the daemon takes cannot be sent, and the dialog says why.
+		let wordy = ReviewStableCutForm { user_channel_id: CUT_UID.into(), user: CUT_USER.into(), cut_id: Some(4_117), choice: Some(CutChoice::Spend), reason: "x".repeat(501), ..Default::default() };
+		let html = render_cut_form(wordy, Some(vec![open_cut(4_117)]), &CUT_MANAGER);
+		assert_eq!(control_disabled(&html, "button", SEND_BUTTON), Some(true));
+		assert!(html.contains("Too long: 501 characters, and the LSP takes 500 at most"), "{html}");
 	}
 }

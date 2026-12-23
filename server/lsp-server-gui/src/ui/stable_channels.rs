@@ -3,12 +3,12 @@ use dioxus::prelude::*;
 use crate::actions;
 use crate::format::{format_sats, format_usd, local_datetime};
 use crate::health::{stable_drift, Drift};
-use sc_rest_client::sc_protos::stable::{EDIT_STABLE_CHANNEL_PATH, LIST_STABLE_CHANNELS_PATH};
+use sc_rest_client::sc_protos::stable::{OpenStableCut, EDIT_STABLE_CHANNEL_PATH, LIST_STABLE_CHANNELS_PATH, REVIEW_STABLE_CUT_PATH};
 
-use crate::state::{permission_for, AppCtx, Drawer, Op};
+use crate::state::{permission_for, AppCtx, CutChoice, CutReviewResult, Dialog, Drawer, Op, ReviewStableCutForm};
 use crate::ui::channels::drift_pill;
-use crate::ui::open_drawer;
-use crate::ui::widgets::{Amount, Card, Empty, Field, Gate, Icon, NoAccess, Peer, Pill, RefreshBtn, Spinner, TextInput, Th};
+use crate::ui::widgets::{Amount, Bubble, Card, Empty, Field, Gate, Icon, Kv, Modal, NoAccess, Peer, Pill, RefreshBtn, Spinner, TextInput, Th};
+use crate::ui::{close_dialog, open_dialog, open_drawer};
 
 const HELP_CHANNEL_ID: &str = "ID of the channel whose target you set.";
 const HELP_DRIFT: &str =
@@ -19,6 +19,26 @@ const HELP_STABLE_USD: &str = "The USD value this channel is kept at.";
 const HELP_BACKING: &str = "Bitcoin that backs the USD target.";
 const HELP_ROLE: &str = "Whether this side is acting as the stable-value receiver or provider.";
 const HELP_NOTE: &str = "Your note for this channel. Don't put secrets here.";
+const HELP_CUTS: &str = "Balance-check cuts on this channel that no one has reviewed yet.";
+const HELP_CUT_REASON: &str = "Why you chose this, kept with the review in the channel's history. Don't put secrets here.";
+const CUTS_INTRO: &str = "The balance check lowers a channel's stable target when the user's balance stays below the backing on two checks in a row. Each such cut waits here until someone confirms it as the user's spend, or gives it back because it was not a spend.";
+const CONFIRM_TITLE: &str = "Confirm as the user's spend";
+const CONFIRM_EFFECT: &str = "Nothing changes: the cut stands, the target and the backing stay as they are, and confirming sends nothing to the user's wallet. The cut leaves this list and cannot be given back later.";
+const GIVE_BACK_TITLE: &str = "Give back: not a spend";
+const GIVE_BACK_EFFECT: &str = "The stable target and its backing go up again, out of sats in the user's own balance outside the stable part, valued at today's BTC price and never by more than the cut took. No funds move, apart from the 1 msat that carries the next balance sync to tell the user's wallet the new target.";
+const GIVE_BACK_AGAIN: &str = "The LSP prices the give-back at the moment of the review, once it has read the user's balance from its node. If the user's balance or the BTC price has changed by then, the result can differ from this preview: smaller, or larger up to the whole cut, or the give-back can be refused. It is never more than the cut took.";
+const GIVEN_BACK_NEXT: &str = "No funds moved. The user's wallet is told the new target with the next balance sync, which carries 1 msat.";
+/// Put before a refusal kept from the last review: the list read since may no longer give its reason.
+const LAST_REVIEW_REFUSED: &str = "The last review was refused:";
+const CUT_GONE: &str = "This cut is no longer in the LSP's list of cuts to review: it was already reviewed, or its channel is closed.";
+const CUTS_NOT_LOADED: &str = "The list of cuts is not loaded.";
+/// Shown for a refusal that arrives as a bare code and not as one of the daemon's sentences.
+pub(crate) const UNKNOWN_REFUSAL: &str = "The LSP does not allow this right now, for a reason this version of the app does not know.";
+/// A failed read behind a listed cut attempted no review, so each place in the list says only what cannot be done now.
+pub(crate) const LIST_FAILED_REVIEW: &str = "The LSP could not read what a review of this cut needs, so the cut cannot be reviewed right now.";
+pub(crate) const LIST_FAILED_GIVE_BACK: &str = "The LSP could not read what a give-back of this cut needs, so nothing can be given back right now.";
+/// Shown when the list allows a give-back in name and puts no sats to it.
+pub(crate) const NOTHING_TO_GIVE_BACK: &str = "The LSP's list shows nothing to give back for this cut right now.";
 const HELP_BOOKS: &str = "How the LSP's books of the user's balance compare with the channel: Books OK when they agree, Checking while the user holds less than the books or the stable part is above them, Disagrees once a gap lasts, including money the books cannot name, and Not checked when no check has been made for half an hour, with what the last one found. The books only log; they change no payment.";
 
 /// Books with no check for this long read as not checked; the daemon writes a check's time at least every ten minutes.
@@ -46,6 +66,228 @@ struct StableRow {
 	gap_kind: Option<String>,
 	/// When the books were last checked, in unix milliseconds; None before the first check, or from a daemon that does not say.
 	checked_at_ms: Option<i64>,
+	/// Balance-check cuts on this channel that no one has reviewed.
+	open_cuts: usize,
+}
+
+/// Why the daemon refuses a review or a give-back; it sends each as a sentence of its own, never as a code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CutRefusal {
+	Loading,
+	NotOpen,
+	ChannelClosed,
+	UpdatePending,
+	CheckOpen,
+	NoPrice,
+	NodeUnavailable,
+	TradeAfterCut,
+	EditAfterCut,
+	TopUpPending,
+	NotCovered,
+	BooksChanged,
+	Failed,
+}
+
+impl CutRefusal {
+	pub(crate) const ALL: [Self; 13] = [
+		Self::Loading,
+		Self::NotOpen,
+		Self::ChannelClosed,
+		Self::UpdatePending,
+		Self::CheckOpen,
+		Self::NoPrice,
+		Self::NodeUnavailable,
+		Self::TradeAfterCut,
+		Self::EditAfterCut,
+		Self::TopUpPending,
+		Self::NotCovered,
+		Self::BooksChanged,
+		Self::Failed,
+	];
+
+	/// The daemon's words for this refusal, by which the app knows it.
+	pub(crate) fn daemon_words(self) -> &'static str {
+		match self {
+			Self::Loading => "Channels are still loading; retry the review shortly",
+			Self::NotOpen => "No open cut has this id: it is unknown or was reviewed already",
+			Self::ChannelClosed => "The cut's channel is closed, so the cut cannot be reviewed",
+			Self::UpdatePending => "A balance correction on this channel is still being saved; retry the review after it",
+			Self::CheckOpen => "A balance check is open on this channel; retry the review once it has ended",
+			Self::NoPrice => "BTC price is unavailable; retry the review shortly",
+			Self::NodeUnavailable => "The node did not list its channels; retry the review shortly",
+			Self::TradeAfterCut => "A trade was accepted on this channel after the cut, so the cut can only be confirmed",
+			Self::EditAfterCut => "The channel was edited after the cut, so the cut can only be confirmed",
+			Self::TopUpPending => "A stability payment to this channel is not settled yet, so nothing is given back until it is; the cut can still be confirmed",
+			Self::NotCovered => "The user's balance holds no sats outside the stable part, so nothing can be given back now",
+			Self::BooksChanged => "The channel's saved books are not the ones this review read; retry the review",
+			Self::Failed => "The review could not be read or saved; nothing was changed",
+		}
+	}
+
+	/// The one sentence the operator reads for this refusal.
+	pub(crate) fn sentence(self) -> &'static str {
+		match self {
+			Self::Loading => "The LSP is still loading its channels, so no cut can be reviewed until it has finished.",
+			Self::NotOpen => "This cut is no longer open: it was already reviewed, or the LSP does not know it.",
+			Self::ChannelClosed => "The LSP finds no open channel for this cut, so the cut cannot be reviewed.",
+			Self::UpdatePending => "The LSP is still saving a change to this channel's balances, so the cut cannot be reviewed until that is saved.",
+			Self::CheckOpen => "A balance check is open on this channel, so the cut cannot be reviewed until that check has ended.",
+			Self::NoPrice => "The LSP has no current BTC price, so the cut cannot be reviewed until it has one.",
+			Self::NodeUnavailable => "The LSP could not read this channel's balance from its node, so nothing can be given back until it can.",
+			Self::TradeAfterCut => "A trade was accepted on this channel after the cut, so the cut can no longer be given back and can only be confirmed.",
+			Self::EditAfterCut => "This stable channel was edited after the cut, so the cut can no longer be given back and can only be confirmed.",
+			Self::TopUpPending => "A stability payment to this channel has no outcome yet, so nothing can be given back until it has one.",
+			Self::NotCovered => "The LSP finds no sats in the user's balance outside the stable part, so nothing can be given back now.",
+			Self::BooksChanged => "The channel's saved target and backing do not match what the LSP is working with, so the cut cannot be reviewed right now.",
+			Self::Failed => "The LSP could not read or save what this review needs, so nothing was changed.",
+		}
+	}
+}
+
+/// A refusal in plain words: the sentence for a kind the app knows, else the daemon's own sentence, and never a bare code.
+pub(crate) fn cut_refusal_text(reason: &str) -> String {
+	let reason = reason.trim();
+	match CutRefusal::ALL.iter().find(|kind| kind.daemon_words() == reason) {
+		Some(kind) => kind.sentence().to_owned(),
+		// A newer daemon's sentence reads as it is; one word without a space is a code, which is not shown.
+		None if reason.contains(' ') => reason.to_owned(),
+		None => UNKNOWN_REFUSAL.to_owned(),
+	}
+}
+
+/// A reason the list gives, in plain words; a failed read gets `failed`, the sentence for its place in the list.
+fn list_reason_text(reason: &str, failed: &str) -> String {
+	if reason.trim() == CutRefusal::Failed.daemon_words() { failed.to_owned() } else { cut_refusal_text(reason) }
+}
+
+/// Whether the daemon's list takes a review of this cut at all right now.
+pub(crate) fn confirm_allowed(cut: &OpenStableCut) -> bool {
+	cut.blocked_reason.trim().is_empty()
+}
+
+/// Whether the daemon's list lets this cut be given back right now; the figures alone never open it.
+pub(crate) fn give_back_allowed(cut: &OpenStableCut) -> bool {
+	confirm_allowed(cut) && !cut.confirm_only && cut.confirm_only_reason.trim().is_empty() && cut.give_back_sats > 0
+}
+
+/// Why no review of this cut is taken now; None when one is.
+fn blocked_text(cut: &OpenStableCut) -> Option<String> {
+	(!confirm_allowed(cut)).then(|| list_reason_text(&cut.blocked_reason, LIST_FAILED_REVIEW))
+}
+
+/// Why a cut that can be confirmed cannot be given back now; None when it can, or when no review is taken at all.
+fn give_back_refusal(cut: &OpenStableCut) -> Option<String> {
+	if !confirm_allowed(cut) || give_back_allowed(cut) {
+		return None;
+	}
+	if cut.confirm_only || !cut.confirm_only_reason.trim().is_empty() {
+		return Some(list_reason_text(&cut.confirm_only_reason, LIST_FAILED_GIVE_BACK));
+	}
+	Some(NOTHING_TO_GIVE_BACK.to_owned())
+}
+
+/// What the list allows for a cut, and the tone of its pill.
+fn cut_state(cut: &OpenStableCut) -> (&'static str, &'static str) {
+	if !confirm_allowed(cut) {
+		("Cannot be reviewed now", "muted")
+	} else if give_back_allowed(cut) {
+		("Can be given back", "success")
+	} else {
+		("Can only be confirmed", "warning")
+	}
+}
+
+/// Sats with their dollars, as "100,000 sats ($100.00)".
+fn sats_and_usd(sats: u64, usd: f64) -> String {
+	format!("{} sats ({})", format_sats(sats), format_usd(usd))
+}
+
+/// A target with its backing, as "Target $900.00, backing 900,000 sats".
+fn target_and_backing(usd: f64, sats: u64) -> String {
+	format!("Target {}, backing {} sats", format_usd(usd), format_sats(sats))
+}
+
+/// Dollars as whole cents, which is how they are shown and compared.
+fn cents(usd: f64) -> i64 {
+	(usd * 100.0).round() as i64
+}
+
+/// What a give-back would return now, by the list's figures, and whether that is all the cut took; None when the list does not allow one.
+fn give_back_preview(cut: &OpenStableCut) -> Option<String> {
+	if !give_back_allowed(cut) {
+		return None;
+	}
+	let back = sats_and_usd(cut.give_back_sats, cut.give_back_usd);
+	// The dollars are what the target lost, so all of them back is the whole amount, on however many sats today's price puts them.
+	let whole_dollars = cents(cut.give_back_usd) >= cents(cut.usd_deducted);
+	if whole_dollars && cut.give_back_sats >= cut.sats_deducted {
+		return Some(format!("Giving it back now returns the whole cut: {back}."));
+	}
+	if whole_dollars {
+		return Some(format!("Giving it back now returns the whole {} the cut took, on {} sats at today's BTC price.", format_usd(cut.usd_deducted), format_sats(cut.give_back_sats)));
+	}
+	let took = sats_and_usd(cut.sats_deducted, cut.usd_deducted);
+	Some(format!("Giving it back now returns {back}. That is part of the cut, which took {took}. What is left out is not given back later: a cut is reviewed only once."))
+}
+
+/// How many of the listed cuts are on this channel.
+fn open_cut_count(cuts: &[OpenStableCut], user_channel_id: &str) -> usize {
+	cuts.iter().filter(|cut| cut.user_channel_id == user_channel_id).count()
+}
+
+/// The row's marker for its open cuts; None when it has none.
+fn cuts_marker(count: usize) -> Option<String> {
+	match count {
+		0 => None,
+		1 => Some("1 cut to review".to_owned()),
+		n => Some(format!("{n} cuts to review")),
+	}
+}
+
+/// When the cut was made, in local time.
+fn cut_when(cut: &OpenStableCut) -> String {
+	local_datetime(u64::try_from(cut.cut_at_ms / 1000).unwrap_or(0))
+}
+
+/// The BTC price the cut's row stored, exact also for a cut that took the whole target. None for a row that stored none, which the list sends as 0.
+fn cut_price_text(cut: &OpenStableCut) -> Option<String> {
+	(cut.price_at_cut.is_finite() && cut.price_at_cut > 0.0).then(|| format_usd(cut.price_at_cut))
+}
+
+/// The cut's BTC price as the review view shows it: the stored price, or that none was recorded.
+fn cut_price_shown(cut: &OpenStableCut) -> String {
+	cut_price_text(cut).unwrap_or_else(|| "Not recorded".to_owned())
+}
+
+/// What the cut took, and at which price; a row without a price says so and shows none.
+fn cut_taken_line(cut: &OpenStableCut) -> String {
+	let took = format!("Took {}", sats_and_usd(cut.sats_deducted, cut.usd_deducted));
+	match cut_price_text(cut) {
+		Some(price) => format!("{took} at a BTC price of {price}"),
+		None => format!("{took}; the BTC price was not recorded"),
+	}
+}
+
+/// The target and backing the cut left.
+fn cut_left_line(cut: &OpenStableCut) -> String {
+	format!("Left a target of {} on {} sats of backing", format_usd(cut.expected_usd_after), format_sats(cut.backing_sats_after))
+}
+
+/// What a stored review did, from the figures the daemon answered with.
+pub(crate) fn cut_result_text(result: &CutReviewResult) -> String {
+	let target = format_usd(result.new_expected_usd);
+	let backing = format_sats(result.new_backing_sats);
+	match result.choice {
+		CutChoice::NotASpend => {
+			format!("Cut given back: {}. The target is now {target} and the backing {backing} sats.", sats_and_usd(result.given_back_sats, result.given_back_usd))
+		},
+		CutChoice::Spend => format!("Cut confirmed as the user's spend. The target stays at {target} and the backing at {backing} sats."),
+	}
+}
+
+/// Whether a row is listed without "Show": it has a target, or a cut waits for a review.
+fn listed_by_default(row: &StableRow) -> bool {
+	row.expected_usd > 0.0 || row.open_cuts > 0
 }
 
 /// The Books column's badge and its tone; None until the books start.
@@ -81,13 +323,13 @@ fn paused_line(gap_kind: Option<&str>, since_ms: Option<i64>, gap_sats: u64) -> 
 	}
 }
 
-/// Rows to list, positions only unless `show_all`, and how many channels without a target are hidden.
+/// Rows to list, positions and channels with a cut to review only unless `show_all`, and how many other channels are hidden.
 fn visible_rows(rows: Vec<StableRow>, show_all: bool) -> (Vec<StableRow>, usize) {
 	if show_all {
 		return (rows, 0);
 	}
 	let total = rows.len();
-	let shown: Vec<StableRow> = rows.into_iter().filter(|r| r.expected_usd > 0.0).collect();
+	let shown: Vec<StableRow> = rows.into_iter().filter(listed_by_default).collect();
 	let hidden = total - shown.len();
 	(shown, hidden)
 }
@@ -110,6 +352,8 @@ pub fn StableChannels() -> Element {
 	let loading = ctx.busy(Op::ListStableChannels);
 	let price = ctx.price.read().as_ref().map(|p| p.price);
 	let peers = ctx.data.read().peers.as_ref().map(|r| r.peers.clone());
+	// Cuts waiting for a review; none from a daemon that has not listed them.
+	let cuts = ctx.data.read().open_stable_cuts.as_ref().map(|list| list.cuts.clone()).unwrap_or_default();
 	let rows: Option<Vec<StableRow>> = ctx.data.read().stable_channels.as_ref().map(|resp| {
 		resp.channels
 			.iter()
@@ -130,12 +374,13 @@ pub fn StableChannels() -> Element {
 				gap_since_ms: ch.books_gap_since_ms,
 				gap_kind: ch.books_gap_kind.clone(),
 				checked_at_ms: ch.books_checked_at_ms,
+				open_cuts: open_cut_count(&cuts, &ch.user_channel_id),
 			})
 			.collect()
 	});
 	let total_usd: f64 = rows.as_ref().map(|r| r.iter().map(|r| r.expected_usd).sum()).unwrap_or(0.0);
 	let users = rows.as_ref().map(|r| r.iter().filter(|r| r.expected_usd > 0.0).count()).unwrap_or(0);
-	let unpositioned = rows.as_ref().map(|r| r.len() - users).unwrap_or(0);
+	let unpositioned = rows.as_ref().map(|r| r.iter().filter(|r| !listed_by_default(r)).count()).unwrap_or(0);
 	let show_all = ctx.view.read().stable_show_unpositioned;
 	let rows = rows.map(|r| visible_rows(r, show_all).0);
 	let toggle_unpositioned = move |_| {
@@ -146,6 +391,7 @@ pub fn StableChannels() -> Element {
 	let refresh = move |_| {
 		actions::fetch_price(ctx);
 		actions::fetch_stable_channels(ctx);
+		actions::fetch_open_stable_cuts(ctx);
 		actions::fetch_peers(ctx);
 	};
 	rsx! {
@@ -234,6 +480,8 @@ fn StableRowView(row: StableRow) -> Element {
 	let ledger_id = row.user_channel_id.clone();
 	let drawer_id = row.user_channel_id.clone();
 	let edit_row = row.clone();
+	let cuts_row = row.clone();
+	let cuts_label = if ctx.can(REVIEW_STABLE_CUT_PATH) { "Review cuts" } else { "See cuts" };
 	let paused_text = (row.books_state.as_deref() == Some("paused")).then(|| paused_line(row.gap_kind.as_deref(), row.gap_since_ms, row.gap_sats.unwrap_or(0)));
 	// The row reads the app's clock, so it renders again as a check grows old or a peer's last sighting passes.
 	let now_secs = *ctx.now.read();
@@ -258,7 +506,14 @@ fn StableRowView(row: StableRow) -> Element {
 				}
 			}
 			// Expected USD — always dollars (USD target)
-			td { class: "right num", style: "color: var(--green-text); font-weight: 700;", "{format_usd(row.expected_usd)}" }
+			td { class: "right",
+				span { class: "amount",
+					span { class: "num", style: "color: var(--green-text); font-weight: 700;", "{format_usd(row.expected_usd)}" }
+					if let Some(marker) = cuts_marker(row.open_cuts) {
+						span { class: "pill warning", style: "height: 18px; padding: 0 6px; margin-top: 2px;", title: HELP_CUTS, "{marker}" }
+					}
+				}
+			}
 			td { class: "right", Amount { msat: row.backing_sats * 1000 } }
 			td { class: "right",
 				match row.drift {
@@ -298,6 +553,15 @@ fn StableRowView(row: StableRow) -> Element {
 			td { class: "right",
 				// Buttons act on their own; they must not also open the row's side panel.
 				div { class: "row nowrap end", style: "gap: 6px;", onclick: move |e| e.stop_propagation(),
+					if row.open_cuts > 0 {
+						button { class: "btn sm", title: "Balance-check cuts on this channel that wait for a review", onclick: move |_| {
+							let mut forms = ctx.forms;
+							forms.write().review_stable_cut = ReviewStableCutForm { user_channel_id: cuts_row.user_channel_id.clone(), user: cuts_row.counterparty.clone(), ..Default::default() };
+							// The dialog works from the daemon's list as it is now.
+							actions::fetch_open_stable_cuts(ctx);
+							open_dialog(ctx, Dialog::ReviewStableCuts);
+						}, Icon { name: "alert", size: 14 } "{cuts_label}" }
+					}
 					button { class: "btn sm", title: "Open this channel's history", onclick: move |_| actions::open_channel_ledger(ctx, ledger_id.clone()),
 						Icon { name: "list", size: 14 } "History"
 					}
@@ -348,10 +612,301 @@ fn EditCard() -> Element {
 	}
 }
 
+/// A channel's balance-check cuts that wait for a review, and the review of one: confirm it as the user's spend, or give it back.
+#[component]
+pub fn ReviewStableCutsDialog() -> Element {
+	let ctx = use_context::<AppCtx>();
+	let mut forms = ctx.forms;
+	let form = forms.read().review_stable_cut.clone();
+	let can_review = ctx.can(REVIEW_STABLE_CUT_PATH);
+	let pending = ctx.busy(Op::ReviewStableCut);
+	let loading = ctx.busy(Op::ListOpenStableCuts);
+	// This channel's cuts, oldest first; None until the daemon has listed them.
+	let cuts: Option<Vec<OpenStableCut>> = ctx.data.read().open_stable_cuts.as_ref().map(|list| {
+		let mut cuts: Vec<OpenStableCut> = list.cuts.iter().filter(|cut| cut.user_channel_id == form.user_channel_id).cloned().collect();
+		cuts.sort_by_key(|cut| (cut.cut_at_ms, cut.cut_id));
+		cuts
+	});
+	// The channel's target and backing as the table has them.
+	let channel_now = ctx.data.read().stable_channels.as_ref().and_then(|list| {
+		list.channels.iter().find(|ch| ch.user_channel_id == form.user_channel_id).map(|ch| target_and_backing(ch.expected_usd, ch.expected_msats / 1000))
+	});
+	let cut = form.cut_id.and_then(|id| cuts.as_ref()?.iter().find(|cut| cut.cut_id == id).cloned());
+	let mut cancel = move || {
+		forms.write().review_stable_cut = Default::default();
+		close_dialog(ctx);
+	};
+	let back = move |_| forms.write().review_stable_cut.back_to_list();
+	let icon = rsx! { Bubble { icon: "alert", tone: "orange" } };
+
+	// A review the daemon stored: its own figures, whatever the list says by now.
+	if let Some(result) = form.result.clone() {
+		let (choice, given_back) = match result.choice {
+			CutChoice::NotASpend => ("Given back: not a spend", sats_and_usd(result.given_back_sats, result.given_back_usd)),
+			CutChoice::Spend => ("Confirmed as the user's spend", "Nothing".to_owned()),
+		};
+		return rsx! {
+			Modal {
+				title: "Cut reviewed",
+				sub: "The review is kept in the channel's history",
+				icon: rsx! { Bubble { icon: "check", tone: "green" } },
+				wide: true,
+				onclose: move |_| cancel(),
+				footer: rsx! {
+					button { class: "btn ghost", onclick: move |_| cancel(), "Close" }
+					button { class: "btn", onclick: back, "Back to the list" }
+				},
+				p { strong { "{cut_result_text(&result)}" } }
+				if result.choice == CutChoice::NotASpend {
+					span { class: "small muted", "{GIVEN_BACK_NEXT}" }
+				}
+				div { class: "kv",
+					Kv { label: "User", Peer { node_id: form.user.clone() } }
+					Kv { label: "Review", "{choice}" }
+					Kv { label: "Given back", "{given_back}" }
+					Kv { label: "Target after the review", "{format_usd(result.new_expected_usd)}" }
+					Kv { label: "Backing after the review", "{format_sats(result.new_backing_sats)} sats" }
+				}
+			}
+		};
+	}
+
+	// The channel's list of cuts.
+	if form.cut_id.is_none() {
+		return rsx! {
+			Modal {
+				title: "Cuts to review",
+				sub: "Balance-check cuts on this channel that no one has reviewed",
+				icon,
+				wide: true,
+				onclose: move |_| cancel(),
+				footer: rsx! {
+					button { class: "btn ghost", onclick: move |_| cancel(), "Close" }
+					button { class: "btn", disabled: loading, onclick: move |_| actions::fetch_open_stable_cuts(ctx),
+						if loading { Spinner {} }
+						"Refresh"
+					}
+				},
+				div { class: "kv",
+					Kv { label: "User", Peer { node_id: form.user.clone() } }
+					if let Some(now) = channel_now {
+						Kv { label: "Channel now", "{now}" }
+					}
+				}
+				span { class: "small muted", "{CUTS_INTRO}" }
+				match cuts {
+					Some(cuts) if !cuts.is_empty() => rsx! {
+						div { class: "stack tight",
+							for cut in cuts {
+								CutListRow { key: "{cut.cut_id}", cut, can_review }
+							}
+						}
+					},
+					Some(_) => rsx! { p { class: "muted", "No cuts wait for a review on this channel." } },
+					None => rsx! { p { class: "muted", "{CUTS_NOT_LOADED}" } },
+				}
+			}
+		};
+	}
+
+	// A cut the list does not hold: reviewed meanwhile, its channel closed, or no list to read it from.
+	let Some(cut) = cut else {
+		// Only a refusal that says the cut is gone still holds once it is; any other is about a cut the list no longer has.
+		let says_gone = |notice: &String| [CutRefusal::NotOpen, CutRefusal::ChannelClosed].iter().any(|kind| kind.sentence() == notice);
+		let gone = form.notice.clone().filter(says_gone).unwrap_or_else(|| if cuts.is_some() { CUT_GONE } else { CUTS_NOT_LOADED }.to_owned());
+		return rsx! {
+			Modal {
+				title: "Review a balance-check cut",
+				icon,
+				wide: true,
+				onclose: move |_| cancel(),
+				footer: rsx! {
+					button { class: "btn ghost", onclick: move |_| cancel(), "Close" }
+					button { class: "btn", onclick: back, "Back to the list" }
+				},
+				p { "{gone}" }
+			}
+		};
+	};
+
+	// One cut: what it took, what each choice does, and only the choices the list allows.
+	let confirm_ok = confirm_allowed(&cut);
+	let give_ok = give_back_allowed(&cut);
+	let blocked = blocked_text(&cut);
+	let refusal = give_back_refusal(&cut);
+	let preview = give_back_preview(&cut);
+	// The last refusal, read as past since the list may allow the choice again; left out when the list now gives the same reason, which already reads below.
+	let notice = form.notice.clone().filter(|notice| Some(notice) != blocked.as_ref() && Some(notice) != refusal.as_ref());
+	let price = cut_price_shown(&cut);
+	let reason_chars = form.reason.trim().chars().count();
+	let reason_hint = if reason_chars > actions::MAX_CUT_REVIEW_REASON_CHARS {
+		format!("Too long: {reason_chars} characters, and the LSP takes {} at most", actions::MAX_CUT_REVIEW_REASON_CHARS)
+	} else {
+		format!("Optional, up to {} characters", actions::MAX_CUT_REVIEW_REASON_CHARS)
+	};
+	// A choice can be picked only by a token that may review, and only where the list allows it.
+	let confirm_off = !can_review || pending || !confirm_ok;
+	let give_off = !can_review || pending || !give_ok;
+	let cursor = |off: bool| if off { "default" } else { "pointer" };
+	// Sent only when the list allows the picked choice for this cut.
+	let sendable = actions::cut_review_request(&form, std::slice::from_ref(&cut)).is_some();
+	// The button names a choice only while the list still allows it.
+	let send_label = match form.choice {
+		Some(CutChoice::Spend) if confirm_ok => CONFIRM_TITLE,
+		Some(CutChoice::NotASpend) if give_ok => GIVE_BACK_TITLE,
+		_ => "Choose one above",
+	};
+	rsx! {
+		Modal {
+			title: "Review a balance-check cut",
+			sub: "A cut is reviewed once, and the review is kept in the channel's history",
+			icon,
+			wide: true,
+			onclose: move |_| cancel(),
+			footer: rsx! {
+				button { class: "btn ghost", onclick: move |_| cancel(), "Close" }
+				button { class: "btn", disabled: pending, onclick: back, "Back to the list" }
+				if can_review {
+					button { class: "btn primary", disabled: pending || !sendable, onclick: move |_| actions::review_stable_cut(ctx),
+						if pending { Spinner {} }
+						"{send_label}"
+					}
+				}
+			},
+			div { class: "kv",
+				Kv { label: "User", Peer { node_id: form.user.clone() } }
+				Kv { label: "Cut made", "{cut_when(&cut)}" }
+				Kv { label: "Taken by the cut", "{sats_and_usd(cut.sats_deducted, cut.usd_deducted)}" }
+				Kv { label: "BTC price at the cut", "{price}" }
+				Kv { label: "Left by the cut", "{target_and_backing(cut.expected_usd_after, cut.backing_sats_after)}" }
+				if let Some(now) = channel_now {
+					Kv { label: "Channel now", "{now}" }
+				}
+			}
+			if !can_review {
+				div { class: "notice", Icon { name: "info", size: 16 } span { "This token can read cuts but cannot review them (needs {permission_for(REVIEW_STABLE_CUT_PATH)})." } }
+			}
+			if let Some(blocked) = blocked {
+				div { class: "notice warning", Icon { name: "alert", size: 16 } span { "{blocked}" } }
+			}
+			if let Some(notice) = notice {
+				div { class: "notice warning", Icon { name: "alert", size: 16 } span { "{LAST_REVIEW_REFUSED} {notice}" } }
+			}
+			div { class: "stack tight",
+				label { class: "toggle-row", style: "justify-content: flex-start; align-items: flex-start; cursor: {cursor(confirm_off)};",
+					input {
+						r#type: "radio",
+						name: "cut-review",
+						value: "spend",
+						checked: confirm_ok && form.choice == Some(CutChoice::Spend),
+						disabled: confirm_off,
+						onchange: move |_| forms.write().review_stable_cut.choose(CutChoice::Spend),
+					}
+					span { class: "stack tight",
+						strong { "{CONFIRM_TITLE}" }
+						span { class: "small muted", "{CONFIRM_EFFECT}" }
+					}
+				}
+				label { class: "toggle-row", style: "justify-content: flex-start; align-items: flex-start; cursor: {cursor(give_off)};",
+					input {
+						r#type: "radio",
+						name: "cut-review",
+						value: "not_a_spend",
+						checked: give_ok && form.choice == Some(CutChoice::NotASpend),
+						disabled: give_off,
+						onchange: move |_| forms.write().review_stable_cut.choose(CutChoice::NotASpend),
+					}
+					span { class: "stack tight",
+						strong { "{GIVE_BACK_TITLE}" }
+						span { class: "small muted", "{GIVE_BACK_EFFECT}" }
+						if let Some(preview) = preview {
+							span { class: "small", strong { "{preview}" } }
+							span { class: "small muted", "{GIVE_BACK_AGAIN}" }
+						}
+						if let Some(refusal) = refusal {
+							span { class: "small", strong { "Not available: " } "{refusal}" }
+						}
+					}
+				}
+			}
+			if can_review {
+				Field { label: "Reason", help: HELP_CUT_REASON, hint: reason_hint,
+					TextInput { value: form.reason.clone(), placeholder: "Optional", disabled: pending, oninput: move |v| forms.write().review_stable_cut.reason = v }
+				}
+			}
+		}
+	}
+}
+
+/// One open cut in the dialog's list: when, what it took and left, and what the list allows for it.
+#[component]
+fn CutListRow(cut: OpenStableCut, can_review: bool) -> Element {
+	let ctx = use_context::<AppCtx>();
+	let mut forms = ctx.forms;
+	let (state, tone) = cut_state(&cut);
+	let cut_id = cut.cut_id;
+	rsx! {
+		div { class: "toggle-row", style: "align-items: flex-start;",
+			span { class: "stack tight",
+				strong { "{cut_when(&cut)}" }
+				span { class: "small", "{cut_taken_line(&cut)}" }
+				span { class: "small muted", "{cut_left_line(&cut)}" }
+			}
+			div { class: "row nowrap end", style: "gap: 8px;",
+				Pill { tone, "{state}" }
+				button { class: "btn sm", onclick: move |_| forms.write().review_stable_cut.open_cut(cut_id), if can_review { "Review" } else { "View" } }
+			}
+		}
+	}
+}
+
+/// Open cuts as the daemon lists them, for this crate's tests.
+#[cfg(test)]
+pub(crate) mod cut_fixtures {
+	use super::CutRefusal;
+	use sc_rest_client::sc_protos::stable::OpenStableCut;
+
+	pub(crate) const CUT_CHANNEL: &str = "5d0c3e7a91b2f46c8e1a37d905bf62c4a8e3d17f6b09c25e4f8a1d3c7b6e9052";
+	pub(crate) const CUT_UID: &str = "201866329415087326954011873260549137612";
+	pub(crate) const OTHER_CUT_UID: &str = "274877906944000000000000000000000000017";
+	pub(crate) const CUT_AT_MS: i64 = 1_797_948_127_000;
+
+	/// A cut of 100,000 sats and $100 at $100,000 that left $900 on 900,000 sats, which the list lets be given back whole.
+	pub(crate) fn open_cut(cut_id: u64) -> OpenStableCut {
+		OpenStableCut {
+			cut_id,
+			channel_id: CUT_CHANNEL.into(),
+			user_channel_id: CUT_UID.into(),
+			cut_at_ms: CUT_AT_MS,
+			sats_deducted: 100_000,
+			usd_deducted: 100.0,
+			price_at_cut: 100_000.0,
+			expected_usd_after: 900.0,
+			backing_sats_after: 900_000,
+			give_back_sats: 100_000,
+			give_back_usd: 100.0,
+			confirm_only: false,
+			confirm_only_reason: String::new(),
+			blocked_reason: String::new(),
+		}
+	}
+
+	/// The same cut as the list reports it when only confirming is taken, in the daemon's words for `reason`.
+	pub(crate) fn confirm_only_cut(cut_id: u64, reason: CutRefusal) -> OpenStableCut {
+		OpenStableCut { give_back_sats: 0, give_back_usd: 0.0, confirm_only: true, confirm_only_reason: reason.daemon_words().into(), ..open_cut(cut_id) }
+	}
+
+	/// The same cut when no review of it is taken, in the daemon's words for `reason`.
+	pub(crate) fn blocked_cut(cut_id: u64, reason: CutRefusal) -> OpenStableCut {
+		OpenStableCut { give_back_sats: 0, give_back_usd: 0.0, blocked_reason: reason.daemon_words().into(), ..open_cut(cut_id) }
+	}
+}
+
 #[cfg(test)]
 mod tests {
+	use super::cut_fixtures::{blocked_cut, confirm_only_cut, open_cut, CUT_AT_MS, CUT_UID, OTHER_CUT_UID};
 	use super::*;
-	use crate::state::{Connection, Forms, Nav, Prefs};
+	use crate::state::{Connection, CutChoice, CutReviewResult, Forms, Nav, Prefs};
 
 	fn row(uid: &str, expected_usd: f64) -> StableRow {
 		StableRow {
@@ -371,6 +926,7 @@ mod tests {
 			gap_since_ms: None,
 			gap_kind: None,
 			checked_at_ms: None,
+			open_cuts: 0,
 		}
 	}
 
@@ -429,5 +985,217 @@ mod tests {
 	fn books_at_zero_read_as_zero_or_below_since_books_below_zero_come_as_zero() {
 		assert_eq!(books_title(0), "Books: 0 sats or below");
 		assert_eq!(books_title(50_000), format!("Books: {} sats", format_sats(50_000)));
+	}
+
+	#[test]
+	fn the_marker_counts_only_the_channels_own_open_cuts() {
+		let other = OpenStableCut { user_channel_id: OTHER_CUT_UID.into(), ..open_cut(4_121) };
+		let cuts = vec![open_cut(4_117), other, open_cut(4_130)];
+		assert_eq!(open_cut_count(&cuts, CUT_UID), 2);
+		assert_eq!(open_cut_count(&cuts, OTHER_CUT_UID), 1);
+		assert_eq!(open_cut_count(&cuts, "189476124653200987495269098788434301048"), 0);
+		assert_eq!(cuts_marker(0), None, "no open cut, no marker");
+		assert_eq!(cuts_marker(1).as_deref(), Some("1 cut to review"));
+		assert_eq!(cuts_marker(2).as_deref(), Some("2 cuts to review"));
+	}
+
+	#[test]
+	fn a_channel_whose_cut_took_its_whole_target_stays_listed_while_the_cut_is_open() {
+		let cut_to_nothing = StableRow { open_cuts: 1, ..row("8", 0.0) };
+		let (shown, hidden) = visible_rows(vec![cut_to_nothing, row("9", 43.63), row("10", 0.0)], false);
+		let shown: Vec<&str> = shown.iter().map(|r| r.user_channel_id.as_str()).collect();
+		assert_eq!((shown, hidden), (vec!["8", "9"], 1), "only the channel with neither a target nor a cut is hidden");
+	}
+
+	/// Every refusal the daemon returns, in its own words, with the one sentence the operator reads for it.
+	const REFUSALS: [(CutRefusal, &str, &str); 13] = [
+		(CutRefusal::Loading, "Channels are still loading; retry the review shortly", "The LSP is still loading its channels, so no cut can be reviewed until it has finished."),
+		(CutRefusal::NotOpen, "No open cut has this id: it is unknown or was reviewed already", "This cut is no longer open: it was already reviewed, or the LSP does not know it."),
+		(CutRefusal::ChannelClosed, "The cut's channel is closed, so the cut cannot be reviewed", "The LSP finds no open channel for this cut, so the cut cannot be reviewed."),
+		(
+			CutRefusal::UpdatePending,
+			"A balance correction on this channel is still being saved; retry the review after it",
+			"The LSP is still saving a change to this channel's balances, so the cut cannot be reviewed until that is saved.",
+		),
+		(
+			CutRefusal::CheckOpen,
+			"A balance check is open on this channel; retry the review once it has ended",
+			"A balance check is open on this channel, so the cut cannot be reviewed until that check has ended.",
+		),
+		(CutRefusal::NoPrice, "BTC price is unavailable; retry the review shortly", "The LSP has no current BTC price, so the cut cannot be reviewed until it has one."),
+		(
+			CutRefusal::NodeUnavailable,
+			"The node did not list its channels; retry the review shortly",
+			"The LSP could not read this channel's balance from its node, so nothing can be given back until it can.",
+		),
+		(
+			CutRefusal::TradeAfterCut,
+			"A trade was accepted on this channel after the cut, so the cut can only be confirmed",
+			"A trade was accepted on this channel after the cut, so the cut can no longer be given back and can only be confirmed.",
+		),
+		(
+			CutRefusal::EditAfterCut,
+			"The channel was edited after the cut, so the cut can only be confirmed",
+			"This stable channel was edited after the cut, so the cut can no longer be given back and can only be confirmed.",
+		),
+		(
+			CutRefusal::TopUpPending,
+			"A stability payment to this channel is not settled yet, so nothing is given back until it is; the cut can still be confirmed",
+			"A stability payment to this channel has no outcome yet, so nothing can be given back until it has one.",
+		),
+		(
+			CutRefusal::NotCovered,
+			"The user's balance holds no sats outside the stable part, so nothing can be given back now",
+			"The LSP finds no sats in the user's balance outside the stable part, so nothing can be given back now.",
+		),
+		(
+			CutRefusal::BooksChanged,
+			"The channel's saved books are not the ones this review read; retry the review",
+			"The channel's saved target and backing do not match what the LSP is working with, so the cut cannot be reviewed right now.",
+		),
+		(CutRefusal::Failed, "The review could not be read or saved; nothing was changed", "The LSP could not read or save what this review needs, so nothing was changed."),
+	];
+
+	#[test]
+	fn each_refusal_the_daemon_returns_reads_as_one_plain_sentence() {
+		assert_eq!(REFUSALS.map(|(kind, _, _)| kind), CutRefusal::ALL, "every kind has its row here");
+		for (kind, daemon_words, sentence) in REFUSALS {
+			assert_eq!(kind.daemon_words(), daemon_words, "{kind:?}");
+			assert_eq!(kind.sentence(), sentence, "{kind:?}");
+			assert_eq!(cut_refusal_text(daemon_words), sentence, "{kind:?}: the daemon's words are read as their kind");
+			assert_eq!(cut_refusal_text(&format!("  {daemon_words} ")), sentence, "{kind:?}");
+			assert!(sentence.ends_with('.') && !sentence.contains(". "), "{kind:?} is one sentence: {sentence}");
+			assert!(!sentence.contains('_') && !sentence.contains(&format!("{kind:?}")), "{kind:?} shows no code name: {sentence}");
+			assert_eq!(REFUSALS.iter().filter(|(_, _, other)| *other == sentence).count(), 1, "{kind:?} has a sentence of its own");
+		}
+	}
+
+	#[test]
+	fn a_reason_this_app_does_not_know_is_shown_in_the_daemons_sentence_and_never_as_a_code() {
+		let newer = "The channel is being spliced, so the cut cannot be reviewed until the splice locks";
+		assert_eq!(cut_refusal_text(newer), newer, "a newer daemon's sentence is shown as it is");
+		for code in ["trade_after_cut", "check_open", "TopUpPending", "", "   "] {
+			assert_eq!(cut_refusal_text(code), UNKNOWN_REFUSAL, "{code:?}");
+		}
+		assert!(!UNKNOWN_REFUSAL.contains('_'));
+	}
+
+	#[test]
+	fn the_refusal_table_names_every_refusal_in_the_daemons_source() {
+		let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../stable-channels-lsp/src/stable_manager.rs");
+		let source = std::fs::read_to_string(path).expect("the daemon's source sits beside this crate");
+		let texts = source.split("impl CutRefusal {").nth(1).and_then(|rest| rest.split("\n}\n").next()).expect("the daemon's CutRefusal texts");
+		let texts: Vec<&str> = texts.lines().filter_map(|line| line.trim().strip_prefix("Self::")?.split_once(" => \"")?.1.strip_suffix("\",")).collect();
+		assert_eq!(texts.len(), CutRefusal::ALL.len(), "the daemon's refusals and this app's are not the same set: {texts:?}");
+		for text in texts {
+			assert!(CutRefusal::ALL.iter().any(|kind| kind.daemon_words() == text), "the daemon's refusal {text:?} has no sentence in this app");
+		}
+	}
+
+	#[test]
+	fn only_the_list_decides_which_choices_a_cut_takes() {
+		let free = open_cut(4_117);
+		assert!(confirm_allowed(&free) && give_back_allowed(&free));
+		assert_eq!((blocked_text(&free), give_back_refusal(&free)), (None, None));
+		assert_eq!(cut_state(&free), ("Can be given back", "success"));
+		// What the daemon lists as confirm-only: for good after a trade or an edit, for now while nothing can be given back.
+		for reason in [CutRefusal::TradeAfterCut, CutRefusal::EditAfterCut, CutRefusal::TopUpPending, CutRefusal::NodeUnavailable, CutRefusal::NotCovered, CutRefusal::Failed] {
+			let cut = confirm_only_cut(4_117, reason);
+			assert!(confirm_allowed(&cut) && !give_back_allowed(&cut), "{reason:?}");
+			// A read that failed behind the list attempted nothing, so it does not say that nothing was changed.
+			let words = if reason == CutRefusal::Failed { LIST_FAILED_GIVE_BACK } else { reason.sentence() };
+			assert_eq!(give_back_refusal(&cut).as_deref(), Some(words), "{reason:?}");
+			assert_eq!(blocked_text(&cut), None, "{reason:?}");
+			assert_eq!(cut_state(&cut), ("Can only be confirmed", "warning"), "{reason:?}");
+		}
+		// What it lists as taking no review at all.
+		for reason in [CutRefusal::Loading, CutRefusal::UpdatePending, CutRefusal::CheckOpen, CutRefusal::NoPrice, CutRefusal::BooksChanged, CutRefusal::Failed] {
+			let cut = blocked_cut(4_117, reason);
+			assert!(!confirm_allowed(&cut) && !give_back_allowed(&cut), "{reason:?}");
+			let words = if reason == CutRefusal::Failed { LIST_FAILED_REVIEW } else { reason.sentence() };
+			assert_eq!(blocked_text(&cut).as_deref(), Some(words), "{reason:?}");
+			assert_eq!(cut_state(&cut), ("Cannot be reviewed now", "muted"), "{reason:?}");
+		}
+		// Figures never open a give-back the list refused, and a give-back of nothing is none.
+		let refused_with_figures = OpenStableCut { give_back_sats: 100_000, give_back_usd: 100.0, ..confirm_only_cut(4_117, CutRefusal::TradeAfterCut) };
+		assert!(!give_back_allowed(&refused_with_figures));
+		let blocked_with_figures = OpenStableCut { give_back_sats: 100_000, give_back_usd: 100.0, ..blocked_cut(4_117, CutRefusal::CheckOpen) };
+		assert!(!give_back_allowed(&blocked_with_figures));
+		let nothing = OpenStableCut { give_back_sats: 0, give_back_usd: 0.0, ..open_cut(4_117) };
+		assert!(confirm_allowed(&nothing) && !give_back_allowed(&nothing));
+		assert_eq!(give_back_refusal(&nothing).as_deref(), Some(NOTHING_TO_GIVE_BACK));
+		assert_eq!(cut_state(&nothing), ("Can only be confirmed", "warning"));
+		// The list's two sentences for a failed read are one sentence each, and neither claims a review was tried.
+		assert_eq!(LIST_FAILED_REVIEW, "The LSP could not read what a review of this cut needs, so the cut cannot be reviewed right now.");
+		assert_eq!(LIST_FAILED_GIVE_BACK, "The LSP could not read what a give-back of this cut needs, so nothing can be given back right now.");
+		assert_eq!(cut_refusal_text(CutRefusal::Failed.daemon_words()), CutRefusal::Failed.sentence(), "a refused review still says nothing was changed");
+	}
+
+	#[test]
+	fn a_give_back_preview_says_whether_it_is_the_whole_cut_or_part_of_it() {
+		assert_eq!(give_back_preview(&open_cut(4_117)).as_deref(), Some("Giving it back now returns the whole cut: 100,000 sats ($100.00)."));
+		// The user's own balance covers only part of it.
+		let part = OpenStableCut { give_back_sats: 40_000, give_back_usd: 40.0, ..open_cut(4_117) };
+		assert_eq!(
+			give_back_preview(&part).as_deref(),
+			Some("Giving it back now returns 40,000 sats ($40.00). That is part of the cut, which took 100,000 sats ($100.00). What is left out is not given back later: a cut is reviewed only once.")
+		);
+		// At a higher price every dollar the cut took comes back on fewer sats: that is the whole amount, not a part.
+		let dearer = OpenStableCut { give_back_sats: 80_000, give_back_usd: 100.0, ..open_cut(4_117) };
+		assert_eq!(give_back_preview(&dearer).as_deref(), Some("Giving it back now returns the whole $100.00 the cut took, on 80,000 sats at today's BTC price."));
+		// So it is for a cut that emptied the target: its dollars stopped at the target while its sats ran past it.
+		let emptied = OpenStableCut { usd_deducted: 50.0, expected_usd_after: 0.0, backing_sats_after: 0, give_back_sats: 50_000, give_back_usd: 50.0, ..open_cut(4_118) };
+		assert_eq!(give_back_preview(&emptied).as_deref(), Some("Giving it back now returns the whole $50.00 the cut took, on 50,000 sats at today's BTC price."));
+		// At a lower price every sat comes back for fewer dollars: that is a part.
+		let cheaper = OpenStableCut { give_back_sats: 100_000, give_back_usd: 80.0, ..open_cut(4_117) };
+		assert!(give_back_preview(&cheaper).unwrap().starts_with("Giving it back now returns 100,000 sats ($80.00). That is part of the cut, which took 100,000 sats ($100.00)."));
+		// A cent short in dollars is a part, whatever the sats; less than a cent short is the whole, as dollars are shown to the cent.
+		let a_cent_short = OpenStableCut { give_back_sats: 80_000, give_back_usd: 99.99, ..open_cut(4_117) };
+		assert!(give_back_preview(&a_cent_short).unwrap().starts_with("Giving it back now returns 80,000 sats ($99.99). That is part of the cut, which took 100,000 sats ($100.00)."));
+		let rounded = OpenStableCut { give_back_usd: 99.999_78, ..open_cut(4_117) };
+		assert_eq!(give_back_preview(&rounded).as_deref(), Some("Giving it back now returns the whole cut: 100,000 sats ($100.00)."));
+		let rounded_on_fewer = OpenStableCut { give_back_sats: 80_000, give_back_usd: 99.999_78, ..open_cut(4_117) };
+		assert_eq!(give_back_preview(&rounded_on_fewer).as_deref(), Some("Giving it back now returns the whole $100.00 the cut took, on 80,000 sats at today's BTC price."));
+		// Nothing is previewed for a give-back the list did not allow.
+		for refused in [confirm_only_cut(4_117, CutRefusal::NotCovered), blocked_cut(4_117, CutRefusal::CheckOpen)] {
+			assert_eq!(give_back_preview(&refused), None);
+		}
+	}
+
+	#[test]
+	fn a_listed_cut_says_when_what_it_took_at_which_price_and_what_it_left() {
+		let listed = open_cut(4_117);
+		assert_eq!(cut_when(&listed), local_datetime((CUT_AT_MS / 1000) as u64));
+		assert_eq!(cut_taken_line(&listed), "Took 100,000 sats ($100.00) at a BTC price of $100,000.00");
+		assert_eq!(cut_left_line(&listed), "Left a target of $900.00 on 900,000 sats of backing");
+	}
+
+	#[test]
+	fn a_cut_that_took_the_whole_target_shows_the_exact_price_its_row_stored() {
+		// The cut took the last $512.37 of the target with all 600,000 sats at $93,500; its dollars over its sats would say $85,395.
+		let emptied = OpenStableCut { sats_deducted: 600_000, usd_deducted: 512.37, price_at_cut: 93_500.0, expected_usd_after: 0.0, backing_sats_after: 0, ..open_cut(4_118) };
+		assert_eq!(cut_price_text(&emptied).as_deref(), Some("$93,500.00"));
+		assert_eq!(cut_taken_line(&emptied), "Took 600,000 sats ($512.37) at a BTC price of $93,500.00");
+		assert_eq!(cut_left_line(&emptied), "Left a target of $0.00 on 0 sats of backing");
+	}
+
+	#[test]
+	fn a_cut_whose_row_stored_no_price_says_so_and_never_shows_a_price_of_zero() {
+		// The list sends 0 for a row without a price; no other figure that is no price reads as one either.
+		for no_price in [0.0, -93_500.0, f64::NAN, f64::INFINITY] {
+			let priceless = OpenStableCut { price_at_cut: no_price, ..open_cut(4_119) };
+			assert_eq!(cut_price_text(&priceless), None, "{no_price}");
+			assert_eq!(cut_price_shown(&priceless), "Not recorded", "{no_price}");
+			assert_eq!(cut_taken_line(&priceless), "Took 100,000 sats ($100.00); the BTC price was not recorded", "{no_price}");
+		}
+		assert_eq!(cut_price_shown(&open_cut(4_117)), "$100,000.00");
+	}
+
+	#[test]
+	fn the_result_reads_from_the_figures_the_daemon_answered() {
+		let given_back = CutReviewResult { choice: CutChoice::NotASpend, given_back_sats: 79_950, given_back_usd: 99.94, new_expected_usd: 999.94, new_backing_sats: 979_950 };
+		assert_eq!(cut_result_text(&given_back), "Cut given back: 79,950 sats ($99.94). The target is now $999.94 and the backing 979,950 sats.");
+		let confirmed = CutReviewResult { choice: CutChoice::Spend, given_back_sats: 0, given_back_usd: 0.0, new_expected_usd: 900.0, new_backing_sats: 900_000 };
+		assert_eq!(cut_result_text(&confirmed), "Cut confirmed as the user's spend. The target stays at $900.00 and the backing at 900,000 sats.");
 	}
 }
