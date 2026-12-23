@@ -376,6 +376,11 @@ pub fn normalize_trade_expected_usd(expected_usd: f64) -> f64 {
     }
 }
 
+/// Whether `usd` is at least the one cent under which a stable target is treated as none.
+pub fn at_least_one_cent(usd: f64) -> bool {
+    usd.is_finite() && normalize_trade_expected_usd(usd) > 0.0
+}
+
 /// Apply only the change in the stable target at this peer's local price.
 ///
 /// Repricing the complete target would erase stability drift accumulated before the trade. A full
@@ -1158,6 +1163,22 @@ pub fn check_stability(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn at_least_one_cent_is_whatever_a_trade_does_not_read_as_no_target() {
+        for usd in [0.01, 0.010000000000000009, 0.02, 512.37] {
+            assert!(at_least_one_cent(usd), "{usd}");
+            assert_eq!(normalize_trade_expected_usd(usd), usd);
+        }
+        for usd in [0.0, 0.009, 0.009999999999990905] {
+            assert!(!at_least_one_cent(usd), "{usd}");
+            assert_eq!(normalize_trade_expected_usd(usd), 0.0);
+        }
+        // What is no amount at all is not one cent either.
+        for usd in [-0.01, -512.37, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!at_least_one_cent(usd), "{usd}");
+        }
+    }
 
     #[test]
     fn missing_future_or_old_lightning_sync_blocks_stability_send() {

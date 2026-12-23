@@ -336,6 +336,10 @@ mod tests {
         let confirm_only = open_cut_to_proto(open(0, 0.0, Some(CutRefusal::TradeAfterCut), None));
         assert!(confirm_only.confirm_only);
         assert_eq!((confirm_only.confirm_only_reason.as_str(), confirm_only.blocked_reason.as_str()), (CutRefusal::TradeAfterCut.status(), ""));
+        // A give-back of under one cent is listed as none, with the reason in the daemon's own words.
+        let under_one_cent = open_cut_to_proto(open(0, 0.0, Some(CutRefusal::NotCovered), None));
+        assert_eq!((under_one_cent.confirm_only, under_one_cent.give_back_sats, under_one_cent.give_back_usd), (true, 0, 0.0));
+        assert_eq!(under_one_cent.confirm_only_reason, "Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back");
         let blocked = open_cut_to_proto(open(0, 0.0, Some(CutRefusal::CheckOpen), Some(CutRefusal::CheckOpen)));
         assert!(!blocked.confirm_only, "neither answer is taken, so it is not confirm-only");
         assert_eq!((blocked.confirm_only_reason.as_str(), blocked.blocked_reason.as_str()), ("", CutRefusal::CheckOpen.status()));

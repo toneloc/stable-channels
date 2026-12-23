@@ -921,7 +921,7 @@ impl CutRefusal {
             Self::TradeAfterCut => "A trade was accepted on this channel after the cut, so the cut can only be confirmed",
             Self::EditAfterCut => "The channel was edited after the cut, so the cut can only be confirmed",
             Self::TopUpPending => "A stability payment to this channel is not settled yet, so nothing is given back until it is; the cut can still be confirmed",
-            Self::NotCovered => "The user's balance holds no sats outside the stable part, so nothing can be given back now",
+            Self::NotCovered => "Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back",
             Self::BooksChanged => "The channel's saved books are not the ones this review read; retry the review",
             Self::Failed => "The review could not be read or saved; nothing was changed",
         }
@@ -2211,7 +2211,7 @@ impl StableChannelManager {
         Ok(CutChannel { index, uid, row })
     }
 
-    /// What "not a spend" would give back right now, or why it would be refused: the target was set again since the cut, a top-up is not settled, the node cannot be read, it lists no inbound capacity and so hides the balance under the channel reserve, or the user's balance holds nothing of its own outside stable.
+    /// What "not a spend" would give back right now, or why it would be refused: the target was set again since the cut, a top-up is not settled, the node cannot be read, it lists no inbound capacity and so hides the balance under the channel reserve, or under one cent of the cut can come from the user's own balance outside stable.
     fn give_back_now(&self, cut: &stable_channels::db::OpenStableCut, channel: &CutChannel, listed: Option<&[Channel]>, btc_price: f64) -> Result<CutGiveBack, CutRefusal> {
         let listed_channel = listed.and_then(|channels| channels.iter().find(|c| parse_user_channel_id(&c.user_channel_id) == Some(channel.uid)));
         // Every id the channel's rows may be filed under: its own, the cut's, the saved row's and the node's.
@@ -2258,7 +2258,8 @@ impl StableChannelManager {
         }
         let (lsp_sats, live_sats) = channel_peer_balances(c);
         let (sats, usd) = cut_give_back(cut, live_sats.saturating_sub(released_sats), channel.row.backing_sats, channel.row.expected_usd, btc_price);
-        if sats == 0 {
+        // A wallet reads a target of under one cent as none, so a give-back worth less, or of no sats, is not made and the cut stays open.
+        if !stable_channels::stable::at_least_one_cent(usd) {
             return Err(CutRefusal::NotCovered);
         }
         Ok(CutGiveBack { sats, usd, lsp_sats, live_sats })
@@ -3950,11 +3951,11 @@ impl StableChannelManager {
                         self.spend_debounce.remove(&uid);
                     }
                     if let Some(usd_deducted) = usd_deducted {
-                        // The cut's row is written in the save's own transaction and marked for an operator's review.
+                        // The cut's row is written in the save's own transaction; one that took a cent or more of target is marked for an operator's review.
                         let data = serde_json::json!({
                             "channel_id": c.channel_id, "user_channel_id": uid.to_string(),
                             "their_sats": their_sats, "received_msat": received_msat, "usd_deducted": usd_deducted,
-                            "sats_deducted": sc.backing_sats.saturating_sub(proposed.backing_sats), "reviewable": true,
+                            "sats_deducted": sc.backing_sats.saturating_sub(proposed.backing_sats), "reviewable": stable_channels::stable::at_least_one_cent(usd_deducted),
                             "btc_price": btc_price,
                             "new_expected_usd": proposed.expected_usd.0,
                             "new_backing_sats": proposed.backing_sats,
@@ -22881,6 +22882,11 @@ pub(crate) mod tests {
                 self.mgr.db.open_stable_cuts().unwrap()
             }
 
+            /// The ledger id of every row a balance-check cut wrote, open for review or not.
+            fn cut_row_ids(&self) -> Vec<i64> {
+                self.column("SELECT CAST(id AS TEXT) FROM ledger_events WHERE event_type = 'BACKSTOP_STABLE_DEDUCTED' ORDER BY id").iter().map(|id| id.parse().unwrap()).collect()
+            }
+
             async fn listed_cuts(&self) -> Vec<OpenCutNow> {
                 self.mgr.open_stable_cuts_now(&self.fake, self.price).await.unwrap()
             }
@@ -23043,6 +23049,10 @@ pub(crate) mod tests {
                     assert_eq!(row["new_backing_sats"].as_u64().unwrap() - row["old_backing_sats"].as_u64().unwrap(), sats, "{row}");
                     assert!((row["new_expected_usd"].as_f64().unwrap() - row["old_expected_usd"].as_f64().unwrap() - usd).abs() < 1e-6, "{row}");
                     assert!(row["choice"] == "not_a_spend" || (sats == 0 && usd == 0.0), "{row}");
+                    assert!(row["choice"] == "spend" || usd >= 0.01, "{row} gives back under one cent");
+                }
+                for cut in self.cuts() {
+                    assert!(cut.usd_deducted >= 0.01, "{cut:?} took under one cent and is open for review");
                 }
             }
         }
@@ -23625,6 +23635,165 @@ pub(crate) mod tests {
             assert_pays_no_more(&pays_before, &rig.next_tick_pays().await, "a channel emptied at par");
         }
 
+        /// The $1,000 channel bought at $100k once BTC is at $125k and a 900,000-sat payment was cut: no target is left, and the user's last 100,000 sats are the backing.
+        async fn rig_whose_target_a_cut_took_whole() -> (Rig, i64) {
+            let mut rig = Rig::new(vec![Chan::new(CHAN_A, UID_A, 2_000_000, 1_000_000)], 100_000.0);
+            rig.make_stable(CHAN_A, 1_000.0).await;
+            rig.price = 125_000.0;
+            rig.hold(UID_A, 900_000, false);
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 0.0, 100_000, 0);
+            let cuts = rig.cuts();
+            assert_eq!(cuts.len(), 1);
+            assert!(cuts[0].sats_deducted == 900_000 && close(cuts[0].usd_deducted, 1_000.0), "{:?}", cuts[0]);
+            // The payment settles: its sats are spent for good.
+            rig.chan(UID_A).held.clear();
+            rig.show();
+            (rig, cuts[0].id)
+        }
+
+        #[tokio::test]
+        async fn a_dip_after_the_target_is_gone_is_recorded_with_its_figures_and_is_no_cut_to_review() {
+            let _guard = guard();
+            let (mut rig, first) = rig_whose_target_a_cut_took_whole().await;
+            let syncs = rig.syncs().len();
+            // The user spends 40,000 of the 100,000 sats left, and the node reports no forward for it.
+            rig.spend(UID_A, 40_000, false).await;
+            rig.ticks(2).await;
+            // The balance check does all it did before: the books follow the balance and the wallet is told.
+            assert_saved(&rig, UID_A, 0.0, 60_000, 0);
+            let published = rig.syncs();
+            assert_eq!((published.len(), published.last()), (syncs + 1, Some(&(CHAN_A.to_owned(), 0.0, 60_000))));
+            let rows = rig.details("BACKSTOP_STABLE_DEDUCTED");
+            assert_eq!(rows.len(), 2, "the dip has a row of its own");
+            let dip = &rows[1];
+            assert_eq!((dip["channel_id"].as_str(), dip["user_channel_id"].as_str()), (Some(CHAN_A), Some(UID_A.to_string().as_str())));
+            assert_eq!((dip["their_sats"].as_u64(), dip["received_msat"].as_u64(), dip["sats_deducted"].as_u64(), dip["usd_deducted"].as_f64()), (Some(60_000), Some(0), Some(40_000), Some(0.0)));
+            assert_eq!((dip["btc_price"].as_f64(), dip["new_expected_usd"].as_f64(), dip["new_backing_sats"].as_u64()), (Some(125_000.0), Some(0.0), Some(60_000)));
+            assert_eq!(dip["reviewable"].as_bool(), Some(false), "a cut that took no dollars is not marked for review");
+            // Only the cut that took the target waits for a review.
+            let dip_id = rig.cut_row_ids()[1];
+            let open_ids = |rig: &Rig| rig.cuts().iter().map(|cut| cut.id).collect::<Vec<_>>();
+            assert_eq!(open_ids(&rig), [first]);
+            assert_eq!(rig.listed_cuts().await.iter().map(|entry| entry.cut.id).collect::<Vec<_>>(), [first]);
+            // A build that marked every cut left such rows marked, and they are not open either.
+            for marked_by_an_earlier_build in [false, true] {
+                if marked_by_an_earlier_build {
+                    rig.conn.execute("UPDATE ledger_events SET detail_json = json_set(detail_json, '$.reviewable', json('true')) WHERE id = ?1", [dip_id]).unwrap();
+                    assert_eq!(rig.details("BACKSTOP_STABLE_DEDUCTED")[1]["reviewable"].as_bool(), Some(true));
+                }
+                let before = rig.snapshot();
+                for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                    assert_eq!(rig.review(dip_id, choice).await.refusal, Some(CutRefusal::NotOpen), "{choice:?}, marked: {marked_by_an_earlier_build}");
+                }
+                assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+                assert_eq!(open_ids(&rig), [first]);
+                assert_eq!(rig.listed_cuts().await.iter().map(|entry| entry.cut.id).collect::<Vec<_>>(), [first]);
+            }
+            assert!(rig.review(first, CutChoice::Spend).await.ok(), "the cut that took the target is reviewed as before");
+        }
+
+        #[tokio::test]
+        async fn a_dip_that_took_no_dollars_and_was_saved_by_the_retry_is_no_cut_to_review_either() {
+            let _guard = guard();
+            let (mut rig, first) = rig_whose_target_a_cut_took_whole().await;
+            rig.spend(UID_A, 40_000, false).await;
+            rig.tick().await;
+            rig.conn
+                .execute_batch(
+                    "CREATE TRIGGER reject_cut_row BEFORE INSERT ON ledger_events
+                     WHEN NEW.event_type = 'BACKSTOP_STABLE_DEDUCTED'
+                     BEGIN SELECT RAISE(ABORT, 'forced ledger failure'); END;",
+                )
+                .unwrap();
+            rig.tick().await;
+            assert_eq!(rig.saved(UID_A), (0.0, 100_000, 0), "the books are not moved without the row");
+            assert!(rig.mgr.pending_book_updates.contains_key(&UID_A), "the correction waits to be saved");
+            rig.conn.execute_batch("DROP TRIGGER reject_cut_row").unwrap();
+            rig.tick().await;
+            assert_saved(&rig, UID_A, 0.0, 60_000, 0);
+            let rows = rig.details("BACKSTOP_STABLE_DEDUCTED");
+            assert_eq!(rows.len(), 2, "the retry writes the row once");
+            assert_eq!((rows[1]["sats_deducted"].as_u64(), rows[1]["usd_deducted"].as_f64(), rows[1]["new_backing_sats"].as_u64(), rows[1]["reviewable"].as_bool()), (Some(40_000), Some(0.0), Some(60_000), Some(false)));
+            assert_eq!(rig.cuts().iter().map(|cut| cut.id).collect::<Vec<_>>(), [first]);
+            assert_eq!(rig.review(rig.cut_row_ids()[1], CutChoice::Spend).await.refusal, Some(CutRefusal::NotOpen));
+        }
+
+        #[tokio::test]
+        async fn a_cut_of_one_cent_waits_for_a_review_and_one_of_less_does_not() {
+            let _guard = guard();
+            // $100 on 100,000 sats at $100k with 900,000 sats outside it: a payment of 900,010 sats takes ten sats of the backing, one cent.
+            let mut rig = Rig::new(vec![Chan::new(CHAN_A, UID_A, 2_000_000, 1_000_000)], 100_000.0);
+            rig.make_stable(CHAN_A, 100.0).await;
+            assert_eq!(rig.saved(UID_A), (100.0, 100_000, 900_000));
+            rig.hold(UID_A, 900_010, false);
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 99.99, 99_990, 0);
+            let cuts = rig.cuts();
+            assert_eq!(cuts.len(), 1, "a cut of one cent is open for review");
+            assert!(cuts[0].sats_deducted == 10 && close(cuts[0].usd_deducted, 0.01), "{:?}", cuts[0]);
+            assert_eq!(rig.details("BACKSTOP_STABLE_DEDUCTED")[0]["reviewable"].as_bool(), Some(true));
+            // Nine sats more go out the same way: nine tenths of a cent.
+            rig.hold(UID_A, 9, false);
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 99.981, 99_981, 0);
+            let rows = rig.details("BACKSTOP_STABLE_DEDUCTED");
+            assert_eq!((rows.len(), rows[1]["sats_deducted"].as_u64(), rows[1]["new_backing_sats"].as_u64(), rows[1]["reviewable"].as_bool()), (2, Some(9), Some(99_981), Some(false)));
+            assert!(close(rows[1]["usd_deducted"].as_f64().unwrap(), 0.009) && close(rows[1]["new_expected_usd"].as_f64().unwrap(), 99.981), "{}", rows[1]);
+            assert_eq!(rig.cuts(), cuts, "only the cut of one cent is open");
+            // Both payments fail back, and the one cent is given back: no less than that ever is.
+            rig.fail_back(UID_A);
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, None, 10, 0.01));
+            assert_given_back(&rig.review(cuts[0].id, CutChoice::NotASpend).await, 10, 0.01);
+            assert_saved(&rig, UID_A, 99.991, 99_991, 900_009);
+        }
+
+        #[tokio::test]
+        async fn a_give_back_worth_under_one_cent_is_refused_and_the_cut_stays_open_until_more_sats_are_back() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut().await;
+            // Nine sats reach the user while the payment is still out: at $100,000 they are nine tenths of a cent.
+            rig.chan(UID_A).user_msat += 9_000;
+            rig.show();
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, Some(CutRefusal::NotCovered), 0, 0.0), "the list offers no give-back of a fraction of a cent");
+            let before = rig.snapshot();
+            let outcome = rig.review(cut, CutChoice::NotASpend).await;
+            assert_eq!((outcome.refusal, outcome.status.as_str()), (Some(CutRefusal::NotCovered), "Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back"));
+            assert_eq!((outcome.given_back_sats, outcome.given_back_usd), (0, 0.0));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert!(rig.details("STABLE_CUT_REVIEWED").is_empty(), "nothing is stored");
+            assert_eq!(rig.cuts().iter().map(|open| open.id).collect::<Vec<_>>(), [cut], "the cut is still open");
+            // The payment fails back, and the same cut is given back whole.
+            rig.fail_back(UID_A);
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 100.0);
+            assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 9);
+        }
+
+        #[tokio::test]
+        async fn onto_a_target_a_cut_emptied_one_cent_is_given_back_and_less_is_not() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_emptied_by_a_cut(100_000.0).await;
+            assert_saved(&rig, UID_A, 0.0, 0, 0);
+            // The user has spent all but nine sats since: given back, they would leave a target that no wallet reads as one.
+            rig.spend(UID_A, 999_991, false).await;
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, Some(CutRefusal::NotCovered), 0, 0.0));
+            let before = rig.snapshot();
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::NotCovered));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert_saved(&rig, UID_A, 0.0, 0, 0);
+            // One sat more makes ten, one cent at $100,000: the least that is given back.
+            rig.chan(UID_A).user_msat += 1_000;
+            rig.show();
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, None, 10, 0.01));
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 10, 0.01);
+            assert_saved(&rig, UID_A, 0.01, 10, 0);
+            assert!(rig.cuts().is_empty(), "the cut is closed");
+        }
+
         #[tokio::test]
         async fn a_cut_that_left_a_target_on_no_backing_is_not_given_back_while_the_tick_counts_the_whole_balance_as_stable() {
             let _guard = guard();
@@ -23682,6 +23851,9 @@ pub(crate) mod tests {
             let before = rig.snapshot();
             let outcome = rig.review(cut, CutChoice::NotASpend).await;
             assert_eq!((outcome.refusal, outcome.given_back_sats), (Some(CutRefusal::NotCovered), 0), "{}", outcome.status);
+            // The list's reason and the refusal are worded as any give-back of under one cent is: nothing can come out of a balance the node does not show.
+            let under_one_cent = "Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back";
+            assert_eq!((entry.give_back_refusal.map(CutRefusal::status), outcome.status.as_str()), (Some(under_one_cent), under_one_cent));
             assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
             assert_eq!(rig.cuts().iter().map(|open| open.id).collect::<Vec<_>>(), [cut], "the cut stays open");
         }
@@ -24037,6 +24209,10 @@ pub(crate) mod tests {
             top_ups_compared: usize,
             /// Give-backs made while the feed's price changed between the start of the review and the node's answer.
             given_back_as_the_price_changed: usize,
+            /// Cut rows that took under one cent, which are never open for review.
+            cuts_under_one_cent: usize,
+            /// Give-backs refused although sats were on hand for them, because those were worth under one cent.
+            refused_under_one_cent: usize,
             /// Give-backs refused only because the node listed no inbound capacity: its figure for the balance, the reserve, would have covered one.
             refused_for_a_hidden_reserve: usize,
             /// Those of them that would have left backing above the sats the user really holds.
@@ -24096,6 +24272,17 @@ pub(crate) mod tests {
                 self.rig.show();
                 let funding = format!("{}:{}", self.rng.hex_id(), self.rng.below(2));
                 self.rig.mgr.handle_channel_ready(CHAN_B.to_owned(), UID_B.to_string(), Some(funding), &self.rig.fake, self.rig.price).await;
+            }
+
+            /// Sats a give-back of `cut` would take at `price` were there no floor of one cent: none while the node lists no inbound capacity, where the hidden reserve is what refuses it.
+            fn sats_on_hand_for(&self, cut: &OpenStableCut, price: f64) -> u64 {
+                let Some(chan) = self.rig.chans.iter().find(|chan| chan.uid.to_string() == cut.user_channel_id) else { return 0 };
+                if chan.listed().inbound_capacity_msat == 0 {
+                    return 0;
+                }
+                let (target, backing, _) = self.rig.saved(chan.uid);
+                let released = self.rig.mgr.db.released_top_up_sats(&[cut.user_channel_id.as_str(), cut.channel_id.as_str(), chan.id]).unwrap();
+                cut_give_back(cut, chan.user_sats().saturating_sub(released), backing, target, price).0
             }
 
             fn pick_channel(&mut self) -> Option<usize> {
@@ -24404,10 +24591,11 @@ pub(crate) mod tests {
                 }
                 let (target, backing, _) = self.rig.saved(chan.uid);
                 let released = self.rig.mgr.db.released_top_up_sats(&[cut.user_channel_id.as_str(), chan.id]).unwrap();
-                // What the same arithmetic gives back from the reserve, the node's only figure for a balance at or under it.
-                let (sats, _) = cut_give_back(cut, chan.reserve_sats.saturating_sub(released), backing, target, price);
-                tally.refused_for_a_hidden_reserve += usize::from(sats > 0);
-                tally.refused_above_the_real_balance += usize::from(sats > 0 && backing + sats > chan.user_sats());
+                // What the same arithmetic gives back from the reserve, the node's only figure for a balance at or under it: a give-back only if it is worth one cent or more.
+                let (sats, usd) = cut_give_back(cut, chan.reserve_sats.saturating_sub(released), backing, target, price);
+                let given = stable_channels::stable::at_least_one_cent(usd);
+                tally.refused_for_a_hidden_reserve += usize::from(given);
+                tally.refused_above_the_real_balance += usize::from(given && backing + sats > chan.user_sats());
             }
 
             /// An operator edits the channel: a new target, no target, or only a note.
@@ -24474,6 +24662,14 @@ pub(crate) mod tests {
             async fn review_cut(&mut self, cut: OpenStableCut, choice: CutChoice, tally: &mut Tally) {
                 let seed = self.seed;
                 let context = format!("seed {seed}, cut {} on {}, {choice:?}", cut.id, cut.channel_id);
+                // Now and then a few sats have just reached the user: on a balance with nothing outside the stable part they are worth under one cent.
+                let few_sats = self.rng.between(1, 8);
+                if self.rng.chance(12) {
+                    if let Some(chan) = self.rig.chans.iter_mut().find(|chan| chan.uid.to_string() == cut.user_channel_id && chan.lsp_msat() >= few_sats * 1000) {
+                        chan.user_msat += few_sats * 1000;
+                        self.rig.show();
+                    }
+                }
                 // The price has often moved since the last tick, so a top-up may be due as the review is made.
                 if self.rng.chance(60) {
                     self.move_price();
@@ -24512,6 +24708,7 @@ pub(crate) mod tests {
                         assert_eq!(outcome.refusal, Some(refusal), "{context}: {}", outcome.status);
                         assert_eq!(after, before, "{context}: a refused review changed something");
                         *tally.refused.entry(format!("{refusal:?}")).or_default() += 1;
+                        tally.refused_under_one_cent += usize::from(refusal == CutRefusal::NotCovered && self.sats_on_hand_for(&cut, price) > 0);
                         if choice == CutChoice::NotASpend && refusal == CutRefusal::NotCovered {
                             self.note_a_hidden_reserve(&cut, price, tally);
                         }
@@ -24564,7 +24761,14 @@ pub(crate) mod tests {
             }
             sequence.end_under_the_reserve(tally).await;
             sequence.rig.check_reviews(&sequence.reviewed);
-            tally.cuts += sequence.rig.details("BACKSTOP_STABLE_DEDUCTED").len();
+            let rows = sequence.rig.details("BACKSTOP_STABLE_DEDUCTED");
+            for row in &rows {
+                // Every cut has its row; only one that took a cent or more is marked for review.
+                let under_one_cent = row["usd_deducted"].as_f64().unwrap() < 0.01;
+                assert_eq!(row["reviewable"].as_bool(), Some(!under_one_cent), "seed {seed}: {row}");
+                tally.cuts_under_one_cent += usize::from(under_one_cent);
+            }
+            tally.cuts += rows.len();
         }
 
         const SEQUENCE_STEPS: usize = 150;
@@ -24583,14 +24787,15 @@ pub(crate) mod tests {
                 review_sequence(seed, SEQUENCE_STEPS, &mut tally).await;
             }
             eprintln!(
-                "cut review: {sequences} sequences of {SEQUENCE_STEPS} steps from seed {first_seed} in {:?}: {} steps, {} cuts, {} given back ({} in part), {} confirmed, {} replays, refused {:?}, {} of {} trades accepted, top-ups due before a give-back {} and after {}, wakes due before {}, {} given back as the price changed, {} give-backs refused for a hidden reserve ({} of them above the real balance)",
+                "cut review: {sequences} sequences of {SEQUENCE_STEPS} steps from seed {first_seed} in {:?}: {} steps, {} cuts, {} given back ({} in part), {} confirmed, {} replays, refused {:?}, {} of {} trades accepted, top-ups due before a give-back {} and after {}, wakes due before {}, {} given back as the price changed, {} cuts under one cent, {} give-backs refused under one cent, {} give-backs refused for a hidden reserve ({} of them above the real balance)",
                 started.elapsed(), tally.steps, tally.cuts, tally.given_back, tally.given_back_in_part, tally.confirmed, tally.replays, tally.refused, tally.trades_accepted, tally.trades,
-                tally.top_ups_due_before, tally.top_ups_compared, tally.wakes_due_before, tally.given_back_as_the_price_changed,
+                tally.top_ups_due_before, tally.top_ups_compared, tally.wakes_due_before, tally.given_back_as_the_price_changed, tally.cuts_under_one_cent, tally.refused_under_one_cent,
                 tally.refused_for_a_hidden_reserve, tally.refused_above_the_real_balance,
             );
             // A batch that never cut, gave back, confirmed, refused or replayed proved nothing.
             assert!(tally.cuts > 0 && tally.given_back > 0 && tally.given_back_in_part > 0 && tally.confirmed > 0 && tally.replays > 0 && tally.refused.len() >= 5, "{tally:?}");
             assert!(tally.trades_accepted > 0 && tally.top_ups_compared > 0 && tally.refused.contains_key("TopUpPending") && tally.given_back_as_the_price_changed > 0, "{tally:?}");
+            assert!(tally.cuts_under_one_cent > 0 && tally.refused_under_one_cent > 0, "{tally:?}");
             // Nor did one that never refused a give-back the node's reserve figure would have carried above the user's real balance.
             assert!(tally.refused_above_the_real_balance > 0, "{tally:?}");
         }
