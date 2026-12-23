@@ -94,6 +94,7 @@ pub fn Icon(name: &'static str, #[props(default = 18)] size: u32) -> Element {
 			path { d: "M12 5v14" }
 			path { d: "M5 12h14" }
 		},
+		"stop" => rsx! { rect { x: "6", y: "6", width: "12", height: "12", rx: "2", fill: "currentColor" } },
 		"arrow-up" => rsx! {
 			path { d: "M12 19V5" }
 			path { d: "m5 12 7-7 7 7" }
@@ -214,6 +215,7 @@ pub fn Icon(name: &'static str, #[props(default = 18)] size: u32) -> Element {
 			path { d: "m20 22-5-5" }
 		},
 		"activity" => rsx! { path { d: "M22 12h-4l-3 9L9 3l-3 9H2" } },
+		"message" => rsx! { path { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" } },
 		"csv" => rsx! {
 			path { d: "M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5z" }
 			path { d: "M14 2v6h6" }

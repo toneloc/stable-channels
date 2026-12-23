@@ -120,6 +120,11 @@ fn clear_data(ctx: AppCtx) {
 	// A Release ticked for one session's call must not carry over to the next.
 	let mut view = ctx.view;
 	view.write().close_release();
+	// A new chat, not a reset: a reply still on its way from this session must not land in the next.
+	#[cfg(feature = "native")]
+	crate::agent::stop();
+	let mut chat = ctx.assistant;
+	chat.write().new_chat();
 }
 
 /// The daemon refused the token: drop the session and land on Settings with its reason.

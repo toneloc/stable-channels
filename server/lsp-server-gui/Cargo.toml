@@ -5,7 +5,7 @@ edition = "2021"
 
 [features]
 default = ["native"]
-native = ["dioxus/desktop", "tokio", "rfd", "arboard", "dirs", "tracing-subscriber", "rustls"]
+native = ["dioxus/desktop", "tokio", "rfd", "arboard", "dirs", "tracing-subscriber", "rustls", "axum", "reqwest", "hyper", "hyper-util", "http-body-util", "keyring"]
 web = ["dioxus/web", "dioxus/logger", "wasm-bindgen", "wasm-bindgen-futures", "web-sys", "js-sys"]
 
 [dependencies]
@@ -21,7 +21,19 @@ hex = { package = "hex-conservative", version = "0.2", default-features = false,
 bytes = "1.4.0"
 
 # Native-only dependencies
-tokio = { version = "1.38.0", features = ["rt-multi-thread", "sync", "time"], optional = true }
+tokio = { version = "1.38.0", features = ["rt-multi-thread", "sync", "time", "process", "io-util", "net", "macros"], optional = true }
+# Serves the assistant's tools to a local CLI agent over MCP; already in Cargo.lock through the daemon.
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1"], optional = true }
+# The assistant's Ollama and endpoint requests; already in Cargo.lock through sc-rest-client, with the same features.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"], optional = true }
+# Model servers on this computer are asked over a connection the assistant opens itself, so it can check who answers before sending.
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+# The MCP secret and temp folder names; the wasm target below adds browser entropy.
+getrandom = "0.2"
+# The assistant's API keys, in the OS keychain (macOS Keychain, Windows Credential Manager, Secret Service).
+keyring = { version = "4.2", optional = true }
 # xdg-portal instead of gtk3: wry already drives GTK on the main thread.
 rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "tokio"] }
 arboard = { version = "3", optional = true, default-features = false }

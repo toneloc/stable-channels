@@ -30,6 +30,7 @@ pub enum ConnectionStatus {
 pub enum ActiveTab {
 	#[default]
 	Overview,
+	Assistant,
 	NodeInfo,
 	Balances,
 	Revenue,
@@ -51,7 +52,7 @@ pub enum ActiveTab {
 impl ActiveTab {
 	/// Sidebar groups in display order.
 	pub const GROUPS: [(&'static str, &'static [ActiveTab]); 5] = [
-		("Overview", &[ActiveTab::Overview, ActiveTab::NodeInfo, ActiveTab::Balances, ActiveTab::Revenue]),
+		("Overview", &[ActiveTab::Overview, ActiveTab::Assistant, ActiveTab::NodeInfo, ActiveTab::Balances, ActiveTab::Revenue]),
 		(
 			"Lightning",
 			&[
@@ -71,6 +72,7 @@ impl ActiveTab {
 	pub fn label(self) -> &'static str {
 		match self {
 			ActiveTab::Overview => "Overview",
+			ActiveTab::Assistant => "Assistant",
 			ActiveTab::NodeInfo => "Node info",
 			ActiveTab::Balances => "Balances",
 			ActiveTab::Revenue => "Revenue",
@@ -105,6 +107,7 @@ impl ActiveTab {
 	pub fn subtitle(self) -> &'static str {
 		match self {
 			ActiveTab::Overview => "What needs attention right now",
+			ActiveTab::Assistant => "Ask about the node in plain words",
 			ActiveTab::NodeInfo => "Identity, chain source and sync status of the LSP node",
 			ActiveTab::Balances => "On-chain and Lightning funds held by the node",
 			ActiveTab::Revenue => "What the LSP earned, spent and settled for the peg",
@@ -127,6 +130,7 @@ impl ActiveTab {
 	pub fn icon(self) -> &'static str {
 		match self {
 			ActiveTab::Overview => "activity",
+			ActiveTab::Assistant => "message",
 			ActiveTab::NodeInfo => "home",
 			ActiveTab::Balances => "wallet",
 			ActiveTab::Revenue => "coins",
@@ -1120,6 +1124,8 @@ pub struct AppCtx {
 	pub status_seq: Signal<u64>,
 	/// True when a daemon config was found at startup (native only).
 	pub auto_connect: Signal<bool>,
+	/// The Assistant conversation, kept while the operator moves between pages.
+	pub assistant: Signal<crate::assistant::Chat>,
 }
 
 impl AppCtx {
@@ -1143,6 +1149,7 @@ impl AppCtx {
 			ledger_gen: Signal::new(0),
 			status_seq: Signal::new(0),
 			auto_connect: Signal::new(auto_connect),
+			assistant: Signal::new(crate::assistant::Chat::default()),
 		}
 	}
 

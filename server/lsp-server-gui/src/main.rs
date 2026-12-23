@@ -1,12 +1,28 @@
 mod actions;
+#[cfg(feature = "native")]
+mod agent;
+mod assistant;
+#[cfg(feature = "native")]
+mod codex;
 mod config;
 mod dashboard;
 mod format;
 mod health;
 mod history;
 mod ledger;
+#[cfg(feature = "native")]
+mod keychain;
+#[cfg(feature = "native")]
+mod llm;
+#[cfg(feature = "native")]
+mod mcp;
+mod models;
 mod platform;
+#[cfg(feature = "native")]
+mod setup;
 mod state;
+mod tool_views;
+mod tools;
 mod ui;
 
 // Native entry point
@@ -32,6 +48,7 @@ fn main() {
 	#[cfg(not(target_os = "macos"))]
 	let config = config.with_menu(None);
 
+	codex::wipe_on_start();
 	dioxus::LaunchBuilder::desktop().with_cfg(config).launch(ui::App);
 }
 

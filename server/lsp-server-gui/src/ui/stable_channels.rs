@@ -22,7 +22,7 @@ const HELP_NOTE: &str = "Your note for this channel. Don't put secrets here.";
 const HELP_BOOKS: &str = "How the LSP's books of the user's balance compare with the channel: Books OK when they agree, Checking while the user holds less than the books or the stable part is above them, Disagrees once a gap lasts, including money the books cannot name, and Not checked when no check has been made for half an hour, with what the last one found. The books only log; they change no payment.";
 
 /// Books with no check for this long read as not checked; the daemon writes a check's time at least every ten minutes.
-const BOOKS_STALE_AFTER_MS: i64 = 30 * 60 * 1000;
+pub const BOOKS_STALE_AFTER_MS: i64 = 30 * 60 * 1000;
 
 #[derive(Clone, PartialEq)]
 struct StableRow {
@@ -73,11 +73,16 @@ fn books_title(booked_sats: u64) -> String {
 /// What a lasting gap is, and since when.
 fn paused_line(gap_kind: Option<&str>, since_ms: Option<i64>, gap_sats: u64) -> String {
 	let since = since_ms.and_then(|ms| u64::try_from(ms / 1000).ok()).map(|secs| format!(" since {}", local_datetime(secs))).unwrap_or_default();
+	format!("Disagrees{since}: {}", gap_words(gap_kind, gap_sats))
+}
+
+/// Which way the books and the live balance differ.
+pub fn gap_words(gap_kind: Option<&str>, gap_sats: u64) -> String {
 	let gap = format_sats(gap_sats);
 	match gap_kind {
-		Some("backing") => format!("Disagrees{since}: the stable part is {gap} sats above the books"),
-		Some("surplus") => format!("Disagrees{since}: the user holds {gap} sats more than the books"),
-		_ => format!("Disagrees{since}: the user holds {gap} sats less than the books"),
+		Some("backing") => format!("the stable part is {gap} sats above the books"),
+		Some("surplus") => format!("the user holds {gap} sats more than the books"),
+		_ => format!("the user holds {gap} sats less than the books"),
 	}
 }
 
