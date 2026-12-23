@@ -280,7 +280,7 @@ pub fn Revenue() -> Element {
 			}
 		}
 		if resp.partial {
-			div { class: "card inner small", style: "margin-bottom: 12px;", "Totals for this window miss older movements. The LSP keeps a year of routing fees, the newest 50,000 movements and a capped payment scan." }
+			div { class: "card inner small", style: "margin-bottom: 12px;", "Totals for this window miss older movements. The LSP keeps a year of routing fees and payments, its newest 100,000 payments, the newest 50,000 movements and a capped payment scan." }
 		}
 		div { class: "grid-4",
 			Stat { title: "Earned", value: ctx.fmt_msat(earned), sub: if jit_msat > 0 { "Trade, routing and JIT fees" } else { "Trade and routing fees" } }
