@@ -47,7 +47,7 @@ struct ChannelSettingsView: View {
                             Text(String(localized: "label_close_tx", defaultValue: "Close Tx"))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text(String(closeTxid.prefix(8)) + "..." + String(closeTxid.suffix(8)))
+                            Text(closeTxid.abbreviatedID)
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
@@ -73,7 +73,7 @@ struct ChannelSettingsView: View {
                             Text(String(localized: "label_funding_tx", defaultValue: "Funding Tx"))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text(String(txid.prefix(8)) + "..." + String(txid.suffix(8)))
+                            Text(txid.abbreviatedID)
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
@@ -169,7 +169,7 @@ struct ChannelSettingsView: View {
                             Text(String(localized: "label_funding_tx", defaultValue: "Funding Tx"))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text(String(txid.prefix(8)) + "..." + String(txid.suffix(8)))
+                            Text(txid.abbreviatedID)
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
