@@ -131,6 +131,8 @@ fn offset_pending_top_up(conn: &Connection, user_channel_id: &str, sats: u64) ->
         return Ok(0);
     }
     let wanted = user_channel_id_value(user_channel_id);
+    // Why a row that may be this channel's could not be read, if there is one.
+    let mut in_doubt = None;
     let pending: Vec<(String, Option<String>, i64, i64)> = {
         let mut stmt = conn.prepare(
             "SELECT payment_id, user_channel_id, top_up_sats, COALESCE(top_up_offset_sats, 0) FROM settlement_payments
@@ -140,9 +142,14 @@ fn offset_pending_top_up(conn: &Connection, user_channel_id: &str, sats: u64) ->
         let mut rows = stmt.query([])?;
         let mut pending = Vec::new();
         while let Some(row) = rows.next()? {
-            // A row that cannot be read takes no offset, and fails no other row's.
-            if let Ok(read) = (|| Ok::<_, rusqlite::Error>((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))() {
-                pending.push(read);
+            match (|| Ok::<_, rusqlite::Error>((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))() {
+                Ok(top_up) => pending.push(top_up),
+                Err(error) => {
+                    let named = row.get::<_, Option<String>>(1).ok().flatten().and_then(|id| user_channel_id_value(&id));
+                    if named.is_none() || named == wanted {
+                        in_doubt = Some(error);
+                    }
+                }
             }
         }
         pending
@@ -150,6 +157,9 @@ fn offset_pending_top_up(conn: &Connection, user_channel_id: &str, sats: u64) ->
     let mut left = sats.min(i64::MAX as u64) as i64;
     for (payment_id, row_channel, top_up_sats, offset) in pending {
         let same_channel = row_channel.as_deref().is_some_and(|id| id == user_channel_id || (wanted.is_some() && user_channel_id_value(id) == wanted));
+        if same_channel && top_up_sats < 0 {
+            in_doubt = Some(rusqlite::Error::IntegralValueOutOfRange(2, top_up_sats));
+        }
         let take = left.min(top_up_sats.saturating_sub(offset));
         if !same_channel || take <= 0 {
             continue;
@@ -160,7 +170,11 @@ fn offset_pending_top_up(conn: &Connection, user_channel_id: &str, sats: u64) ->
         )?;
         left -= take;
     }
-    Ok(sats.min(i64::MAX as u64) - left as u64)
+    match in_doubt {
+        // What the rows that can be read did not take may be that row's, so a pay-back that can wait does, for the repair.
+        Some(error) if left > 0 => Err(error),
+        _ => Ok(sats.min(i64::MAX as u64) - left as u64),
+    }
 }
 
 /// The most payments of money from the LSP the books read for one channel in a pass; a channel with more waits until the oldest are decided.
@@ -9033,8 +9047,8 @@ mod tests {
     #[test]
     fn a_top_up_row_that_cannot_be_read_is_listed_apart_and_fails_no_other_rows_read() {
         let db = Database::open_in_memory().unwrap();
-        db.save_channel("physical", "stable", 10.0, 10_000, 5_000, None).unwrap();
-        top_up_in_flight(&db, "stable");
+        db.save_channel("physical", "42", 10.0, 10_000, 5_000, None).unwrap();
+        top_up_in_flight(&db, "42");
         {
             let conn = db.conn.lock().unwrap();
             // An amount below zero, an amount and a send time that are no whole number, a paid-back part and a payment id that are no number and no text.
@@ -9048,7 +9062,7 @@ mod tests {
                 conn.execute(
                     &format!(
                         "INSERT INTO settlement_payments (payment_id, kind, user_channel_id, top_up_sats, recorded_at, top_up_offset_sats)
-                         VALUES ({payment_id}, 'stability', 'other', {sats}, {recorded_at}, {offset})"
+                         VALUES ({payment_id}, 'stability', '77', {sats}, {recorded_at}, {offset})"
                     ),
                     [],
                 )
@@ -9060,16 +9074,99 @@ mod tests {
 
         let top_ups = db.stability_top_ups_in_flight().unwrap();
         let readable: Vec<_> = top_ups.readable.iter().map(|top_up| (top_up.payment_id.as_str(), top_up.user_channel_id.as_str(), top_up.top_up_sats)).collect();
-        assert_eq!(readable, [("nameless", "", 100), ("top-up", "stable", 2_500)], "oldest first");
+        assert_eq!(readable, [("nameless", "", 100), ("top-up", "42", 2_500)], "oldest first");
         let mut unreadable: Vec<_> = top_ups.unreadable.iter().map(|row| (row.payment_id.as_str(), row.user_channel_id.as_str())).collect();
         unreadable.sort();
-        assert_eq!(unreadable, [("", "other"), ("bad-offset", "other"), ("fraction", "other"), ("negative", "other"), ("no-time", "other")]);
+        assert_eq!(unreadable, [("", "77"), ("bad-offset", "77"), ("fraction", "77"), ("negative", "77"), ("no-time", "77")]);
         // They still count as payments on their way to their channel.
-        assert!(db.channels_with_pending_stability_payment().unwrap().contains(&"other".to_owned()));
-        // A pay-back is still taken off another channel's top-up; on their own channel only the row whose amount and paid-back part can be read takes one.
-        assert_eq!(db.offset_stability_top_up_on_the_way("stable", 1_000).unwrap(), 1_000);
+        assert!(db.channels_with_pending_stability_payment().unwrap().contains(&"77".to_owned()));
+        // A pay-back is still taken off another channel's top-up.
+        assert_eq!(db.offset_stability_top_up_on_the_way("42", 1_000).unwrap(), 1_000);
         assert_eq!(db.stability_top_ups_in_flight().unwrap().readable[1].offset_sats, 1_000);
-        assert_eq!(db.offset_stability_top_up_on_the_way("other", 1_000).unwrap(), 100, "the 100 sats of the row that lacks only its send time");
+    }
+
+    #[test]
+    fn a_pay_back_waits_for_the_repair_of_a_top_up_row_that_may_be_its_channels() {
+        // The amount, the paid-back part or the payment id of the 2,500-sat top-up is damaged, on a row that names its channel in either notation, or none that can be told.
+        for damage in ["top_up_sats = -1", "top_up_sats = 1.5", "top_up_offset_sats = x'00'", "payment_id = x'01'"] {
+            // An amount below zero can be read as a number, so with no channel named it holds none back.
+            let nameless_waits = damage != "top_up_sats = -1";
+            for (named, waits) in [("'42'", true), ("'0x2a'", true), ("NULL", nameless_waits), ("'no-channel'", nameless_waits), ("x'2a'", true), ("'77'", false)] {
+                let case = format!("{damage}, row on {named}");
+                let db = Database::open_in_memory().unwrap();
+                let channel_id = "22".repeat(32);
+                let settlement_id = "11".repeat(32);
+                db.save_channel(&channel_id, "42", 10.0, 10_000, 5_000, None).unwrap();
+                top_up_in_flight(&db, "42");
+                let on_row = |set: &str| assert_eq!(db.conn.lock().unwrap().execute(&format!("UPDATE settlement_payments SET {set} WHERE top_up_sats IS NOT NULL"), []).unwrap(), 1, "{case}");
+                on_row(&format!("user_channel_id = {named}, {damage}"));
+                db.register_inbound_stability_settlement(&settlement_id, "pay-back", &channel_id, 1_000_000, "user_to_lsp", "signed-envelope").unwrap();
+                // Backing is at par, so none of the 1,000 sats paid back come out of it.
+                let apply = || db.record_signed_stability_payment_and_update_allocation("pay-back", &settlement_id, 1_000_000, Some(1.0), Some(100_000.0), "42", 10_000, 10_000, 4_000);
+                let state = || db.inbound_stability_settlement_state(&settlement_id).unwrap().unwrap();
+
+                assert_eq!(apply().is_err(), waits, "{case}");
+                assert_eq!(state(), if waits { "pending" } else { "applied" }, "{case}");
+                let saved = db.load_channel("42").unwrap().unwrap();
+                assert_eq!((saved.backing_sats, saved.native_sats), (10_000, if waits { 5_000 } else { 4_000 }), "{case}: all of it or none of it");
+                if !waits {
+                    continue;
+                }
+                let recorded: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM payments WHERE payment_id = 'pay-back'", [], |row| row.get(0)).unwrap();
+                assert_eq!(recorded, 0, "{case}");
+
+                // Repaired, the row takes the pay-back once, and only the rest of the top-up is booked.
+                on_row("user_channel_id = '42', top_up_sats = 2500, top_up_offset_sats = NULL, payment_id = 'top-up'");
+                assert!(apply().unwrap().is_new, "{case}");
+                assert_eq!(state(), "applied", "{case}");
+                assert!(!apply().unwrap().is_new, "{case}");
+                let claim = db.claim_stability_top_up("top-up", Some(2_500_000), None).unwrap().unwrap();
+                assert_eq!((claim.booked_sats, claim.backing_sats_after), (1_500, Some(11_500)), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pay_back_the_readable_rows_can_take_waits_for_no_row_that_cannot_be_read() {
+        for named in ["'42'", "NULL"] {
+            // The channel's own 2,500-sat top-up is whole, beside a row that may be the channel's and cannot be read.
+            for (paid_back, more_than_it_can_take) in [(2_500, false), (2_501, true)] {
+                for amount in ["-1", "1.5"] {
+                    let waits = more_than_it_can_take && (named, amount) != ("NULL", "-1");
+                    let case = format!("{paid_back} sats, {amount} on {named}");
+                    let db = Database::open_in_memory().unwrap();
+                    let (channel_id, settlement_id) = ("22".repeat(32), "11".repeat(32));
+                    db.save_channel(&channel_id, "42", 10.0, 10_000, 5_000, None).unwrap();
+                    top_up_in_flight(&db, "42");
+                    // Older than the whole row, so it is read first.
+                    db.conn.lock().unwrap().execute(&format!("INSERT INTO settlement_payments (payment_id, kind, user_channel_id, top_up_sats, recorded_at) VALUES ('damaged', 'stability', {named}, {amount}, 1)"), []).unwrap();
+                    let taken = || db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats;
+                    db.register_inbound_stability_settlement(&settlement_id, "pay-back", &channel_id, paid_back * 1_000, "user_to_lsp", "signed-envelope").unwrap();
+                    let applied = db.record_signed_stability_payment_and_update_allocation("pay-back", &settlement_id, paid_back * 1_000, Some(1.0), Some(100_000.0), "42", 10_000, 10_000, 2_500);
+                    assert_eq!(applied.is_err(), waits, "{case}");
+                    assert_eq!(taken(), if waits { 0 } else { 2_500 }, "{case}: a signed pay-back that waits takes nothing yet");
+
+                    if waits {
+                        // An unsigned one is not tried again, so what can be taken is, and the rest is an error to record.
+                        assert!(db.offset_stability_top_up_on_the_way("42", paid_back).is_err(), "{case}");
+                        assert_eq!(taken(), 2_500, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pay_back_waits_for_no_row_when_backing_gives_it_all_up_and_a_missing_send_time_is_no_reason_to_wait() {
+        let db = Database::open_in_memory().unwrap();
+        db.save_channel("physical", "42", 10.0, 10_000, 5_000, None).unwrap();
+        top_up_in_flight(&db, "42");
+        db.conn.lock().unwrap().execute("UPDATE settlement_payments SET top_up_sats = -1", []).unwrap();
+        assert_eq!(db.offset_stability_top_up_on_the_way("42", 0).unwrap(), 0);
+        // The step does not read the send time, so the row takes its part as a whole one does.
+        db.conn.lock().unwrap().execute("UPDATE settlement_payments SET top_up_sats = 2500, recorded_at = 'then'", []).unwrap();
+        assert_eq!(db.stability_top_ups_in_flight().unwrap().unreadable.len(), 1);
+        assert_eq!(db.offset_stability_top_up_on_the_way("42", 1_000).unwrap(), 1_000);
     }
 
     fn top_up_in_flight(db: &Database, user_channel_id: &str) {
