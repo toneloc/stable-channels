@@ -168,19 +168,10 @@ struct HomeView: View {
 
     // MARK: - Balance Bar (Stable / Native)
 
-    private var allocation: ChannelAllocation {
-        ChannelAllocation(
-            stableUSD: appState.stableUSD,
-            lightningBalanceSats: appState.lightningBalanceSats,
-            btcPrice: appState.btcPrice,
-            backingSatsOverride: appState.stableChannel.backingSats
-        )
-    }
-
     private var balanceBarSection: some View {
         VStack(spacing: 6) {
             BalanceBarView(
-                allocation: allocation,
+                allocation: appState.channelAllocation,
                 maxSellUSD: Double(appState.tradeService?.maxSellCents(
                     sc: appState.stableChannel,
                     price: appState.effectiveTradePrice
@@ -199,48 +190,16 @@ struct HomeView: View {
             .opacity(appState.isOnline ? 1.0 : 0.85)
             .padding(.horizontal, 24)
 
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "shield.fill")
-                            .font(.caption2)
-                        Text(String(localized: "label_usd", defaultValue: "USD"))
-                            .font(.caption.bold())
+            // USD and BTC line up with the bar ends; the gauge sits in the left margin, so the toggle never moves it.
+            HomeBalanceLabels(allocation: appState.channelAllocation, showBTC: $showBTC)
+                .padding(.horizontal, 24)
+                .overlay(alignment: .leading) {
+                    if let status = appState.lspCollateralStatus {
+                        HomeCollateralBadge(status: status)
+                            // Center the 24 pt ring in the margin; its 44 pt tap area is wider.
+                            .offset(x: -14)
                     }
-                    .foregroundStyle(.green)
-                    RollingDigitLabel(
-                        text: showBTC ? "\(allocation.stableSats.btcSpacedFormatted) BTC" : appState.stableUSD
-                            .usdFormatted,
-                        value: showBTC ? Double(allocation.stableSats) : appState.stableUSD,
-                        font: .caption,
-                        baseColor: .primary
-                    )
                 }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 1) {
-                    HStack(spacing: 4) {
-                        Text(String(localized: "label_btc", defaultValue: "BTC"))
-                            .font(.caption.bold())
-                        Image(systemName: "bitcoinsign.circle.fill")
-                            .font(.caption2)
-                    }
-                    .foregroundStyle(.orange)
-                    RollingDigitLabel(
-                        text: showBTC ? "\(allocation.nativeSats.btcSpacedFormatted) BTC" : allocation.nativeUSD
-                            .usdFormatted,
-                        value: showBTC ? Double(allocation.nativeSats) : allocation.nativeUSD,
-                        font: .caption,
-                        baseColor: .primary
-                    )
-                }
-            }
-            .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showBTC.toggle()
-                }
-            }
 
             if appState.lspLiquidity.showsUnfundedNote(
                 stabilityShown: StabilitySurface.current.showsStablePosition,
