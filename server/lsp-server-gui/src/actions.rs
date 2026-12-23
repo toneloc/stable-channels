@@ -549,8 +549,11 @@ pub fn fetch_forwarded_payments(ctx: AppCtx) {
 	);
 }
 
+/// The most lines the daemon returns from a log (its own `MAX_LOG_LINES`); the Lines box says so and asks for no more.
+pub const MAX_LOG_LINES: u32 = 10_000;
+
 fn log_lines(input: &str) -> u32 {
-	input.parse::<u32>().unwrap_or(200)
+	input.parse::<u32>().unwrap_or(200).min(MAX_LOG_LINES)
 }
 
 pub fn fetch_ldk_log(ctx: AppCtx) {
@@ -2257,6 +2260,18 @@ mod tests {
 		ListPaymentsResponse {
 			payments: ids.iter().map(|id| Payment { payment_id: id.to_string(), ..Default::default() }).collect(),
 			next_page_token: next.map(|index| format!("t{index}")),
+		}
+	}
+
+	#[test]
+	fn the_lines_box_asks_for_no_more_lines_than_the_daemon_returns() {
+		assert_eq!(MAX_LOG_LINES, 10_000);
+		for (typed, asked) in [("200", 200), ("7", 7), ("10000", 10_000), ("10001", 10_000), ("250000", 10_000), ("4294967295", 10_000)] {
+			assert_eq!(log_lines(typed), asked, "{typed}");
+		}
+		// Not a number, or more than the request can carry: 200, as before; 0 still asks for the daemon's default.
+		for (typed, asked) in [("", 200), ("many", 200), ("-5", 200), ("4294967296", 200), ("0", 0)] {
+			assert_eq!(log_lines(typed), asked, "{typed}");
 		}
 	}
 

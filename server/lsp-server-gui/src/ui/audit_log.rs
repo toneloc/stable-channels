@@ -51,9 +51,11 @@ fn compact_val(v: &serde_json::Value) -> String {
 /// "Lines:" field plus Refresh, shared by both log tabs.
 #[component]
 pub fn LogToolbar(lines: String, loading: bool, oninput: EventHandler<String>, onrefresh: EventHandler<MouseEvent>) -> Element {
+	// A bigger number in the box gets this many lines, so the label says where the limit is.
+	let max = crate::format::format_sats(u64::from(actions::MAX_LOG_LINES));
 	rsx! {
 		div { class: "row",
-			span { class: "field-label", "Lines" }
+			span { class: "field-label", "Lines (max {max})" }
 			div { style: "width: 90px;", TextInput { value: lines, small: true, oninput: move |v| oninput.call(v) } }
 			button { class: "btn sm", disabled: loading, onclick: move |e| onrefresh.call(e),
 				if loading { Spinner {} } else { Icon { name: "refresh", size: 14 } }
@@ -109,6 +111,17 @@ mod tests {
 		assert!(out.contains("TRADE_APPLIED"));
 		assert!(out.contains("expected_usd=44.38"));
 		assert!(!out.contains("⚠"));
+	}
+
+	#[test]
+	fn the_lines_box_says_the_most_lines_a_log_returns() {
+		fn toolbar() -> Element {
+			rsx! { LogToolbar { lines: "250000", loading: false, oninput: |_| {}, onrefresh: |_| {} } }
+		}
+		let mut dom = VirtualDom::new(toolbar);
+		dom.rebuild_in_place();
+		let html = dioxus_ssr::render(&dom);
+		assert!(html.contains("Lines (max 10,000)"), "{html}");
 	}
 
 	#[test]
