@@ -17,9 +17,16 @@ pub mod payments;
 pub mod peers;
 pub mod queued_splices;
 pub mod revenue;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod qr;
 pub mod settings;
+pub mod shell;
 pub mod stable_channels;
 pub mod tools;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lock;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod wallet;
 pub mod widgets;
 
 use dioxus::prelude::*;
@@ -28,49 +35,112 @@ use sc_rest_client::sc_protos::access::LIST_TOKENS_PATH;
 use crate::actions;
 use crate::format::now_secs;
 use crate::platform;
+use crate::shell::Side;
 use crate::state::{
-	ActiveTab, AppCtx, Connection, ConnectionStatus, Dialog, DisplayUnit, Drawer, Forms, Nav, Theme,
+	ActiveTab, AppCtx, Connection, ConnectionStatus, Dialog, DisplayUnit, Drawer, Forms, Nav,
 };
-use widgets::{Icon, TooltipLayer};
+use widgets::Icon;
 
 const CSS: &str = include_str!("../../assets/app.css");
 
 /// Initial connection settings, form state and whether to auto-connect on launch.
-fn startup() -> (Connection, Forms, bool) {
-	let conn = Connection::new();
-	let forms = Forms::default();
+#[cfg(target_arch = "wasm32")]
+pub fn startup() -> (Connection, Forms, bool) {
+	(Connection::new(), Forms::default(), false)
+}
 
-	#[cfg(not(target_arch = "wasm32"))]
-	if let Some(gui_config) = crate::config::find_and_load_config() {
-		let mut conn = conn;
-		let mut forms = forms;
-		conn.server_url = gui_config.server_url;
-		conn.token = gui_config.token;
-		conn.tls_cert_path = gui_config.tls_cert_path;
-		conn.network = gui_config.network;
-		forms.chain_source = crate::state::ChainSourceForm::from_config(&gui_config.chain_source);
-		conn.chain_source = gui_config.chain_source;
-		return (conn, forms, true);
+/// Initial connection settings, form state and whether to auto-connect on launch.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn startup() -> (Connection, Forms, bool) {
+	let remembered = crate::files::app_dir().and_then(|dir| crate::profile::load(&dir));
+	start_with(crate::config::find_and_load_config(), remembered)
+}
+
+/// A config that the app was started with or beside comes before the remembered login.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_with(
+	found: Option<(std::path::PathBuf, crate::config::GuiConfig)>, remembered: Option<crate::profile::LspProfile>,
+) -> (Connection, Forms, bool) {
+	use crate::profile::LspProfile;
+
+	let mut conn = Connection::new();
+	let mut forms = Forms::default();
+	let (config, kept) = match (found, remembered) {
+		(Some((path, config)), remembered) => {
+			let kept = remembered == Some(LspProfile::Local { config_path: path.clone() });
+			conn.saved = remembered.is_some();
+			conn.remember = kept || !conn.saved;
+			(Some((path, config)), kept)
+		},
+		(None, Some(LspProfile::Local { config_path })) => {
+			conn.config_file_path = Some(config_path.display().to_string());
+			// When the file can't be read now, the login by itself says so and tries again.
+			(crate::config::load_config(&config_path).ok().map(|config| (config_path, config)), true)
+		},
+		(None, Some(LspProfile::Remote { address, network, certificate })) => {
+			conn.server_url = address;
+			conn.network = network;
+			conn.cert_pem = certificate;
+			(None, true)
+		},
+		(None, None) => return (conn, forms, false),
+	};
+	if let Some((path, config)) = config {
+		conn.config_file_path = Some(path.display().to_string());
+		conn.server_url = config.server_url;
+		conn.token = config.token;
+		conn.tls_cert_path = config.tls_cert_path;
+		conn.network = config.network;
+		forms.chain_source = crate::state::ChainSourceForm::from_config(&config.chain_source);
+		conn.chain_source = config.chain_source;
 	}
-
-	(conn, forms, false)
+	if kept {
+		conn.mark_kept();
+	}
+	(conn, forms, true)
 }
 
 #[component]
 pub fn App() -> Element {
 	let ctx = use_context_provider(|| {
 		let (conn, forms, auto_connect) = startup();
+		let mut prefs = platform::load_prefs();
+		let parts = crate::shell::Parts::on_this_computer(&prefs, auto_connect);
+		prefs.side = parts.first(prefs.side);
 		// First launch with no connection to auto-attempt: land on Settings so connecting is obvious.
 		let nav = Nav {
 			active_tab: if auto_connect { ActiveTab::Overview } else { ActiveTab::Settings },
 			..Default::default()
 		};
-		AppCtx::new(conn, forms, nav, platform::load_prefs(), auto_connect)
+		let mut ctx = AppCtx::new(conn, forms, nav, prefs, auto_connect);
+		ctx.parts.set(parts);
+		ctx
 	});
+
+	#[cfg(not(target_arch = "wasm32"))]
+	{
+		let wallet = use_context_provider(crate::wallet::WalletCtx::new);
+		use_hook(move || {
+			let has_wallet = ctx.parts.peek().wallet;
+			let mut state = wallet.state;
+			if has_wallet {
+				state.set(crate::wallet::WalletState::Opening);
+			}
+			wallet.lock.start(ctx.prefs.peek().has_lock, move || {
+				if has_wallet {
+					// Opening only starts from another state.
+					state.set(crate::wallet::WalletState::None);
+					crate::wallet::open(ctx, wallet, wallet_engine::engine::OpenMode::Existing);
+				}
+			});
+		});
+	}
 
 	// Auto-connect once if a daemon config was found at startup.
 	use_hook(move || {
-		if *ctx.auto_connect.peek() {
+		if ctx.conn.peek().is_kept() {
+			actions::connect_saved(ctx);
+		} else if *ctx.auto_connect.peek() {
 			actions::connect(ctx);
 		}
 	});
@@ -84,6 +154,7 @@ pub fn App() -> Element {
 			tick += 1;
 			now.set(now_secs());
 			if ctx.client().is_none() {
+				actions::retry_login(ctx);
 				continue;
 			}
 			if tick % 5 == 0 {
@@ -94,7 +165,7 @@ pub fn App() -> Element {
 				if tick % 30 == 0 {
 					actions::refresh_visible(ctx);
 				}
-				if tick % 10 == 0 {
+				if tick % 10 == 0 && ctx.side_peek() == Side::Lsp {
 					actions::refresh_followed_log(ctx);
 				}
 			}
@@ -135,32 +206,39 @@ pub fn App() -> Element {
 		platform::save_prefs(&prefs);
 	});
 
-	let theme = match ctx.prefs.read().theme {
-		Theme::System => None,
-		Theme::Light => Some("light"),
-		Theme::Dark => Some("dark"),
-	};
+	#[cfg(not(target_arch = "wasm32"))]
+	crate::tray::use_window_events(ctx, use_context::<crate::wallet::WalletCtx>());
+	#[cfg(not(target_arch = "wasm32"))]
+	shell::use_keys(ctx, use_context::<crate::wallet::WalletCtx>());
+	#[cfg(not(target_arch = "wasm32"))]
+	crate::lock::use_lock(ctx, use_context::<crate::wallet::WalletCtx>());
+	#[cfg(not(target_arch = "wasm32"))]
+	shell::use_window_size(ctx);
 
 	rsx! {
 		document::Style { {CSS} }
-		div { class: "app", "data-theme": theme,
-			Sidebar {}
-			div { class: "main",
-				TopBar {}
-				main { class: "content",
-					div { class: "page", CurrentTab {} }
-				}
-			}
-			Drawers {}
-			Dialogs {}
-			Toast {}
-			TooltipLayer {}
+		shell::Shell {}
+		{outside_the_page(ctx)}
+	}
+}
+
+/// What only the desktop has: the icon that stays when the window is closed.
+#[cfg(not(target_arch = "wasm32"))]
+fn outside_the_page(ctx: AppCtx) -> Element {
+	rsx! {
+		if ctx.parts.read().wallet {
+			crate::tray::TrayIcon {}
 		}
 	}
 }
 
+#[cfg(target_arch = "wasm32")]
+fn outside_the_page(_ctx: AppCtx) -> Element {
+	rsx! {}
+}
+
 #[component]
-fn CurrentTab() -> Element {
+pub fn CurrentTab() -> Element {
 	let ctx = use_context::<AppCtx>();
 	let tab = ctx.nav.read().active_tab;
 	match tab {
@@ -192,7 +270,7 @@ const DOC_LINKS: [(&str, &str); 4] = [
 ];
 
 #[component]
-fn Sidebar() -> Element {
+pub fn Sidebar() -> Element {
 	let ctx = use_context::<AppCtx>();
 	let active = ctx.nav.read().active_tab;
 	// A memo, so the sidebar re-renders when a splice-in starts or stops being live, not on every data change.
@@ -227,6 +305,7 @@ fn Sidebar() -> Element {
 					}
 				}
 			}
+			shell::WalletCorner {}
 			div { class: "sidebar-footer",
 				span { class: "nav-group-title", style: "padding: 0 0 2px;", "Documentation" }
 				for (label, href) in DOC_LINKS {
@@ -241,7 +320,7 @@ fn Sidebar() -> Element {
 }
 
 #[component]
-fn TopBar() -> Element {
+pub fn TopBar() -> Element {
 	let ctx = use_context::<AppCtx>();
 	let tab = ctx.nav.read().active_tab;
 	let conn = ctx.conn.read();
@@ -319,51 +398,8 @@ fn TopBar() -> Element {
 	}
 }
 
-/// Status message pill: successes fade after a few seconds, errors stay until dismissed.
 #[component]
-fn Toast() -> Element {
-	let ctx = use_context::<AppCtx>();
-	use_effect(move || {
-		let Some(message) = ctx.status.read().clone() else { return };
-		if message.is_error {
-			return;
-		}
-		spawn(async move {
-			platform::sleep_ms(6_000).await;
-			let mut status = ctx.status;
-			if status.peek().as_ref().map(|m| m.id) == Some(message.id) {
-				status.set(None);
-			}
-		});
-	});
-	let Some(message) = ctx.status.read().clone() else { return rsx! {} };
-	rsx! {
-		div {
-			key: "{message.id}",
-			class: if message.is_error { "toast error" } else { "toast" },
-			role: "status",
-			"aria-live": "polite",
-			if message.is_error {
-				span { style: "color: var(--red-text); display: inline-flex;", Icon { name: "alert", size: 16 } }
-			} else {
-				span { style: "color: var(--green-text); display: inline-flex;", Icon { name: "check", size: 16 } }
-			}
-			span { class: "text", title: "{message.text}", "{message.text}" }
-			button {
-				class: "icon-btn",
-				"aria-label": "Dismiss",
-				onclick: move |_| {
-					let mut status = ctx.status;
-					status.set(None);
-				},
-				Icon { name: "x", size: 14 }
-			}
-		}
-	}
-}
-
-#[component]
-fn Dialogs() -> Element {
+pub fn Dialogs() -> Element {
 	let ctx = use_context::<AppCtx>();
 	let dialog = *ctx.dialog.read();
 	match dialog {
@@ -383,7 +419,7 @@ fn Dialogs() -> Element {
 }
 
 #[component]
-fn Drawers() -> Element {
+pub fn Drawers() -> Element {
 	let ctx = use_context::<AppCtx>();
 	let drawer = ctx.drawer.read().clone();
 	match drawer {
@@ -422,7 +458,6 @@ mod tests {
 	use std::cell::RefCell;
 	use std::collections::BTreeSet;
 
-	use dioxus::prelude::*;
 	use sc_rest_client::ldk_server_grpc::api::{ListChannelsResponse, ListPaymentsResponse};
 	use sc_rest_client::ldk_server_grpc::types::{Channel, Payment};
 	use sc_rest_client::sc_protos::stable::{ListChannelLedgerEventsResponse, ListQueuedSplicesResponse, QueuedSpliceInfo};
@@ -494,6 +529,56 @@ mod tests {
 			assert!(html.contains("Open Settings"));
 			assert!(!html.contains("Retry"));
 		}
+	}
+
+	#[component]
+	fn CardProbe(saved: bool) -> Element {
+		let ctx = use_context_provider(|| {
+			let mut conn = Connection::new();
+			if saved {
+				conn.mark_kept();
+			}
+			AppCtx::new(conn, Forms::default(), Nav::default(), Prefs::default(), false)
+		});
+		let _ = ctx;
+		rsx! { settings::Settings {} }
+	}
+
+	#[test]
+	fn the_connection_card_offers_to_remember_and_to_forget() {
+		for saved in [false, true] {
+			let mut dom = VirtualDom::new_with_props(CardProbe, CardProbeProps { saved });
+			dom.rebuild_in_place();
+			let html = dioxus_ssr::render(&dom);
+			assert!(html.contains("Remember this login"));
+			assert_eq!(html.contains("Forget this LSP"), saved);
+			assert_eq!(html.contains("Saved in your keychain"), saved, "the empty field says where the token is");
+		}
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn a_config_that_was_found_comes_before_the_remembered_login() {
+		use crate::profile::LspProfile;
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("sc-config.toml");
+		std::fs::write(&file, "[node]\nnetwork = \"signet\"\nrest_service_address = \"127.0.0.1:3111\"\n[storage.disk]\ndir_path = \"data\"\n").unwrap();
+		let found = || Some((file.clone(), crate::config::load_config(&file).unwrap()));
+		let remote = || LspProfile::Remote { address: "203.0.113.5:3002".into(), network: "bitcoin".into(), certificate: "CERT".into() };
+
+		let (conn, _, auto) = start_with(found(), Some(remote()));
+		assert!(conn.server_url.contains("3111") && auto && !conn.is_kept());
+		assert!(conn.saved && !conn.remember, "the other login stays as it is and can be forgotten");
+		let (conn, _, auto) = start_with(found(), Some(LspProfile::Local { config_path: file.clone() }));
+		assert!(conn.is_kept() && auto, "it is the same one");
+		let (conn, _, auto) = start_with(None, Some(remote()));
+		assert!(conn.server_url == "203.0.113.5:3002" && conn.is_kept() && auto);
+		let gone = dir.path().join("moved.toml");
+		let (conn, _, auto) = start_with(None, Some(LspProfile::Local { config_path: gone }));
+		assert!(conn.is_kept() && auto, "the login says what is wrong and tries again");
+		let (conn, _, auto) = start_with(found(), None);
+		assert!(!conn.saved && conn.remember && auto);
+		assert!(!start_with(None, None).2);
 	}
 
 	#[test]

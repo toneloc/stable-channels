@@ -697,7 +697,7 @@ async fn test_outgoing_payment_deducts_from_stable() {
         payment_sats
     );
 
-    // --- Reconcile using the shared function (same code as user.rs handler) ---
+    // --- Reconcile using the shared function (same code as the wallet) ---
     let old_expected = user_sc.expected_usd.0;
     if let Some(usd_deducted) = reconcile_outgoing(&mut user_sc, price) {
         println!("\n[reconcile] USD deducted: ${:.2}", usd_deducted);

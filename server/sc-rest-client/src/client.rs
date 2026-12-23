@@ -180,6 +180,8 @@ impl LspRestClient {
 			.map_err(|e| format!("Failed to parse server certificate: {e}"))?;
 
 		let client = Client::builder()
+			// Another crate of the same program may turn on reqwest's own default, which is the system's TLS library.
+			.use_rustls_tls()
 			.add_root_certificate(cert)
 			.connect_timeout(std::time::Duration::from_secs(10))
 			.timeout(std::time::Duration::from_secs(60))
@@ -765,6 +767,43 @@ mod tests {
 		assert!(!needs_relogin(&LspRestError::new(AuthError, "this token lacks payments:send")));
 		assert!(!needs_relogin(&LspRestError::new(InternalServerError, SESSION_UNKNOWN)));
 		assert!(!needs_relogin(&LspRestError::new(InternalServerError, "boom")));
+	}
+
+	// Public test certificate of a server that does not exist.
+	const TEST_CERT: &str = "-----BEGIN CERTIFICATE-----\nMIICLTCCAdOgAwIBAgIJAIRhW9RIN//nMAoGCCqGSM49BAMCMBQxEjAQBgNVBAMM\nCWxvY2FsaG9zdDAgFw0yNjEyMjIyMDA1MjZaGA8yMTI2MTEyODIwMDUyNlowFDES\nMBAGA1UEAwwJbG9jYWxob3N0MIIBSzCCAQMGByqGSM49AgEwgfcCAQEwLAYHKoZI\nzj0BAQIhAP////8AAAABAAAAAAAAAAAAAAAA////////////////MFsEIP////8A\nAAABAAAAAAAAAAAAAAAA///////////////8BCBaxjXYqjqT57PrvVV2mIa8ZR0G\nsMxTsPY7zjw+J9JgSwMVAMSdNgiG5wSTamZ44ROdJreBn36QBEEEaxfR8uEsQkf4\nvOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li/hp/m47n60p8D54WK84zV2sxXs7L\ntkBoN79R9QIhAP////8AAAAA//////////+85vqtpxeehPO5ysL8YyVRAgEBA0IA\nBDtdNAGgIZFJMxJHxMOfiNwMvOwSExZ2cQJ4zb9kZjuAHgSqOmvRx9sw4ytXKtss\nGTeGAJxeU1wLAQspq8c8fFqjGDAWMBQGA1UdEQQNMAuCCWxvY2FsaG9zdDAKBggq\nhkjOPQQDAgNIADBFAiEAj8kcdipcwp9cTX2hppPB3bLfAfphn92GCcecAeZyvJwC\nIHcq3y1u0+Jka+sXqSj3JPwcTk+2zP+JNDKre0yCftuG\n-----END CERTIFICATE-----";
+
+	/// The cipher suites a TLS client offers in its first message.
+	fn offered_suites(hello: &[u8]) -> Vec<u16> {
+		// Record header 5, handshake header 4, version 2, random 32.
+		let session = 5 + 4 + 2 + 32;
+		let suites = session + 1 + hello[session] as usize;
+		let len = u16::from_be_bytes([hello[suites], hello[suites + 1]]) as usize;
+		hello[suites + 2..suites + 2 + len].chunks(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect()
+	}
+
+	#[test]
+	fn the_client_talks_rustls_whatever_the_other_crates_turn_on() {
+		use std::io::Read;
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let address = listener.local_addr().unwrap().to_string();
+		let server = std::thread::spawn(move || {
+			let (mut stream, _) = listener.accept().unwrap();
+			let mut header = [0u8; 5];
+			stream.read_exact(&mut header).unwrap();
+			let mut body = vec![0u8; u16::from_be_bytes([header[3], header[4]]) as usize];
+			stream.read_exact(&mut body).unwrap();
+			[header.to_vec(), body].concat()
+		});
+		let client = LspRestClient::new(address, "00".to_string(), TEST_CERT.as_bytes()).unwrap();
+		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+		assert!(runtime.block_on(client.login()).is_err());
+		let mut offered = offered_suites(&server.join().unwrap());
+		// The renegotiation marker is not a cipher suite.
+		offered.retain(|suite| *suite != 0x00ff);
+		let rustls: Vec<u16> =
+			rustls::crypto::ring::DEFAULT_CIPHER_SUITES.iter().map(|suite| suite.suite().into()).collect();
+		assert_eq!(offered, rustls);
 	}
 
 	#[test]
