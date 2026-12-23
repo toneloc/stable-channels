@@ -12,6 +12,7 @@ mod fixed_window;
 mod geoip;
 mod handlers;
 mod ldk_client;
+mod listener;
 pub mod messages;
 mod observability;
 mod price_task;
@@ -209,7 +210,8 @@ async fn main() -> Result<()> {
     info!("listening on https://{}", listen_addr);
 
     let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls_config));
-    let (http, server) = serve_rest(axum_server::bind_rustls(listen_addr, rustls_config), router, &stopping.shutdown, HEADER_READ_TIMEOUT);
+    let limited = listener::limit(axum_server::bind_rustls(listen_addr, rustls_config), listener::LIMITS);
+    let (http, server) = serve_rest(limited, router, &stopping.shutdown, HEADER_READ_TIMEOUT);
     serve_until_stopped(signals, &stopping, http, server, workers).await
 }
 
@@ -241,7 +243,7 @@ fn spawn_startup_load(state: &AppState) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// Longest an HTTP/1 client may take to send a request's headers, the wait for its next request included; HTTP/2 and a connection that has sent no byte yet have no such limit.
+/// Longest an HTTP/1 client may take to send a request's headers, the wait for its next request included; HTTP/2 and a connection that has sent no byte yet are under the listener's limits instead.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Close an HTTP/1 connection whose next request's headers don't all arrive within `limit`.
@@ -251,7 +253,7 @@ fn limit_header_reads<A>(server: &mut axum_server::Server<A>, limit: Duration) {
 
 /// Serve the REST API on `server` under the handle the stop drains, so requests in progress finish and new ones are refused.
 fn serve_rest(
-    mut server: axum_server::Server<axum_server::tls_rustls::RustlsAcceptor>,
+    mut server: axum_server::Server<listener::Limited>,
     router: Router,
     stop: &shutdown::Shutdown,
     header_read: Duration,
@@ -1254,7 +1256,7 @@ mod tests {
     }
 
     /// Finish a TLS handshake with the daemon on an open TCP connection.
-    async fn tls_connect(tcp: tokio::net::TcpStream) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    pub(crate) async fn tls_connect(tcp: tokio::net::TcpStream) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
         let client = tokio_rustls::rustls::ClientConfig::builder().dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate)).with_no_client_auth();
         let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
         tokio_rustls::TlsConnector::from(Arc::new(client)).connect(name, tcp).await
@@ -1277,7 +1279,7 @@ mod tests {
         let certs = tempfile::tempdir().unwrap();
         let tls = tls::get_or_generate_tls_config(None, certs.path().to_str().unwrap()).unwrap();
         let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
-        let (http, server) = serve_rest(axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config), build_router(state.clone()), &state.shutdown, HEADER_READ_TIMEOUT);
+        let (http, server) = serve_rest(listener::limit(axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config), listener::LIMITS), build_router(state.clone()), &state.shutdown, HEADER_READ_TIMEOUT);
         let address = tokio::time::timeout(Duration::from_secs(5), http.listening()).await.unwrap().unwrap();
         // One connection is still in its TLS handshake at the stop.
         let in_handshake = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -1339,7 +1341,7 @@ mod tests {
                 let certs = tempfile::tempdir().unwrap();
                 let tls = tls::get_or_generate_tls_config(None, certs.path().to_str().unwrap()).unwrap();
                 let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
-                let (http, server) = serve_rest(axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config), Router::new(), &state.shutdown, HEADER_READ_TIMEOUT);
+                let (http, server) = serve_rest(listener::limit(axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config), listener::LIMITS), Router::new(), &state.shutdown, HEADER_READ_TIMEOUT);
                 tokio::time::timeout(Duration::from_secs(5), http.listening()).await.unwrap().unwrap();
                 (http, server)
             } else {
@@ -1379,7 +1381,7 @@ mod tests {
         let tls = tls::get_or_generate_tls_config(None, dir.path().to_str().unwrap()).unwrap();
         let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
         let stop = shutdown::Shutdown::default();
-        let (http, server) = serve_rest(axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config), Router::new(), &stop, HEADER_READ_TIMEOUT);
+        let (http, server) = serve_rest(listener::limit(axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config), listener::LIMITS), Router::new(), &stop, HEADER_READ_TIMEOUT);
         let listening = tokio::time::timeout(Duration::from_secs(5), http.listening()).await;
         assert!(matches!(listening, Ok(Some(_))), "the server listens under the handle the stop drains");
         let manager = tokio::sync::Mutex::new(());
@@ -1422,7 +1424,7 @@ mod tests {
         let tls = tls::get_or_generate_tls_config(None, dir.path().to_str().unwrap()).unwrap();
         let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
         let ok = Router::new().route("/ok", axum::routing::get(|| async { "ok" }));
-        let (http, server) = serve_rest(axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config), ok, &shutdown::Shutdown::default(), Duration::from_millis(300));
+        let (http, server) = serve_rest(listener::limit(axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config), listener::LIMITS), ok, &shutdown::Shutdown::default(), Duration::from_millis(300));
         let address = tokio::time::timeout(Duration::from_secs(5), http.listening()).await.unwrap().unwrap();
         // Half a request head, then nothing.
         let mut stalled = tls_connect(tokio::net::TcpStream::connect(address).await.unwrap()).await.unwrap();
