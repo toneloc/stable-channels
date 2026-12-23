@@ -20,8 +20,8 @@ struct BalanceBarView: View {
     static let defaultThumbDiameter: CGFloat = BalanceBarTradeCalculator.defaultThumbDiameter
     private let thumbDiameter: CGFloat = Self.defaultThumbDiameter
     private let barHeight: CGFloat = 20
-    private let headerHeight: CGFloat = 34
-    private let verticalSpacing: CGFloat = 6
+    private let headerHeight: CGFloat = 28
+    private let verticalSpacing: CGFloat = 4
 
     private var isPriceReady: Bool {
         allocation.btcPrice > 0
