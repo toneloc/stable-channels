@@ -824,6 +824,28 @@ mod tests {
 	}
 
 	#[test]
+	fn a_top_up_whose_record_cannot_be_read_is_a_danger_until_it_has_an_outcome() {
+		let channels = ListChannelsResponse { channels: vec![channel("a", "02aa")] };
+		// A record damaged by hand or by storage may have no row for its send, so the alarm stands alone.
+		let mut events = vec![ev(1, "STABILITY_TOP_UP_READ_FAILED", "a", 200_000, serde_json::json!({"payment_id": "p1"}))];
+		let aliases: HashMap<String, Option<String>> = [("02aa".to_string(), Some("Alice".to_string()))].into();
+		let feed = feed(&events);
+		let c = ctx(Some(&channels), Some(&feed), &aliases);
+		let items = feed_attention(&c, None, &fmt);
+		assert_eq!(items.len(), 1);
+		assert_eq!(items[0].title, "Stability payment to Alice needs a look");
+		assert_eq!(items[0].severity, Severity::Danger);
+		assert!(items[0].detail.contains("its record cannot be read") && items[0].detail.contains("repaired in the database"), "{}", items[0].detail);
+		assert_eq!(items[0].target, Target::Channel("a".into()));
+
+		// Once the record is repaired the node's outcome is booked, which ends it.
+		events.push(ev(2, "STABILITY_PAYMENT_SETTLED", "a", 100, serde_json::json!({"direction": "outbound", "amount_msat": 20_000, "payment_id": "p1"})));
+		let feed = self::feed(&events);
+		let c = ctx(Some(&channels), Some(&feed), &aliases);
+		assert!(feed_attention(&c, None, &fmt).is_empty());
+	}
+
+	#[test]
 	fn a_top_up_the_node_cannot_report_on_is_a_danger_until_it_is_released() {
 		let channels = ListChannelsResponse { channels: vec![channel("a", "02aa")] };
 		let mut events = vec![

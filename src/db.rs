@@ -69,6 +69,20 @@ pub struct StabilityTopUp {
     pub recorded_at: i64,
 }
 
+/// A pending top-up row that cannot be read whole, with its ids, each empty where it cannot be read either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableTopUp {
+    pub payment_id: String,
+    pub user_channel_id: String,
+}
+
+/// The stability top-ups still on the way: the rows read whole, oldest first, and the rows that could not be.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TopUpsInFlight {
+    pub readable: Vec<StabilityTopUp>,
+    pub unreadable: Vec<UnreadableTopUp>,
+}
+
 /// A claimed stability top-up and the backing it left. None means its channel row was not found: nothing was written and the top-up is still on the way.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StabilityTopUpClaim {
@@ -123,8 +137,15 @@ fn offset_pending_top_up(conn: &Connection, user_channel_id: &str, sats: u64) ->
              WHERE kind = 'stability' AND outcome = 'pending' AND top_up_sats IS NOT NULL
              ORDER BY recorded_at ASC, payment_id ASC",
         )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
-        rows.collect::<SqliteResult<_>>()?
+        let mut rows = stmt.query([])?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            // A row that cannot be read takes no offset, and fails no other row's.
+            if let Ok(read) = (|| Ok::<_, rusqlite::Error>((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))() {
+                pending.push(read);
+            }
+        }
+        pending
     };
     let mut left = sats.min(i64::MAX as u64) as i64;
     for (payment_id, row_channel, top_up_sats, offset) in pending {
@@ -5395,26 +5416,37 @@ impl Database {
         committed
     }
 
-    /// Stability top-ups recorded and not yet known to be claimed or failed, oldest first.
-    pub fn stability_top_ups_in_flight(&self) -> SqliteResult<Vec<StabilityTopUp>> {
+    /// Stability top-ups recorded and not yet known to be claimed or failed; a row that cannot be read is listed apart, so it fails no other row's read.
+    pub fn stability_top_ups_in_flight(&self) -> SqliteResult<TopUpsInFlight> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT payment_id, user_channel_id, top_up_sats, recorded_at, COALESCE(top_up_offset_sats, 0) FROM settlement_payments
              WHERE kind = 'stability' AND outcome = 'pending' AND top_up_sats IS NOT NULL
              ORDER BY recorded_at ASC, payment_id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let sats: i64 = row.get(2)?;
-            let offset: i64 = row.get(4)?;
-            Ok(StabilityTopUp {
-                payment_id: row.get(0)?,
-                user_channel_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                top_up_sats: u64::try_from(sats).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, sats))?,
-                offset_sats: u64::try_from(offset).unwrap_or(0),
-                recorded_at: row.get(3)?,
-            })
-        })?;
-        rows.collect()
+        let mut top_ups = TopUpsInFlight::default();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let read = (|| {
+                let sats: i64 = row.get(2)?;
+                let offset: i64 = row.get(4)?;
+                Ok::<_, rusqlite::Error>(StabilityTopUp {
+                    payment_id: row.get(0)?,
+                    user_channel_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    top_up_sats: u64::try_from(sats).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, sats))?,
+                    offset_sats: u64::try_from(offset).unwrap_or(0),
+                    recorded_at: row.get(3)?,
+                })
+            })();
+            match read {
+                Ok(top_up) => top_ups.readable.push(top_up),
+                Err(_) => {
+                    let id = |column: usize| row.get::<_, Option<String>>(column).ok().flatten().unwrap_or_default();
+                    top_ups.unreadable.push(UnreadableTopUp { payment_id: id(0), user_channel_id: id(1) });
+                }
+            }
+        }
+        Ok(top_ups)
     }
 
     /// Key a top-up still on the way by the id the node gave its payment, so the node's outcome events find it. False if no such top-up is on the way.
@@ -8998,6 +9030,48 @@ mod tests {
         assert_eq!(outcome, "pending");
     }
 
+    #[test]
+    fn a_top_up_row_that_cannot_be_read_is_listed_apart_and_fails_no_other_rows_read() {
+        let db = Database::open_in_memory().unwrap();
+        db.save_channel("physical", "stable", 10.0, 10_000, 5_000, None).unwrap();
+        top_up_in_flight(&db, "stable");
+        {
+            let conn = db.conn.lock().unwrap();
+            // An amount below zero, an amount and a send time that are no whole number, a paid-back part and a payment id that are no number and no text.
+            for (payment_id, sats, recorded_at, offset) in [
+                ("'negative'", "-1", "1", "NULL"),
+                ("'fraction'", "1.5", "2", "NULL"),
+                ("'no-time'", "100", "'then'", "NULL"),
+                ("'bad-offset'", "100", "4", "x'00'"),
+                ("x'01'", "100", "5", "NULL"),
+            ] {
+                conn.execute(
+                    &format!(
+                        "INSERT INTO settlement_payments (payment_id, kind, user_channel_id, top_up_sats, recorded_at, top_up_offset_sats)
+                         VALUES ({payment_id}, 'stability', 'other', {sats}, {recorded_at}, {offset})"
+                    ),
+                    [],
+                )
+                .unwrap();
+            }
+            // A whole row that names no channel is read as it always was.
+            conn.execute("INSERT INTO settlement_payments (payment_id, kind, top_up_sats, recorded_at) VALUES ('nameless', 'stability', 100, 6)", []).unwrap();
+        }
+
+        let top_ups = db.stability_top_ups_in_flight().unwrap();
+        let readable: Vec<_> = top_ups.readable.iter().map(|top_up| (top_up.payment_id.as_str(), top_up.user_channel_id.as_str(), top_up.top_up_sats)).collect();
+        assert_eq!(readable, [("nameless", "", 100), ("top-up", "stable", 2_500)], "oldest first");
+        let mut unreadable: Vec<_> = top_ups.unreadable.iter().map(|row| (row.payment_id.as_str(), row.user_channel_id.as_str())).collect();
+        unreadable.sort();
+        assert_eq!(unreadable, [("", "other"), ("bad-offset", "other"), ("fraction", "other"), ("negative", "other"), ("no-time", "other")]);
+        // They still count as payments on their way to their channel.
+        assert!(db.channels_with_pending_stability_payment().unwrap().contains(&"other".to_owned()));
+        // A pay-back is still taken off another channel's top-up; on their own channel only the row whose amount and paid-back part can be read takes one.
+        assert_eq!(db.offset_stability_top_up_on_the_way("stable", 1_000).unwrap(), 1_000);
+        assert_eq!(db.stability_top_ups_in_flight().unwrap().readable[1].offset_sats, 1_000);
+        assert_eq!(db.offset_stability_top_up_on_the_way("other", 1_000).unwrap(), 100, "the 100 sats of the row that lacks only its send time");
+    }
+
     fn top_up_in_flight(db: &Database, user_channel_id: &str) {
         assert!(db
             .record_stability_top_up_in_flight("top-up", user_channel_id, "physical", 2_500, 10.0, 10_000, 5_000, 2_500_000, "lsp_to_user", "counterparty")
@@ -9018,7 +9092,7 @@ mod tests {
 
         let saved = db.load_channel("stable").unwrap().unwrap();
         assert_eq!((saved.backing_sats, saved.native_sats), (10_000, 5_000), "sending changes no books");
-        let in_flight = db.stability_top_ups_in_flight().unwrap();
+        let in_flight = db.stability_top_ups_in_flight().unwrap().readable;
         assert_eq!(in_flight.len(), 1);
         assert_eq!((in_flight[0].payment_id.as_str(), in_flight[0].user_channel_id.as_str(), in_flight[0].top_up_sats), ("top-up", "stable", 2_500));
         assert!(in_flight[0].recorded_at > 0);
@@ -9043,7 +9117,7 @@ mod tests {
         let saved = db.load_channel("stable").unwrap().unwrap();
         assert_eq!((saved.backing_sats, saved.native_sats, saved.expected_usd), (12_500, 5_000, 10.0));
         assert_eq!(settlement_outcome(&db), "succeeded");
-        assert!(db.stability_top_ups_in_flight().unwrap().is_empty());
+        assert!(db.stability_top_ups_in_flight().unwrap().readable.is_empty());
     }
 
     #[test]
@@ -9069,10 +9143,10 @@ mod tests {
         // Sats paid back on another channel, or none at all, leave it alone.
         assert_eq!(db.offset_stability_top_up_on_the_way("other", 1_000).unwrap(), 0);
         assert_eq!(db.offset_stability_top_up_on_the_way("stable", 0).unwrap(), 0);
-        assert_eq!(db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 0);
+        assert_eq!(db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 0);
 
         assert_eq!(db.offset_stability_top_up_on_the_way("stable", 1_000).unwrap(), 1_000);
-        assert_eq!(db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 1_000);
+        assert_eq!(db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 1_000);
         let saved = db.load_channel("stable").unwrap().unwrap();
         assert_eq!((saved.backing_sats, saved.native_sats), (10_000, 5_000), "the offset itself changes no books");
 
@@ -9091,12 +9165,12 @@ mod tests {
 
         assert_eq!(db.offset_stability_top_up_on_the_way("255", 2_000).unwrap(), 2_000);
         assert_eq!(db.offset_stability_top_up_on_the_way("255", 2_000).unwrap(), 500, "never more than the top-up itself");
-        assert_eq!(db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 2_500);
+        assert_eq!(db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 2_500);
 
         let claim = db.claim_stability_top_up("top-up", Some(2_500_000), None).unwrap().unwrap();
         assert_eq!((claim.booked_sats, claim.backing_sats_after), (0, Some(10_000)));
         assert_eq!(settlement_outcome(&db), "succeeded");
-        assert!(db.stability_top_ups_in_flight().unwrap().is_empty());
+        assert!(db.stability_top_ups_in_flight().unwrap().readable.is_empty());
         assert!(db.claim_stability_top_up("top-up", Some(2_500_000), None).unwrap().is_none());
     }
 
@@ -9117,7 +9191,7 @@ mod tests {
         assert!(db.release_stability_top_up("top-up", &record).unwrap().is_none());
         assert_eq!(ledger_records(&db), 1);
         assert_eq!(settlement_outcome(&db), "released");
-        assert!(db.stability_top_ups_in_flight().unwrap().is_empty());
+        assert!(db.stability_top_ups_in_flight().unwrap().readable.is_empty());
         assert!(db.channels_with_pending_stability_payment().unwrap().is_empty());
         assert!(db.fail_stability_top_up("top-up").unwrap().is_none());
         assert!(db.booked_stability_top_up("top-up").unwrap().is_none());
@@ -9161,7 +9235,7 @@ mod tests {
         let claim = db.claim_stability_top_up("top-up", None, None).unwrap().unwrap();
         assert_eq!(claim.backing_sats_after, None);
         assert_eq!(settlement_outcome(&db), "pending", "settling it would let the same need be paid again");
-        assert_eq!(db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_eq!(db.load_channel("27").unwrap().unwrap().backing_sats, 7_000);
 
         // Once the row exists the same claim books it.
@@ -9243,7 +9317,7 @@ mod tests {
             .unwrap();
 
         assert!(db.rekey_stability_top_up("hash", "node-id").unwrap());
-        assert_eq!(db.stability_top_ups_in_flight().unwrap()[0].payment_id, "node-id");
+        assert_eq!(db.stability_top_ups_in_flight().unwrap().readable[0].payment_id, "node-id");
         assert!(db.claim_stability_top_up("node-id", Some(2_500_000), None).unwrap().is_some(), "the node's outcome events carry its id");
         assert_eq!(db.load_channel("stable").unwrap().unwrap().backing_sats, 12_500);
         assert!(!db.rekey_stability_top_up("node-id", "other").unwrap(), "only a top-up still on the way is rekeyed");
@@ -9256,7 +9330,7 @@ mod tests {
         assert!(!db
             .record_stability_top_up_in_flight("top-up", "stable", "physical", 0, 10.0, 10_000, 5_000, 0, "lsp_to_user", "counterparty")
             .unwrap());
-        assert!(db.stability_top_ups_in_flight().unwrap().is_empty());
+        assert!(db.stability_top_ups_in_flight().unwrap().readable.is_empty());
         assert!(!db.settlement_exists("top-up").unwrap());
     }
 

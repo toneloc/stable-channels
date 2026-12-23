@@ -171,6 +171,7 @@ pub fn human_summary(event: &ChannelLedgerEvent) -> String {
         "STABILITY_TOP_UP_DEFERRED_STILL_PENDING" => "Stability payment still without an outcome".to_owned(),
         "STABILITY_TOP_UP_BOOKING_FAILED" => "Claimed stability payment not booked".to_owned(),
         "STABILITY_TOP_UP_LOOKUP_FAILED" => "Stability payment outcome could not be checked".to_owned(),
+        "STABILITY_TOP_UP_READ_FAILED" => "Stability payment record cannot be read".to_owned(),
         "STABILITY_TOP_UP_RELEASED" => "Stability payment released by operator".to_owned(),
         "STABLE_CUT_REVIEWED" => match detail_text(event, "choice").as_deref() {
             Some("not_a_spend") => "Balance-check cut given back by operator".to_owned(),
@@ -263,6 +264,9 @@ pub fn event_help(event: &ChannelLedgerEvent) -> String {
         }
         "STABILITY_TOP_UP_LOOKUP_FAILED" => {
             "The node could not be asked whether a stability payment on its way was claimed, and another event for the LSP was handled meanwhile. If that event was a payment on this channel, its stable target may be off until the next stability checks correct it. Compare the target with the wallet's balance once the payment settles."
+        }
+        "STABILITY_TOP_UP_READ_FAILED" => {
+            "A stability payment is recorded as still on its way, but its record in the daemon's database cannot be read: its amount, the part already paid back, the time it was sent or its payment id. The daemon writes no such record, so this takes a hand edit or storage damage. It cannot be booked or released, and no other stability payment is sent to this channel, until the record is repaired in the database. Other channels are not affected."
         }
         "STABILITY_TOP_UP_BOOKING_FAILED" => {
             "A stability payment was claimed but the channel's record could not be found, so it was not added to the stable backing. It stays pending and no other stability payment is sent to this channel until the record is found."
