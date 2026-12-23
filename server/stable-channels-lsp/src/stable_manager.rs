@@ -952,7 +952,7 @@ impl CutReviewOutcome {
 }
 
 /// Whether a reading of the feed is a price to account at: the feed answers 0 while it has no fresh one.
-fn price_is_usable(price: f64) -> bool {
+pub(crate) fn price_is_usable(price: f64) -> bool {
     price.is_finite() && price > 0.0
 }
 
@@ -20670,7 +20670,7 @@ pub(crate) mod tests {
             let manager = tokio::sync::Mutex::new(mgr);
             let start = tokio::time::Instant::now();
             let stop = crate::shutdown::Shutdown::default();
-            let tick = crate::stability_tick::regular_tick(&fake as &dyn LdkServerCalls, &manager, &push, &registrations, &wakes, 80_000.0, &stop);
+            let tick = crate::stability_tick::regular_tick(&fake as &dyn LdkServerCalls, &manager, &push, &registrations, &wakes, || 80_000.0, &stop);
             let wake = async { (woken.recv().await, start.elapsed()) };
             let ((), (wake, woken_after)) = tokio::join!(tick, wake);
             assert_eq!(wake.expect("a wake").len(), 1);
@@ -23633,6 +23633,42 @@ pub(crate) mod tests {
             assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 1_000_000, 1_000.0);
             assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 0);
             assert_pays_no_more(&pays_before, &rig.next_tick_pays().await, "a channel emptied at par");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_tick_that_waited_for_the_lock_behind_a_give_back_sends_no_top_up_the_newer_price_does_not_call_for() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_emptied_by_a_cut(100_000.0).await;
+            // The review comes long after the cut, so the cut's cooldown holds no top-up back.
+            for sc in &mut rig.mgr.stable_channels {
+                sc.last_stability_payment = 0;
+            }
+            // The feed is at $100,000 as the tick starts and at $100,400 by the time the operator's review, ahead of it, prices the give-back.
+            let feed = std::cell::Cell::new(100_000.0);
+            let price = || feed.get();
+            let registrations = std::sync::Arc::new(crate::push::registrations::Registrations::new(rig.mgr.data_dir()));
+            let (wakes, _plans) = tokio::sync::mpsc::unbounded_channel();
+            let stop = crate::shutdown::Shutdown::default();
+            // The manager behind the lock the daemon's tasks share, with the review holding it.
+            let stand_in = restarted(&rig.mgr);
+            let manager = tokio::sync::Mutex::new(std::mem::replace(&mut rig.mgr, stand_in));
+            let mut review = manager.lock().await;
+            let ((), outcome) = tokio::join!(crate::stability_tick::regular_tick(&rig.fake, &manager, &rig.push, &registrations, &wakes, &price, &stop), async {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                feed.set(100_400.0);
+                let outcome = review.review_stable_cut(cut, CutChoice::NotASpend, OPERATOR, "checked against the node's payments", &rig.fake, &price).await;
+                drop(review);
+                outcome
+            });
+            rig.mgr = manager.into_inner();
+            // $1,000 is 996,015 whole sats at $100,400, which are worth $999.99906 there.
+            assert_given_back(&outcome, 996_015, 999.99906);
+            assert_saved(&rig, UID_A, 999.99906, 996_015, 3_985);
+            assert_eq!(top_ups_by_channel(&rig.fake), BTreeMap::new(), "the books are at par at the price the give-back was made at");
+            assert_eq!(rig.syncs().last().map(|sync| sync.2), Some(996_015), "the tick ran and published the give-back");
+            // At the $100,000 the tick could read before its wait, the same books look 3,984 sats short.
+            rig.price = 100_000.0;
+            assert_eq!(rig.next_tick_pays().await.0, BTreeMap::from([(CHAN_A.to_owned(), 3_984)]));
         }
 
         /// The $1,000 channel bought at $100k once BTC is at $125k and a 900,000-sat payment was cut: no target is left, and the user's last 100,000 sats are the backing.
