@@ -20,6 +20,7 @@ pub mod revenue;
 pub mod stable_channels;
 pub mod tools;
 
+use std::collections::VecDeque;
 use std::str::FromStr;
 
 use axum::body::Bytes;
@@ -110,8 +111,58 @@ pub fn parse_node_key(node_id: &str) -> Option<PublicKey> {
         .flatten()
 }
 
+/// The most lines a log route returns in one answer; a request for more is served this many (the GUI's Lines box carries the same figure).
+pub const MAX_LOG_LINES: usize = 10_000;
+
+/// The newest `keep` lines pushed, in a ring that grows only as lines arrive.
+pub(crate) struct LineTail {
+    keep: usize,
+    lines: VecDeque<String>,
+    pushed: usize,
+}
+
+impl LineTail {
+    pub(crate) fn new(keep: usize) -> Self {
+        // Nothing is reserved for `keep`: it can come straight from a request.
+        Self { keep, lines: VecDeque::new(), pushed: 0 }
+    }
+
+    /// Hold `line`, letting go of the oldest held line once `keep` are held.
+    pub(crate) fn push(&mut self, line: &str) {
+        self.pushed += 1;
+        if self.keep == 0 {
+            return;
+        }
+        if self.lines.len() == self.keep {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line.to_owned());
+    }
+
+    /// How many pushed lines are no longer held.
+    pub(crate) fn dropped(&self) -> usize {
+        self.pushed - self.lines.len()
+    }
+
+    /// The held lines, oldest first, one per line.
+    pub(crate) fn join(self) -> String {
+        Vec::from(self.lines).join("\n")
+    }
+}
+
+/// Run a log read on a blocking thread, so a slow disk never holds a runtime worker; a read that panics or is cancelled answers `failed`.
+pub(crate) async fn read_log_off_runtime(route: &'static str, failed: &'static str, read: impl FnOnce() -> String + Send + 'static) -> String {
+    match tokio::task::spawn_blocking(read).await {
+        Ok(content) => content,
+        Err(e) => {
+            tracing::error!("[{}] log read task failed: {}", route, e);
+            failed.to_owned()
+        },
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const NODE: &str = "024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766";
@@ -150,5 +201,81 @@ mod tests {
         assert!(!is_plausible_signature(
             &"s".repeat(MAX_SIGNATURE_CHARS + 1)
         ));
+    }
+
+    #[test]
+    fn the_log_line_cap_is_ten_thousand_lines() {
+        assert_eq!(MAX_LOG_LINES, 10_000);
+    }
+
+    #[test]
+    fn a_line_tail_holds_only_the_newest_lines_however_many_arrive() {
+        let mut tail = LineTail::new(3);
+        for n in 1..=1_000 {
+            tail.push(&format!("line{n}"));
+            assert!(tail.lines.len() <= 3, "{} lines held after {n} arrived", tail.lines.len());
+        }
+        assert_eq!(tail.dropped(), 997);
+        assert_eq!(tail.join(), "line998\nline999\nline1000");
+    }
+
+    #[test]
+    fn a_line_tail_reserves_nothing_for_the_lines_it_may_keep() {
+        for keep in [MAX_LOG_LINES, u32::MAX as usize, usize::MAX] {
+            let mut tail = LineTail::new(keep);
+            assert_eq!(tail.lines.capacity(), 0, "room for {keep} lines was reserved before any arrived");
+            for line in ["first", "second", "third"] {
+                tail.push(line);
+            }
+            assert!(tail.lines.capacity() < 64, "{} slots hold 3 lines", tail.lines.capacity());
+            assert_eq!(tail.dropped(), 0);
+            assert_eq!(tail.join(), "first\nsecond\nthird");
+        }
+    }
+
+    #[test]
+    fn a_line_tail_keeping_no_lines_only_counts_them() {
+        let mut tail = LineTail::new(0);
+        tail.push("first");
+        tail.push("second");
+        assert_eq!(tail.lines.len(), 0);
+        assert_eq!(tail.dropped(), 2);
+        assert_eq!(tail.join(), "");
+    }
+
+    #[tokio::test]
+    async fn a_log_read_runs_on_another_thread_than_the_runtimes_worker() {
+        let worker = std::thread::current().id();
+        let read_on_the_worker = read_log_off_runtime("test-log", "failed", move || (std::thread::current().id() == worker).to_string()).await;
+        assert_eq!(read_on_the_worker, "false");
+    }
+
+    #[tokio::test]
+    async fn a_log_read_that_panics_is_answered_with_the_routes_failure_text() {
+        let answer = read_log_off_runtime("test-log", "the read did not finish", || panic!("the reader broke")).await;
+        assert_eq!(answer, "the read did not finish");
+    }
+
+    /// Answers `request` while its log is a FIFO with no data yet, then writes `lines`; panics if the read held this runtime's only worker.
+    #[cfg(unix)]
+    pub(crate) async fn answer_reading_a_fifo(fifo: &std::path::Path, lines: &'static str, request: impl std::future::Future<Output = Response> + Send + 'static) -> Response {
+        use std::io::Write;
+        assert!(std::process::Command::new("mkfifo").arg(fifo).status().unwrap().success());
+        // Open for both ends, so neither the reader nor this writer waits in `open`; the reader waits for data.
+        let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(fifo).unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            // Without the release the runtime is stuck in the read; write anyway after 5 s so the test fails instead of hanging.
+            let released_in_time = released.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+            pipe.write_all(lines.as_bytes()).unwrap();
+            released_in_time
+        });
+        let request = tokio::spawn(request);
+        // The handler runs during this sleep and reaches its read; the release below needs the worker back.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = release.send(());
+        let response = request.await.unwrap();
+        assert!(writer.join().unwrap(), "the read held the runtime's only worker until the writer stopped waiting");
+        response
     }
 }
