@@ -36,6 +36,7 @@ targets:
       - path: StableChannels
       - path: NotificationService/Services/TradeProtocol.swift
       - path: NotificationService/Services/StabilityNotificationCopy.swift
+      - path: NotificationService/Services/SettleWait.swift
       - path: NotificationService/Services/LogFile.swift
       - path: NotificationService/Services/LdkDbMaintenance.swift
       - path: NotificationService/Services/SharedPaymentSQL.swift
