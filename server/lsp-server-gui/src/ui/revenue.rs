@@ -478,6 +478,23 @@ mod tests {
 	}
 
 	#[test]
+	fn revenue_text_that_is_a_formula_is_exported_as_text() {
+		let item = RevenueItem {
+			occurred_at: -5,
+			category: "=1".into(),
+			direction: "+a".into(),
+			amount_msat: 7,
+			node_id: "-1+1".into(),
+			user_channel_id: "@a".into(),
+			payment_id: "=2".into(),
+			txid: "=3".into(),
+			refund_status: "=4".into(),
+			..Default::default()
+		};
+		assert_eq!(revenue_csv(&[item]).lines().nth(1).unwrap(), "-5,'=1,'+a,7,'-1+1,'@a,'=2,'=3,false,false,'=4", "a number keeps its sign");
+	}
+
+	#[test]
 	fn an_untracked_fee_category_turns_net_into_a_ceiling() {
 		assert!(spent_untracked(&["onchain_fee".to_string()]), "on-chain fees exist but the node cannot report them");
 		assert!(!spent_untracked(&["stability_in".to_string()]), "only spent categories matter");

@@ -11,7 +11,7 @@ use sc_rest_client::ldk_server_grpc::api::{
 	Bolt11ReceiveRequest, Bolt11SendRequest, Bolt12ReceiveRequest, Bolt12SendRequest,
 	CloseChannelRequest, ConnectPeerRequest, DisconnectPeerRequest, ExportPathfindingScoresRequest,
 	ForceCloseChannelRequest, GetBalancesRequest, GetNodeInfoRequest, GetPaymentDetailsRequest,
-	GraphGetChannelRequest, GraphGetNodeRequest, GraphListChannelsRequest, GraphListNodesRequest,
+	GraphGetChannelRequest, GraphGetNodeRequest, GraphGetNodeResponse, GraphListChannelsRequest, GraphListNodesRequest,
 	ListChannelsRequest, ListForwardedPaymentsRequest, ListPaymentsRequest, ListPaymentsResponse,
 	ListPeersRequest, OnchainReceiveRequest, OnchainSendRequest, OnchainSendResponse, OpenChannelRequest,
 	SignMessageRequest, SpliceOutRequest, SpliceOutResponse, SpontaneousSendRequest,
@@ -2016,11 +2016,7 @@ pub fn resolve_aliases(ctx: AppCtx, node_ids: impl IntoIterator<Item = String>) 
 			let Some(node_id) = next else { break };
 			// Private or unknown nodes simply have no alias; a failed lookup is retried on the next fetch.
 			let alias = match client.graph_get_node(GraphGetNodeRequest { node_id: node_id.clone() }).await {
-				Ok(r) => r
-					.node
-					.and_then(|n| n.announcement_info)
-					.map(|a| a.alias.trim().to_string())
-					.filter(|a| !a.is_empty()),
+				Ok(r) => alias_of(r),
 				Err(_) => {
 					data.write().alias_queue.clear();
 					break;
@@ -2031,6 +2027,11 @@ pub fn resolve_aliases(ctx: AppCtx, node_ids: impl IntoIterator<Item = String>) 
 		let mut pending = ctx.pending;
 		pending.write().remove(Op::Aliases);
 	});
+}
+
+/// The alias a node lookup answered with, in the form it is shown; none for a node with no announcement or an empty alias.
+fn alias_of(response: GraphGetNodeResponse) -> Option<String> {
+	response.node.and_then(|n| n.announcement_info).and_then(|a| crate::format::shown_alias(&a.alias))
 }
 
 /// Background refresh of whatever the visible page shows.
@@ -2255,6 +2256,19 @@ fn report_copy(ctx: AppCtx, ok: bool) {
 mod tests {
 	use super::*;
 	use sc_rest_client::ldk_server_grpc::types::Payment;
+
+	#[test]
+	fn an_alias_is_stored_in_the_form_it_is_shown() {
+		use sc_rest_client::ldk_server_grpc::types::{GraphNode, GraphNodeAnnouncement};
+		let answer = |alias: &str| GraphGetNodeResponse {
+			node: Some(GraphNode { announcement_info: Some(GraphNodeAnnouncement { alias: alias.into(), ..Default::default() }), ..Default::default() }),
+		};
+		assert_eq!(alias_of(answer("  \u{26a1} Bob's node  ")), Some("\u{26a1} Bob's node".into()));
+		assert_eq!(alias_of(answer("x\u{202e}y\nz")), Some("x\\u{202e}y\\nz".into()));
+		assert_eq!(alias_of(answer("   ")), None);
+		assert_eq!(alias_of(GraphGetNodeResponse { node: Some(GraphNode::default()) }), None);
+		assert_eq!(alias_of(GraphGetNodeResponse { node: None }), None);
+	}
 
 	fn page(ids: &[&str], next: Option<i64>) -> ListPaymentsResponse {
 		ListPaymentsResponse {

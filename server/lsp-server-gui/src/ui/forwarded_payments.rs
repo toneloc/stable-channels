@@ -264,4 +264,14 @@ mod tests {
 		assert_eq!(lines.len(), 2);
 		assert_eq!(lines[1], "in,02in,a,,100,0,1000,false");
 	}
+
+	#[test]
+	fn a_channel_or_node_id_that_is_a_formula_is_exported_as_text() {
+		let forward = ForwardRow {
+			incoming: Some(Leg { channel_id: "-2+3".into(), node_id: Some("@x".into()) }),
+			outgoing: Some(Leg { channel_id: "=1+1".into(), node_id: Some("+x".into()) }),
+			..row("a", 100, 1_000)
+		};
+		assert_eq!(forwards_csv(&[forward]).lines().nth(1).unwrap(), "'-2+3,'@x,'=1+1,'+x,100,0,1000,false");
+	}
 }
