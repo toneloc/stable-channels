@@ -233,11 +233,8 @@ impl Wallet {
         }
         match &review.to {
             Destination::Invoice {
-                text,
-                payment_id,
-                msat,
-                ..
-            } => self.send_invoice(review, text, payment_id, msat.is_some()),
+                text, payment_id, ..
+            } => self.send_invoice(review, text, payment_id),
             Destination::Offer { text, .. } => {
                 let sent = self.node.pay_offer(text, review.msat, review.fee_msat);
                 // The node picks an offer's id while it sends, so this one can only be saved afterwards.
@@ -262,14 +259,12 @@ impl Wallet {
         review: &SendReview,
         invoice: &str,
         payment_id: &str,
-        fixed: bool,
     ) -> Result<String, SendRefusal> {
         let row = self.outgoing("lightning", payment_id, review.msat, None);
         if !self.db.write(|tx| payments::save_send(tx, &row))? {
             return Err(SendRefusal::AlreadyPaid);
         }
-        let amount = (!fixed).then_some(review.msat);
-        match self.node.pay_invoice(invoice, amount, review.fee_msat) {
+        match self.node.pay_invoice(invoice, review.msat, review.fee_msat) {
             Ok(()) => (),
             // It may have left: the row stays pending until the node says more.
             Err(SendFailure::Unknown(error)) => {
@@ -644,7 +639,7 @@ mod tests {
         pay(&mut rig, 1, 100_000, 99_900);
         assert_eq!(
             rig.node.state.lock().unwrap().invoices_paid,
-            [("invoice 1".to_string(), Some(100_000_000), 1_050_000)]
+            [("invoice 1".to_string(), 100_000_000, 1_050_000)]
         );
         assert_eq!(
             (history(&rig).status.as_str(), history(&rig).amount_msat),
@@ -1020,7 +1015,20 @@ mod tests {
             Err(SendRefusal::NoAmount)
         );
         rig.wallet.send(&review).unwrap();
-        assert_eq!(rig.node.state.lock().unwrap().invoices_paid[0].1, None);
+        assert_eq!(rig.node.state.lock().unwrap().invoices_paid[0].1, 1_500);
+    }
+
+    #[test]
+    fn an_invoice_without_an_amount_is_paid_with_the_amount_of_its_link() {
+        let mut rig = Rig::with_channel();
+        let open = crate::fake::invoice(Network::Bitcoin, None, 9, START, 600);
+        let link = format!("bitcoin:?amount=0.00001234&lightning={open}");
+        let to = parse_destination(&link, Network::Bitcoin, true).unwrap();
+        let review = rig.wallet.review_send(&to, None).unwrap();
+        assert_eq!(review.msat, 1_234_000);
+        rig.wallet.send(&review).unwrap();
+        let paid = rig.node.state.lock().unwrap().invoices_paid[0].clone();
+        assert_eq!((paid.0, paid.1), (open, 1_234_000));
     }
 
     #[test]

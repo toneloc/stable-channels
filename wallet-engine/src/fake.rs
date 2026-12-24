@@ -55,7 +55,7 @@ pub struct FakeState {
     /// Answers for the next keysends; an empty queue means they leave.
     pub keysend_answers: VecDeque<Result<(), SendFailure>>,
     /// Invoice, amount for invoices without one, and the fee cap.
-    pub invoices_paid: Vec<(String, Option<u64>, u64)>,
+    pub invoices_paid: Vec<(String, u64, u64)>,
     pub offers_paid: Vec<(String, u64, u64)>,
     /// Address and amount; no amount empties the on-chain wallet.
     pub onchain_sends: Vec<(String, Option<u64>)>,
@@ -305,7 +305,7 @@ impl Lightning for FakeNode {
     fn pay_invoice(
         &self,
         invoice: &str,
-        amount_msat: Option<u64>,
+        amount_msat: u64,
         max_fee_msat: u64,
     ) -> Result<(), SendFailure> {
         let mut state = self.state.lock().unwrap();

@@ -7,7 +7,7 @@ edition = "2021"
 [features]
 default = ["native"]
 # The desktop app: the LSP dashboard and the wallet. The web build has no wallet.
-native = ["dioxus/desktop", "tokio", "rfd", "arboard", "dirs", "tracing", "tracing-subscriber", "rustls", "wallet-engine", "qrcode", "rqrr", "image", "crc32fast"]
+native = ["dioxus/desktop", "tokio", "rfd", "arboard", "dirs", "tracing", "tracing-subscriber", "rustls", "wallet-engine", "qrcode", "rqrr", "image", "crc32fast", "bitcoin_hashes"]
 web = ["dioxus/web", "dioxus/logger", "wasm-bindgen", "wasm-bindgen-futures", "web-sys", "js-sys"]
 
 [dependencies]
@@ -37,6 +37,8 @@ qrcode = { version = "0.14", optional = true, default-features = false }
 rqrr = { version = "0.11", optional = true, default-features = false }
 # The checksums in the zip file of the logs.
 crc32fast = { version = "1.5", optional = true }
+# The fingerprint that ties a saved token to its LSP.
+bitcoin_hashes = { version = "0.14", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
 
 # Web-only dependencies

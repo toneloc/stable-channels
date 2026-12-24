@@ -699,9 +699,11 @@ async fn spending_more_than_the_bitcoin_takes_dollars() {
     let invoice = town
         .payer
         .bolt11_payment()
-        .receive(60_000_000, &text, 3600)
+        .receive_variable_amount(&text, 3600)
         .unwrap();
-    let to = wallet.destination(&invoice.to_string()).unwrap();
+    // Only the link says how much.
+    let link = format!("bitcoin:?amount=0.0006&lightning={invoice}");
+    let to = wallet.destination(&link).unwrap();
     let review = wallet.review_send(to, None).await.unwrap();
     assert!((review.from_usd - 10.0).abs() < 0.001, "{review:?}");
     let payment_id = wallet.send(review).await.unwrap();

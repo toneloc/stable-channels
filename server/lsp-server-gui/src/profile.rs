@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use bitcoin_hashes::{sha256, Hash};
 use serde::{Deserialize, Serialize};
 use wallet_engine::seed::KeyStore;
 
@@ -20,6 +21,18 @@ pub enum LspProfile {
 	Remote { address: String, network: String, certificate: String },
 }
 
+/// What the keychain holds. The token names its LSP, because the profile is written separately.
+#[derive(Serialize, Deserialize)]
+struct SavedToken {
+	lsp: String,
+	token: String,
+}
+
+/// Names one LSP. Windows keeps too little in one entry for the certificate itself.
+fn fingerprint(address: &str, certificate: &str) -> String {
+	sha256::Hash::hash(format!("{address}\n{certificate}").as_bytes()).to_string()
+}
+
 pub fn load(dir: &Path) -> Option<LspProfile> {
 	serde_json::from_str(&fs::read_to_string(dir.join(FILE)).ok()?).ok()
 }
@@ -29,15 +42,20 @@ pub fn remember(dir: &Path, keys: &dyn KeyStore, profile: &LspProfile, token: &s
 	match profile {
 		// A computer without a keychain has no earlier token in it.
 		LspProfile::Local { .. } => drop(keys.remove(TOKEN)),
-		LspProfile::Remote { .. } => keys.save(TOKEN, token.as_bytes()).map_err(|e| e.to_string())?,
+		LspProfile::Remote { address, certificate, .. } => {
+			let saved = SavedToken { lsp: fingerprint(address, certificate), token: token.to_string() };
+			keys.save(TOKEN, serde_json::json!(saved).to_string().as_bytes()).map_err(|e| e.to_string())?;
+		},
 	}
 	let text = serde_json::json!(profile).to_string();
 	crate::files::write_private(&dir.join(FILE), &text).map_err(|e| e.to_string())
 }
 
-pub fn saved_token(keys: &dyn KeyStore) -> Result<Option<String>, String> {
-	let token = keys.load(TOKEN).map_err(|e| e.to_string())?;
-	Ok(token.and_then(|token| String::from_utf8(token).ok()))
+/// The token for this LSP. One that was saved for another LSP is never handed out.
+pub fn saved_token(keys: &dyn KeyStore, address: &str, certificate: &str) -> Result<Option<String>, String> {
+	let entry = keys.load(TOKEN).map_err(|e| e.to_string())?;
+	let saved = entry.and_then(|entry| serde_json::from_slice::<SavedToken>(&entry).ok());
+	Ok(saved.filter(|saved| saved.lsp == fingerprint(address, certificate)).map(|saved| saved.token))
 }
 
 pub fn forget(dir: &Path, keys: &dyn KeyStore) -> Result<(), String> {
@@ -60,8 +78,24 @@ mod tests {
 	use super::*;
 	use wallet_engine::seed::{KeyStoreError, MemoryKeyStore};
 
+	const ADDRESS: &str = "203.0.113.5:3002";
+
 	fn remote() -> LspProfile {
-		LspProfile::Remote { address: "203.0.113.5:3002".into(), network: "bitcoin".into(), certificate: "CERT".into() }
+		LspProfile::Remote { address: ADDRESS.into(), network: "bitcoin".into(), certificate: "CERT".into() }
+	}
+
+	#[test]
+	fn a_token_goes_only_to_the_lsp_it_was_saved_for() {
+		let dir = tempfile::tempdir().unwrap();
+		let keys = MemoryKeyStore::default();
+		remember(dir.path(), &keys, &remote(), "first").unwrap();
+		assert_eq!(saved_token(&keys, ADDRESS, "OTHER"), Ok(None));
+		// The next login reaches the keychain, but its file can't be written.
+		fs::create_dir(dir.path().join("lsp-profile.new")).unwrap();
+		let next = LspProfile::Remote { address: "203.0.113.9:3002".into(), network: "bitcoin".into(), certificate: "CERT".into() };
+		assert!(remember(dir.path(), &keys, &next, "second").is_err());
+		assert_eq!(load(dir.path()), Some(remote()), "the file still names the first LSP");
+		assert_eq!(saved_token(&keys, ADDRESS, "CERT"), Ok(None), "it never gets the second one's token");
 	}
 
 	#[test]
@@ -73,7 +107,7 @@ mod tests {
 		remember(dir.path(), &keys, &local, "0201secret").unwrap();
 		assert_eq!(load(dir.path()), Some(local));
 		assert!(!fs::read_to_string(dir.path().join(FILE)).unwrap().contains("secret"));
-		assert_eq!(saved_token(&keys), Ok(None), "the token of the login before is gone too");
+		assert_eq!(saved_token(&keys, ADDRESS, "CERT"), Ok(None), "the token of the login before is gone too");
 	}
 
 	#[test]
@@ -83,7 +117,7 @@ mod tests {
 		remember(dir.path(), &keys, &remote(), "0201secret").unwrap();
 		assert_eq!(load(dir.path()), Some(remote()));
 		assert!(!fs::read_to_string(dir.path().join(FILE)).unwrap().contains("secret"));
-		assert_eq!(saved_token(&keys), Ok(Some("0201secret".into())));
+		assert_eq!(saved_token(&keys, ADDRESS, "CERT"), Ok(Some("0201secret".into())));
 	}
 
 	struct Locked;
@@ -126,7 +160,7 @@ mod tests {
 		forget(dir.path(), &keys).unwrap();
 		remember(dir.path(), &keys, &remote(), "0201secret").unwrap();
 		forget(dir.path(), &keys).unwrap();
-		assert_eq!((load(dir.path()), saved_token(&keys)), (None, Ok(None)));
+		assert_eq!((load(dir.path()), saved_token(&keys, ADDRESS, "CERT")), (None, Ok(None)));
 	}
 
 	#[test]

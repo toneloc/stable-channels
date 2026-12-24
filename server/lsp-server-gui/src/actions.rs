@@ -303,10 +303,14 @@ async fn read_saved_login(ctx: AppCtx) -> Result<(), NoLogin> {
 			c.mark_kept();
 		},
 		crate::profile::LspProfile::Remote { .. } if conn.peek().token.is_empty() => {
-			let read = crate::platform::aside(|| crate::profile::saved_token(&*crate::files::key_store())).await;
+			let (address, certificate) = {
+				let c = conn.peek();
+				(c.server_url.trim().to_string(), certificate(&c).unwrap_or_default())
+			};
+			let read = crate::platform::aside(move || crate::profile::saved_token(&*crate::files::key_store(), &address, &certificate)).await;
 			let token = match read.unwrap_or(Ok(None)) {
 				Ok(Some(token)) => token,
-				Ok(None) => return Err(NoLogin::AskUser("The saved token is gone. Enter it again".to_string())),
+				Ok(None) => return Err(NoLogin::AskUser("There is no saved token for this LSP. Enter it again".to_string())),
 				Err(e) => return Err(NoLogin::AskUser(format!("Your system keychain can't be opened: {e}"))),
 			};
 			if !conn.peek().is_kept() {

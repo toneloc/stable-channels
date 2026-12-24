@@ -522,6 +522,24 @@ mod tests {
     }
 
     #[test]
+    fn a_second_answer_changes_nothing() {
+        for accepted_first in [true, false] {
+            let mut rig = Rig::with_channel();
+            let trade = sell(&mut rig);
+            let mut answers = [accepted(&trade, 5), rejected(&trade, "quote_deviation")];
+            if !accepted_first {
+                answers.reverse();
+            }
+            let [first, second] = answers;
+            answer(&mut rig, "a1", first);
+            let before = (rig.sides(), status(&rig), rig.wallet.take_notices().len());
+            answer(&mut rig, "a2", second);
+            assert_eq!((rig.sides(), status(&rig)), (before.0, before.1));
+            assert_eq!((before.2, rig.wallet.take_notices()), (1, vec![]));
+        }
+    }
+
+    #[test]
     fn an_answer_that_names_other_terms_is_ignored() {
         let changes: [(&str, Value); 4] = [
             ("trade_id", json!("1".repeat(64))),

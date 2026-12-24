@@ -324,16 +324,15 @@ impl Lightning for LdkNode {
     fn pay_invoice(
         &self,
         invoice: &str,
-        amount_msat: Option<u64>,
+        amount_msat: u64,
         max_fee_msat: u64,
     ) -> Result<(), SendFailure> {
         let invoice = Bolt11Invoice::from_str(invoice).map_err(not_sent)?;
-        let payments = self.node.bolt11_payment();
-        let sent = match amount_msat {
-            Some(msat) => payments.send_using_amount(&invoice, msat, capped(max_fee_msat)),
-            None => payments.send(&invoice, capped(max_fee_msat)),
-        };
-        sent.map(|_| ()).map_err(send_failure)
+        self.node
+            .bolt11_payment()
+            .send_using_amount(&invoice, amount_msat, capped(max_fee_msat))
+            .map(|_| ())
+            .map_err(send_failure)
     }
 
     fn pay_offer(

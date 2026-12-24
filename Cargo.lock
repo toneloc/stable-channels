@@ -4649,6 +4649,7 @@ name = "lsp-server-gui"
 version = "0.12.0"
 dependencies = [
  "arboard",
+ "bitcoin_hashes",
  "block2",
  "bytes",
  "chrono",

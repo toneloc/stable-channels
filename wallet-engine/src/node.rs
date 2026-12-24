@@ -245,11 +245,11 @@ pub trait Lightning: Send + Sync {
     fn sign(&self, message: &[u8]) -> String;
     fn verify(&self, message: &[u8], signature: &str, node_id: &str) -> bool;
     fn keysend(&self, payment: &Keysend) -> Result<(), SendFailure>;
-    /// The payment's id is the invoice's payment hash. The amount is only given for an invoice without one.
+    /// The payment's id is the invoice's payment hash.
     fn pay_invoice(
         &self,
         invoice: &str,
-        amount_msat: Option<u64>,
+        amount_msat: u64,
         max_fee_msat: u64,
     ) -> Result<(), SendFailure>;
     /// Returns the payment's id, which the node picks while it sends.

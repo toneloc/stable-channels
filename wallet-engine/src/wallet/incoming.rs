@@ -503,6 +503,8 @@ mod tests {
         rig.set_books(45.0, 45_000);
         sync(&mut rig, 40.0, 40_000, 5);
         sync(&mut rig, 30.0, 30_000, 4);
+        let copy = signed_by(&sync_payload(40.0, 40_000, 5).to_string(), LSP);
+        receive(&mut rig, "copy", 1, Some((STABLE_CHANNEL_TLV_TYPE, copy)));
         assert_eq!(rig.sides(), (45.0, 45_000));
         assert_eq!(rig.books().sync_version, 5);
         assert_eq!(rig.unhandled(), 0);
