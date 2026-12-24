@@ -59,7 +59,7 @@ Links with examples:
 One app for macOS, Windows and Linux with two sides:
 
 - **Wallet**: hold bitcoin, keep part of it at a fixed dollar value, send and receive.
-- **LSP**: the dashboard for people who run a Stable Channels LSP. It connects to the LSP's own services, which run elsewhere. Whoever only uses the wallet never sees this side.
+- **Server**: the dashboard for people who run a Stable Channels LSP. It connects to the LSP's own services, which run elsewhere. Whoever only uses the wallet never sees this side.
 
 Closing the window keeps the wallet running, so the dollar value stays steady. Quit ends it.
 

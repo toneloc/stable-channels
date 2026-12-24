@@ -135,7 +135,7 @@ pub fn WalletCard() -> Element {
 	let dot = wallet_dot(&wallet.state.read(), &snapshot);
 	rsx! {
 		button { class: "wallet-card", onclick: move |_| ctx.show(Side::Wallet),
-			span { class: "field-label", "Your wallet" }
+			span { class: "field-label", "Stable Channels Wallet" }
 			strong { "{amount(snapshot.total_sats, snapshot.price)}" }
 			span { class: "wallet-card-state", span { class: "dot {dot.tone}" } "{dot.label}" }
 		}
@@ -460,6 +460,6 @@ mod tests {
 		let mut dom = VirtualDom::new_with_props(Probe, ProbeProps { parts: WALLET, state: WalletState::Open(Phase::Running), card: true, usd: Some(100_000.0) });
 		dom.rebuild_in_place();
 		let html = dioxus_ssr::render(&dom);
-		assert!(html.contains("Your wallet") && html.contains("$50.00") && html.contains("Online"));
+		assert!(html.contains("Stable Channels Wallet") && html.contains("$50.00") && html.contains("Online"));
 	}
 }

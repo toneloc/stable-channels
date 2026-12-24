@@ -150,9 +150,9 @@ fn SwitchBar(side: Side) -> Element {
 	let wallet = use_wallet_dot();
 	rsx! {
 		header { class: "switchbar",
-			div { class: "seg switch", role: "group", "aria-label": "Switch between wallet and LSP",
+			div { class: "seg switch", role: "group", "aria-label": "Switch between wallet and server",
 				Half { on: side == Side::Wallet, side: Side::Wallet, label: "Wallet", dot: wallet }
-				Half { on: side == Side::Lsp, side: Side::Lsp, label: "LSP", dot: Some(lsp),
+				Half { on: side == Side::Lsp, side: Side::Lsp, label: "Server", dot: Some(lsp),
 					if count > 0 {
 						span {
 							class: if urgent { "badge-count danger" } else { "badge-count warning" },
@@ -215,7 +215,7 @@ fn Toast(message: StatusMessage, away: bool) -> Element {
 	let tag = match side {
 		_ if !away => "",
 		Side::Wallet => "Wallet: ",
-		Side::Lsp => "LSP: ",
+		Side::Lsp => "Server: ",
 	};
 	rsx! {
 		div {
@@ -874,7 +874,7 @@ mod tests {
 	const WALLET: Parts = Parts { wallet: true, lsp: false };
 	const LSP: Parts = Parts { wallet: false, lsp: true };
 	const BOTH: Parts = Parts { wallet: true, lsp: true };
-	const SWITCH: &str = "Switch between wallet and LSP";
+	const SWITCH: &str = "Switch between wallet and server";
 
 	/// Whether each side is in the page and on screen: the wallet's, then the LSP's.
 	fn sides(html: &str) -> [Option<bool>; 2] {
@@ -904,6 +904,7 @@ mod tests {
 	fn the_switch_names_both_states() {
 		let html = page(Start { parts: BOTH, ..Default::default() });
 		assert!(html.contains("title=\"Connected\"") && html.contains("title=\"Not set up\""), "{html}");
+		assert!(html.contains("Wallet</button>") && html.contains("Server</button>"), "{html}");
 		let html = page(Start { parts: BOTH, refused: true, ..Default::default() });
 		assert!(html.contains("title=\"Sign in again\""));
 	}
@@ -912,7 +913,7 @@ mod tests {
 	fn a_lost_login_does_not_leave_the_wallet() {
 		let html = page(Start { parts: BOTH, refused: true, ..Default::default() });
 		assert_eq!(sides(&html), [Some(true), Some(false)]);
-		assert!(html.contains("LSP: "), "the message says which side it is about");
+		assert!(html.contains("Server: "), "the message says which side it is about");
 	}
 
 	#[test]
@@ -925,13 +926,13 @@ mod tests {
 		assert!(html.contains(SWITCH), "the way back");
 		assert_eq!(sides(&html), [Some(true), Some(false)]);
 		let html = page(Start { parts: BOTH, side: Side::Lsp, ..Default::default() });
-		assert!(!html.contains("Add a wallet") && html.contains("Your wallet"));
+		assert!(!html.contains("Add a wallet") && html.contains("Stable Channels Wallet"));
 	}
 
 	#[test]
 	fn a_message_of_the_other_side_leads_there() {
 		let message = |side| page(Start { parts: BOTH, side, message: Some((Side::Lsp, "peer lost")), ..Default::default() });
-		assert!(message(Side::Wallet).contains("LSP: peer lost") && message(Side::Wallet).contains(">View<"));
-		assert!(!message(Side::Lsp).contains("LSP: peer lost") && !message(Side::Lsp).contains(">View<"));
+		assert!(message(Side::Wallet).contains("Server: peer lost") && message(Side::Wallet).contains(">View<"));
+		assert!(!message(Side::Lsp).contains("Server: peer lost") && !message(Side::Lsp).contains(">View<"));
 	}
 }

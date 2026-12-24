@@ -82,7 +82,7 @@ The daemon's own token is separate from GUI logins: the Access page refuses to r
 
 ### Operator GUI builds
 
-The operator GUI is the LSP side of the Stable Channels desktop app. The web build has the LSP side only.
+The operator GUI is the Server side of the Stable Channels desktop app. The web build has the Server side only.
 
 The GUI is a Dioxus app with two targets that share one codebase and stylesheet (`lsp-server-gui/assets/app.css`, light and dark themes).
 
@@ -93,7 +93,7 @@ The GUI is a Dioxus app with two targets that share one codebase and stylesheet 
 
 ## Run the stack on Mutinynet (signet)
 
-[Mutinynet](https://mutinynet.com/) is a public signet variant with ~30s blocks and a faucet at <https://faucet.mutinynet.com/>. It's the recommended way to bring up the full stack (LDK Server + SC daemon + the app with its wallet and LSP sides) end to end without spending real bitcoin. The setup is **three terminals**. All commands assume `bash`/`zsh`.
+[Mutinynet](https://mutinynet.com/) is a public signet variant with ~30s blocks and a faucet at <https://faucet.mutinynet.com/>. It's the recommended way to bring up the full stack (LDK Server + SC daemon + the app with its Wallet and Server sides) end to end without spending real bitcoin. The setup is **three terminals**. All commands assume `bash`/`zsh`.
 
 ### 1. Clone both repos
 
@@ -204,7 +204,7 @@ First builds take a few minutes. Subsequent runs are seconds.
 
 ### 6. Run the full Lightning flow
 
-On the app's LSP side, then its wallet side. The switch between them is at the top. Before there is a wallet, "Add a wallet" is at the bottom of the LSP side:
+On the app's Server side, then its Wallet side. The switch between them is at the top. Before there is a wallet, "Add a wallet" is at the bottom of the Server side:
 
 1. **Load Config** → **Connect** (status turns green).
 2. **Onchain** tab → **Get Address** → copy the `tb1q...` address.

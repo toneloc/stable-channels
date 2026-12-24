@@ -803,6 +803,38 @@ mod tests {
     }
 
     #[test]
+    fn a_give_back_brings_the_wallet_to_the_lsps_target() {
+        // The LSP's price, then the target, backing and live sats after its cut, then the sats it gives back.
+        for (price, target, backing, live, given) in [
+            (100_000.0, 900.0, 900_000, 1_000_000, 100_000),
+            (102_000.0, 900.0, 900_000, 1_000_000, 98_039),
+            (98_000.0, 900.0, 900_000, 1_000_000, 100_000),
+            (64_250.5, 412.37, 641_817, 700_000, 31_415),
+            (100_000.0, 5.0, 5_000, 50_000, 1),
+            (87_431.25, 0.0, 0, 250_000, 114_375),
+        ] {
+            let outcome = sync_backing(&SyncInput {
+                target_usd: target + given as f64 / SATS_IN_BTC as f64 * price,
+                peer_backing: backing + given,
+                live_sats: live,
+                price: Some(price),
+                expected_usd: target,
+                backing_sats: backing,
+                answers_waiting_send: false,
+            });
+            let SyncOutcome::Backing(moved) = outcome else {
+                panic!("{outcome:?} at {price}");
+            };
+            // Both targets are floored at the wallet's own price, so one sat may differ.
+            assert!(
+                moved.abs_diff(backing + given) <= 1,
+                "{moved} sats at {price}"
+            );
+            assert!(moved > backing && moved <= live);
+        }
+    }
+
+    #[test]
     fn an_unchanged_target_keeps_the_backing_without_a_price() {
         let same = SyncInput {
             price: None,
