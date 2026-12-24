@@ -10643,6 +10643,116 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_pay_back_waits_while_its_channels_top_up_row_cannot_be_read_and_is_applied_once_it_is_repaired() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The repaired top-up is booked by the tick, after it retries the pay-back, or by the node's own event before that.
+        for claimed_first in [false, true] {
+            let (mut mgr, ldk, push) = top_up_in_flight().await;
+            node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
+            let set_amount = |mgr: &StableChannelManager, sats: i64| {
+                assert_eq!(save_test_connection(mgr).execute("UPDATE settlement_payments SET top_up_sats = ?1 WHERE payment_id = 'fake-payment-id'", [sats]).unwrap(), 1);
+            };
+            set_amount(&mgr, -1);
+            stable_channels::audit::enable_test_capture();
+            // The top-up landed, and at $100k the wallet returns all 12,500 sats of it, which the books have not taken in.
+            wallet_pays_back(&mut mgr, &ldk, "a7", 12_500, 50_000, 100_000.0).await;
+            ticks_at(&mut mgr, &ldk, &push, 100_000.0, 3).await;
+            let state = |mgr: &StableChannelManager| mgr.db.inbound_stability_settlement_state(&"a7".repeat(32)).unwrap().unwrap();
+            assert_eq!(state(&mgr), "pending", "claimed_first={claimed_first}: it is kept, not applied without the row it belongs to");
+            assert_channel_books(&mgr, 50.0, 50_000);
+
+            set_amount(&mgr, 12_500);
+            if claimed_first {
+                dispatch_sync_outcome(&mut mgr, &ldk, "fake-payment-id", true).await;
+                assert_channel_books(&mgr, 50.0, 62_500);
+            }
+            ticks_at(&mut mgr, &ldk, &push, 100_000.0, 3).await;
+            let events = stable_channels::audit::drain_test_capture();
+            stable_channels::audit::disable_test_capture();
+            assert_eq!(state(&mgr), "applied", "claimed_first={claimed_first}");
+            assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty(), "claimed_first={claimed_first}");
+            // Backing never keeps sats the wallet has paid back.
+            assert_channel_books(&mgr, 50.0, 50_000);
+            assert_eq!(count_events(&events, "BACKSTOP_STABLE_DEDUCTED"), 0, "claimed_first={claimed_first}");
+            assert_eq!(top_up_sats_sent(&ldk), [12_500], "claimed_first={claimed_first}");
+        }
+    }
+
+    /// The wallet pays `sats` back with the unsigned marker at `price`, leaving `their_sats_after` on its side, which the last tick saw before.
+    async fn old_wallet_pays_back(mgr: &mut StableChannelManager, ldk: &FakeLdkServer, sats: u64, their_sats_after: u64, price: f64) {
+        set_receiver_sats(ldk, their_sats_after);
+        mgr.handle_payment_received(vec![stability_marker()], Some("unsigned-pay-back".to_owned()), Some(sats * 1000), ldk as &dyn LdkServerCalls, price).await;
+    }
+
+    #[tokio::test]
+    async fn a_pay_back_its_channels_own_top_up_can_take_is_not_held_by_another_row_that_cannot_be_read() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for named in [None, Some(USER_CHANNEL_ID_DECIMAL)] {
+            for signed in [true, false] {
+                let case = format!("row on {named:?}, signed={signed}");
+                let (mut mgr, ldk, push) = top_up_in_flight().await;
+                unreadable_top_up_row(&mgr, "unreadable", named);
+                set_receiver_sats(&ldk, 62_500);
+                ticks_at(&mut mgr, &ldk, &push, 80_000.0, 1).await;
+                stable_channels::audit::enable_test_capture();
+                if signed {
+                    wallet_pays_back(&mut mgr, &ldk, "a8", 12_500, 50_000, 100_000.0).await;
+                } else {
+                    old_wallet_pays_back(&mut mgr, &ldk, 12_500, 50_000, 100_000.0).await;
+                }
+                assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 12_500, "{case}");
+
+                // The node's own event books the top-up, of which nothing is left, so no sats are missing later.
+                node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
+                dispatch_sync_outcome(&mut mgr, &ldk, "fake-payment-id", true).await;
+                ticks_at(&mut mgr, &ldk, &push, 100_000.0, 3).await;
+                let events = stable_channels::audit::drain_test_capture();
+                stable_channels::audit::disable_test_capture();
+                assert_channel_books(&mgr, 50.0, 50_000);
+                for event in ["BACKSTOP_STABLE_DEDUCTED", "STABILITY_PAYMENT_PERSIST_FAILED", "DB_WRITE_FAILED"] {
+                    assert_eq!(count_events(&events, event), 0, "{case}: {event}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_pay_back_that_may_belong_to_a_row_that_cannot_be_read_is_recorded() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, ldk, push) = top_up_in_flight().await;
+        save_test_connection(&mgr).execute("UPDATE settlement_payments SET top_up_sats = 1.5", []).unwrap();
+        set_receiver_sats(&ldk, 62_500);
+        ticks_at(&mut mgr, &ldk, &push, 80_000.0, 1).await;
+        stable_channels::audit::enable_test_capture();
+        old_wallet_pays_back(&mut mgr, &ldk, 12_500, 50_000, 100_000.0).await;
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let failed: Vec<_> = events.iter().filter(|(event, _)| event == "DB_WRITE_FAILED").collect();
+        assert_eq!(failed.len(), 1, "{events:?}");
+        assert_eq!((failed[0].1["op"].as_str(), failed[0].1["user_channel_id"].as_str()), (Some("offset_stability_top_up"), Some(USER_CHANNEL_ID_DECIMAL)));
+        assert_channel_books(&mgr, 50.0, 50_000);
+    }
+
+    #[tokio::test]
+    async fn a_row_whose_payment_id_cannot_be_read_either_is_reported_by_its_channel() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, ldk, _push) = top_up_in_flight().await;
+        for channel in ["7", "9"] {
+            unreadable_top_up_row(&mgr, channel, Some(channel));
+        }
+        save_test_connection(&mgr).execute("UPDATE settlement_payments SET payment_id = CAST(payment_id AS BLOB) WHERE top_up_sats = -1", []).unwrap();
+        stable_channels::audit::enable_test_capture();
+        for _ in 0..2 {
+            mgr.resolve_top_ups_in_flight(&ldk).await;
+        }
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let mut reported: Vec<_> = events.iter().filter(|(event, _)| event == "STABILITY_TOP_UP_READ_FAILED").map(|(_, detail)| (detail["user_channel_id"].as_str().unwrap(), detail["payment_id"].as_str().unwrap(), detail["dedup_key"].as_str().unwrap().split(':').nth(2).unwrap())).collect();
+        reported.sort();
+        assert_eq!(reported, [("7", "", "7"), ("9", "", "9")], "one record a channel, not one for all rows without an id");
+    }
+
+    #[tokio::test]
     async fn pay_back_after_the_top_up_is_booked_is_unchanged() {
         let (mut mgr, ldk, push) = top_up_in_flight().await;
         set_receiver_sats(&ldk, 62_500);

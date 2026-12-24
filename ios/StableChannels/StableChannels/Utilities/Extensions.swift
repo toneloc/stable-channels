@@ -224,3 +224,10 @@ enum JSONCoding {
         try decoder.decode(type, from: data)
     }
 }
+
+extension String {
+    /// A long id (txid, node id) shortened to its first and last 8 characters, so it fits one row.
+    var abbreviatedID: String {
+        count > 16 ? prefix(8) + "\u{2026}" + suffix(8) : self
+    }
+}
