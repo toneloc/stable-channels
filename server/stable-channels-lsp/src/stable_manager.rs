@@ -170,7 +170,7 @@ fn books_db_failed(read: bool, op: &str, uid: u128, channel_id: &str, error: &ru
 }
 
 /// A node-wide read the books need that failed; the key changes once a day, so each read keeps one record a day, and the books skip what needed it.
-fn books_node_read_failed(op: &str, error: &rusqlite::Error) {
+fn books_node_read_failed(op: &str, error: &dyn std::fmt::Display) {
     tracing::warn!("[stable] books: {} failed: {}", op, error);
     let day = StableChannelManager::unix_time_secs() / STABILITY_TOP_UP_ALARM_REPEAT_SECS;
     stable_channels::audit::audit_event(
@@ -753,7 +753,7 @@ pub enum TopUpSettlement {
     ChannelMissing,
 }
 
-/// Whether a received payment is dealt with, or must be handled again because LDK Server didn't answer a call its decision needs.
+/// Whether a received payment is dealt with, or must be handled again because LDK Server didn't answer a call its decision needs or the decision couldn't be saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handled {
     Done,
@@ -861,6 +861,166 @@ pub struct ReleaseOutcome {
 pub struct EditOutcome {
     pub ok: bool,
     pub status: String,
+}
+
+/// What an operator decides about one balance-check cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutChoice {
+    /// The cut was the user's spend: it stands.
+    Spend,
+    /// It was not a spend: it goes back to stable out of the sats now in the user's own balance.
+    NotASpend,
+}
+
+impl CutChoice {
+    /// The two spelled-out answers; anything else is no choice, so an empty request reviews nothing.
+    pub fn parse(choice: &str) -> Option<Self> {
+        match choice {
+            "spend" => Some(Self::Spend),
+            "not_a_spend" => Some(Self::NotASpend),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spend => "spend",
+            Self::NotASpend => "not_a_spend",
+        }
+    }
+}
+
+/// Why a review of a cut is not accepted; a refused review changed nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutRefusal {
+    Loading,
+    NotOpen,
+    ChannelClosed,
+    UpdatePending,
+    CheckOpen,
+    NoPrice,
+    NodeUnavailable,
+    TradeAfterCut,
+    EditAfterCut,
+    TopUpPending,
+    ReserveHidden,
+    SpliceSuspected,
+    NotCovered,
+    BooksChanged,
+    Failed,
+}
+
+impl CutRefusal {
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Loading => "Channels are still loading; retry the review shortly",
+            Self::NotOpen => "No open cut has this id: it is unknown or was reviewed already",
+            Self::ChannelClosed => "The cut's channel is closed, so the cut cannot be reviewed",
+            Self::UpdatePending => "A balance correction on this channel is still being saved; retry the review after it",
+            Self::CheckOpen => "A balance check is open on this channel; retry the review once it has ended",
+            Self::NoPrice => "BTC price is unavailable; retry the review shortly",
+            Self::NodeUnavailable => "The node did not list its channels; retry the review shortly",
+            Self::TradeAfterCut => "A trade was accepted on this channel after the cut, so the cut can only be confirmed",
+            Self::EditAfterCut => "The channel was edited after the cut, so the cut can only be confirmed",
+            Self::TopUpPending => "A stability payment to this channel is not settled yet, so nothing is given back until it is; the cut can still be confirmed",
+            Self::ReserveHidden => "The node does not show the user's balance while it is at or under the channel reserve, so nothing is given back until it is above the reserve; the cut can still be confirmed",
+            Self::SpliceSuspected => "The node's balances for this channel do not add up to its value, as happens while a splice is not locked yet or a payment is still settling, so nothing is given back until they do; the cut can still be confirmed",
+            Self::NotCovered => "Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back",
+            Self::BooksChanged => "The channel's saved books are not the ones this review read; retry the review",
+            Self::Failed => "The review could not be read or saved; nothing was changed",
+        }
+    }
+}
+
+/// Outcome of a `review_stable_cut` call.
+#[derive(Debug, PartialEq)]
+pub struct CutReviewOutcome {
+    /// None when the review was stored.
+    pub refusal: Option<CutRefusal>,
+    pub status: String,
+    pub given_back_sats: u64,
+    pub given_back_usd: f64,
+    /// The channel's target and backing after the call.
+    pub new_expected_usd: f64,
+    pub new_backing_sats: u64,
+}
+
+impl CutReviewOutcome {
+    pub fn ok(&self) -> bool {
+        self.refusal.is_none()
+    }
+
+    fn refused(refusal: CutRefusal) -> Self {
+        Self { refusal: Some(refusal), status: refusal.status().to_owned(), given_back_sats: 0, given_back_usd: 0.0, new_expected_usd: 0.0, new_backing_sats: 0 }
+    }
+}
+
+/// Whether a reading of the feed is a price to account at: the feed answers 0 while it has no fresh one.
+pub(crate) fn price_is_usable(price: f64) -> bool {
+    price.is_finite() && price > 0.0
+}
+
+/// Whole sats that `usd` is worth at `price`, rounded down; a thousandth of a sat allows for the division's rounding.
+fn whole_sats_worth(usd: f64, price: f64) -> u64 {
+    let sats = usd / price * 100_000_000.0 + 1e-3;
+    if sats.is_finite() && sats > 0.0 { sats as u64 } else { 0 }
+}
+
+/// Sats of the user's balance the tick does not already count as stable: those above the backing, or all of them where no target is left.
+fn sats_outside_stable(live_sats: u64, backing_sats: u64, expected_usd: f64) -> u64 {
+    if backing_sats > 0 {
+        live_sats.saturating_sub(backing_sats)
+    } else if expected_usd < 0.01 {
+        live_sats
+    } else {
+        0
+    }
+}
+
+/// What "not a spend" gives back at `price`, in sats and dollars: within the sats the cut took, the dollars it took, and the user's sats outside stable.
+fn cut_give_back(cut: &stable_channels::db::OpenStableCut, live_sats: u64, backing_sats: u64, expected_usd: f64, price: f64) -> (u64, f64) {
+    let sats = cut.sats_deducted.min(whole_sats_worth(cut.usd_deducted, price)).min(sats_outside_stable(live_sats, backing_sats, expected_usd));
+    (sats, (sats as f64 / 100_000_000.0 * price).min(cut.usd_deducted))
+}
+
+/// The channel of a cut as a review reads it: its place in the manager's list, its id, and its saved row.
+struct CutChannel {
+    index: usize,
+    uid: u128,
+    row: stable_channels::db::ChannelRecord,
+}
+
+/// A give-back worked out against the node's fresh balances, before it is stored.
+struct CutGiveBack {
+    sats: u64,
+    usd: f64,
+    lsp_sats: u64,
+    live_sats: u64,
+}
+
+/// What the node says for a give-back: its channels, None when it cannot be asked, and the msat in flight from and to each user once a listing short of its channel's value had them read, None inside for a read that failed.
+struct NodeReading {
+    channels: Option<Vec<Channel>>,
+    in_flight: Option<Option<(std::collections::HashMap<String, u64>, std::collections::HashMap<String, u64>)>>,
+}
+
+impl NodeReading {
+    fn channel(&self, uid: u128) -> Option<&Channel> {
+        self.channels.as_deref()?.iter().find(|c| parse_user_channel_id(&c.user_channel_id) == Some(uid))
+    }
+}
+
+/// An open cut with what a review of it would do right now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenCutNow {
+    pub cut: stable_channels::db::OpenStableCut,
+    /// What "not a spend" would give back; zero when it would be refused.
+    pub give_back_sats: u64,
+    pub give_back_usd: f64,
+    /// Why "not a spend" would be refused, if it would.
+    pub give_back_refusal: Option<CutRefusal>,
+    /// Why confirming would be refused as well, if it would.
+    pub blocked: Option<CutRefusal>,
 }
 
 impl StableChannelManager {
@@ -976,14 +1136,17 @@ impl StableChannelManager {
             return true;
         };
         let sc = &pending.proposed;
-        if let Err(error) = self.db.save_channel(
-            &pending.channel_id,
-            &uid.to_string(),
-            sc.expected_usd.0,
-            sc.backing_sats,
-            sc.native_sats,
-            sc.note.as_deref(),
-        ) {
+        // A balance-check cut's row is written in the save's own transaction, so neither is ever stored without the other.
+        let cut = pending
+            .audits
+            .iter()
+            .find(|(event, _)| *event == stable_channels::db::STABLE_CUT_EVENT)
+            .map(|(event, data)| stable_channels::ledger::LedgerEventDraft::from_audit_event(event, data.clone()));
+        let saved = match &cut {
+            Some(cut) => self.db.save_channel_with_event(&pending.channel_id, &uid.to_string(), sc.expected_usd.0, sc.backing_sats, sc.native_sats, sc.note.as_deref(), cut),
+            None => self.db.save_channel(&pending.channel_id, &uid.to_string(), sc.expected_usd.0, sc.backing_sats, sc.native_sats, sc.note.as_deref()),
+        };
+        if let Err(error) = saved {
             tracing::error!(
                 "[stable] pending {} save failed: {}",
                 pending.context,
@@ -1007,7 +1170,10 @@ impl StableChannelManager {
             self.spend_debounce.remove(&uid);
         }
         for (event, data) in pending.audits {
-            stable_channels::audit::audit_event(event, data);
+            // The cut's row went in with the save.
+            if event != stable_channels::db::STABLE_CUT_EVENT {
+                stable_channels::audit::audit_event(event, data);
+            }
         }
         if pending.needs_sync {
             self.startup_sync_pending.insert(uid);
@@ -1294,14 +1460,18 @@ impl StableChannelManager {
                 }),
             ),
             Ok(false) => {}
-            Err(error) => stable_channels::audit::audit_event(
-                "DB_WRITE_FAILED",
-                serde_json::json!({
-                    "op": "persist_trade_rejection",
-                    "trade_id": trade_id,
-                    "error": error.to_string(),
-                }),
-            ),
+            Err(error) => {
+                stable_channels::audit::audit_event(
+                    "DB_WRITE_FAILED",
+                    serde_json::json!({
+                        "op": "persist_trade_rejection",
+                        "trade_id": trade_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                // Nothing is decided yet, so the request is handled again once the database takes the write.
+                return Handled::Retry;
+            }
         }
         Handled::Done
     }
@@ -1458,6 +1628,58 @@ impl StableChannelManager {
         }
     }
 
+    /// The channels with a top-up on the way, a row that cannot be read counting for the channel it names; None when such a row names no channel, which leaves every channel in doubt.
+    fn channels_with_top_up_in_flight(top_ups: &stable_channels::db::TopUpsInFlight) -> Option<std::collections::HashSet<u128>> {
+        let mut channels: std::collections::HashSet<u128> = top_ups.readable.iter().filter_map(|top_up| parse_user_channel_id(&top_up.user_channel_id)).collect();
+        for row in &top_ups.unreadable {
+            channels.insert(parse_user_channel_id(&row.user_channel_id)?);
+        }
+        Some(channels)
+    }
+
+    /// The channels with a top-up on the way as stored now, for the books; None, recorded once a day, when the list cannot be read or a row that cannot be read names no channel.
+    fn channels_with_top_up_in_flight_for_books(&self) -> Option<std::collections::HashSet<u128>> {
+        let unread = match self.db.stability_top_ups_in_flight() {
+            Ok(top_ups) => match Self::channels_with_top_up_in_flight(&top_ups) {
+                Some(channels) => return Some(channels),
+                None => "a pending top-up row that cannot be read names no channel".to_owned(),
+            },
+            Err(e) => e.to_string(),
+        };
+        books_node_read_failed("stability_top_ups_in_flight", &unread);
+        None
+    }
+
+    /// The top-ups on the way cannot be told apart by channel, so until they can no top-up is sent or booked for any channel; recorded once per episode.
+    fn top_ups_unreadable(&mut self, error: &str) -> Option<std::collections::HashSet<u128>> {
+        tracing::error!("[stable] failed to list top-ups in flight: {}", error);
+        self.top_up_lookup_failed = true;
+        if !std::mem::replace(&mut self.top_ups_unreadable_reported, true) {
+            stable_channels::audit::audit_event(
+                "STABILITY_TOP_UP_LOOKUP_FAILED",
+                serde_json::json!({ "reason": "top_ups_unreadable", "error": error }),
+            );
+        }
+        None
+    }
+
+    /// Record that a pending top-up's row cannot be read, again each day it lasts: nothing books or releases it, and its channel gets no other top-up, until the row is repaired.
+    fn report_unreadable_top_up(&mut self, row: &stable_channels::db::UnreadableTopUp) {
+        // A row whose payment id cannot be read either is told apart by its channel.
+        let key = if row.payment_id.is_empty() { &row.user_channel_id } else { &row.payment_id };
+        if let Some(day) = self.top_up_alarm_due(key, "unreadable") {
+            tracing::error!("[stable] pending top-up {:?} on channel {} cannot be read", row.payment_id, row.user_channel_id);
+            stable_channels::audit::audit_event(
+                "STABILITY_TOP_UP_READ_FAILED",
+                serde_json::json!({
+                    "payment_id": row.payment_id,
+                    "user_channel_id": row.user_channel_id,
+                    "dedup_key": format!("lsp:stability-top-up-read-failed:{key}:{day}"),
+                }),
+            );
+        }
+    }
+
     /// Ask the node about every top-up still on the way and book the ones it reports claimed or failed. Returns the channels that still have one outstanding, or None when that cannot be established.
     pub(crate) async fn resolve_top_ups_in_flight(
         &mut self,
@@ -1466,24 +1688,25 @@ impl StableChannelManager {
         self.top_up_lookup_failed = false;
         self.top_ups_unresolved.clear();
         let top_ups = match self.db.stability_top_ups_in_flight() {
-            Ok(top_ups) => top_ups,
-            Err(error) => {
-                tracing::error!("[stable] failed to list top-ups in flight: {}", error);
-                self.top_up_lookup_failed = true;
-                if !std::mem::replace(&mut self.top_ups_unreadable_reported, true) {
-                    // Until the list can be read no top-up is sent or booked for any channel.
-                    stable_channels::audit::audit_event(
-                        "STABILITY_TOP_UP_LOOKUP_FAILED",
-                        serde_json::json!({ "reason": "top_ups_unreadable", "error": error.to_string() }),
-                    );
+            // A row that cannot be read and names no channel could be any channel's top-up, so it holds every channel as an unreadable list does.
+            Ok(top_ups) => match Self::channels_with_top_up_in_flight(&top_ups) {
+                Some(_) => top_ups,
+                None => {
+                    let nameless: Vec<&str> = top_ups.unreadable.iter().filter(|row| parse_user_channel_id(&row.user_channel_id).is_none()).map(|row| row.payment_id.as_str()).collect();
+                    return self.top_ups_unreadable(&format!("pending top-up rows that cannot be read name no channel: {nameless:?}"));
                 }
-                return None;
-            }
+            },
+            Err(error) => return self.top_ups_unreadable(&error.to_string()),
         };
         self.top_ups_unreadable_reported = false;
         let now = Self::unix_time_secs();
         let mut outstanding = std::collections::HashSet::new();
-        for top_up in top_ups {
+        // A row that cannot be read may be a real payment, so its own channel gets no other top-up until the row is repaired.
+        for row in &top_ups.unreadable {
+            outstanding.extend(parse_user_channel_id(&row.user_channel_id));
+            self.report_unreadable_top_up(row);
+        }
+        for top_up in top_ups.readable {
             let payment_id = top_up.payment_id.as_str();
             if self.correction_pending(&top_up.user_channel_id) {
                 outstanding.extend(parse_user_channel_id(&top_up.user_channel_id));
@@ -1856,13 +2079,24 @@ impl StableChannelManager {
             self.data_dir.clone(),
         );
 
-        if let Err(e) = self.db.save_channel(
+        // The edit's row is written in the save's own transaction, so no saved edit is ever without it.
+        let edited = stable_channels::ledger::LedgerEventDraft::from_audit_event(
+            "STABLE_EDITED",
+            serde_json::json!({
+                "channel_id": channel_id,
+                "user_channel_id": user_channel_id_str,
+                "target_usd": expected_usd_f,
+                "note": note,
+            }),
+        );
+        if let Err(e) = self.db.save_channel_with_event(
             &channel.channel_id,
             &user_channel_id_str,
             expected_usd_f,
             backing_sats,
             native_sats,
             note.as_deref(),
+            &edited,
         ) {
             return EditOutcome {
                 ok: false,
@@ -1883,20 +2117,251 @@ impl StableChannelManager {
             channel_id, user_channel_id_str, expected_usd_f
         );
 
-        stable_channels::audit::audit_event(
-            "STABLE_EDITED",
-            serde_json::json!({
-                "channel_id": channel_id,
-                "user_channel_id": user_channel_id_str,
-                "target_usd": expected_usd_f,
-                "note": note,
-            }),
-        );
-
         EditOutcome {
             ok: true,
             status: format!("Set expected_usd={} on channel {}", expected_usd_f, channel_id),
         }
+    }
+
+    /// Operator's one review of an open balance-check cut: confirm it, or give it back from the user's own balance. Nothing is sent here; a give-back's SYNC goes out with the next tick's queued SYNCs.
+    pub async fn review_stable_cut(
+        &mut self,
+        cut_id: i64,
+        choice: CutChoice,
+        reviewer: &str,
+        reason: &str,
+        ldk: &dyn LdkServerCalls,
+        price: impl Fn() -> f64,
+    ) -> CutReviewOutcome {
+        // Read here, with the manager's lock held: a reading taken before the wait for the lock may be one the feed has since withdrawn.
+        let mut btc_price = price();
+        let cut = match self.db.open_stable_cut(cut_id) {
+            Ok(Some(cut)) => cut,
+            Ok(None) => return CutReviewOutcome::refused(CutRefusal::NotOpen),
+            Err(e) => {
+                error!("[stable] cut {} could not be read: {}", cut_id, e);
+                return CutReviewOutcome::refused(CutRefusal::Failed);
+            }
+        };
+        let channel = match self.cut_channel(&cut, btc_price) {
+            Ok(channel) => channel,
+            Err(refusal) => return CutReviewOutcome::refused(refusal),
+        };
+        // Only a give-back is measured, so only a give-back asks the node.
+        let give_back = match choice {
+            CutChoice::Spend => None,
+            CutChoice::NotASpend => {
+                let mut node = NodeReading { channels: Self::listed_channels(ldk).await, in_flight: None };
+                Self::read_in_flight_if_short(&mut node, channel.uid, ldk).await;
+                // The feed may have moved or withdrawn its price while the node answered: the give-back, its row and the manager's copy all use a reading taken now.
+                btc_price = price();
+                if !price_is_usable(btc_price) {
+                    return CutReviewOutcome::refused(CutRefusal::NoPrice);
+                }
+                match self.give_back_now(&cut, &channel, &node, btc_price) {
+                    Ok(give_back) => Some(give_back),
+                    Err(refusal) => return CutReviewOutcome::refused(refusal),
+                }
+            }
+        };
+        let row = &channel.row;
+        let (given_back_sats, given_back_usd) = give_back.as_ref().map_or((0, 0.0), |give_back| (give_back.sats, give_back.usd));
+        let (new_expected_usd, new_backing_sats) = (row.expected_usd + given_back_usd, row.backing_sats + given_back_sats);
+        let new_native_sats = give_back.as_ref().map_or(row.native_sats, |give_back| give_back.live_sats - new_backing_sats);
+        let detail = serde_json::json!({
+            "cut_id": cut.id, "choice": choice.as_str(), "reviewed_by": reviewer, "reason": reason,
+            "channel_id": row.channel_id, "user_channel_id": channel.uid.to_string(),
+            "cut_sats_deducted": cut.sats_deducted, "cut_usd_deducted": cut.usd_deducted,
+            "given_back_sats": given_back_sats, "given_back_usd": given_back_usd, "btc_price": btc_price,
+            "live_sats": give_back.as_ref().map(|give_back| give_back.live_sats),
+            "old_expected_usd": row.expected_usd, "old_backing_sats": row.backing_sats, "old_native_sats": row.native_sats,
+            "new_expected_usd": new_expected_usd, "new_backing_sats": new_backing_sats, "new_native_sats": new_native_sats,
+        });
+        let review = stable_channels::db::StableCutReview {
+            cut_id: cut.id,
+            user_channel_id: &row.user_channel_id,
+            read: (row.expected_usd, row.backing_sats, row.native_sats),
+            give_back: give_back.as_ref().map(|_| (new_expected_usd, new_backing_sats, new_native_sats)),
+            detail,
+        };
+        match self.db.review_stable_cut(&review) {
+            Ok(stable_channels::db::StableCutReviewOutcome::Reviewed(_)) => {}
+            Ok(stable_channels::db::StableCutReviewOutcome::NotOpen) => return CutReviewOutcome::refused(CutRefusal::NotOpen),
+            Ok(stable_channels::db::StableCutReviewOutcome::ChannelChanged) => return CutReviewOutcome::refused(CutRefusal::BooksChanged),
+            Err(e) => {
+                error!("[stable] review of cut {} could not be saved: {}", cut.id, e);
+                return CutReviewOutcome::refused(CutRefusal::Failed);
+            }
+        }
+        // The review is stored; only now does the manager's own copy follow, and the wallet hears with the next tick's SYNCs.
+        if let Some(give_back) = &give_back {
+            let sc = &mut self.stable_channels[channel.index];
+            sc.expected_usd = USD::from_f64(new_expected_usd);
+            sc.backing_sats = new_backing_sats;
+            sc.native_sats = new_native_sats;
+            sc.stable_provider_btc = Bitcoin::from_sats(give_back.lsp_sats);
+            sc.stable_receiver_btc = Bitcoin::from_sats(give_back.live_sats);
+            sc.stable_provider_usd = USD::from_bitcoin(sc.stable_provider_btc, btc_price);
+            sc.stable_receiver_usd = USD::from_bitcoin(sc.stable_receiver_btc, btc_price);
+            sc.latest_price = btc_price;
+            stable_channels::stable::recompute_native(sc);
+            self.startup_sync_pending.insert(channel.uid);
+        }
+        info!(
+            "[stable] cut {} on channel {} reviewed as {}: gave back {} sats (${:.2})",
+            cut.id, row.channel_id, choice.as_str(), given_back_sats, given_back_usd
+        );
+        let status = match choice {
+            CutChoice::Spend => format!("Cut {} confirmed as the user's spend; nothing moved", cut.id),
+            CutChoice::NotASpend => format!("Cut {}: {} sats (${:.2}) went back to stable out of the user's own balance", cut.id, given_back_sats, given_back_usd),
+        };
+        CutReviewOutcome { refusal: None, status, given_back_sats, given_back_usd, new_expected_usd, new_backing_sats }
+    }
+
+    /// Every open cut with what a review of it would do now, from one listing of the node's channels and at most one reading of its payments in flight; a cut whose channel is gone is left out.
+    pub async fn open_stable_cuts_now(&self, ldk: &dyn LdkServerCalls, btc_price: f64) -> Result<Vec<OpenCutNow>, String> {
+        let cuts = self.db.open_stable_cuts().map_err(|e| format!("DB read failed: {}", e))?;
+        let mut node = None;
+        let mut open = Vec::with_capacity(cuts.len());
+        for cut in cuts {
+            let channel = match self.cut_channel(&cut, btc_price) {
+                Ok(channel) => channel,
+                Err(CutRefusal::ChannelClosed) => continue,
+                Err(refusal) => {
+                    open.push(OpenCutNow { cut, give_back_sats: 0, give_back_usd: 0.0, give_back_refusal: Some(refusal), blocked: Some(refusal) });
+                    continue;
+                }
+            };
+            let node = match &mut node {
+                Some(node) => node,
+                unread => unread.insert(NodeReading { channels: Self::listed_channels(ldk).await, in_flight: None }),
+            };
+            Self::read_in_flight_if_short(node, channel.uid, ldk).await;
+            let give_back = self.give_back_now(&cut, &channel, node, btc_price);
+            let (give_back_sats, give_back_usd) = give_back.as_ref().map_or((0, 0.0), |give_back| (give_back.sats, give_back.usd));
+            open.push(OpenCutNow { cut, give_back_sats, give_back_usd, give_back_refusal: give_back.err(), blocked: None });
+        }
+        Ok(open)
+    }
+
+    /// The node's channels for a review, or None when it cannot be asked.
+    async fn listed_channels(ldk: &dyn LdkServerCalls) -> Option<Vec<Channel>> {
+        match ldk.list_channels(ListChannelsRequest {}).await {
+            Ok(response) => Some(response.channels),
+            Err(e) => {
+                error!("[stable] list_channels gRPC failed during a cut review: {}", e);
+                None
+            }
+        }
+    }
+
+    /// Reads the node's payments in flight for a give-back on this channel, once for the whole reading and only when the channel's listing falls short of its value, as a splice that is not locked and a payment in flight both make it.
+    async fn read_in_flight_if_short(node: &mut NodeReading, uid: u128, ldk: &dyn LdkServerCalls) {
+        if node.in_flight.is_some() || !node.channel(uid).is_some_and(|c| crate::books::splice_suspected(c, 0, 0)) {
+            return;
+        }
+        node.in_flight = Some(match ldk.get_balances(GetBalancesRequest {}).await {
+            Ok(r) => Some((unresolved_user_payments_msat(&r.lightning_balances), unresolved_payments_to_user_msat(&r.lightning_balances))),
+            Err(e) => {
+                error!("[stable] get_balances gRPC failed during a cut review: {}", e);
+                None
+            }
+        });
+    }
+
+    /// The cut's channel and its saved row, or why no review of the cut is taken now, whatever the choice.
+    fn cut_channel(&self, cut: &stable_channels::db::OpenStableCut, btc_price: f64) -> Result<CutChannel, CutRefusal> {
+        if !self.hydrated {
+            return Err(CutRefusal::Loading);
+        }
+        let uid = parse_user_channel_id(&cut.user_channel_id).ok_or(CutRefusal::ChannelClosed)?;
+        let index = self.stable_channels.iter().position(|sc| sc.user_channel_id == uid).ok_or(CutRefusal::ChannelClosed)?;
+        if self.sync_held(uid) {
+            return Err(CutRefusal::UpdatePending);
+        }
+        if self.spend_debounce.contains_key(&uid) {
+            return Err(CutRefusal::CheckOpen);
+        }
+        if !price_is_usable(btc_price) {
+            return Err(CutRefusal::NoPrice);
+        }
+        let row = match self.db.load_channel_any_notation(&cut.user_channel_id) {
+            Ok(Some(row)) => row,
+            Ok(None) => return Err(CutRefusal::ChannelClosed),
+            Err(e) => {
+                error!("[stable] channel row of cut {} could not be read: {}", cut.id, e);
+                return Err(CutRefusal::Failed);
+            }
+        };
+        // A row the manager's copy has moved away from is not one to add to.
+        let sc = &self.stable_channels[index];
+        if row.expected_usd.to_bits() != sc.expected_usd.0.to_bits() || row.backing_sats != sc.backing_sats {
+            return Err(CutRefusal::BooksChanged);
+        }
+        Ok(CutChannel { index, uid, row })
+    }
+
+    /// What "not a spend" would give back right now, or why it would be refused: the target was set again since the cut, a top-up is not settled, the node cannot be read, it lists no inbound capacity and so hides the balance under the channel reserve, under one cent of the cut can come from the user's own balance outside stable, or the listing falls short of the channel's value by more than its payments in flight.
+    fn give_back_now(&self, cut: &stable_channels::db::OpenStableCut, channel: &CutChannel, node: &NodeReading, btc_price: f64) -> Result<CutGiveBack, CutRefusal> {
+        let listed_channel = node.channel(channel.uid);
+        // Every id the channel's rows may be filed under: its own, the cut's, the saved row's and the node's.
+        let mut ids = vec![
+            channel.uid.to_string(),
+            cut.user_channel_id.clone(),
+            cut.channel_id.clone(),
+            channel.row.user_channel_id.clone(),
+            channel.row.channel_id.clone(),
+            self.stable_channels[channel.index].channel_id.to_string(),
+        ];
+        if let Some(c) = listed_channel {
+            ids.extend([c.user_channel_id.clone(), c.channel_id.clone()]);
+        }
+        ids.retain(|id| !id.is_empty());
+        ids.sort_unstable();
+        ids.dedup();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        match self.db.target_set_after_stable_cut(cut.id, &ids) {
+            Ok(None) => {}
+            Ok(Some(event)) if event == "TRADE_ACCEPTED" => return Err(CutRefusal::TradeAfterCut),
+            Ok(Some(_)) => return Err(CutRefusal::EditAfterCut),
+            Err(e) => {
+                error!("[stable] rows after cut {} could not be read: {}", cut.id, e);
+                return Err(CutRefusal::Failed);
+            }
+        }
+        // A top-up without an outcome may already sit in the user's balance, and its claim adds it to the backing: those sats are not the user's to give back.
+        if self.stability_payment_pending(channel.uid) {
+            return Err(CutRefusal::TopUpPending);
+        }
+        // One released as not arrived is booked all the same if the node reports it claimed later, so its sats stay out too.
+        let released_sats = match self.db.released_top_up_sats(&ids) {
+            Ok(sats) => sats,
+            Err(e) => {
+                error!("[stable] released top-ups of cut {} could not be read: {}", cut.id, e);
+                return Err(CutRefusal::Failed);
+            }
+        };
+        let c = listed_channel.ok_or(CutRefusal::NodeUnavailable)?;
+        // With no inbound capacity the node shows the reserve for any balance at or under it: a ceiling on the user's sats, and nothing is given back from a ceiling.
+        if c.inbound_capacity_msat == 0 {
+            return Err(CutRefusal::ReserveHidden);
+        }
+        let (lsp_sats, live_sats) = channel_peer_balances(c);
+        let (sats, usd) = cut_give_back(cut, live_sats.saturating_sub(released_sats), channel.row.backing_sats, channel.row.expected_usd, btc_price);
+        // A wallet reads a target of under one cent as none, so a give-back worth less, or of no sats, is not made and the cut stays open.
+        if !stable_channels::stable::at_least_one_cent(usd) {
+            return Err(CutRefusal::NotCovered);
+        }
+        // While a splice is not locked the node lists the user above what the new funding leaves them, and its listing falls short of the channel's value by more than its payments in flight.
+        if crate::books::splice_suspected(c, 0, 0) {
+            // No reading of them, or one without this channel, explains nothing: the listing stays unmeasured.
+            let (held, paying) = node.in_flight.as_ref().and_then(Option::as_ref).ok_or(CutRefusal::NodeUnavailable)?;
+            let held_msat = held.get(&c.channel_id).copied().ok_or(CutRefusal::NodeUnavailable)?;
+            if crate::books::splice_suspected(c, held_msat, paying.get(&c.channel_id).copied().unwrap_or(0)) {
+                return Err(CutRefusal::SpliceSuspected);
+            }
+        }
+        Ok(CutGiveBack { sats, usd, lsp_sats, live_sats })
     }
 
     /// Operator action for a stability payment the node will not report on: count it as arrived, or as not arrived once it is too old to still be in flight. Whatever the node does report is applied first, a payment it holds is left alone, one it cannot be asked about is left alone until it is that old, and a call without `acknowledged` only returns the figures.
@@ -1921,13 +2386,21 @@ impl StableChannelManager {
             Err(e) => return refused(format!("list_channels failed: {}", e)),
         };
         self.resolve_top_ups_in_flight(ldk).await;
-        let waiting = self.db.stability_top_ups_in_flight().and_then(|top_ups| {
-            let legacy = self.db.legacy_stability_payments_pending()?;
-            Ok(top_ups
+        let top_ups = match self.db.stability_top_ups_in_flight() {
+            Ok(top_ups) => top_ups,
+            Err(e) => return refused(format!("DB read failed: {}", e)),
+        };
+        // A release books or drops the amount and goes by the time it was sent, so neither can be done from a row that does not give them.
+        if top_ups.unreadable.iter().any(|row| row.payment_id == payment_id) {
+            return refused("This payment's record cannot be read, so it cannot be released; the record has to be repaired in the database first".to_owned());
+        }
+        let waiting = self.db.legacy_stability_payments_pending().map(|legacy| {
+            top_ups
+                .readable
                 .into_iter()
                 .find(|top_up| top_up.payment_id == payment_id)
                 .map(|top_up| (top_up.user_channel_id, Some(top_up.top_up_sats.saturating_sub(top_up.offset_sats)), top_up.recorded_at))
-                .or_else(|| legacy.into_iter().find(|(id, _, _)| id == payment_id).map(|(_, user_channel_id, recorded_at)| (user_channel_id, None, recorded_at))))
+                .or_else(|| legacy.into_iter().find(|(id, _, _)| id == payment_id).map(|(_, user_channel_id, recorded_at)| (user_channel_id, None, recorded_at)))
         });
         let (user_channel_id, top_up_sats, recorded_at) = match waiting {
             Ok(Some(found)) => found,
@@ -3585,25 +4058,30 @@ impl StableChannelManager {
                         self.spend_debounce.remove(&uid);
                     }
                     if let Some(usd_deducted) = usd_deducted {
-                        if let Err(e) = self.db.save_channel(
+                        // The cut's row is written in the save's own transaction; one that took a cent or more of target is marked for an operator's review.
+                        let data = serde_json::json!({
+                            "channel_id": c.channel_id, "user_channel_id": uid.to_string(),
+                            "their_sats": their_sats, "received_msat": received_msat, "usd_deducted": usd_deducted,
+                            "sats_deducted": sc.backing_sats.saturating_sub(proposed.backing_sats), "reviewable": stable_channels::stable::at_least_one_cent(usd_deducted),
+                            "btc_price": btc_price,
+                            "new_expected_usd": proposed.expected_usd.0,
+                            "new_backing_sats": proposed.backing_sats,
+                        });
+                        let cut = stable_channels::ledger::LedgerEventDraft::from_audit_event("BACKSTOP_STABLE_DEDUCTED", data.clone());
+                        if let Err(e) = self.db.save_channel_with_event(
                             &c.channel_id,
                             &format!("{}", uid),
                             proposed.expected_usd.0,
                             proposed.backing_sats,
                             proposed.native_sats,
                             proposed.note.as_deref(),
+                            &cut,
                         ) {
                             tracing::error!("[stable] backstop save_channel failed: {}", e);
                             stable_channels::audit::audit_event(
                                 "DB_WRITE_FAILED",
                                 serde_json::json!({ "op": "save_channel", "context": "backstop", "user_channel_id": format!("{}", uid), "channel_id": c.channel_id, "error": e.to_string() }),
                             );
-                            let data = serde_json::json!({
-                                "channel_id": c.channel_id, "user_channel_id": uid.to_string(),
-                                "their_sats": their_sats, "received_msat": received_msat, "usd_deducted": usd_deducted,
-                                "new_expected_usd": proposed.expected_usd.0,
-                                "new_backing_sats": proposed.backing_sats,
-                            });
                             self.pending_book_updates.insert(uid, PendingBookUpdate {
                                 channel_id: c.channel_id.clone(), proposed,
                                 context: "backstop",
@@ -3613,18 +4091,6 @@ impl StableChannelManager {
                             // Preserve the exact failed correction and leave published books intact.
                             continue;
                         }
-                        stable_channels::audit::audit_event(
-                            "BACKSTOP_STABLE_DEDUCTED",
-                            serde_json::json!({
-                                "channel_id": c.channel_id,
-                                "user_channel_id": format!("{}", uid),
-                                "their_sats": their_sats,
-                                "received_msat": received_msat,
-                                "usd_deducted": usd_deducted,
-                                "new_expected_usd": proposed.expected_usd.0,
-                                "new_backing_sats": proposed.backing_sats,
-                            }),
-                        );
                         if proposed.backing_sats <= their_sats {
                             backstop_syncs.push((
                                 uid,
@@ -4042,13 +4508,7 @@ impl StableChannelManager {
             }
         };
         // Top-ups the node has not reported on yet, as stored now, since one may have gone out since the plan.
-        let top_ups_in_flight: Option<std::collections::HashSet<u128>> = match self.db.stability_top_ups_in_flight() {
-            Ok(top_ups) => Some(top_ups.iter().filter_map(|top_up| parse_user_channel_id(&top_up.user_channel_id)).collect()),
-            Err(e) => {
-                books_node_read_failed("stability_top_ups_in_flight", &e);
-                None
-            }
-        };
+        let top_ups_in_flight = self.channels_with_top_up_in_flight_for_books();
         let held_msat = in_flight.as_ref().map(|(held, paying)| (held, paying));
         self.run_books_pass(ldk, deadline, listed_at_ms, &channels, held_msat, top_ups_in_flight.as_ref()).await;
     }
@@ -5271,13 +5731,8 @@ impl StableChannelManager {
         if events_waiting {
             return Some("events_waiting");
         }
-        match self.db.stability_top_ups_in_flight() {
-            Ok(top_ups) if top_ups.iter().any(|top_up| parse_user_channel_id(&top_up.user_channel_id) == Some(uid)) => return Some("top_up_on_the_way"),
-            Ok(_) => {}
-            Err(e) => {
-                books_node_read_failed("stability_top_ups_in_flight", &e);
-                return Some("top_up_on_the_way");
-            }
+        if self.channels_with_top_up_in_flight_for_books().is_none_or(|channels| channels.contains(&uid)) {
+            return Some("top_up_on_the_way");
         }
         self.lsp_money_unbooked(ldk, lookups, uid, false).await
     }
@@ -5810,7 +6265,7 @@ impl StableChannelManager {
         handled
     }
 
-    /// Sets `handled` to Retry, deciding nothing, when LDK Server didn't answer a read the decision needs.
+    /// Sets `handled` to Retry, deciding nothing, when LDK Server didn't answer a read the decision needs or the decision couldn't be saved.
     async fn decide_trade(
         &mut self,
         raw: &str,
@@ -5950,7 +6405,7 @@ impl StableChannelManager {
 
         let Some(trade_id) = payload.trade_id.as_deref() else {
             let request_hash = stable_channels::trade::request_hash(envelope.payload.as_bytes());
-            self.refuse_old_format_trade(ldk, &chan, inbound_payment_id, amount_msat, &request_hash).await;
+            *handled = self.refuse_old_format_trade(ldk, &chan, inbound_payment_id, amount_msat, &request_hash).await;
             return;
         };
         if !stable_channels::trade::is_trade_id(trade_id)
@@ -6264,7 +6719,7 @@ impl StableChannelManager {
         }
     }
 
-    /// Refuses a signed trade without a trade id, saves it as rejected so its fee can be refunded, and queues a SYNC of the LSP's books, so a wallet that applied it goes back.
+    /// Refuses a signed trade without a trade id, saves it as rejected so its fee can be refunded, and queues a SYNC of the LSP's books, so a wallet that applied it goes back; Retry when the refusal couldn't be saved.
     async fn refuse_old_format_trade(
         &mut self,
         ldk: &dyn LdkServerCalls,
@@ -6272,7 +6727,8 @@ impl StableChannelManager {
         inbound_payment_id: Option<&str>,
         amount_msat: Option<u64>,
         request_hash: &str,
-    ) {
+    ) -> Handled {
+        let mut handled = Handled::Done;
         if let Some(payment_id) = inbound_payment_id.filter(|id| stable_channels::trade::is_payment_id(id)) {
             let saved = self.db.record_old_format_trade_refusal(
                 payment_id,
@@ -6287,6 +6743,8 @@ impl StableChannelManager {
                     "DB_WRITE_FAILED",
                     serde_json::json!({ "op": "record_old_format_trade_refusal", "payment_id": payment_id, "channel_id": chan.channel_id.clone(), "user_channel_id": chan.user_channel_id.clone(), "error": e.to_string() }),
                 );
+                // Its fee can't be refunded without the saved refusal, so the request is handled again, as one delivered twice is.
+                handled = Handled::Retry;
             }
         }
         stable_channels::audit::audit_event(
@@ -6301,7 +6759,7 @@ impl StableChannelManager {
             }),
         );
         let Some(uid) = parse_user_channel_id(&chan.user_channel_id) else {
-            return;
+            return handled;
         };
         let Some(live_sats) = self
             .stable_channels
@@ -6309,13 +6767,14 @@ impl StableChannelManager {
             .find(|sc| sc.user_channel_id == uid)
             .map(|sc| sc.stable_receiver_btc.sats)
         else {
-            return;
+            return handled;
         };
         // Queued like any SYNC: a held or unusable channel waits for the retry queue, and only saved books are sent.
         self.startup_sync_pending.insert(uid);
         if !self.sync_held(uid) && carries_sync(chan) {
             self.send_saved_sync(ldk, uid, &chan.channel_id, live_sats, &chan.counterparty_node_id).await;
         }
+        handled
     }
 }
 
@@ -7164,7 +7623,7 @@ pub(crate) mod tests {
         .await
         .expect("the lock comes back at the stop");
         assert_eq!(ldk.payment_lookups.load(Ordering::SeqCst), asked, "no top-up is looked up or booked once a stop is asked for");
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "it is still on its way for the restart");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "it is still on its way for the restart");
     }
 
     #[tokio::test]
@@ -7203,7 +7662,7 @@ pub(crate) mod tests {
             },
         );
         assert_eq!(ldk.payment_lookups.load(Ordering::SeqCst), asked, "no top-up is looked up once a stop is asked for");
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "it is still on its way for the restart");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "it is still on its way for the restart");
     }
 
     #[tokio::test(start_paused = true)]
@@ -8867,7 +9326,7 @@ pub(crate) mod tests {
             mgr.stable_channels[0].last_stability_payment, 0,
             "failed send must not start cooldown"
         );
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "whether it left is asked of the node, so it is not paid again meanwhile");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "whether it left is asked of the node, so it is not paid again meanwhile");
     }
 
     #[tokio::test]
@@ -9180,7 +9639,7 @@ pub(crate) mod tests {
         // The history pass has no access to the cached books, so it must not settle the top-up on its own.
         let db = mgr.db.clone();
         crate::backfill::reconcile_event_history(&ldk, &db, None).await;
-        assert_eq!(db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_channel_books(&mgr, 50.0, 50_000);
 
         assert_eq!(mgr.resolve_top_ups_in_flight(&ldk).await, Some(std::collections::HashSet::new()));
@@ -9230,7 +9689,7 @@ pub(crate) mod tests {
         stable_channels::audit::disable_test_capture();
 
         assert_eq!(top_up_sats_sent(&ldk), [12_500], "a claim that could not be booked must not be paid again");
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_eq!(mgr.stable_channels[0].backing_sats, 50_000);
         assert_eq!(events.iter().filter(|(e, _)| e == "STABILITY_TOP_UP_BOOKING_FAILED").count(), 1);
         assert_daily_key(&events, "STABILITY_TOP_UP_BOOKING_FAILED");
@@ -9240,7 +9699,7 @@ pub(crate) mod tests {
             let outcome = release(&mut mgr, &ldk, "fake-payment-id", arrived, true).await;
             assert!(!outcome.ok, "arrived={arrived}");
         }
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_eq!(mgr.stable_channels[0].backing_sats, 50_000);
 
         // The row can be found again: the next tick books the claim.
@@ -9263,7 +9722,7 @@ pub(crate) mod tests {
         assert_eq!(mgr.stable_channels[0].backing_sats, 62_500);
         let saved: i64 = conn.query_row("SELECT stable_sats FROM channels", [], |row| row.get(0)).unwrap();
         assert_eq!(saved, 62_500);
-        assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty());
+        assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty());
     }
 
     #[tokio::test]
@@ -9304,7 +9763,7 @@ pub(crate) mod tests {
             )
             .await
             .expect("events must keep flowing while one lookup is broken");
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "it stays on the way");
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "it stays on the way");
         }
         let events = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
@@ -9319,24 +9778,117 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unreadable_list_of_top_ups_makes_an_event_wait_and_is_reported_once() {
         let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (mut mgr, ldk, _push) = top_up_in_flight().await;
-        save_test_connection(&mgr).execute(
-            "INSERT INTO settlement_payments (payment_id, kind, user_channel_id, top_up_sats) VALUES ('unreadable', 'stability', '7', -1)",
-            [],
-        ).unwrap();
+        // A row that cannot be read and names no channel, or none that is a channel id, could be any channel's top-up.
+        for channel in [None, Some("not-a-channel")] {
+            let (mut mgr, ldk, push) = top_up_in_flight().await;
+            unreadable_top_up_row(&mgr, "unreadable", channel);
+            node_reports(&ldk, "fake-payment-id", PaymentStatus::Failed);
+
+            stable_channels::audit::enable_test_capture();
+            for _ in 0..2 {
+                assert_eq!(mgr.resolve_top_ups_in_flight(&ldk).await, None, "{channel:?}");
+                assert!(mgr.top_up_lookup_failed, "{channel:?}: an event must not be handled at once when the top-ups on the way are unknown");
+            }
+            tick_past_cooldown(&mut mgr, &ldk, &push, 2).await;
+            let events = stable_channels::audit::drain_test_capture();
+            stable_channels::audit::disable_test_capture();
+
+            // No top-up can be sent or booked for any channel while the list is unreadable, so it is never silent.
+            assert_eq!(top_up_sats_sent(&ldk), [12_500], "{channel:?}");
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "{channel:?}: the failed one is not dropped either");
+            let alarms: Vec<_> = events.iter().filter(|(e, _)| e == "STABILITY_TOP_UP_LOOKUP_FAILED").collect();
+            assert_eq!(alarms.len(), 1, "{channel:?}: once per episode");
+            assert_eq!(alarms[0].1["reason"], "top_ups_unreadable");
+            assert!(alarms[0].1["error"].as_str().unwrap().contains("\"unreadable\""), "{channel:?}: the row is named: {}", alarms[0].1["error"]);
+            assert_eq!(count_events(&events, "STABILITY_TOP_UP_READ_FAILED"), 0, "{channel:?}");
+        }
+    }
+
+    /// A pending top-up row for `user_channel_id` whose amount cannot be read.
+    fn unreadable_top_up_row(mgr: &StableChannelManager, payment_id: &str, user_channel_id: Option<&str>) {
+        save_test_connection(mgr)
+            .execute(
+                "INSERT INTO settlement_payments (payment_id, kind, user_channel_id, top_up_sats) VALUES (?1, 'stability', ?2, -1)",
+                rusqlite::params![payment_id, user_channel_id],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_top_up_row_that_cannot_be_read_holds_no_other_channel() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, ldk, push) = top_up_in_flight().await;
+        unreadable_top_up_row(&mgr, "unreadable", Some(OTHER_USER_CHANNEL_ID_DECIMAL));
+        let this = parse_user_channel_id(USER_CHANNEL_ID_DECIMAL).unwrap();
+        let other = parse_user_channel_id(OTHER_USER_CHANNEL_ID_DECIMAL).unwrap();
 
         stable_channels::audit::enable_test_capture();
         for _ in 0..2 {
-            assert_eq!(mgr.resolve_top_ups_in_flight(&ldk).await, None);
-            assert!(mgr.top_up_lookup_failed, "an event must not be handled at once when the top-ups on the way are unknown");
+            assert_eq!(mgr.resolve_top_ups_in_flight(&ldk).await, Some([this, other].into()));
+            assert!(!mgr.top_up_lookup_failed, "no event waits on a row that waiting will not repair");
         }
+        // This channel's own top-up is still dropped once the node reports it failed, and what it owed is paid again.
+        node_reports(&ldk, "fake-payment-id", PaymentStatus::Failed);
+        assert_eq!(mgr.resolve_top_ups_in_flight(&ldk).await, Some([other].into()));
+        tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
         let events = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
+        assert_eq!(top_up_sats_sent(&ldk), [12_500, 12_500]);
 
-        // No top-up can be sent or booked for any channel while the list is unreadable, so it is never silent.
-        let alarms: Vec<_> = events.iter().filter(|(e, _)| e == "STABILITY_TOP_UP_LOOKUP_FAILED").collect();
-        assert_eq!(alarms.len(), 1, "once per episode");
-        assert_eq!(alarms[0].1["reason"], "top_ups_unreadable");
+        // The row is reported by its payment and channel, once a day and not on every pass.
+        let alarms: Vec<_> = events.iter().filter(|(e, _)| e == "STABILITY_TOP_UP_READ_FAILED").collect();
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(alarms[0].1["payment_id"], "unreadable");
+        assert_eq!(alarms[0].1["user_channel_id"], OTHER_USER_CHANNEL_ID_DECIMAL);
+        assert_daily_key(&events, "STABILITY_TOP_UP_READ_FAILED");
+        assert!(events.iter().all(|(e, detail)| e != "STABILITY_TOP_UP_LOOKUP_FAILED" || detail["reason"] != "top_ups_unreadable"), "the list was read");
+    }
+
+    #[tokio::test]
+    async fn a_top_up_row_that_cannot_be_read_keeps_its_own_channel_from_another_top_up_until_it_is_repaired() {
+        let (mut mgr, ldk, push) = top_up_in_flight().await;
+        // It may be a real payment, so its channel is not paid again while it cannot be read, even once the channel's other top-up has failed.
+        unreadable_top_up_row(&mgr, "unreadable", Some(USER_CHANNEL_ID_DECIMAL));
+        node_reports(&ldk, "fake-payment-id", PaymentStatus::Failed);
+        tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
+        assert_eq!(top_up_sats_sent(&ldk), [12_500]);
+        assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty(), "the failed one is dropped all the same");
+
+        save_test_connection(&mgr).execute("UPDATE settlement_payments SET outcome = 'failed' WHERE payment_id = 'unreadable'", []).unwrap();
+        tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+        assert_eq!(top_up_sats_sent(&ldk), [12_500, 12_500]);
+    }
+
+    #[tokio::test]
+    async fn a_top_up_row_that_cannot_be_read_is_not_released_and_keeps_no_other_payment_from_a_release() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, ldk, _push) = top_up_too_old_to_be_in_flight().await;
+        unreadable_top_up_row(&mgr, "unreadable", Some(OTHER_USER_CHANNEL_ID_DECIMAL));
+
+        for arrived in [true, false] {
+            let refused = release(&mut mgr, &ldk, "unreadable", arrived, true).await;
+            assert!(!refused.ok && !refused.needs_acknowledgement && refused.status.contains("cannot be read"), "arrived={arrived}: {}", refused.status);
+        }
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().unreadable.len(), 1, "the row is left for its repair");
+
+        let released = release(&mut mgr, &ldk, "fake-payment-id", false, true).await;
+        assert!(released.ok, "{}", released.status);
+    }
+
+    #[test]
+    fn a_top_up_row_that_cannot_be_read_counts_for_the_channel_it_names() {
+        let top_up = |channel: &str| stable_channels::db::StabilityTopUp { payment_id: "whole".into(), user_channel_id: channel.into(), top_up_sats: 1, offset_sats: 0, recorded_at: 0 };
+        let row = |channel: &str| stable_channels::db::UnreadableTopUp { payment_id: "unreadable".into(), user_channel_id: channel.into() };
+        let channels = |readable: Vec<stable_channels::db::StabilityTopUp>, unreadable: Vec<stable_channels::db::UnreadableTopUp>| {
+            StableChannelManager::channels_with_top_up_in_flight(&stable_channels::db::TopUpsInFlight { readable, unreadable })
+        };
+        assert_eq!(channels(vec![], vec![]), Some([].into()));
+        assert_eq!(channels(vec![top_up("7")], vec![row("9")]), Some([7, 9].into()));
+        // A whole row that names no channel holds none, as before; one that cannot be read leaves every channel in doubt.
+        assert_eq!(channels(vec![top_up(""), top_up("7")], vec![]), Some([7].into()));
+        for nameless in ["", "not-a-channel"] {
+            assert_eq!(channels(vec![top_up("7")], vec![row("9"), row(nameless)]), None, "{nameless:?}");
+        }
     }
 
     #[tokio::test]
@@ -9508,12 +10060,9 @@ pub(crate) mod tests {
         let push = std::sync::Arc::new(tokio::sync::Mutex::new(
             crate::push::PushService::new(&crate::config::PushConfig::default(), mgr.data_dir()),
         ));
-        // A row for another channel that cannot be read makes the whole list unreadable.
+        // A row that cannot be read and names no channel could be this channel's top-up.
         let conn = save_test_connection(&mgr);
-        conn.execute(
-            "INSERT INTO settlement_payments (payment_id, kind, user_channel_id, top_up_sats) VALUES ('unreadable', 'stability', '7', -1)",
-            [],
-        ).unwrap();
+        unreadable_top_up_row(&mgr, "unreadable", None);
 
         mgr.run_tick(&ldk as &dyn LdkServerCalls, &push, 80_000.0).await;
         assert!(top_up_sats_sent(&ldk).is_empty(), "without the list nothing proves this drift is not already being paid");
@@ -9566,7 +10115,7 @@ pub(crate) mod tests {
         conn.execute_batch("DROP TRIGGER reject_top_up_record").unwrap();
         tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
         assert_eq!(top_up_sats_sent(&ldk), [12_500]);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap()[0].payment_id, id_of_send(&ldk, 0), "recorded under the id the node gives it");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].payment_id, id_of_send(&ldk, 0), "recorded under the id the node gives it");
         assert_channel_books(&mgr, 50.0, 50_000);
     }
 
@@ -9577,7 +10126,7 @@ pub(crate) mod tests {
 
         tick_past_cooldown(&mut mgr, &ldk, &push, 4).await;
         assert_eq!(ldk.send_calls.load(Ordering::SeqCst), 1, "the node has the payment, so it is neither sent again nor replaced");
-        let in_flight = mgr.db.stability_top_ups_in_flight().unwrap();
+        let in_flight = mgr.db.stability_top_ups_in_flight().unwrap().readable;
         assert_eq!(in_flight.len(), 1);
         assert_eq!(in_flight[0].payment_id, id_of_send(&ldk, 0));
         assert_channel_books(&mgr, 50.0, 50_000);
@@ -9596,7 +10145,7 @@ pub(crate) mod tests {
 
         tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
         assert!(top_up_sats_sent(&ldk).is_empty());
-        let refused = mgr.db.stability_top_ups_in_flight().unwrap()[0].payment_id.clone();
+        let refused = mgr.db.stability_top_ups_in_flight().unwrap().readable[0].payment_id.clone();
 
         tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
         assert_eq!(stability_outcome(&mgr, &refused), "failed");
@@ -9620,7 +10169,7 @@ pub(crate) mod tests {
 
         assert_eq!(ldk.send_calls.load(Ordering::SeqCst), 1);
         assert_eq!(top_up_sats_sent(&ldk), [12_500], "it went out, so nothing is paid in its place");
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_eq!(count_events(&events, "STABILITY_TOP_UP_DEFERRED_OUTCOME_UNKNOWN"), 1, "with no record at the node, an operator decides");
         assert_channel_books(&mgr, 50.0, 50_000);
     }
@@ -9633,7 +10182,7 @@ pub(crate) mod tests {
         stable_channels::audit::enable_test_capture();
 
         tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
-        let lost = mgr.db.stability_top_ups_in_flight().unwrap();
+        let lost = mgr.db.stability_top_ups_in_flight().unwrap().readable;
         let events = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
         assert_eq!(lost.len(), 1);
@@ -9714,7 +10263,7 @@ pub(crate) mod tests {
 
         // The cold-price tick resolves top-ups without first finishing corrections.
         assert_eq!(mgr.resolve_top_ups_in_flight(&ldk).await, Some(std::collections::HashSet::from([uid])));
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "booking now would be overwritten by the correction");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "booking now would be overwritten by the correction");
 
         tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
         assert!(mgr.pending_book_updates.is_empty());
@@ -9812,7 +10361,7 @@ pub(crate) mod tests {
 
         assert_eq!(top_up_sats_sent(&ldk), [12_500], "an unknown outcome is never treated as a failure");
         assert_channel_books(&mgr, 50.0, 50_000);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "only a release ends the wait");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "only a release ends the wait");
     }
 
     /// Make every recorded stability payment older by this many seconds.
@@ -9863,7 +10412,7 @@ pub(crate) mod tests {
             for figure in ["The node has no record of this payment".to_owned(), their_sats.to_string(), "with 0 sats in neither side's balance".to_owned(), "50000 sats of backing".to_owned(), "12500 sats of this payment are not in the books yet".to_owned(), expected.to_owned()] {
                 assert!(outcome.status.contains(&figure), "{figure:?} missing from: {}", outcome.status);
             }
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
             assert_channel_books(&mgr, 50.0, 50_000);
         }
         let events = stable_channels::audit::drain_test_capture();
@@ -9892,7 +10441,7 @@ pub(crate) mod tests {
         assert_eq!(released[0].1["node_answer"], "no_record");
         assert_eq!(count_events(&events, "STABILITY_PAYMENT_FAILED"), 0, "the node never reported a failure");
         assert_channel_books(&mgr, 50.0, 50_000);
-        assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty());
+        assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty());
         for arrived in [false, true] {
             let again = release(&mut mgr, &ldk, "fake-payment-id", arrived, true).await;
             assert!(!again.ok, "a released payment cannot be released again");
@@ -9944,7 +10493,7 @@ pub(crate) mod tests {
             assert!(!outcome.ok && !outcome.needs_acknowledgement && outcome.status.contains("may still be in flight"), "{}", outcome.status);
             assert!(outcome.status.contains(&format!("in about {days_left} day(s)")), "{}", outcome.status);
         }
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
         assert_eq!(top_up_sats_sent(&ldk), [12_500], "nothing is sent in its place while it can still land");
 
@@ -10033,16 +10582,16 @@ pub(crate) mod tests {
         // The price is back at $100k, so the wallet returns the whole 12,500; the books, still without the top-up, have nothing to give up.
         wallet_pays_back(&mut mgr, &ldk, "c1", 12_500, 50_000, 100_000.0).await;
         assert_channel_books(&mgr, 50.0, 50_000);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 12_500);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 12_500);
         // A replay of the same payment takes nothing more off the top-up.
         wallet_pays_back(&mut mgr, &ldk, "c1", 12_500, 50_000, 100_000.0).await;
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 12_500);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 12_500);
 
         // The node answers on the next tick: the top-up is settled, and nothing of it is left to book.
         ticks_at(&mut mgr, &ldk, &push, 100_000.0, 4).await;
         let events = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
-        assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty());
+        assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty());
         assert_channel_books(&mgr, 50.0, 50_000);
         assert_eq!(count_events(&events, "BACKSTOP_STABLE_DEDUCTED"), 0, "sats the wallet paid back are not a spend");
         assert_eq!(top_up_sats_sent(&ldk), [12_500]);
@@ -10054,7 +10603,7 @@ pub(crate) mod tests {
         let (mut mgr, ldk, push) = top_up_in_flight().await;
         wallet_pays_back(&mut mgr, &ldk, "b1", 6_944, 55_556, 90_000.0).await;
         assert_channel_books(&mgr, 50.0, 50_000);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 6_944);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 6_944);
 
         // The operator counts it as arrived: only the 5,556 sats still in the channel are booked.
         let preview = release(&mut mgr, &ldk, "fake-payment-id", true, false).await;
@@ -10083,7 +10632,7 @@ pub(crate) mod tests {
                 ).await;
             }
             assert_channel_books(&mgr, 50.0, 40_000);
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 2_000, "signed={signed}");
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 2_000, "signed={signed}");
 
             // The top-up is then booked for the 10,500 sats of it still in the channel.
             node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
@@ -10091,6 +10640,116 @@ pub(crate) mod tests {
             assert_channel_books(&mgr, 50.0, 50_500);
             assert_eq!(top_up_sats_sent(&ldk), [12_500], "signed={signed}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_pay_back_waits_while_its_channels_top_up_row_cannot_be_read_and_is_applied_once_it_is_repaired() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The repaired top-up is booked by the tick, after it retries the pay-back, or by the node's own event before that.
+        for claimed_first in [false, true] {
+            let (mut mgr, ldk, push) = top_up_in_flight().await;
+            node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
+            let set_amount = |mgr: &StableChannelManager, sats: i64| {
+                assert_eq!(save_test_connection(mgr).execute("UPDATE settlement_payments SET top_up_sats = ?1 WHERE payment_id = 'fake-payment-id'", [sats]).unwrap(), 1);
+            };
+            set_amount(&mgr, -1);
+            stable_channels::audit::enable_test_capture();
+            // The top-up landed, and at $100k the wallet returns all 12,500 sats of it, which the books have not taken in.
+            wallet_pays_back(&mut mgr, &ldk, "a7", 12_500, 50_000, 100_000.0).await;
+            ticks_at(&mut mgr, &ldk, &push, 100_000.0, 3).await;
+            let state = |mgr: &StableChannelManager| mgr.db.inbound_stability_settlement_state(&"a7".repeat(32)).unwrap().unwrap();
+            assert_eq!(state(&mgr), "pending", "claimed_first={claimed_first}: it is kept, not applied without the row it belongs to");
+            assert_channel_books(&mgr, 50.0, 50_000);
+
+            set_amount(&mgr, 12_500);
+            if claimed_first {
+                dispatch_sync_outcome(&mut mgr, &ldk, "fake-payment-id", true).await;
+                assert_channel_books(&mgr, 50.0, 62_500);
+            }
+            ticks_at(&mut mgr, &ldk, &push, 100_000.0, 3).await;
+            let events = stable_channels::audit::drain_test_capture();
+            stable_channels::audit::disable_test_capture();
+            assert_eq!(state(&mgr), "applied", "claimed_first={claimed_first}");
+            assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty(), "claimed_first={claimed_first}");
+            // Backing never keeps sats the wallet has paid back.
+            assert_channel_books(&mgr, 50.0, 50_000);
+            assert_eq!(count_events(&events, "BACKSTOP_STABLE_DEDUCTED"), 0, "claimed_first={claimed_first}");
+            assert_eq!(top_up_sats_sent(&ldk), [12_500], "claimed_first={claimed_first}");
+        }
+    }
+
+    /// The wallet pays `sats` back with the unsigned marker at `price`, leaving `their_sats_after` on its side, which the last tick saw before.
+    async fn old_wallet_pays_back(mgr: &mut StableChannelManager, ldk: &FakeLdkServer, sats: u64, their_sats_after: u64, price: f64) {
+        set_receiver_sats(ldk, their_sats_after);
+        mgr.handle_payment_received(vec![stability_marker()], Some("unsigned-pay-back".to_owned()), Some(sats * 1000), ldk as &dyn LdkServerCalls, price).await;
+    }
+
+    #[tokio::test]
+    async fn a_pay_back_its_channels_own_top_up_can_take_is_not_held_by_another_row_that_cannot_be_read() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for named in [None, Some(USER_CHANNEL_ID_DECIMAL)] {
+            for signed in [true, false] {
+                let case = format!("row on {named:?}, signed={signed}");
+                let (mut mgr, ldk, push) = top_up_in_flight().await;
+                unreadable_top_up_row(&mgr, "unreadable", named);
+                set_receiver_sats(&ldk, 62_500);
+                ticks_at(&mut mgr, &ldk, &push, 80_000.0, 1).await;
+                stable_channels::audit::enable_test_capture();
+                if signed {
+                    wallet_pays_back(&mut mgr, &ldk, "a8", 12_500, 50_000, 100_000.0).await;
+                } else {
+                    old_wallet_pays_back(&mut mgr, &ldk, 12_500, 50_000, 100_000.0).await;
+                }
+                assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 12_500, "{case}");
+
+                // The node's own event books the top-up, of which nothing is left, so no sats are missing later.
+                node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
+                dispatch_sync_outcome(&mut mgr, &ldk, "fake-payment-id", true).await;
+                ticks_at(&mut mgr, &ldk, &push, 100_000.0, 3).await;
+                let events = stable_channels::audit::drain_test_capture();
+                stable_channels::audit::disable_test_capture();
+                assert_channel_books(&mgr, 50.0, 50_000);
+                for event in ["BACKSTOP_STABLE_DEDUCTED", "STABILITY_PAYMENT_PERSIST_FAILED", "DB_WRITE_FAILED"] {
+                    assert_eq!(count_events(&events, event), 0, "{case}: {event}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_pay_back_that_may_belong_to_a_row_that_cannot_be_read_is_recorded() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, ldk, push) = top_up_in_flight().await;
+        save_test_connection(&mgr).execute("UPDATE settlement_payments SET top_up_sats = 1.5", []).unwrap();
+        set_receiver_sats(&ldk, 62_500);
+        ticks_at(&mut mgr, &ldk, &push, 80_000.0, 1).await;
+        stable_channels::audit::enable_test_capture();
+        old_wallet_pays_back(&mut mgr, &ldk, 12_500, 50_000, 100_000.0).await;
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let failed: Vec<_> = events.iter().filter(|(event, _)| event == "DB_WRITE_FAILED").collect();
+        assert_eq!(failed.len(), 1, "{events:?}");
+        assert_eq!((failed[0].1["op"].as_str(), failed[0].1["user_channel_id"].as_str()), (Some("offset_stability_top_up"), Some(USER_CHANNEL_ID_DECIMAL)));
+        assert_channel_books(&mgr, 50.0, 50_000);
+    }
+
+    #[tokio::test]
+    async fn a_row_whose_payment_id_cannot_be_read_either_is_reported_by_its_channel() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, ldk, _push) = top_up_in_flight().await;
+        for channel in ["7", "9"] {
+            unreadable_top_up_row(&mgr, channel, Some(channel));
+        }
+        save_test_connection(&mgr).execute("UPDATE settlement_payments SET payment_id = CAST(payment_id AS BLOB) WHERE top_up_sats = -1", []).unwrap();
+        stable_channels::audit::enable_test_capture();
+        for _ in 0..2 {
+            mgr.resolve_top_ups_in_flight(&ldk).await;
+        }
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let mut reported: Vec<_> = events.iter().filter(|(event, _)| event == "STABILITY_TOP_UP_READ_FAILED").map(|(_, detail)| (detail["user_channel_id"].as_str().unwrap(), detail["payment_id"].as_str().unwrap(), detail["dedup_key"].as_str().unwrap().split(':').nth(2).unwrap())).collect();
+        reported.sort();
+        assert_eq!(reported, [("7", "", "7"), ("9", "", "9")], "one record a channel, not one for all rows without an id");
     }
 
     #[tokio::test]
@@ -10119,7 +10778,7 @@ pub(crate) mod tests {
             &ldk as &dyn LdkServerCalls, 100_000.0,
         ).await;
         assert_channel_books(&mgr, 50.0, 50_000);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 12_500);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 12_500);
 
         node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
         ticks_at(&mut mgr, &ldk, &push, 100_000.0, 4).await;
@@ -10136,7 +10795,7 @@ pub(crate) mod tests {
             let outcome = release(&mut mgr, &ldk, "fake-payment-id", arrived, true).await;
             assert!(!outcome.ok && !outcome.needs_acknowledgement, "a payment still in flight can land later, so dropping it could pay twice");
         }
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_channel_books(&mgr, 50.0, 50_000);
 
         // The node's own answer is applied whatever the operator chose.
@@ -10155,9 +10814,9 @@ pub(crate) mod tests {
             ldk.payment_lookup_failures.store(1, Ordering::SeqCst);
             let outcome = release(&mut mgr, &ldk, "fake-payment-id", status == PaymentStatus::Failed, true).await;
             assert!(!outcome.ok && outcome.status.contains("so it is not released"), "{}", outcome.status);
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
             tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
-            assert!(mgr.db.stability_top_ups_in_flight().unwrap().iter().all(|top_up| top_up.payment_id != "fake-payment-id"));
+            assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.iter().all(|top_up| top_up.payment_id != "fake-payment-id"));
             assert_eq!(mgr.stable_channels[0].backing_sats, if status == PaymentStatus::Succeeded { 62_500 } else { 50_000 });
         }
     }
@@ -10182,7 +10841,7 @@ pub(crate) mod tests {
                 assert!(!outcome.ok && !outcome.needs_acknowledgement, "the node may still hold the payment: {}", outcome.status);
             }
         }
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         tick_past_cooldown(&mut mgr, &ldk, &push, 2).await;
         assert_eq!(top_up_sats_sent(&ldk), [12_500], "nothing is sent in its place");
 
@@ -10220,10 +10879,10 @@ pub(crate) mod tests {
             }
             let preview = release(&mut mgr, &ldk, "fake-payment-id", arrived, false).await;
             assert!(preview.needs_acknowledgement && preview.status.contains("The node cannot be asked about this payment"), "{}", preview.status);
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
             let outcome = release(&mut mgr, &ldk, "fake-payment-id", arrived, true).await;
             assert!(outcome.ok, "arrived={arrived}: {}", outcome.status);
-            assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty());
+            assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty());
 
             tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
             if arrived {
@@ -10362,7 +11021,7 @@ pub(crate) mod tests {
 
         let outcome = release(&mut mgr, &ldk, "fake-payment-id", false, true).await;
         assert!(!outcome.ok, "saving the correction later would replace books the release was decided on");
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
 
         // Once the correction is saved the release goes through on the corrected books.
         conn.execute_batch("DROP TRIGGER reject_book_save").unwrap();
@@ -10380,7 +11039,7 @@ pub(crate) mod tests {
             let outcome = release(&mut mgr, &ldk, "fake-payment-id", true, acknowledged).await;
             assert!(!outcome.ok && !outcome.needs_acknowledgement, "{}", outcome.status);
         }
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         let preview = release(&mut mgr, &ldk, "fake-payment-id", false, false).await;
         assert!(preview.needs_acknowledgement && preview.status.contains("The channel is not open") && !preview.status.contains("holds enough"), "{}", preview.status);
         assert!(release(&mut mgr, &ldk, "fake-payment-id", false, true).await.ok);
@@ -10391,7 +11050,7 @@ pub(crate) mod tests {
         save_test_connection(&mgr).execute("UPDATE channels SET user_channel_id = 'unreadable'", []).unwrap();
         let outcome = release(&mut mgr, &ldk, "fake-payment-id", true, true).await;
         assert!(!outcome.ok, "{}", outcome.status);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_eq!(mgr.stable_channels[0].backing_sats, 50_000);
 
         // The channel is open but its books are not loaded: there is nothing to add the payment to.
@@ -10400,13 +11059,13 @@ pub(crate) mod tests {
         mgr.stable_channels.clear();
         let outcome = release(&mut mgr, &ldk, "fake-payment-id", true, true).await;
         assert!(!outcome.ok, "{}", outcome.status);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
 
         // Without a reachable node nothing can be checked, so nothing is released.
         let (mut mgr, ldk, _push) = top_up_too_old_to_be_in_flight().await;
         ldk.list_channels_fails.store(true, Ordering::SeqCst);
         assert!(!release(&mut mgr, &ldk, "fake-payment-id", false, true).await.ok);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
     }
 
     #[tokio::test]
@@ -10441,7 +11100,7 @@ pub(crate) mod tests {
         ).unwrap());
         mgr.stable_channels[0].backing_sats = 62_500;
         mgr.stable_channels[0].last_stability_payment = 1_700_000_000;
-        assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty(), "it is not treated as booked on claim");
+        assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty(), "it is not treated as booked on claim");
         let edit = mgr.edit_stable_channel(CHANNEL_ID_HEX, Some(45.0), None, &ldk as &dyn LdkServerCalls, 80_000.0).await;
         assert!(!edit.ok, "a target edit would make its rollback skip");
 
@@ -10601,6 +11260,7 @@ pub(crate) mod tests {
             assert!(fake.sends.lock().unwrap().is_empty());
             assert!(fake.sign_calls.lock().unwrap().is_empty());
             assert_eq!(committed_book_count(&conn), before_commits);
+            assert!(books_pass::ledger_rows(&mgr, "BACKSTOP_STABLE_DEDUCTED").is_empty(), "a cut that was not saved leaves no row to review");
         }
 
         conn.execute_batch("DROP TRIGGER reject_book_save").unwrap();
@@ -10609,6 +11269,13 @@ pub(crate) mod tests {
         assert_saved_books(&mgr, 6.0, 5_000, 0);
         assert_eq!(committed_book_count(&conn), before_commits + 1);
         assert_book_sync(&fake, 6.0, 5_000);
+        // The retry stores the cut's row with the channel row, carrying what the cut took at $80k.
+        let cuts = books_pass::ledger_rows(&mgr, "BACKSTOP_STABLE_DEDUCTED");
+        assert_eq!(cuts.len(), 1);
+        assert_eq!((cuts[0]["sats_deducted"].as_u64(), cuts[0]["reviewable"].as_bool(), cuts[0]["new_backing_sats"].as_u64()), (Some(5_000), Some(true), Some(5_000)));
+        assert!((cuts[0]["usd_deducted"].as_f64().unwrap() - 4.0).abs() < 1e-9);
+        assert_eq!(cuts[0]["btc_price"].as_f64(), Some(80_000.0), "the price of the cut, not of the tick that saved it");
+        assert_eq!(mgr.db.open_stable_cuts().unwrap().len(), 1);
         mgr.run_tick(&fake, &push, 100_000.0).await;
         assert_saved_books(&mgr, 6.0, 5_000, 0);
         assert_eq!(committed_book_count(&conn), before_commits + 1);
@@ -11077,6 +11744,13 @@ pub(crate) mod tests {
             stable_channels::constants::STABLE_CHANNEL_TLV_TYPE,
             "SYNC TLV must be the stable-channel type",
         );
+        // The cut's row is in the daemon's own ledger, with what it took and the mark that opens it for review.
+        let cuts = books_pass::ledger_rows(&mgr, "BACKSTOP_STABLE_DEDUCTED");
+        assert_eq!(cuts.len(), 1);
+        assert_eq!((cuts[0]["sats_deducted"].as_u64(), cuts[0]["reviewable"].as_bool(), cuts[0]["new_backing_sats"].as_u64()), (Some(5_000), Some(true), Some(5_000)));
+        assert!((cuts[0]["usd_deducted"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+        assert_eq!(cuts[0]["btc_price"].as_f64(), Some(100_000.0));
+        assert_eq!(mgr.db.open_stable_cuts().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -11142,7 +11816,7 @@ pub(crate) mod tests {
         let sends = ldk.sends.lock().unwrap();
         assert_eq!(sends.len(), 1, "a wake pass pays the woken peer only");
         assert_eq!(sends[0].node_id, COUNTERPARTY_HEX);
-        let on_the_way = mgr.db.stability_top_ups_in_flight().unwrap();
+        let on_the_way = mgr.db.stability_top_ups_in_flight().unwrap().readable;
         assert_eq!(on_the_way.len(), 1, "the other peer is left to the regular tick");
         assert_eq!(on_the_way[0].user_channel_id, USER_CHANNEL_ID_DECIMAL);
         assert_eq!((mgr.stable_channels[0].backing_sats, mgr.stable_channels[1].backing_sats), (50_000, 50_000), "sending moves no books");
@@ -13590,6 +14264,240 @@ pub(crate) mod tests {
         fake.payment_lookup_failures.store(1, Ordering::SeqCst);
         assert_eq!(mgr.handle_trade_payment(&request, Some(&payment_id), Some(fee), &fake, 100_000.0).await, Handled::Done);
         assert!(mgr.db.trade_decision_by_payment(&payment_id).unwrap().is_some(), "decided once LDK Server answers");
+    }
+
+    /// Refuses every new trade decision from now on, as a database that can't be written does.
+    pub(crate) fn refuse_trade_decisions(mgr: &StableChannelManager) -> rusqlite::Connection {
+        let conn = save_test_connection(mgr);
+        conn.execute_batch("CREATE TRIGGER refuse_trade_decisions BEFORE INSERT ON trade_decisions BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;").unwrap();
+        conn
+    }
+
+    /// Lets trade decisions be saved again.
+    pub(crate) fn accept_trade_decisions(conn: &rusqlite::Connection) {
+        conn.execute_batch("DROP TRIGGER refuse_trade_decisions").unwrap();
+    }
+
+    /// Every saved trade decision as its payment, outcome, reason and signed answer, read as a restarted process would.
+    fn saved_trade_decisions(mgr: &StableChannelManager) -> Vec<(String, String, Option<String>, Option<String>)> {
+        let conn = save_test_connection(mgr);
+        let mut stmt = conn.prepare("SELECT inbound_payment_id, outcome, reason_code, response_envelope FROM trade_decisions ORDER BY rowid").unwrap();
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    /// How often a payment's trade fee is on the books and how often it is labelled, which handling its request again must not add to.
+    fn trade_fee_writes(mgr: &StableChannelManager, payment_id: &str) -> (usize, usize) {
+        let booked = books_pass::ledger_rows(mgr, "BOOKED_BALANCE_CHANGED").iter().filter(|row| row["reason"] == "trade_fee" && row["evidence"] == payment_id).count();
+        let labelled = mgr.db.list_settlements().unwrap().iter().filter(|(id, kind)| id == payment_id && kind == "trade").count();
+        (booked, labelled)
+    }
+
+    /// As `trade_request`, on a channel whose books are open, so the fee is booked.
+    fn trade_request_on_open_books(mgr: &mut StableChannelManager) -> (FakeLdkServer, String, u64) {
+        let (fake, request, fee) = trade_request(mgr);
+        let uid = mgr.stable_channels[0].user_channel_id;
+        assert!(mgr.db.anchor_booked_balance(uid, CHANNEL_ID_HEX, 299_900_000, 300_000, stable_channels::db::ForwardCursor::default(), serde_json::json!({})).unwrap());
+        (fake, request, fee)
+    }
+
+    /// The node holds the trade's fee as received, as the refund looks it up.
+    fn node_received_fee(fake: &FakeLdkServer, payment_id: &str, amount_msat: u64) {
+        fake.payments.lock().unwrap().push(GrpcPayment {
+            payment_id: payment_id.to_owned(),
+            direction: ldk_server_client::ldk_server_grpc::types::PaymentDirection::Inbound as i32,
+            status: PaymentStatus::Succeeded as i32,
+            amount_msat: Some(amount_msat),
+            ..Default::default()
+        });
+    }
+
+    /// The target and backing in memory and as saved, and the saved sync version.
+    fn trade_books(mgr: &StableChannelManager) -> ((f64, u64), (f64, u64), Option<u64>) {
+        let row = mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+        (
+            (mgr.stable_channels[0].expected_usd.0, mgr.stable_channels[0].backing_sats),
+            (row.expected_usd, row.backing_sats),
+            mgr.db.get_sync_version(USER_CHANNEL_ID_DECIMAL).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_rejection_that_cannot_be_saved_is_tried_again_and_then_saved_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let (fake, request, _) = trade_request_on_open_books(&mut mgr);
+        let uid = mgr.stable_channels[0].user_channel_id;
+        // The request underpays its fee, so it is rejected.
+        let (payment_id, underpaid_msat) = ("2752ba2695e1cb15bf662321743538c20c95f3c4c21a7804b40d3aebe7d26a41", 2_000);
+        let refusing = refuse_trade_decisions(&mgr);
+        stable_channels::audit::enable_test_capture();
+        for attempt in 1..=2 {
+            assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(underpaid_msat), &fake, 100_000.0).await, Handled::Retry, "attempt {attempt}");
+        }
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert_eq!(rows.iter().filter(|(name, data)| name == "DB_WRITE_FAILED" && data["op"] == "persist_trade_rejection").count(), 2, "each failed save is recorded");
+        assert_eq!(count_events(&rows, "TRADE_REJECTION_QUEUED"), 0);
+        assert!(saved_trade_decisions(&mgr).is_empty(), "nothing is decided while the save fails");
+        StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
+        assert!(fake.sends.lock().unwrap().is_empty(), "and no answer is sent");
+        node_received_fee(&fake, payment_id, underpaid_msat);
+        assert_eq!(crate::revenue::refund_trade_fee(&mgr.db, &fake, payment_id, test_unix_now() as i64).await, Err(crate::revenue::RefundError::NotRejectedTradeFee));
+
+        // The database takes writes again, the request is handled again, and then once more as after a stop before its row was deleted.
+        accept_trade_decisions(&refusing);
+        for _ in 0..2 {
+            assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(underpaid_msat), &fake, 100_000.0).await, Handled::Done);
+        }
+        let decisions = saved_trade_decisions(&mgr);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        let (decided_payment, outcome, reason, answer) = decisions[0].clone();
+        assert_eq!((decided_payment.as_str(), outcome.as_str(), reason.as_deref()), (payment_id, "rejected", Some("invalid_fee")));
+        let answer = crate::messages::parse_envelope(&answer.expect("saved with its answer")).unwrap();
+        assert_eq!(answer.signature, "fake-sig");
+        let rejected: stable_channels::trade::TradeRejectedV1 = serde_json::from_str(&answer.payload).unwrap();
+        assert_eq!((rejected.trade_id, rejected.trade_payment_id.as_str(), rejected.reason_code), ("b".repeat(64), payment_id, TradeRejectionReason::InvalidFee));
+        StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
+        assert_eq!(fake.sends.lock().unwrap().len(), 1, "the wallet gets its answer once");
+        // The fee is booked and labelled once, and the trade itself changed nothing.
+        assert_eq!(trade_fee_writes(&mgr, payment_id), (1, 1));
+        assert_eq!(mgr.db.booked_balance(uid).unwrap().unwrap().booked_user_msat, 299_900_000 - underpaid_msat as i64);
+        assert_eq!(trade_books(&mgr), ((50.0, 50_000), (50.0, 50_000), Some(0)));
+        let (_, refunded) = crate::revenue::refund_trade_fee(&mgr.db, &fake, payment_id, test_unix_now() as i64).await.expect("a saved rejection can be refunded");
+        assert_eq!(refunded, underpaid_msat);
+    }
+
+    #[tokio::test]
+    async fn an_acceptance_that_cannot_be_saved_is_tried_again_and_then_decided_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // What the next try finds: the request still valid, or the LSP's price moved away from its quote meanwhile.
+        for (price_at_retry, outcome, reason, target, version, answer_type) in [
+            (100_000.0, "accepted", None, 60.0, 1, "SYNC_V1"),
+            (101_000.0, "rejected", Some("quote_deviation"), 50.0, 0, "TRADE_REJECTED_V1"),
+        ] {
+            let mut mgr = make_manager();
+            let (fake, request, fee) = trade_request_on_open_books(&mut mgr);
+            let uid = mgr.stable_channels[0].user_channel_id;
+            let payment_id = "c958c5502ecaf9cffa409b624fbd733a1fd7a29a05d514bca4ff91739c490920";
+            let refusing = refuse_trade_decisions(&mgr);
+            stable_channels::audit::enable_test_capture();
+            assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(fee), &fake, 100_000.0).await, Handled::Retry, "{outcome}");
+            let rows = stable_channels::audit::drain_test_capture();
+            stable_channels::audit::disable_test_capture();
+            assert_eq!(count_events(&rows, "TRADE_ACCEPTED"), 0);
+            assert_eq!(rows.iter().filter(|(name, data)| name == "DB_WRITE_FAILED" && data["op"] == "persist_trade_rejection").count(), 1, "the refusal that follows could not be saved either");
+            assert!(saved_trade_decisions(&mgr).is_empty(), "nothing is decided while the save fails");
+            // Nothing of the acceptance is left behind: the target, the backing and the sync version are as before.
+            assert_eq!(trade_books(&mgr), ((50.0, 50_000), (50.0, 50_000), Some(0)), "{outcome}");
+            StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
+            assert!(fake.sends.lock().unwrap().is_empty(), "and no answer is sent");
+
+            // The database takes writes again, the request is handled again, and then once more as after a stop before its row was deleted.
+            accept_trade_decisions(&refusing);
+            for _ in 0..2 {
+                assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(fee), &fake, price_at_retry).await, Handled::Done, "{outcome}");
+            }
+            let decisions = saved_trade_decisions(&mgr);
+            assert_eq!(decisions.len(), 1, "{decisions:?}");
+            assert_eq!((decisions[0].0.as_str(), decisions[0].1.as_str(), decisions[0].2.as_deref()), (payment_id, outcome, reason));
+            let (in_memory, saved, saved_version) = trade_books(&mgr);
+            assert_eq!((in_memory.0, saved_version), (target, Some(version)), "applied once, or not at all");
+            assert_eq!(in_memory, saved, "and memory holds what was saved");
+            assert_eq!(saved.1 == 50_000, outcome == "rejected", "only an accepted trade moves the backing");
+            StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
+            assert_eq!(fake.sends.lock().unwrap().len(), 1, "the wallet gets its answer once");
+            let answer = sent_sync_payload(&fake, 0);
+            assert_eq!((answer["type"].as_str(), answer["trade_id"].as_str()), (Some(answer_type), Some("b".repeat(64).as_str())));
+            assert_eq!(trade_fee_writes(&mgr, payment_id), (1, 1));
+            assert_eq!(mgr.db.booked_balance(uid).unwrap().unwrap().booked_user_msat, 299_900_000 - fee as i64);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_acceptance_that_cannot_be_saved_is_refused_and_refundable_when_its_refusal_saves() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let (fake, request, fee) = trade_request_on_open_books(&mut mgr);
+        let payment_id = "b6fd191acd5a0c96f44dbdb8c33242863fa4ad3833150ba7cc826d29ebadef4d";
+        save_test_connection(&mgr)
+            .execute_batch("CREATE TRIGGER refuse_acceptances BEFORE INSERT ON trade_decisions WHEN NEW.outcome = 'accepted' BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;")
+            .unwrap();
+        assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(fee), &fake, 100_000.0).await, Handled::Done);
+        let decisions = saved_trade_decisions(&mgr);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!((decisions[0].0.as_str(), decisions[0].1.as_str(), decisions[0].2.as_deref()), (payment_id, "rejected", Some("internal_failure")));
+        assert_eq!(trade_books(&mgr), ((50.0, 50_000), (50.0, 50_000), Some(0)), "nothing of the acceptance is left behind");
+        StableChannelManager::retry_pending_trade_responses(mgr.db.as_ref(), &fake).await;
+        assert_eq!(fake.sends.lock().unwrap().len(), 1, "the wallet gets its answer once");
+        assert_eq!(sent_sync_payload(&fake, 0)["reason_code"], "internal_failure");
+        node_received_fee(&fake, payment_id, fee);
+        let (_, refunded) = crate::revenue::refund_trade_fee(&mgr.db, &fake, payment_id, test_unix_now() as i64).await.expect("a saved rejection can be refunded");
+        assert_eq!(refunded, fee);
+    }
+
+    #[tokio::test]
+    async fn a_trade_whose_decisions_can_be_neither_read_nor_saved_is_tried_again_and_then_decided_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let (fake, request, fee) = trade_request_on_open_books(&mut mgr);
+        let payment_id = "930ce34e819456b1d2f9e80f991d8ac51b953bad9b74b8ed8f6955d3dbf22c06";
+        // Every read and write of the decisions fails, as with a table the database cannot reach.
+        let conn = save_test_connection(&mgr);
+        conn.execute_batch("ALTER TABLE trade_decisions RENAME TO trade_decisions_away").unwrap();
+        assert!(mgr.db.trade_decision_by_payment(payment_id).is_err());
+        assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(fee), &fake, 100_000.0).await, Handled::Retry);
+        assert_eq!(trade_books(&mgr), ((50.0, 50_000), (50.0, 50_000), Some(0)));
+        conn.execute_batch("ALTER TABLE trade_decisions_away RENAME TO trade_decisions").unwrap();
+        assert!(saved_trade_decisions(&mgr).is_empty(), "nothing was decided meanwhile");
+        // Handled again, the valid request is accepted rather than refused for the failure.
+        assert_eq!(mgr.handle_trade_payment(&request, Some(payment_id), Some(fee), &fake, 100_000.0).await, Handled::Done);
+        let decisions = saved_trade_decisions(&mgr);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!((decisions[0].0.as_str(), decisions[0].1.as_str()), (payment_id, "accepted"));
+        let (in_memory, saved, saved_version) = trade_books(&mgr);
+        assert_eq!((in_memory.0, saved_version), (60.0, Some(1)));
+        assert_eq!(in_memory, saved, "and memory holds what was saved");
+        assert_eq!(trade_fee_writes(&mgr, payment_id), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn an_old_format_refusal_that_cannot_be_saved_is_tried_again_and_then_saved_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        let (fake, _, fee) = trade_request_on_open_books(&mut mgr);
+        let uid = mgr.stable_channels[0].user_channel_id;
+        let envelope = legacy_trade_envelope(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 60.0, None);
+        let payment_id = "4cf10a3a89252d622362d370e9ee10e9828c5a87b6b3f73c590fd3d15594c726";
+        let refusing = refuse_trade_decisions(&mgr);
+        stable_channels::audit::enable_test_capture();
+        assert_eq!(mgr.handle_trade_payment(&envelope, Some(payment_id), Some(fee), &fake, 100_000.0).await, Handled::Retry);
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert_eq!(rows.iter().filter(|(name, data)| name == "DB_WRITE_FAILED" && data["op"] == "record_old_format_trade_refusal").count(), 1);
+        assert!(saved_trade_decisions(&mgr).is_empty(), "nothing is saved while the save fails");
+        node_received_fee(&fake, payment_id, fee);
+        assert_eq!(crate::revenue::refund_trade_fee(&mgr.db, &fake, payment_id, test_unix_now() as i64).await, Err(crate::revenue::RefundError::NotRejectedTradeFee));
+
+        // The database takes writes again, the request is handled again, and then once more as after a stop before its row was deleted.
+        accept_trade_decisions(&refusing);
+        for _ in 0..2 {
+            assert_eq!(mgr.handle_trade_payment(&envelope, Some(payment_id), Some(fee), &fake, 100_000.0).await, Handled::Done);
+        }
+        let decisions = saved_trade_decisions(&mgr);
+        assert_eq!(decisions, [(payment_id.to_owned(), "rejected".to_owned(), Some("legacy_format".to_owned()), None)], "saved once, with no trade response");
+        assert_eq!(trade_fee_writes(&mgr, payment_id), (1, 1));
+        assert_eq!(mgr.db.booked_balance(uid).unwrap().unwrap().booked_user_msat, 299_900_000 - fee as i64);
+        assert_eq!((mgr.stable_channels[0].expected_usd.0, mgr.stable_channels[0].backing_sats), (50.0, 50_000));
+        // Each time it is handled the wallet is sent the saved books, as for a request delivered twice.
+        let syncs = fake.sends.lock().unwrap().len();
+        assert_eq!(syncs, 3);
+        for sent in 0..syncs {
+            assert_eq!((sent_sync_payload(&fake, sent)["type"].as_str(), sent_sync_payload(&fake, sent)["expected_usd"].as_f64()), (Some("SYNC_V1"), Some(50.0)));
+        }
+        let (_, refunded) = crate::revenue::refund_trade_fee(&mgr.db, &fake, payment_id, test_unix_now() as i64).await.expect("a saved refusal can be refunded");
+        assert_eq!(refunded, fee);
+        assert!(crate::revenue::refund_trade_fee(&mgr.db, &fake, payment_id, test_unix_now() as i64).await.is_err(), "refunded once");
     }
 
     #[tokio::test]
@@ -17567,7 +18475,7 @@ pub(crate) mod tests {
         async fn a_payment_from_the_lsp_that_may_have_landed_unbooked_holds_a_splice_no_record_names() {
             let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // Money from the LSP may be on the user's side before the books take it: a top-up, one sent the old way whose outcome is still to come, an event still to be handled, or a payment kept for a books pass.
-            for landing in ["top_up_on_the_way", "lsp_payment_pending", "events_waiting", "lsp_payment_kept"] {
+            for landing in ["top_up_on_the_way", "top_up_unreadable", "top_up_unreadable_and_nameless", "lsp_payment_pending", "events_waiting", "lsp_payment_kept"] {
                 for by_tick in [false, true] {
                     // A pass books its kept payments before it weighs any splice.
                     if landing == "lsp_payment_kept" && by_tick {
@@ -17578,6 +18486,9 @@ pub(crate) mod tests {
                     queued_splice_in_unheard(&mgr);
                     match landing {
                         "top_up_on_the_way" => assert!(mgr.db.record_stability_top_up_in_flight("top-up-landed", USER_CHANNEL_ID_DECIMAL, CHANNEL_ID_HEX, 50_000, 10.0, 10_000, 40_000, 50_000_000, "lsp_to_user", COUNTERPARTY_HEX).unwrap()),
+                        // A pending top-up row that cannot be read counts for the channel it names, and for every channel when it names none.
+                        "top_up_unreadable" => unreadable_top_up_row(&mgr, "unreadable", Some(USER_CHANNEL_ID_DECIMAL)),
+                        "top_up_unreadable_and_nameless" => unreadable_top_up_row(&mgr, "unreadable", None),
                         "lsp_payment_pending" => assert!(mgr
                             .db
                             .record_stability_settlement_with_rollback("legacy-landed", USER_CHANNEL_ID_DECIMAL, CHANNEL_ID_HEX, 10_000, 60_000, 40_000, 10.0, 0, 50_000_000, "lsp_to_user", COUNTERPARTY_HEX, None)
@@ -17599,8 +18510,12 @@ pub(crate) mod tests {
                     assert!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").is_empty(), "{landing} {by_tick}: the splice waits");
                     assert_eq!(booked(&mgr).unwrap().channel_value_sats, 100_000, "{landing} {by_tick}");
                     // The lock says why it left the splice to the books pass.
-                    let waits = if by_tick { vec![] } else { vec![(serde_json::json!("splice_weighing"), serde_json::json!(landing))] };
+                    let reason = if landing.starts_with("top_up") { "top_up_on_the_way" } else { landing };
+                    let waits = if by_tick { vec![] } else { vec![(serde_json::json!("splice_weighing"), serde_json::json!(reason))] };
                     assert_eq!(skipped(&events), waits, "{landing} {by_tick}");
+                    // Only a row that names no channel leaves the list unread for the books, which they record.
+                    let unread = events.iter().filter(|(event, detail)| event == "DB_READ_FAILED" && detail["op"] == "stability_top_ups_in_flight").count();
+                    assert_eq!(unread, usize::from(landing == "top_up_unreadable_and_nameless"), "{landing} {by_tick}");
                     if landing == "top_up_on_the_way" {
                         // The top-up's claim keeps it for the pass, which books it, and the splice that then waits no more is not the user's.
                         mgr.settle_stability_top_up("top-up-landed", Some(50_000_000), None).unwrap();
@@ -18396,7 +19311,7 @@ pub(crate) mod tests {
             mgr.attach_event_inbox(std::sync::Arc::new(Inbox::in_memory()));
             ticks_at(&mut mgr, &fake, 80_000.0, 62).await;
             assert_eq!(top_up_sats_sent(&fake), [2_500]);
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "still on the way");
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "still on the way");
             assert!(booked(&mgr).is_none());
             assert!(ledger_rows(&mgr, "BOOKED_BALANCE_NOT_STARTED").is_empty());
         }
@@ -18778,7 +19693,7 @@ pub(crate) mod tests {
             let events = stable_channels::audit::drain_test_capture();
             stable_channels::audit::disable_test_capture();
             // The claim lands as on main: the top-up is settled and backing takes it.
-            assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty());
+            assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty());
             assert_eq!(mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap().backing_sats, backing_sats + 2_500);
             // The claim kept it whole, and the booking after main's writes failed, with one record a day.
             let failed: Vec<_> = events.iter().filter(|(name, data)| name == "DB_WRITE_FAILED" && data["context"] == "books").collect();
@@ -19572,7 +20487,7 @@ pub(crate) mod tests {
                 };
                 // The tick lists nothing for it; the event's listing comes after the claim, so its drop leaves the claim done.
                 assert_eq!((finished, listing_calls(&fake)), (by_tick, usize::from(!by_tick)), "{by_tick}");
-                assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty(), "{by_tick}: claimed");
+                assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty(), "{by_tick}: claimed");
                 assert_eq!(mgr.stable_channels[0].backing_sats, backing + 2_500, "{by_tick}");
                 assert!(booked_as(&mgr).is_empty(), "{by_tick}");
                 assert_eq!(kept_ids(&mgr), [payment_id], "{by_tick}");
@@ -19616,7 +20531,7 @@ pub(crate) mod tests {
                 assert!(finished, "{case}: the prelude waits on no books read");
                 assert_eq!((listing_calls(&fake), stats_reads(&fake)), (mains_listings, 0), "{case}: the books read nothing in the tick");
                 assert!(mgr.pending_splices.is_empty() && mgr.db.list_pending_sync_payments().unwrap().is_empty(), "{case}: reconciled and settled as on main");
-                assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty() && mgr.db.legacy_stability_payments_pending().unwrap().is_empty(), "{case}: claimed and marked as on main");
+                assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty() && mgr.db.legacy_stability_payments_pending().unwrap().is_empty(), "{case}: claimed and marked as on main");
                 assert!(booked_as(&mgr).is_empty() && refusals(&mgr).is_empty(), "{case}");
                 let mut kept = kept_ids(&mgr);
                 kept.sort();
@@ -20296,7 +21211,7 @@ pub(crate) mod tests {
             let manager = tokio::sync::Mutex::new(mgr);
             let start = tokio::time::Instant::now();
             let stop = crate::shutdown::Shutdown::default();
-            let tick = crate::stability_tick::regular_tick(&fake as &dyn LdkServerCalls, &manager, &push, &registrations, &wakes, 80_000.0, &stop);
+            let tick = crate::stability_tick::regular_tick(&fake as &dyn LdkServerCalls, &manager, &push, &registrations, &wakes, || 80_000.0, &stop);
             let wake = async { (woken.recv().await, start.elapsed()) };
             let ((), (wake, woken_after)) = tokio::join!(tick, wake);
             assert_eq!(wake.expect("a wake").len(), 1);
@@ -20577,7 +21492,7 @@ pub(crate) mod tests {
                 }
                 let started = books_reads_hang(&fake);
                 mgr.resolve_top_ups_in_flight(&fake).await;
-                assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty(), "{second}: claimed, as without the books");
+                assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty(), "{second}: claimed, as without the books");
                 assert!(mgr.db.legacy_stability_payments_pending().unwrap().is_empty(), "{second}: marked, as without the books");
                 kept_with_no_books_read_and_booked_by_the_next_pass_as(&mut mgr, &fake, started, &payments).await;
             }
@@ -22220,6 +23135,2695 @@ pub(crate) mod tests {
                 assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_MISMATCH").len(), 1);
             }
 
+        }
+    }
+
+    // These tests hold AUDIT_TEST_GUARD across awaits, as the tests above do.
+    #[allow(clippy::await_holding_lock)]
+    mod cut_review {
+        use super::*;
+        use stable_channels::db::{ChannelRecord, OpenStableCut};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        // Ids no other test uses: an unguarded test's audit rows can land in this module's ledger, and must never name its channels.
+        const CHAN_A: &str = "5d0c3e7a91b2f46c8e1a37d905bf62c4a8e3d17f6b09c25e4f8a1d3c7b6e9052";
+        const UID_A: u128 = 201_866_329_415_087_326_954_011_873_260_549_137_612;
+        // The id the first channel is listed under once a splice has locked.
+        const CHAN_A_SPLICED: &str = "2b8f4d17a6c930e5f1d47a2c8e60b3954c7f1a8d2e6b094f3a5c7d1e8b26f40a";
+        const CHAN_B: &str = "c47e19a3d2085b6f1e9c0a74d38b25f6907ae1c3b5d8f2046e7a9c1b3d5f8e27";
+        const UID_B: u128 = 318_204_771_960_533_812_476_095_244_187_630_952_841;
+        // The far side of a forward: one of the LSP's routing channels.
+        const ROUTE_CHAN: &str = "9e2b7d41c6a05f38b1d94e7c2a6f03d85b17c9e4a2d60f3b8c5e1a7d94b20f6c";
+        const ROUTE_UID: &str = "74310886219553072646008113297744150268";
+        const ROUTE_NODE: &str = "03a1f4c2e8b97d5063f1a2c4e6b8d0f2a4c6e8b0d2f4a6c8e0b2d4f6a8c0e2b4d6";
+        const OPERATOR: &str = "tok_7f3a9c21e5b84d06";
+        const SATS: f64 = 100_000_000.0;
+
+        fn guard() -> std::sync::MutexGuard<'static, ()> {
+            AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        /// Where the process-wide audit ledger rests once a rig's own database is gone.
+        fn park_audit_ledger() {
+            static PARKED: std::sync::OnceLock<Database> = std::sync::OnceLock::new();
+            stable_channels::audit::set_audit_ledger(PARKED.get_or_init(|| (*make_manager().db).clone()).clone());
+        }
+
+        /// One channel of the peer as its node holds it; what is neither the user's nor in a payment is the LSP's.
+        #[derive(Clone, Debug)]
+        struct Chan {
+            id: &'static str,
+            uid: u128,
+            value_sats: u64,
+            user_msat: u64,
+            /// What the node keeps back from the user's spendable balance.
+            reserve_sats: u64,
+            /// Payments the user sent that have not resolved, in msat, and whether the node lists each.
+            held: Vec<(u64, bool)>,
+            /// Payments to the user that have not resolved, in msat: out of the LSP's side, not yet in the user's, and listed by the node.
+            paying: Vec<u64>,
+            /// A splice both nodes have signed that has not locked.
+            splice: Option<Splice>,
+            /// Sats the user's node keeps back from the LSP; none unless a test sets them.
+            lsp_reserve_sats: u64,
+            usable: bool,
+        }
+
+        /// A negotiated splice: the sats it adds to each side, or takes from it when negative, and the reserves kept back from the user and from the LSP once it locks.
+        #[derive(Clone, Copy, Debug)]
+        struct Splice {
+            user_sats: i64,
+            lsp_sats: i64,
+            reserve_sats: u64,
+            lsp_reserve_sats: u64,
+        }
+
+        /// The reserve LDK keeps back from a side once a splice to `value_sats` locks: none on a channel without one, else 1% and no less than its 354-sat dust limit.
+        fn reserve_after_a_splice(reserve_sats: u64, value_sats: u64) -> u64 {
+            if reserve_sats == 0 { 0 } else { (value_sats / 100).max(354) }
+        }
+
+        impl Chan {
+            fn new(id: &'static str, uid: u128, value_sats: u64, user_sats: u64) -> Self {
+                Self { id, uid, value_sats, user_msat: user_sats * 1000, reserve_sats: 0, held: Vec::new(), paying: Vec::new(), splice: None, lsp_reserve_sats: 0, usable: true }
+            }
+
+            fn lsp_msat(&self) -> u64 {
+                self.value_sats * 1000 - self.user_msat - self.held.iter().map(|held| held.0).sum::<u64>() - self.paying.iter().sum::<u64>()
+            }
+
+            /// The sats really in the user's balance, whatever the node lists for it.
+            fn user_sats(&self) -> u64 {
+                self.user_msat / 1000
+            }
+
+            /// The sats the user really holds now and will still hold once a splice that is not locked has locked.
+            fn user_sats_to_come(&self) -> u64 {
+                self.splice.map_or(self.user_msat, |splice| self.user_msat.min(self.user_msat.saturating_add_signed(splice.user_sats * 1000))) / 1000
+            }
+
+            fn spendable_sats(&self) -> u64 {
+                let now = self.user_sats().saturating_sub(self.reserve_sats);
+                // While a splice is not locked, a payment must fit the funding to come as well.
+                self.splice.map_or(now, |splice| now.min((self.user_msat.saturating_add_signed(splice.user_sats * 1000) / 1000).saturating_sub(splice.reserve_sats)))
+            }
+
+            fn listed(&self) -> GrpcChannel {
+                let mut channel = make_channel(self.id, &self.uid.to_string(), COUNTERPARTY_HEX, self.value_sats, self.lsp_msat(), self.usable);
+                channel.counterparty_unspendable_punishment_reserve = self.reserve_sats;
+                // A balance at or under the reserve is listed with no inbound capacity, as the node lists it: the reserve is then all its figures show.
+                channel.inbound_capacity_msat = self.user_msat.saturating_sub(self.reserve_sats * 1000);
+                channel.unspendable_punishment_reserve = Some(self.lsp_reserve_sats);
+                channel.outbound_capacity_msat = self.lsp_msat().saturating_sub(self.lsp_reserve_sats * 1000);
+                // While a splice is not locked LDK lists the lesser of each side's capacity on the two fundings, beside the value and the reserves of the funding in use.
+                if let Some(splice) = self.splice {
+                    let user_to_come_msat = self.user_msat.saturating_add_signed(splice.user_sats * 1000);
+                    let lsp_to_come_msat = self.lsp_msat().saturating_add_signed(splice.lsp_sats * 1000);
+                    channel.inbound_capacity_msat = channel.inbound_capacity_msat.min(user_to_come_msat.saturating_sub(splice.reserve_sats * 1000));
+                    channel.outbound_capacity_msat = channel.outbound_capacity_msat.min(lsp_to_come_msat.saturating_sub(splice.lsp_reserve_sats * 1000));
+                }
+                channel.next_outbound_htlc_limit_msat = channel.outbound_capacity_msat;
+                channel
+            }
+
+            /// The user and the LSP sign a splice that adds `user_sats` and `lsp_sats` to their sides, or takes them when negative; it does not lock yet.
+            fn negotiate(&mut self, user_sats: i64, lsp_sats: i64) {
+                assert!(self.splice.is_none(), "one splice at a time");
+                let value_to_come = self.value_sats.saturating_add_signed(user_sats + lsp_sats);
+                let (reserve_sats, lsp_reserve_sats) = (reserve_after_a_splice(self.reserve_sats, value_to_come), reserve_after_a_splice(self.lsp_reserve_sats, value_to_come));
+                self.splice = Some(Splice { user_sats, lsp_sats, reserve_sats, lsp_reserve_sats });
+            }
+
+            /// The negotiated splice locks: the channel has its new value, each side its part, and the node the new reserve. False when none was negotiated.
+            fn lock(&mut self) -> bool {
+                let Some(splice) = self.splice.take() else { return false };
+                self.value_sats = self.value_sats.saturating_add_signed(splice.user_sats + splice.lsp_sats);
+                self.user_msat = self.user_msat.saturating_add_signed(splice.user_sats * 1000);
+                (self.reserve_sats, self.lsp_reserve_sats) = (splice.reserve_sats, splice.lsp_reserve_sats);
+                true
+            }
+        }
+
+        /// Makes a node list these channels, with the unresolved payments it knows of.
+        fn show(fake: &FakeLdkServer, chans: &[Chan]) {
+            *fake.channels.lock().unwrap() = chans.iter().map(Chan::listed).collect();
+            *fake.lightning_balances.lock().unwrap() = chans
+                .iter()
+                .flat_map(|chan| {
+                    let listed: Vec<u64> = chan.held.iter().filter(|held| held.1).map(|held| held.0).collect();
+                    monitor_balances(chan.id, chan.lsp_msat() / 1000, &listed, &chan.paying)
+                })
+                .collect();
+        }
+
+        /// Sats of the stability top-ups a node was asked to send, by channel.
+        fn top_ups_by_channel(fake: &FakeLdkServer) -> BTreeMap<String, u64> {
+            let mut sent = BTreeMap::new();
+            for send in fake.sends.lock().unwrap().iter().filter(|send| send.custom_tlvs.len() == 2) {
+                let raw = std::str::from_utf8(&send.custom_tlvs[1].value).unwrap();
+                let envelope = stable_channels::stable::parse_stability_signed_envelope(raw).unwrap();
+                let payload = stable_channels::stable::parse_stability_payment_payload(&envelope.payload).unwrap();
+                *sent.entry(payload.channel_id).or_insert(0) += send.amount_msat / 1000;
+            }
+            sent
+        }
+
+        /// What the next tick would pay: top-up sats by channel, and how many wakes it asks for so that it can pay.
+        type NextTickPays = (BTreeMap<String, u64>, usize);
+
+        /// J5: after a review the next tick pays no more than before it, and where it still pays, the same to one sat.
+        fn assert_pays_no_more(before: &NextTickPays, after: &NextTickPays, context: &str) {
+            for (channel, sats) in &after.0 {
+                let was = before.0.get(channel).copied().unwrap_or(0);
+                assert!(*sats <= was + 1, "{context}: the top-up on {channel} grew from {was} to {sats} sats");
+                assert!(was <= *sats + 1, "{context}: the top-up on {channel} changed from {was} to {sats} sats");
+            }
+            assert!(after.1 <= before.1, "{context}: wakes to pay grew from {} to {}", before.1, after.1);
+        }
+
+        /// A daemon on its own database, the node it talks to, and the peer's channels as that node holds them.
+        struct Rig {
+            mgr: StableChannelManager,
+            fake: FakeLdkServer,
+            push: std::sync::Arc<tokio::sync::Mutex<crate::push::PushService>>,
+            conn: rusqlite::Connection,
+            chans: Vec<Chan>,
+            price: f64,
+            // Last, so the database is closed before its directory goes.
+            _dir: tempfile::TempDir,
+        }
+
+        impl Drop for Rig {
+            fn drop(&mut self) {
+                park_audit_ledger();
+            }
+        }
+
+        impl Rig {
+            /// A running daemon whose node lists `chans`; none of them is stable yet.
+            fn new(chans: Vec<Chan>, price: f64) -> Self {
+                let dir = tempdir().unwrap();
+                let db = std::sync::Arc::new(Database::open(dir.path()).unwrap());
+                let mut mgr = StableChannelManager::new(db, dir.path().to_path_buf());
+                mgr.hydrated = true;
+                stable_channels::audit::set_audit_ledger((*mgr.db).clone());
+                let rig = Self {
+                    push: test_push(&mgr),
+                    conn: save_test_connection(&mgr),
+                    fake: FakeLdkServer::new(Vec::new()).like_ldk_node(),
+                    mgr,
+                    chans,
+                    price,
+                    _dir: dir,
+                };
+                rig.show();
+                rig
+            }
+
+            fn show(&self) {
+                show(&self.fake, &self.chans);
+            }
+
+            fn chan(&mut self, uid: u128) -> &mut Chan {
+                self.chans.iter_mut().find(|chan| chan.uid == uid).expect("the channel is open")
+            }
+
+            /// An operator sets the channel's target, as when the user first bought stable.
+            async fn make_stable(&mut self, channel_id: &str, usd: f64) {
+                let outcome = self.mgr.edit_stable_channel(channel_id, Some(usd), None, &self.fake, self.price).await;
+                assert!(outcome.ok, "{}", outcome.status);
+            }
+
+            /// One minute of the stability loop.
+            async fn tick(&mut self) {
+                self.mgr.reconcile_unless_hydrated(&self.fake, self.price).await;
+                self.mgr.run_tick(&self.fake, &self.push, self.price).await;
+            }
+
+            async fn ticks(&mut self, count: usize) {
+                for _ in 0..count {
+                    self.tick().await;
+                }
+            }
+
+            /// The daemon stops and starts again on the same database, and loads its channels.
+            async fn restart(&mut self) {
+                self.mgr = restarted(&self.mgr);
+                self.mgr.reconcile_unless_hydrated(&self.fake, self.price).await;
+            }
+
+            /// The user sends a payment that does not resolve; the node may not list it yet.
+            fn hold(&mut self, uid: u128, sats: u64, listed: bool) {
+                let chan = self.chan(uid);
+                chan.user_msat -= sats * 1000;
+                chan.held.push((sats * 1000, listed));
+                self.show();
+            }
+
+            /// Every unresolved payment on the channel fails, and its sats are the user's again.
+            fn fail_back(&mut self, uid: u128) {
+                let chan = self.chan(uid);
+                chan.user_msat += chan.held.drain(..).map(|held| held.0).sum::<u64>();
+                self.show();
+            }
+
+            /// The user spends through the LSP; the node reports the forward only when `reported`.
+            async fn spend(&mut self, uid: u128, sats: u64, reported: bool) {
+                self.chan(uid).user_msat -= sats * 1000;
+                self.show();
+                if reported {
+                    self.forward_out(uid, sats * 1000, true).await;
+                }
+            }
+
+            /// The user is paid through the LSP, and the node reports the forward.
+            async fn receive(&mut self, uid: u128, sats: u64) {
+                self.chan(uid).user_msat += sats * 1000;
+                self.show();
+                self.forward_in(uid, sats * 1000, true).await;
+            }
+
+            async fn forward_out(&mut self, uid: u128, msat: u64, counted: bool) {
+                let Some(channel_id) = self.chans.iter().find(|chan| chan.uid == uid).map(|chan| chan.id) else { return };
+                self.mgr
+                    .handle_payment_forwarded(
+                        uid.to_string(), Some(ROUTE_UID.to_owned()), channel_id.to_owned(), ROUTE_CHAN.to_owned(),
+                        COUNTERPARTY_HEX.to_owned(), ROUTE_NODE.to_owned(), msat, Some(0), None, counted, &self.fake, self.price,
+                    )
+                    .await;
+            }
+
+            async fn forward_in(&mut self, uid: u128, msat: u64, counted: bool) {
+                let Some(channel_id) = self.chans.iter().find(|chan| chan.uid == uid).map(|chan| chan.id) else { return };
+                self.mgr
+                    .handle_payment_forwarded(
+                        ROUTE_UID.to_owned(), Some(uid.to_string()), ROUTE_CHAN.to_owned(), channel_id.to_owned(),
+                        ROUTE_NODE.to_owned(), COUNTERPARTY_HEX.to_owned(), msat, Some(0), None, counted, &self.fake, self.price,
+                    )
+                    .await;
+            }
+
+            /// The LSP splices `sats` of its own into the channel under the funding `funding`; once it locks, the node keeps 1% of the larger channel back from the user.
+            async fn lsp_splices_in(&mut self, uid: u128, sats: u64, funding: String) {
+                let chan = self.chan(uid);
+                chan.value_sats += sats;
+                chan.reserve_sats = chan.value_sats / 100;
+                let channel_id = chan.id;
+                self.show();
+                self.mgr.handle_channel_ready(channel_id.to_owned(), uid.to_string(), Some(funding), &self.fake, self.price).await;
+            }
+
+            /// The user and the LSP sign a splice on the channel that adds `user_sats` and `lsp_sats` to their sides, or takes them when negative; it is not locked, so the daemon hears nothing.
+            fn negotiate_splice(&mut self, uid: u128, user_sats: i64, lsp_sats: i64) {
+                self.chan(uid).negotiate(user_sats, lsp_sats);
+                self.show();
+            }
+
+            /// The channel's negotiated splice locks under the funding `funding`, and the daemon hears of it.
+            async fn splice_locks(&mut self, uid: u128, funding: String) {
+                let chan = self.chan(uid);
+                assert!(chan.lock(), "a splice was negotiated");
+                let channel_id = chan.id;
+                self.show();
+                self.mgr.handle_channel_ready(channel_id.to_owned(), uid.to_string(), Some(funding), &self.fake, self.price).await;
+            }
+
+            /// A payment to the user that does not resolve: out of the LSP's side, not yet in the user's, and listed by the node.
+            fn pay_unresolved(&mut self, uid: u128, sats: u64) {
+                self.chan(uid).paying.push(sats * 1000);
+                self.show();
+            }
+
+            /// How often the node was asked for its balances, where it reports the payments in flight.
+            fn balance_reads(&self) -> usize {
+                self.fake.calls.lock().unwrap().iter().filter(|call| **call == "get_balances").count()
+            }
+
+            /// Whether main's trade rules accept a fresh, correctly paid request for `wanted` on the saved books and the listed balance.
+            fn main_would_accept(&self, chan: &Chan, row: &ChannelRecord, wanted: f64, fee_msat: u64) -> bool {
+                let new = stable_channels::stable::normalize_trade_expected_usd(wanted);
+                // Main reads the balance the node lists, which is not the user's own while a splice is not locked.
+                let listed_sats = if chan.splice.is_some() { channel_peer_balances(&chan.listed()).1 } else { chan.user_sats() };
+                let too_small = new != 0.0
+                    && ((new - row.expected_usd).abs() / self.price * SATS < MIN_TRADE_CHANGE_SATS - 0.001 || fee_msat < MIN_TRADE_FEE_MSAT);
+                let top_up_on_the_way = self.mgr.db.channels_with_pending_stability_payment().unwrap().iter().any(|id| parse_user_channel_id(id) == Some(chan.uid));
+                self.mgr.stable_channels.iter().any(|sc| sc.user_channel_id == chan.uid)
+                    && !stable_channels::trade::target_matches(row.expected_usd, new)
+                    && !too_small
+                    && !(new < 0.01 && top_up_on_the_way)
+                    && stable_channels::stable::trade_backing_after_delta(listed_sats, row.backing_sats, row.expected_usd, new, self.price).is_some()
+            }
+
+            /// The wallet asks for a new target and pays the fee for it; None when it cannot pay one. Returns whether main's rules accept the request and whether it was accepted.
+            async fn trade(&mut self, uid: u128, wanted: f64, trade_id: &str, payment_id: &str) -> Option<(bool, bool)> {
+                let row = self.mgr.db.load_channel_any_notation(&uid.to_string()).unwrap()?;
+                let fee_msat = expected_trade_fee_msat(row.expected_usd, stable_channels::stable::normalize_trade_expected_usd(wanted), self.price)?;
+                let price = self.price;
+                let chan = self.chan(uid);
+                if chan.spendable_sats() * 1000 < fee_msat {
+                    return None;
+                }
+                // The fee reaches the LSP with the request, whatever is decided.
+                chan.user_msat -= fee_msat;
+                let chan = chan.clone();
+                self.show();
+                let expected = self.main_would_accept(&chan, &row, wanted, fee_msat);
+                let envelope = correlated_trade_envelope(chan.id, &uid.to_string(), trade_id, wanted, price);
+                self.mgr.handle_trade_payment(&envelope, Some(payment_id), Some(fee_msat), &self.fake, price).await;
+                let accepted: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM ledger_events WHERE event_type = 'TRADE_ACCEPTED' AND json_extract(detail_json, '$.trade_id') = ?1",
+                        [trade_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                Some((expected, accepted == 1))
+            }
+
+            fn cuts(&self) -> Vec<OpenStableCut> {
+                self.mgr.db.open_stable_cuts().unwrap()
+            }
+
+            /// The ledger id of every row a balance-check cut wrote, open for review or not.
+            fn cut_row_ids(&self) -> Vec<i64> {
+                self.column("SELECT CAST(id AS TEXT) FROM ledger_events WHERE event_type = 'BACKSTOP_STABLE_DEDUCTED' ORDER BY id").iter().map(|id| id.parse().unwrap()).collect()
+            }
+
+            async fn listed_cuts(&self) -> Vec<OpenCutNow> {
+                self.mgr.open_stable_cuts_now(&self.fake, self.price).await.unwrap()
+            }
+
+            async fn review(&mut self, cut_id: i64, choice: CutChoice) -> CutReviewOutcome {
+                let price = self.price;
+                self.mgr.review_stable_cut(cut_id, choice, OPERATOR, "checked against the node's payments", &self.fake, || price).await
+            }
+
+            /// A review during which the feed's price is `early` until the node is asked for its channels, and this rig's price from then on.
+            async fn review_as_the_price_changes(&mut self, cut_id: i64, choice: CutChoice, early: f64) -> CutReviewOutcome {
+                let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let hook = asked.clone();
+                *self.fake.list_channels_hook.lock().unwrap() = Some(Box::new(move || hook.store(true, Ordering::SeqCst)));
+                let late = self.price;
+                let price = || if asked.load(Ordering::SeqCst) { late } else { early };
+                let outcome = self.mgr.review_stable_cut(cut_id, choice, OPERATOR, "checked against the node's payments", &self.fake, price).await;
+                // A review that never asked the node leaves the hook behind.
+                *self.fake.list_channels_hook.lock().unwrap() = None;
+                outcome
+            }
+
+            /// The stability top-ups the node still holds as pending: payment id and msat.
+            fn top_ups_on_the_way(&self) -> Vec<(String, u64)> {
+                let payments = self.fake.payments.lock().unwrap();
+                payments.iter().filter(|payment| payment.status == PaymentStatus::Pending as i32).map(|payment| (payment.payment_id.clone(), payment.amount_msat.unwrap_or(0))).collect()
+            }
+
+            /// The wallet claims a top-up: the node lists it as succeeded and its sats in the user's balance.
+            fn wallet_claims(&mut self, uid: u128, payment_id: &str, msat: u64) {
+                self.chan(uid).user_msat += msat;
+                self.show();
+                for payment in self.fake.payments.lock().unwrap().iter_mut().filter(|payment| payment.payment_id == payment_id) {
+                    payment.status = PaymentStatus::Succeeded as i32;
+                }
+            }
+
+            /// The daemon handles the node's event that a payment it sent was claimed.
+            async fn hears_of_the_claim(&mut self, payment_id: &str, msat: u64) {
+                use ldk_server_client::ldk_server_grpc::events::{event_envelope::Event, PaymentSuccessful};
+                let payment = Some(GrpcPayment { payment_id: payment_id.to_owned(), amount_msat: Some(msat), direction: 1, status: PaymentStatus::Succeeded as i32, ..Default::default() });
+                let event = Event::PaymentSuccessful(PaymentSuccessful { payment_id: payment_id.to_owned(), payment, ..Default::default() });
+                let db = self.mgr.db.clone();
+                crate::event_loop::dispatch_event(Some(event), &mut self.mgr, &db, &self.fake, self.price, None).await;
+            }
+
+            /// Sats of top-ups the wallet has claimed on this channel that the daemon has not added to its backing yet.
+            fn claimed_and_not_booked(&self, uid: u128) -> u64 {
+                let claimed: Vec<String> = {
+                    let payments = self.fake.payments.lock().unwrap();
+                    payments.iter().filter(|payment| payment.status == PaymentStatus::Succeeded as i32).map(|payment| payment.payment_id.clone()).collect()
+                };
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT payment_id, top_up_sats - COALESCE(top_up_offset_sats, 0) FROM settlement_payments
+                         WHERE kind = 'stability' AND outcome IN ('pending', 'released') AND top_up_sats IS NOT NULL AND user_channel_id = ?1",
+                    )
+                    .unwrap();
+                let rows: Vec<(String, i64)> = stmt.query_map([uid.to_string()], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect();
+                rows.iter().filter(|(id, _)| claimed.contains(id)).map(|(_, sats)| (*sats).max(0) as u64).sum()
+            }
+
+            /// The channel's saved target, backing and native sats.
+            fn saved(&self, uid: u128) -> (f64, u64, u64) {
+                let row = self.mgr.db.load_channel_any_notation(&uid.to_string()).unwrap().expect("the channel has a row");
+                (row.expected_usd, row.backing_sats, row.native_sats)
+            }
+
+            /// The manager's own target and backing for the channel.
+            fn in_memory(&self, uid: u128) -> (f64, u64) {
+                let sc = self.mgr.stable_channels.iter().find(|sc| sc.user_channel_id == uid).expect("the channel is tracked");
+                (sc.expected_usd.0, sc.backing_sats)
+            }
+
+            fn column(&self, sql: &str) -> Vec<String> {
+                let mut stmt = self.conn.prepare(sql).unwrap();
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+                rows.map(Result::unwrap).collect()
+            }
+
+            fn details(&self, event_type: &str) -> Vec<serde_json::Value> {
+                self.column(&format!("SELECT detail_json FROM ledger_events WHERE event_type = '{event_type}' ORDER BY id"))
+                    .iter()
+                    .map(|json| serde_json::from_str(json).unwrap())
+                    .collect()
+            }
+
+            /// Every SYNC the node was asked to send: channel, target and backing.
+            fn syncs(&self) -> Vec<(String, f64, u64)> {
+                let sends = self.fake.sends.lock().unwrap();
+                sends
+                    .iter()
+                    .filter(|send| send.custom_tlvs.len() == 1)
+                    .filter_map(|send| {
+                        let envelope: serde_json::Value = serde_json::from_slice(&send.custom_tlvs[0].value).ok()?;
+                        let payload: serde_json::Value = serde_json::from_str(envelope["payload"].as_str()?).ok()?;
+                        (payload["type"] == "SYNC_V1").then(|| (payload["channel_id"].as_str().unwrap().to_owned(), payload["expected_usd"].as_f64().unwrap(), payload["backing_sats"].as_u64().unwrap()))
+                    })
+                    .collect()
+            }
+
+            /// What a refused review must leave as it was: the channel rows, the ledger rows naming these channels, every send asked of the node, and the manager's own copy of the books.
+            fn snapshot(&self) -> Vec<String> {
+                let mut lines = self.column(
+                    "SELECT channel_id || ' ' || expected_usd || ' ' || stable_sats || ' ' || native_sats || ' ' || IFNULL(closed_at, '-') || ' ' || updated_at FROM channels ORDER BY channel_id",
+                );
+                lines.extend(self.column(&format!(
+                    "SELECT e.id || ' ' || e.event_type FROM ledger_events e WHERE EXISTS (SELECT 1 FROM ledger_event_refs r WHERE r.event_id = e.id AND r.value IN ('{CHAN_A}', '{CHAN_B}', '{UID_A}', '{UID_B}')) ORDER BY e.id"
+                )));
+                lines.push(format!("sends {}", self.fake.send_calls.load(Ordering::SeqCst)));
+                for sc in &self.mgr.stable_channels {
+                    lines.push(format!(
+                        "memory {} {} {} {} {} {}",
+                        sc.user_channel_id, sc.expected_usd.0, sc.backing_sats, sc.native_sats, sc.stable_receiver_btc.sats, sc.last_stability_payment
+                    ));
+                }
+                let mut queued: Vec<u128> = self.mgr.startup_sync_pending.iter().copied().collect();
+                queued.sort_unstable();
+                lines.push(format!("queued {queued:?}"));
+                lines
+            }
+
+            /// What the next regular tick would pay on these books, read from a daemon restarted on a copy of this one's database.
+            async fn next_tick_pays(&self) -> NextTickPays {
+                let dir = tempdir().unwrap();
+                let copy = dir.path().join(stable_channels::db::DB_FILENAME);
+                self.conn.execute("VACUUM INTO ?1", [copy.to_str().unwrap()]).unwrap();
+                let mut twin = StableChannelManager::new(std::sync::Arc::new(Database::open(dir.path()).unwrap()), dir.path().to_path_buf());
+                stable_channels::audit::set_audit_ledger((*twin.db).clone());
+                let fake = FakeLdkServer::new(Vec::new()).like_ldk_node();
+                show(&fake, &self.chans);
+                *fake.payments.lock().unwrap() = self.fake.payments.lock().unwrap().clone();
+                twin.reconcile_unless_hydrated(&fake, self.price).await;
+                let plan = twin.run_tick_plan(&fake, self.price, TickScope::All).await;
+                // This daemon's events go to its own ledger again before the copy is deleted.
+                stable_channels::audit::set_audit_ledger((*self.mgr.db).clone());
+                (top_ups_by_channel(&fake), plan.notifications.iter().filter(|wake| wake.direction == "lsp_to_user").count())
+            }
+
+            /// J2 and J3 over the whole ledger: each cut in `reviewed` has one review row and no other cut has any, and no row gives back more than its cut took.
+            fn check_reviews(&self, reviewed: &BTreeSet<i64>) {
+                let rows = self.details("STABLE_CUT_REVIEWED");
+                let named: Vec<i64> = rows.iter().map(|row| row["cut_id"].as_i64().unwrap()).collect();
+                assert_eq!(named.len(), reviewed.len(), "a cut was reviewed twice, or a refused call left a row: {named:?}");
+                assert_eq!(named.iter().copied().collect::<BTreeSet<_>>(), *reviewed);
+                for row in &rows {
+                    let cut_json: String = self
+                        .conn
+                        .query_row(
+                            "SELECT detail_json FROM ledger_events WHERE id = ?1 AND event_type = 'BACKSTOP_STABLE_DEDUCTED'",
+                            [row["cut_id"].as_i64().unwrap()],
+                            |cut| cut.get(0),
+                        )
+                        .unwrap();
+                    let cut: serde_json::Value = serde_json::from_str(&cut_json).unwrap();
+                    let (sats, usd) = (row["given_back_sats"].as_u64().unwrap(), row["given_back_usd"].as_f64().unwrap());
+                    assert!(sats <= cut["sats_deducted"].as_u64().unwrap(), "{row} gives back more sats than {cut} took");
+                    assert!(usd <= cut["usd_deducted"].as_f64().unwrap(), "{row} gives back more dollars than {cut} took");
+                    assert_eq!(row["new_backing_sats"].as_u64().unwrap() - row["old_backing_sats"].as_u64().unwrap(), sats, "{row}");
+                    assert!((row["new_expected_usd"].as_f64().unwrap() - row["old_expected_usd"].as_f64().unwrap() - usd).abs() < 1e-6, "{row}");
+                    assert!(row["choice"] == "not_a_spend" || (sats == 0 && usd == 0.0), "{row}");
+                    assert!(row["choice"] == "spend" || usd >= 0.01, "{row} gives back under one cent");
+                }
+                for cut in self.cuts() {
+                    assert!(cut.usd_deducted >= 0.01, "{cut:?} took under one cent and is open for review");
+                }
+            }
+        }
+
+        /// The peer's one channel, $1,000 on 1,000,000 sats at $100k, cut by 100,000 sats and $100 for a payment the node listed on neither of two ticks.
+        async fn rig_with_a_cut() -> (Rig, i64) {
+            let mut rig = Rig::new(vec![Chan::new(CHAN_A, UID_A, 2_000_000, 1_000_000)], 100_000.0);
+            rig.make_stable(CHAN_A, 1_000.0).await;
+            assert_eq!(rig.saved(UID_A), (1_000.0, 1_000_000, 0));
+            rig.hold(UID_A, 100_000, false);
+            rig.tick().await;
+            assert!(rig.cuts().is_empty(), "one tick is not a cut");
+            rig.tick().await;
+            assert_eq!(rig.saved(UID_A), (900.0, 900_000, 0));
+            let cuts = rig.cuts();
+            assert_eq!(cuts.len(), 1, "the cut is open for review");
+            (rig, cuts[0].id)
+        }
+
+        /// The same cut once its payment has failed and a tick has seen the 1,000,000 sats back.
+        async fn rig_with_a_cut_whose_sats_came_back() -> (Rig, i64) {
+            let (mut rig, cut) = rig_with_a_cut().await;
+            rig.fail_back(UID_A);
+            rig.tick().await;
+            assert_eq!(rig.saved(UID_A), (900.0, 900_000, 0), "main gives nothing back by itself");
+            (rig, cut)
+        }
+
+        fn close(left: f64, right: f64) -> bool {
+            (left - right).abs() < 1e-9
+        }
+
+        #[track_caller]
+        fn assert_saved(rig: &Rig, uid: u128, target: f64, backing: u64, native: u64) {
+            let saved = rig.saved(uid);
+            assert!(close(saved.0, target) && (saved.1, saved.2) == (backing, native), "saved books are {saved:?}, not ({target}, {backing}, {native})");
+            let held = rig.in_memory(uid);
+            assert!(close(held.0, target) && held.1 == backing, "the manager holds {held:?}, not ({target}, {backing})");
+        }
+
+        #[track_caller]
+        fn assert_given_back(outcome: &CutReviewOutcome, sats: u64, usd: f64) {
+            assert!(outcome.ok(), "{}", outcome.status);
+            assert!(outcome.given_back_sats == sats && close(outcome.given_back_usd, usd), "gave back {} sats and ${}, not {sats} and ${usd}", outcome.given_back_sats, outcome.given_back_usd);
+        }
+
+        #[tokio::test]
+        async fn a_fresh_cut_is_listed_with_its_figures_and_what_a_review_would_do_now() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut().await;
+            // The cut's own row carries what a review needs.
+            let row = &rig.details("BACKSTOP_STABLE_DEDUCTED")[0];
+            assert_eq!((row["sats_deducted"].as_u64(), row["reviewable"].as_bool()), (Some(100_000), Some(true)));
+            assert!(close(row["usd_deducted"].as_f64().unwrap(), 100.0));
+            let listed = rig.listed_cuts().await;
+            assert_eq!(listed.len(), 1);
+            let entry = &listed[0];
+            assert_eq!((entry.cut.id, entry.cut.channel_id.as_str(), entry.cut.user_channel_id.as_str()), (cut, CHAN_A, UID_A.to_string().as_str()));
+            assert_eq!((entry.cut.sats_deducted, entry.cut.backing_sats_after), (100_000, 900_000));
+            assert!(close(entry.cut.usd_deducted, 100.0) && close(entry.cut.expected_usd_after, 900.0));
+            // While the payment is still out, the user's balance holds nothing to give back from.
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, Some(CutRefusal::NotCovered), 0));
+            rig.fail_back(UID_A);
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, None, 100_000));
+            assert!(close(entry.give_back_usd, 100.0));
+        }
+
+        #[tokio::test]
+        async fn not_a_spend_gives_the_cut_back_out_of_the_users_own_balance() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            let sends = rig.fake.send_calls.load(Ordering::SeqCst);
+            let pays_before = rig.next_tick_pays().await;
+
+            let outcome = rig.review(cut, CutChoice::NotASpend).await;
+            assert_given_back(&outcome, 100_000, 100.0);
+            assert!(close(outcome.new_expected_usd, 1_000.0) && outcome.new_backing_sats == 1_000_000);
+            assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 0);
+            assert!(rig.cuts().is_empty(), "the cut is closed");
+            assert_eq!(rig.fake.send_calls.load(Ordering::SeqCst), sends, "the review itself sends nothing");
+            assert_pays_no_more(&pays_before, &rig.next_tick_pays().await, "a give-back at par");
+
+            let reviews = rig.details("STABLE_CUT_REVIEWED");
+            assert_eq!(reviews.len(), 1);
+            let row = &reviews[0];
+            assert_eq!((row["cut_id"].as_i64(), row["choice"].as_str(), row["reviewed_by"].as_str()), (Some(cut), Some("not_a_spend"), Some(OPERATOR)));
+            assert_eq!(row["reason"], "checked against the node's payments");
+            assert_eq!((row["channel_id"].as_str(), row["user_channel_id"].as_str()), (Some(CHAN_A), Some(UID_A.to_string().as_str())));
+            assert_eq!((row["given_back_sats"].as_u64(), row["btc_price"].as_f64(), row["live_sats"].as_u64()), (Some(100_000), Some(100_000.0), Some(1_000_000)));
+            assert_eq!((row["old_backing_sats"].as_u64(), row["new_backing_sats"].as_u64()), (Some(900_000), Some(1_000_000)));
+            assert!(close(row["given_back_usd"].as_f64().unwrap(), 100.0));
+            assert!(close(row["old_expected_usd"].as_f64().unwrap(), 900.0) && close(row["new_expected_usd"].as_f64().unwrap(), 1_000.0));
+
+            // The wallet hears of it with the next tick, and the balance check finds nothing to cut again.
+            let published = rig.syncs().len();
+            rig.ticks(2).await;
+            let syncs = rig.syncs();
+            assert_eq!(syncs.len(), published + 1, "one SYNC for the give-back");
+            assert_eq!((syncs[published].0.as_str(), syncs[published].2), (CHAN_A, 1_000_000));
+            assert!(close(syncs[published].1, 1_000.0));
+            assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 0);
+            assert!(rig.cuts().is_empty());
+            rig.check_reviews(&BTreeSet::from([cut]));
+        }
+
+        #[tokio::test]
+        async fn confirming_a_cut_as_the_users_spend_moves_nothing() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            let before = rig.snapshot();
+            let outcome = rig.review(cut, CutChoice::Spend).await;
+            assert_given_back(&outcome, 0, 0.0);
+            assert!(close(outcome.new_expected_usd, 900.0) && outcome.new_backing_sats == 900_000);
+            let mut after = rig.snapshot();
+            let own_row = after.iter().position(|line| line.ends_with(" STABLE_CUT_REVIEWED")).expect("the review is recorded");
+            after.remove(own_row);
+            assert_eq!(after, before, "but for its own row the review changed nothing");
+            let row = &rig.details("STABLE_CUT_REVIEWED")[0];
+            assert_eq!((row["cut_id"].as_i64(), row["choice"].as_str(), row["given_back_sats"].as_u64(), row["new_backing_sats"].as_u64()), (Some(cut), Some("spend"), Some(0), Some(900_000)));
+            assert!(rig.cuts().is_empty(), "the cut is closed");
+            let sends = rig.fake.send_calls.load(Ordering::SeqCst);
+            rig.ticks(2).await;
+            assert_eq!(rig.fake.send_calls.load(Ordering::SeqCst), sends, "nothing changed, so nothing is published");
+            assert_saved(&rig, UID_A, 900.0, 900_000, 0);
+            // Closed for good: neither answer is taken again.
+            for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                assert_eq!(rig.review(cut, choice).await.refusal, Some(CutRefusal::NotOpen));
+            }
+            rig.check_reviews(&BTreeSet::from([cut]));
+        }
+
+        #[tokio::test]
+        async fn a_give_back_is_priced_at_the_review() {
+            let _guard = guard();
+            // The price rose: the $100 that was cut comes back in fewer sats.
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            rig.price = 125_000.0;
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 80_000, 100.0);
+            assert_saved(&rig, UID_A, 1_000.0, 980_000, 20_000);
+            drop(rig);
+            // The price fell: the 100,000 sats that were cut come back worth fewer dollars.
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            rig.price = 80_000.0;
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 80.0);
+            assert_saved(&rig, UID_A, 980.0, 1_000_000, 0);
+            drop(rig);
+            // The price fell and the user holds 200,000 sats more: still only the sats the cut took, not the 125,000 its $100 now buys.
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            rig.receive(UID_A, 200_000).await;
+            rig.price = 80_000.0;
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 80.0);
+            assert_saved(&rig, UID_A, 980.0, 1_000_000, 200_000);
+        }
+
+        #[tokio::test]
+        async fn only_the_sats_back_in_the_balance_are_given_back_and_the_cut_is_closed_all_the_same() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            // Of the 100,000 sats that came back the user spends 60,000, out of the part that is not stable.
+            rig.spend(UID_A, 60_000, true).await;
+            assert_saved(&rig, UID_A, 900.0, 900_000, 40_000);
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 40_000, 40.0);
+            assert_saved(&rig, UID_A, 940.0, 940_000, 0);
+            assert!(rig.cuts().is_empty());
+            // The rest of the cut is not given back later, when more sats arrive.
+            rig.receive(UID_A, 60_000).await;
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::NotOpen));
+            assert!(close(rig.saved(UID_A).0, 940.0));
+            rig.check_reviews(&BTreeSet::from([cut]));
+        }
+
+        #[tokio::test]
+        async fn a_cut_whose_sats_the_user_has_since_spent_cannot_be_given_back() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            // The payment failed back, and the user then spent the same 100,000 sats through a forward the node reported.
+            rig.spend(UID_A, 100_000, true).await;
+            assert_saved(&rig, UID_A, 900.0, 900_000, 0);
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, Some(CutRefusal::NotCovered), 0));
+            let before = rig.snapshot();
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::NotCovered));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert_eq!(rig.cuts().len(), 1, "it stays open, to be confirmed");
+            assert!(rig.review(cut, CutChoice::Spend).await.ok());
+            assert_saved(&rig, UID_A, 900.0, 900_000, 0);
+        }
+
+        #[tokio::test]
+        async fn after_a_trade_on_the_channel_a_cut_can_only_be_confirmed() {
+            let _guard = guard();
+            // The user buys $98 more stable with the sats that came back, or leaves stable altogether.
+            for (wanted, target, backing) in [(998.0, 998.0, 998_000), (0.0, 0.0, 0)] {
+                let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+                assert_eq!(rig.trade(UID_A, wanted, &fresh_hex_id(), &fresh_hex_id()).await, Some((true, true)), "the trade is accepted as on main");
+                let saved = rig.saved(UID_A);
+                assert!(close(saved.0, target) && saved.1 == backing, "{saved:?}");
+                let entry = rig.listed_cuts().await.remove(0);
+                assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, Some(CutRefusal::TradeAfterCut), 0));
+                let before = rig.snapshot();
+                assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::TradeAfterCut));
+                assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+                assert!(rig.review(cut, CutChoice::Spend).await.ok());
+                assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
+            }
+        }
+
+        #[tokio::test]
+        async fn after_an_operators_edit_of_the_channel_a_cut_can_only_be_confirmed() {
+            let _guard = guard();
+            for (target, note) in [(Some(950.0), None), (None, Some("called the user".to_owned()))] {
+                let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+                assert!(rig.mgr.edit_stable_channel(CHAN_A, target, note, &rig.fake, rig.price).await.ok);
+                let saved = rig.saved(UID_A);
+                let entry = rig.listed_cuts().await.remove(0);
+                assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, Some(CutRefusal::EditAfterCut), 0));
+                let before = rig.snapshot();
+                assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::EditAfterCut));
+                assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+                assert!(rig.review(cut, CutChoice::Spend).await.ok());
+                assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
+            }
+        }
+
+        #[tokio::test]
+        async fn two_open_cuts_on_a_channel_are_each_given_back_by_their_own_id_in_either_order() {
+            let _guard = guard();
+            for order in [[0, 1], [1, 0]] {
+                let (mut rig, first) = rig_with_a_cut().await;
+                // A second payment, of 50,000 sats, goes unlisted for two more ticks while the first is still out.
+                rig.hold(UID_A, 50_000, false);
+                rig.ticks(2).await;
+                assert_saved(&rig, UID_A, 850.0, 850_000, 0);
+                let cuts = rig.cuts();
+                assert_eq!(cuts.iter().map(|cut| cut.sats_deducted).collect::<Vec<_>>(), [100_000, 50_000]);
+                assert_eq!(cuts[0].id, first);
+                rig.fail_back(UID_A);
+                for index in order {
+                    let (sats, usd) = [(100_000, 100.0), (50_000, 50.0)][index];
+                    assert_given_back(&rig.review(cuts[index].id, CutChoice::NotASpend).await, sats, usd);
+                }
+                assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 0);
+                assert!(rig.cuts().is_empty());
+                rig.check_reviews(&cuts.iter().map(|cut| cut.id).collect());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_review_waits_while_a_balance_check_is_open_on_the_channel() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            // 150,000 sats leave the balance with no forward reported: one tick has seen it, and its check is open.
+            rig.spend(UID_A, 150_000, false).await;
+            rig.tick().await;
+            assert_eq!(rig.listed_cuts().await[0].blocked, Some(CutRefusal::CheckOpen));
+            let before = rig.snapshot();
+            for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                assert_eq!(rig.review(cut, choice).await.refusal, Some(CutRefusal::CheckOpen));
+            }
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            // The check ends in a cut of its own; the first cut is then measured against what is left.
+            rig.tick().await;
+            assert_saved(&rig, UID_A, 850.0, 850_000, 0);
+            assert_eq!(rig.cuts().len(), 2);
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::NotCovered));
+            assert!(rig.review(cut, CutChoice::Spend).await.ok());
+        }
+
+        #[tokio::test]
+        async fn a_review_waits_while_a_correction_or_a_splice_is_still_being_saved() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            let before = rig.snapshot();
+            let proposed = rig.mgr.stable_channels[0].clone();
+            rig.mgr.pending_book_updates.insert(UID_A, PendingBookUpdate { channel_id: CHAN_A.to_owned(), proposed, context: "handle_channel_ready_splice", audits: Vec::new(), needs_sync: false });
+            for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                assert_eq!(rig.review(cut, choice).await.refusal, Some(CutRefusal::UpdatePending));
+            }
+            assert_eq!(rig.listed_cuts().await[0].blocked, Some(CutRefusal::UpdatePending));
+            rig.mgr.pending_book_updates.clear();
+            rig.mgr.pending_splices.insert(UID_A, None);
+            for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                assert_eq!(rig.review(cut, choice).await.refusal, Some(CutRefusal::UpdatePending));
+            }
+            assert_eq!(rig.listed_cuts().await[0].blocked, Some(CutRefusal::UpdatePending));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            rig.mgr.pending_splices.clear();
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 100.0);
+        }
+
+        #[tokio::test]
+        async fn a_review_waits_while_the_daemon_holds_other_books_than_the_saved_row() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            // A spend the daemon took into its own copy and could not save leaves the two apart.
+            rig.mgr.stable_channels[0].backing_sats = 880_000;
+            rig.mgr.stable_channels[0].expected_usd = USD::from_f64(880.0);
+            let before = rig.snapshot();
+            for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                assert_eq!(rig.review(cut, choice).await.refusal, Some(CutRefusal::BooksChanged));
+            }
+            assert_eq!(rig.listed_cuts().await[0].blocked, Some(CutRefusal::BooksChanged));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert_eq!(rig.saved(UID_A), (900.0, 900_000, 0));
+            // Once the two agree again the cut is reviewed as usual.
+            rig.mgr.stable_channels[0].backing_sats = 900_000;
+            rig.mgr.stable_channels[0].expected_usd = USD::from_f64(900.0);
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 100.0);
+            assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 0);
+        }
+
+        #[tokio::test]
+        async fn a_cut_follows_its_channel_through_a_splice_that_gives_the_channel_a_new_id() {
+            let _guard = guard();
+            for trade_first in [false, true] {
+                let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+                // The user splices 300,000 sats in; when it locks, the node lists the channel under a new id.
+                let chan = rig.chan(UID_A);
+                chan.id = CHAN_A_SPLICED;
+                chan.value_sats += 300_000;
+                chan.user_msat += 300_000_000;
+                rig.show();
+                rig.mgr.handle_channel_ready(CHAN_A_SPLICED.to_owned(), UID_A.to_string(), Some(format!("{}:1", fresh_hex_id())), &rig.fake, rig.price).await;
+                // Main saves the new id and leaves the row's native figure to the next write of the books.
+                assert_saved(&rig, UID_A, 900.0, 900_000, 0);
+                assert_eq!(rig.mgr.db.load_channel(&UID_A.to_string()).unwrap().unwrap().channel_id, CHAN_A_SPLICED);
+                let entry = rig.listed_cuts().await.remove(0);
+                assert_eq!((entry.cut.id, entry.cut.channel_id.as_str(), entry.blocked, entry.give_back_sats), (cut, CHAN_A, None, 100_000));
+                if trade_first {
+                    // A trade under the new id still makes the cut confirm-only.
+                    assert_eq!(rig.trade(UID_A, 950.0, &fresh_hex_id(), &fresh_hex_id()).await, Some((true, true)));
+                    assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::TradeAfterCut));
+                    assert!(rig.review(cut, CutChoice::Spend).await.ok());
+                    continue;
+                }
+                assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 100.0);
+                assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 300_000);
+                assert_eq!(rig.details("STABLE_CUT_REVIEWED")[0]["channel_id"], CHAN_A_SPLICED);
+                rig.tick().await;
+                let published = rig.syncs().pop().expect("the give-back is published");
+                assert_eq!((published.0.as_str(), published.2), (CHAN_A_SPLICED, 1_000_000));
+                assert!(close(published.1, 1_000.0));
+            }
+        }
+
+        #[tokio::test]
+        async fn a_cut_on_a_closed_channel_is_neither_listed_nor_reviewed() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            rig.mgr.handle_channel_closed(CHAN_A.to_owned(), UID_A.to_string(), None, None, 0, None);
+            rig.chans.clear();
+            rig.show();
+            assert!(rig.listed_cuts().await.is_empty());
+            let before = rig.snapshot();
+            for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                assert_eq!(rig.review(cut, choice).await.refusal, Some(CutRefusal::ChannelClosed));
+            }
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            // Nor after a restart, when the closed row is all that is left of the channel.
+            rig.restart().await;
+            for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                assert_eq!(rig.review(cut, choice).await.refusal, Some(CutRefusal::ChannelClosed));
+            }
+            assert!(rig.listed_cuts().await.is_empty());
+            assert!(rig.details("STABLE_CUT_REVIEWED").is_empty());
+            assert!(close(rig.saved(UID_A).0, 900.0), "the cut stands as main left it");
+        }
+
+        #[tokio::test]
+        async fn a_give_back_is_measured_against_the_balance_the_node_reports_at_the_review() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            // Since the last tick the user spent 70,000 sats, and the forward has not been reported yet.
+            rig.spend(UID_A, 70_000, false).await;
+            assert_eq!(rig.mgr.stable_channels[0].stable_receiver_btc.sats, 1_000_000, "the manager's own copy is a tick old");
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 30_000, 30.0);
+            assert_saved(&rig, UID_A, 930.0, 930_000, 0);
+            // The forward is reported afterwards: the books already sit within the balance, so nothing more is cut.
+            rig.forward_out(UID_A, 70_000_000, true).await;
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 930.0, 930_000, 0);
+            assert!(rig.cuts().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_replayed_review_gives_nothing_back_a_second_time() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            // More sats arrive, so a second give-back would be covered if it were taken.
+            rig.receive(UID_A, 200_000).await;
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 100.0);
+            let before = rig.snapshot();
+            for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                assert_eq!(rig.review(cut, choice).await.refusal, Some(CutRefusal::NotOpen));
+            }
+            // An id that is another row's, or no row's, is no cut either.
+            let edit_row: i64 = rig.conn.query_row("SELECT id FROM ledger_events WHERE event_type = 'STABLE_EDITED'", [], |row| row.get(0)).unwrap();
+            for other in [edit_row, 0, -1, i64::MAX] {
+                assert_eq!(rig.review(other, CutChoice::NotASpend).await.refusal, Some(CutRefusal::NotOpen), "{other}");
+            }
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            // Nor does a restart open it again.
+            rig.restart().await;
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::NotOpen));
+            assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 200_000);
+            rig.check_reviews(&BTreeSet::from([cut]));
+        }
+
+        #[tokio::test]
+        async fn a_cut_is_still_open_after_a_restart_and_its_give_back_is_published_after_another() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut().await;
+            rig.restart().await;
+            rig.fail_back(UID_A);
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.cut.id, entry.blocked, entry.give_back_sats), (cut, None, 100_000));
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 100.0);
+            assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 0);
+            // The daemon stops before a tick sent the SYNC: it publishes the saved books when it has loaded again.
+            let published = rig.syncs().len();
+            rig.restart().await;
+            rig.tick().await;
+            let syncs = rig.syncs();
+            assert!(syncs.len() > published, "the give-back is published after the restart");
+            assert!(syncs[published..].iter().all(|sync| sync.0 == CHAN_A && close(sync.1, 1_000.0) && sync.2 == 1_000_000), "{syncs:?}");
+        }
+
+        #[tokio::test]
+        async fn a_cut_recorded_before_this_version_is_not_open_for_review() {
+            let _guard = guard();
+            let mut rig = Rig::new(vec![Chan::new(CHAN_A, UID_A, 2_000_000, 1_000_000)], 100_000.0);
+            rig.make_stable(CHAN_A, 900.0).await;
+            // The row as main wrote it before cuts were reviewable: no sats, no mark.
+            let old = stable_channels::audit::record_event(
+                "BACKSTOP_STABLE_DEDUCTED",
+                serde_json::json!({
+                    "channel_id": CHAN_A, "user_channel_id": UID_A.to_string(), "their_sats": 900_000, "received_msat": 0,
+                    "usd_deducted": 100.0, "new_expected_usd": 900.0, "new_backing_sats": 900_000,
+                }),
+            )
+            .unwrap();
+            assert!(old.inserted && old.event_id > 0);
+            assert_eq!(rig.details("BACKSTOP_STABLE_DEDUCTED").len(), 1);
+            assert!(rig.cuts().is_empty() && rig.listed_cuts().await.is_empty());
+            let before = rig.snapshot();
+            for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                assert_eq!(rig.review(old.event_id, choice).await.refusal, Some(CutRefusal::NotOpen));
+            }
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+        }
+
+        #[tokio::test]
+        async fn a_review_needs_a_price_loaded_channels_and_for_a_give_back_the_node() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            let before = rig.snapshot();
+            for price in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+                rig.price = price;
+                for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                    assert_eq!(rig.review(cut, choice).await.refusal, Some(CutRefusal::NoPrice), "{price}");
+                }
+                assert_eq!(rig.listed_cuts().await[0].blocked, Some(CutRefusal::NoPrice), "{price}");
+            }
+            rig.price = 100_000.0;
+            // The node cannot be asked, so nothing can be measured to give back.
+            rig.fake.list_channels_fails.store(true, Ordering::SeqCst);
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::NodeUnavailable));
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, Some(CutRefusal::NodeUnavailable), 0));
+            rig.fake.list_channels_fails.store(false, Ordering::SeqCst);
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            // A daemon that has not loaded its channels yet reviews nothing.
+            rig.mgr = restarted(&rig.mgr);
+            for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                assert_eq!(rig.review(cut, choice).await.refusal, Some(CutRefusal::Loading));
+            }
+            assert_eq!(rig.listed_cuts().await[0].blocked, Some(CutRefusal::Loading));
+            rig.mgr.reconcile_unless_hydrated(&rig.fake, rig.price).await;
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 100.0);
+        }
+
+        #[tokio::test]
+        async fn a_price_withdrawn_while_the_node_answers_refuses_the_give_back_and_stores_nothing() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            let before = rig.snapshot();
+            // Fresh at $100,000 when the review starts, and no fresh price once the node has listed its channels.
+            for withdrawn in [0.0, f64::NAN] {
+                rig.price = withdrawn;
+                assert_eq!(rig.review_as_the_price_changes(cut, CutChoice::NotASpend, 100_000.0).await.refusal, Some(CutRefusal::NoPrice));
+                assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            }
+            assert_eq!(rig.cuts().len(), 1, "the cut is still open");
+            rig.price = 100_000.0;
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 100.0);
+        }
+
+        #[tokio::test]
+        async fn a_price_that_moves_while_the_node_answers_prices_the_give_back_at_the_new_figure() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            // $100,000 when the review starts and $98,000 once the node has answered: the 100,000 sats are worth $98 now.
+            rig.price = 98_000.0;
+            let pays_before = rig.next_tick_pays().await;
+            let outcome = rig.review_as_the_price_changes(cut, CutChoice::NotASpend, 100_000.0).await;
+            assert_given_back(&outcome, 100_000, 98.0);
+            assert!(close(outcome.new_expected_usd, 998.0) && outcome.new_backing_sats == 1_000_000, "the answer carries the same figures: {}", outcome.status);
+            assert_saved(&rig, UID_A, 998.0, 1_000_000, 0);
+            let review = rig.details("STABLE_CUT_REVIEWED").remove(0);
+            assert_eq!((review["btc_price"].as_f64(), review["given_back_sats"].as_u64()), (Some(98_000.0), Some(100_000)));
+            assert!(close(review["given_back_usd"].as_f64().unwrap(), 98.0) && close(review["new_expected_usd"].as_f64().unwrap(), 998.0), "{review}");
+            let sc = rig.mgr.stable_channels.iter().find(|sc| sc.user_channel_id == UID_A).unwrap();
+            assert_eq!(sc.latest_price, 98_000.0, "the manager's copy is priced at the same reading");
+            // Priced at the figure it is stored at, the give-back adds nothing to what the next tick pays.
+            assert_pays_no_more(&pays_before, &rig.next_tick_pays().await, "a give-back while the price moved");
+        }
+
+        #[tokio::test]
+        async fn confirming_a_cut_reads_the_price_once_and_does_not_wait_for_the_node() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            let saved = rig.saved(UID_A);
+            // No node call is made, so the price that would follow one is never read.
+            rig.price = 0.0;
+            let listings = rig.fake.list_channels_calls.load(Ordering::SeqCst);
+            assert!(rig.review_as_the_price_changes(cut, CutChoice::Spend, 100_000.0).await.ok());
+            assert_eq!(rig.fake.list_channels_calls.load(Ordering::SeqCst), listings);
+            assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
+            assert_eq!(rig.details("STABLE_CUT_REVIEWED")[0]["btc_price"].as_f64(), Some(100_000.0));
+        }
+
+        #[tokio::test]
+        async fn a_cut_that_takes_the_whole_target_lists_the_price_it_was_made_at() {
+            let _guard = guard();
+            // At $110,000 the user's 1,000,000 sats back a $1,000 target: the cut takes all of them and no more than the $1,000.
+            let (rig, cut) = rig_emptied_by_a_cut(110_000.0).await;
+            let cut = rig.cuts().into_iter().find(|open| open.id == cut).unwrap();
+            assert_eq!((cut.sats_deducted, cut.expected_usd_after), (1_000_000, 0.0));
+            assert!(close(cut.usd_deducted, 1_000.0), "{cut:?}");
+            assert_eq!(cut.btc_price, 110_000.0, "not the $100,000 that its dollars over its sats would give");
+            assert_eq!(rig.details("BACKSTOP_STABLE_DEDUCTED")[0]["btc_price"].as_f64(), Some(110_000.0));
+            assert_eq!(rig.listed_cuts().await[0].cut.btc_price, 110_000.0);
+        }
+
+        #[tokio::test]
+        async fn confirming_a_cut_does_not_need_the_node() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            rig.fake.list_channels_fails.store(true, Ordering::SeqCst);
+            let listings = rig.fake.list_channels_calls.load(Ordering::SeqCst);
+            assert!(rig.review(cut, CutChoice::Spend).await.ok());
+            assert_eq!(rig.fake.list_channels_calls.load(Ordering::SeqCst), listings, "nothing is measured, so the node is not asked");
+            assert_saved(&rig, UID_A, 900.0, 900_000, 0);
+        }
+
+        /// The $1,000 channel after a payment of the user's whole balance went unlisted for two ticks at `cut_price` and then failed back.
+        async fn rig_emptied_by_a_cut(cut_price: f64) -> (Rig, i64) {
+            let mut rig = Rig::new(vec![Chan::new(CHAN_A, UID_A, 2_000_000, 1_000_000)], 100_000.0);
+            rig.make_stable(CHAN_A, 1_000.0).await;
+            rig.price = cut_price;
+            rig.hold(UID_A, 1_000_000, false);
+            rig.ticks(2).await;
+            let cuts = rig.cuts();
+            assert_eq!(cuts.iter().map(|cut| cut.sats_deducted).collect::<Vec<_>>(), [1_000_000]);
+            assert_eq!(rig.saved(UID_A).1, 0, "no backing is left");
+            rig.fail_back(UID_A);
+            rig.tick().await;
+            (rig, cuts[0].id)
+        }
+
+        #[tokio::test]
+        async fn a_cut_that_emptied_the_backing_is_given_back_when_it_left_no_target() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_emptied_by_a_cut(100_000.0).await;
+            assert_saved(&rig, UID_A, 0.0, 0, 0);
+            let pays_before = rig.next_tick_pays().await;
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 1_000_000, 1_000.0);
+            assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 0);
+            assert_pays_no_more(&pays_before, &rig.next_tick_pays().await, "a channel emptied at par");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_tick_that_waited_for_the_lock_behind_a_give_back_sends_no_top_up_the_newer_price_does_not_call_for() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_emptied_by_a_cut(100_000.0).await;
+            // The review comes long after the cut, so the cut's cooldown holds no top-up back.
+            for sc in &mut rig.mgr.stable_channels {
+                sc.last_stability_payment = 0;
+            }
+            // The feed is at $100,000 as the tick starts and at $100,400 by the time the operator's review, ahead of it, prices the give-back.
+            let feed = std::cell::Cell::new(100_000.0);
+            let price = || feed.get();
+            let registrations = std::sync::Arc::new(crate::push::registrations::Registrations::new(rig.mgr.data_dir()));
+            let (wakes, _plans) = tokio::sync::mpsc::unbounded_channel();
+            let stop = crate::shutdown::Shutdown::default();
+            // The manager behind the lock the daemon's tasks share, with the review holding it.
+            let stand_in = restarted(&rig.mgr);
+            let manager = tokio::sync::Mutex::new(std::mem::replace(&mut rig.mgr, stand_in));
+            let mut review = manager.lock().await;
+            let ((), outcome) = tokio::join!(crate::stability_tick::regular_tick(&rig.fake, &manager, &rig.push, &registrations, &wakes, &price, &stop), async {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                feed.set(100_400.0);
+                let outcome = review.review_stable_cut(cut, CutChoice::NotASpend, OPERATOR, "checked against the node's payments", &rig.fake, &price).await;
+                drop(review);
+                outcome
+            });
+            rig.mgr = manager.into_inner();
+            // $1,000 is 996,015 whole sats at $100,400, which are worth $999.99906 there.
+            assert_given_back(&outcome, 996_015, 999.99906);
+            assert_saved(&rig, UID_A, 999.99906, 996_015, 3_985);
+            assert_eq!(top_ups_by_channel(&rig.fake), BTreeMap::new(), "the books are at par at the price the give-back was made at");
+            assert_eq!(rig.syncs().last().map(|sync| sync.2), Some(996_015), "the tick ran and published the give-back");
+            // At the $100,000 the tick could read before its wait, the same books look 3,984 sats short.
+            rig.price = 100_000.0;
+            assert_eq!(rig.next_tick_pays().await.0, BTreeMap::from([(CHAN_A.to_owned(), 3_984)]));
+        }
+
+        /// The $1,000 channel bought at $100k once BTC is at $125k and a 900,000-sat payment was cut: no target is left, and the user's last 100,000 sats are the backing.
+        async fn rig_whose_target_a_cut_took_whole() -> (Rig, i64) {
+            let mut rig = Rig::new(vec![Chan::new(CHAN_A, UID_A, 2_000_000, 1_000_000)], 100_000.0);
+            rig.make_stable(CHAN_A, 1_000.0).await;
+            rig.price = 125_000.0;
+            rig.hold(UID_A, 900_000, false);
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 0.0, 100_000, 0);
+            let cuts = rig.cuts();
+            assert_eq!(cuts.len(), 1);
+            assert!(cuts[0].sats_deducted == 900_000 && close(cuts[0].usd_deducted, 1_000.0), "{:?}", cuts[0]);
+            // The payment settles: its sats are spent for good.
+            rig.chan(UID_A).held.clear();
+            rig.show();
+            (rig, cuts[0].id)
+        }
+
+        #[tokio::test]
+        async fn a_dip_after_the_target_is_gone_is_recorded_with_its_figures_and_is_no_cut_to_review() {
+            let _guard = guard();
+            let (mut rig, first) = rig_whose_target_a_cut_took_whole().await;
+            let syncs = rig.syncs().len();
+            // The user spends 40,000 of the 100,000 sats left, and the node reports no forward for it.
+            rig.spend(UID_A, 40_000, false).await;
+            rig.ticks(2).await;
+            // The balance check does all it did before: the books follow the balance and the wallet is told.
+            assert_saved(&rig, UID_A, 0.0, 60_000, 0);
+            let published = rig.syncs();
+            assert_eq!((published.len(), published.last()), (syncs + 1, Some(&(CHAN_A.to_owned(), 0.0, 60_000))));
+            let rows = rig.details("BACKSTOP_STABLE_DEDUCTED");
+            assert_eq!(rows.len(), 2, "the dip has a row of its own");
+            let dip = &rows[1];
+            assert_eq!((dip["channel_id"].as_str(), dip["user_channel_id"].as_str()), (Some(CHAN_A), Some(UID_A.to_string().as_str())));
+            assert_eq!((dip["their_sats"].as_u64(), dip["received_msat"].as_u64(), dip["sats_deducted"].as_u64(), dip["usd_deducted"].as_f64()), (Some(60_000), Some(0), Some(40_000), Some(0.0)));
+            assert_eq!((dip["btc_price"].as_f64(), dip["new_expected_usd"].as_f64(), dip["new_backing_sats"].as_u64()), (Some(125_000.0), Some(0.0), Some(60_000)));
+            assert_eq!(dip["reviewable"].as_bool(), Some(false), "a cut that took no dollars is not marked for review");
+            // Only the cut that took the target waits for a review.
+            let dip_id = rig.cut_row_ids()[1];
+            let open_ids = |rig: &Rig| rig.cuts().iter().map(|cut| cut.id).collect::<Vec<_>>();
+            assert_eq!(open_ids(&rig), [first]);
+            assert_eq!(rig.listed_cuts().await.iter().map(|entry| entry.cut.id).collect::<Vec<_>>(), [first]);
+            // A build that marked every cut left such rows marked, and they are not open either.
+            for marked_by_an_earlier_build in [false, true] {
+                if marked_by_an_earlier_build {
+                    rig.conn.execute("UPDATE ledger_events SET detail_json = json_set(detail_json, '$.reviewable', json('true')) WHERE id = ?1", [dip_id]).unwrap();
+                    assert_eq!(rig.details("BACKSTOP_STABLE_DEDUCTED")[1]["reviewable"].as_bool(), Some(true));
+                }
+                let before = rig.snapshot();
+                for choice in [CutChoice::NotASpend, CutChoice::Spend] {
+                    assert_eq!(rig.review(dip_id, choice).await.refusal, Some(CutRefusal::NotOpen), "{choice:?}, marked: {marked_by_an_earlier_build}");
+                }
+                assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+                assert_eq!(open_ids(&rig), [first]);
+                assert_eq!(rig.listed_cuts().await.iter().map(|entry| entry.cut.id).collect::<Vec<_>>(), [first]);
+            }
+            assert!(rig.review(first, CutChoice::Spend).await.ok(), "the cut that took the target is reviewed as before");
+        }
+
+        #[tokio::test]
+        async fn a_dip_that_took_no_dollars_and_was_saved_by_the_retry_is_no_cut_to_review_either() {
+            let _guard = guard();
+            let (mut rig, first) = rig_whose_target_a_cut_took_whole().await;
+            rig.spend(UID_A, 40_000, false).await;
+            rig.tick().await;
+            rig.conn
+                .execute_batch(
+                    "CREATE TRIGGER reject_cut_row BEFORE INSERT ON ledger_events
+                     WHEN NEW.event_type = 'BACKSTOP_STABLE_DEDUCTED'
+                     BEGIN SELECT RAISE(ABORT, 'forced ledger failure'); END;",
+                )
+                .unwrap();
+            rig.tick().await;
+            assert_eq!(rig.saved(UID_A), (0.0, 100_000, 0), "the books are not moved without the row");
+            assert!(rig.mgr.pending_book_updates.contains_key(&UID_A), "the correction waits to be saved");
+            rig.conn.execute_batch("DROP TRIGGER reject_cut_row").unwrap();
+            rig.tick().await;
+            assert_saved(&rig, UID_A, 0.0, 60_000, 0);
+            let rows = rig.details("BACKSTOP_STABLE_DEDUCTED");
+            assert_eq!(rows.len(), 2, "the retry writes the row once");
+            assert_eq!((rows[1]["sats_deducted"].as_u64(), rows[1]["usd_deducted"].as_f64(), rows[1]["new_backing_sats"].as_u64(), rows[1]["reviewable"].as_bool()), (Some(40_000), Some(0.0), Some(60_000), Some(false)));
+            assert_eq!(rig.cuts().iter().map(|cut| cut.id).collect::<Vec<_>>(), [first]);
+            assert_eq!(rig.review(rig.cut_row_ids()[1], CutChoice::Spend).await.refusal, Some(CutRefusal::NotOpen));
+        }
+
+        #[tokio::test]
+        async fn a_cut_of_one_cent_waits_for_a_review_and_one_of_less_does_not() {
+            let _guard = guard();
+            // $100 on 100,000 sats at $100k with 900,000 sats outside it: a payment of 900,010 sats takes ten sats of the backing, one cent.
+            let mut rig = Rig::new(vec![Chan::new(CHAN_A, UID_A, 2_000_000, 1_000_000)], 100_000.0);
+            rig.make_stable(CHAN_A, 100.0).await;
+            assert_eq!(rig.saved(UID_A), (100.0, 100_000, 900_000));
+            rig.hold(UID_A, 900_010, false);
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 99.99, 99_990, 0);
+            let cuts = rig.cuts();
+            assert_eq!(cuts.len(), 1, "a cut of one cent is open for review");
+            assert!(cuts[0].sats_deducted == 10 && close(cuts[0].usd_deducted, 0.01), "{:?}", cuts[0]);
+            assert_eq!(rig.details("BACKSTOP_STABLE_DEDUCTED")[0]["reviewable"].as_bool(), Some(true));
+            // Nine sats more go out the same way: nine tenths of a cent.
+            rig.hold(UID_A, 9, false);
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 99.981, 99_981, 0);
+            let rows = rig.details("BACKSTOP_STABLE_DEDUCTED");
+            assert_eq!((rows.len(), rows[1]["sats_deducted"].as_u64(), rows[1]["new_backing_sats"].as_u64(), rows[1]["reviewable"].as_bool()), (2, Some(9), Some(99_981), Some(false)));
+            assert!(close(rows[1]["usd_deducted"].as_f64().unwrap(), 0.009) && close(rows[1]["new_expected_usd"].as_f64().unwrap(), 99.981), "{}", rows[1]);
+            assert_eq!(rig.cuts(), cuts, "only the cut of one cent is open");
+            // Both payments fail back, and the one cent is given back: no less than that ever is.
+            rig.fail_back(UID_A);
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, None, 10, 0.01));
+            assert_given_back(&rig.review(cuts[0].id, CutChoice::NotASpend).await, 10, 0.01);
+            assert_saved(&rig, UID_A, 99.991, 99_991, 900_009);
+        }
+
+        #[tokio::test]
+        async fn a_give_back_worth_under_one_cent_is_refused_and_the_cut_stays_open_until_more_sats_are_back() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut().await;
+            // Nine sats reach the user while the payment is still out: at $100,000 they are nine tenths of a cent.
+            rig.chan(UID_A).user_msat += 9_000;
+            rig.show();
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, Some(CutRefusal::NotCovered), 0, 0.0), "the list offers no give-back of a fraction of a cent");
+            let before = rig.snapshot();
+            let outcome = rig.review(cut, CutChoice::NotASpend).await;
+            assert_eq!((outcome.refusal, outcome.status.as_str()), (Some(CutRefusal::NotCovered), "Less than one cent of this cut can be given back out of the user's balance outside the stable part right now, so nothing is given back"));
+            assert_eq!((outcome.given_back_sats, outcome.given_back_usd), (0, 0.0));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert!(rig.details("STABLE_CUT_REVIEWED").is_empty(), "nothing is stored");
+            assert_eq!(rig.cuts().iter().map(|open| open.id).collect::<Vec<_>>(), [cut], "the cut is still open");
+            // The payment fails back, and the same cut is given back whole.
+            rig.fail_back(UID_A);
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 100.0);
+            assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 9);
+        }
+
+        #[tokio::test]
+        async fn onto_a_target_a_cut_emptied_one_cent_is_given_back_and_less_is_not() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_emptied_by_a_cut(100_000.0).await;
+            assert_saved(&rig, UID_A, 0.0, 0, 0);
+            // The user has spent all but nine sats since: given back, they would leave a target that no wallet reads as one.
+            rig.spend(UID_A, 999_991, false).await;
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, Some(CutRefusal::NotCovered), 0, 0.0));
+            let before = rig.snapshot();
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::NotCovered));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert_saved(&rig, UID_A, 0.0, 0, 0);
+            // One sat more makes ten, one cent at $100,000: the least that is given back.
+            rig.chan(UID_A).user_msat += 1_000;
+            rig.show();
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, None, 10, 0.01));
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 10, 0.01);
+            assert_saved(&rig, UID_A, 0.01, 10, 0);
+            assert!(rig.cuts().is_empty(), "the cut is closed");
+        }
+
+        #[tokio::test]
+        async fn a_cut_that_left_a_target_on_no_backing_is_not_given_back_while_the_tick_counts_the_whole_balance_as_stable() {
+            let _guard = guard();
+            // 0.05% under par the cut takes $999.50 and leaves $0.50 of target with no backing.
+            let (mut rig, cut) = rig_emptied_by_a_cut(99_950.0).await;
+            let saved = rig.saved(UID_A);
+            assert!(close(saved.0, 0.5) && saved.1 == 0, "{saved:?}");
+            assert_eq!(rig.next_tick_pays().await, (BTreeMap::new(), 0), "the tick already holds the user's 1,000,000 sats against the $0.50");
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, Some(CutRefusal::NotCovered), 0));
+            let before = rig.snapshot();
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::NotCovered));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert!(rig.review(cut, CutChoice::Spend).await.ok());
+        }
+
+        /// A $100 channel on 100,000 of the user's 120,000 sats, cut by 40,000 sats and $40 for a payment of 60,000 that no tick saw listed and that then went through; the LSP then splices in 6,000,000 sats, and the node keeps 80,000 back from a user who holds 60,000.
+        async fn rig_with_a_cut_under_the_reserve() -> (Rig, i64) {
+            let mut chan = Chan::new(CHAN_A, UID_A, 2_000_000, 120_000);
+            chan.reserve_sats = 20_000;
+            let mut rig = Rig::new(vec![chan], 100_000.0);
+            rig.make_stable(CHAN_A, 100.0).await;
+            rig.hold(UID_A, 60_000, false);
+            rig.ticks(2).await;
+            let cuts = rig.cuts();
+            assert_eq!(cuts.iter().map(|cut| cut.sats_deducted).collect::<Vec<_>>(), [40_000]);
+            // The payment goes through: its 60,000 sats are spent for good.
+            rig.chan(UID_A).held.clear();
+            rig.lsp_splices_in(UID_A, 6_000_000, format!("{}:0", fresh_hex_id())).await;
+            rig.tick().await;
+            let (target, backing, _) = rig.saved(UID_A);
+            assert_eq!((target, backing), (60.0, 60_000), "the balance check reads the reserve as the balance, and cuts nothing");
+            assert_eq!((rig.chan(UID_A).user_sats(), rig.chan(UID_A).reserve_sats), (60_000, 80_000));
+            (rig, cuts[0].id)
+        }
+
+        /// The channel a cut left without backing at `cut_price`, after the user spent all but 30,000 of the sats that came back and the LSP spliced 3,000,000 sats in: the node keeps 50,000 back from the user.
+        async fn rig_emptied_by_a_cut_under_the_reserve(cut_price: f64) -> (Rig, i64) {
+            let (mut rig, cut) = rig_emptied_by_a_cut(cut_price).await;
+            rig.spend(UID_A, 970_000, true).await;
+            rig.lsp_splices_in(UID_A, 3_000_000, format!("{}:0", fresh_hex_id())).await;
+            rig.tick().await;
+            let (target, backing, _) = rig.saved(UID_A);
+            assert!(target < 0.01 && backing == 0, "target {target} on {backing} sats");
+            assert_eq!((rig.chan(UID_A).user_sats(), rig.chan(UID_A).reserve_sats), (30_000, 50_000));
+            (rig, cut)
+        }
+
+        /// While the node lists no inbound capacity for the channel: the list offers no give-back, "not a spend" is refused and stores nothing, and the cut stays open.
+        async fn assert_nothing_is_given_back_from_the_reserve(rig: &mut Rig, cut: i64) {
+            let listed = rig.fake.channels.lock().unwrap()[0].clone();
+            assert_eq!((listed.inbound_capacity_msat, listed.counterparty_unspendable_punishment_reserve), (0, rig.chan(UID_A).reserve_sats), "all the node lists of the balance is the reserve");
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, Some(CutRefusal::ReserveHidden), 0, 0.0));
+            let before = rig.snapshot();
+            let outcome = rig.review(cut, CutChoice::NotASpend).await;
+            assert_eq!((outcome.refusal, outcome.given_back_sats), (Some(CutRefusal::ReserveHidden), 0), "{}", outcome.status);
+            // The list's reason and the refusal say that the node hides the balance, never that under one cent of it is left to give back.
+            let hidden = "The node does not show the user's balance while it is at or under the channel reserve, so nothing is given back until it is above the reserve; the cut can still be confirmed";
+            assert_eq!((entry.give_back_refusal.map(CutRefusal::status), outcome.status.as_str()), (Some(hidden), hidden));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert_eq!(rig.cuts().iter().map(|open| open.id).collect::<Vec<_>>(), [cut], "the cut stays open");
+        }
+
+        #[tokio::test]
+        async fn a_balance_under_the_channel_reserve_gives_nothing_back_until_the_node_lists_it_again() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_under_the_reserve().await;
+            // The node lists 80,000 sats for the user's 60,000, every one of which is stable: the 20,000 between are not there to give back.
+            assert_nothing_is_given_back_from_the_reserve(&mut rig, cut).await;
+            // 30,000 sats arrive: the user's 90,000 stand above the reserve, the node lists them, and the 30,000 outside stable go back of the 40,000 that were cut.
+            rig.receive(UID_A, 30_000).await;
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, None, 30_000));
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 30_000, 30.0);
+            assert_saved(&rig, UID_A, 90.0, 90_000, 0);
+            assert_eq!(rig.chan(UID_A).user_sats(), 90_000, "backing is the sats really there, and no more");
+            assert!(rig.cuts().is_empty(), "the cut is closed");
+            // The balance check finds nothing to cut again.
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 90.0, 90_000, 0);
+            assert!(rig.cuts().is_empty());
+            rig.check_reviews(&BTreeSet::from([cut]));
+        }
+
+        #[tokio::test]
+        async fn a_channel_with_no_target_left_is_given_nothing_from_a_reserve_its_balance_sits_under() {
+            let _guard = guard();
+            // The cut left no target at $100,000, and half a cent of one at $99,999.50.
+            for cut_price in [100_000.0, 99_999.5] {
+                let (mut rig, cut) = rig_emptied_by_a_cut_under_the_reserve(cut_price).await;
+                let (left, ..) = rig.saved(UID_A);
+                // With no target the whole balance counts as outside stable: the node lists 50,000 sats for the user's 30,000.
+                assert_nothing_is_given_back_from_the_reserve(&mut rig, cut).await;
+                // 40,000 sats arrive: the node lists the user's 70,000, and they are all that goes back of the 1,000,000 that were cut.
+                rig.receive(UID_A, 40_000).await;
+                let usd = 70_000.0 / SATS * cut_price;
+                assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 70_000, usd);
+                assert_saved(&rig, UID_A, left + usd, 70_000, 0);
+                assert_eq!(rig.chan(UID_A).user_sats(), 70_000, "{cut_price}: backing is the sats really there, and no more");
+                rig.check_reviews(&BTreeSet::from([cut]));
+            }
+        }
+
+        #[tokio::test]
+        async fn a_balance_exactly_at_the_reserve_is_listed_as_one_under_it_and_gives_nothing_back_until_it_is_above() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_emptied_by_a_cut_under_the_reserve(100_000.0).await;
+            // 20,000 sats arrive: the user holds the 50,000 of the reserve to the sat, and the node lists them as it lists any balance under it.
+            rig.receive(UID_A, 20_000).await;
+            assert_eq!((rig.chan(UID_A).user_sats(), rig.chan(UID_A).reserve_sats), (50_000, 50_000));
+            assert_nothing_is_given_back_from_the_reserve(&mut rig, cut).await;
+            // One sat more, and the node lists the balance itself.
+            rig.receive(UID_A, 1).await;
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 50_001, 50.001);
+            assert_saved(&rig, UID_A, 50.001, 50_001, 0);
+        }
+
+        #[tokio::test]
+        async fn a_cut_can_be_confirmed_as_the_users_spend_while_the_reserve_hides_the_balance() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_under_the_reserve().await;
+            let saved = rig.saved(UID_A);
+            let outcome = rig.review(cut, CutChoice::Spend).await;
+            assert!(outcome.ok(), "{}", outcome.status);
+            assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
+            assert!(rig.cuts().is_empty(), "the cut is closed");
+            drop(rig);
+            let (mut rig, cut) = rig_emptied_by_a_cut_under_the_reserve(100_000.0).await;
+            let saved = rig.saved(UID_A);
+            let outcome = rig.review(cut, CutChoice::Spend).await;
+            assert!(outcome.ok(), "{}", outcome.status);
+            assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
+            assert!(rig.cuts().is_empty(), "the cut is closed");
+        }
+
+        /// An $800 channel on 800,000 of the user's 1,000,000 sats, cut by 300,000 sats and $300 for a payment of 500,000 that no tick saw listed and that then failed back; the node keeps 20,000 sats back from the user, 1% of the channel's 2,000,000.
+        async fn rig_with_a_cut_on_a_channel_with_a_reserve() -> (Rig, i64) {
+            let mut chan = Chan::new(CHAN_A, UID_A, 2_000_000, 1_000_000);
+            chan.reserve_sats = 20_000;
+            let mut rig = Rig::new(vec![chan], 100_000.0);
+            rig.make_stable(CHAN_A, 800.0).await;
+            assert_eq!(rig.saved(UID_A), (800.0, 800_000, 200_000));
+            rig.hold(UID_A, 500_000, false);
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 500.0, 500_000, 0);
+            let cuts = rig.cuts();
+            assert_eq!(cuts.iter().map(|cut| cut.sats_deducted).collect::<Vec<_>>(), [300_000]);
+            rig.fail_back(UID_A);
+            rig.tick().await;
+            (rig, cuts[0].id)
+        }
+
+        const UNSETTLED: &str = "The node's balances for this channel do not add up to its value, as happens while a splice is not locked yet or a payment is still settling, so nothing is given back until they do; the cut can still be confirmed";
+
+        #[tokio::test]
+        async fn a_give_back_waits_while_a_splice_out_of_the_channel_is_not_locked() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+            // The whole cut could go back: the user holds 500,000 sats outside the stable part.
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, None, 300_000));
+            // The user signs a splice of 490,000 sats out. Until it locks the node lists the lesser inbound capacity of the two fundings, 510,000 - 15,100, beside the 20,000 reserve of the funding in use: 514,900 sats for a user who will hold 510,000.
+            rig.negotiate_splice(UID_A, -490_000, 0);
+            let listed = rig.fake.channels.lock().unwrap()[0].clone();
+            assert_eq!((listed.channel_value_sats, listed.inbound_capacity_msat, listed.counterparty_unspendable_punishment_reserve), (2_000_000, 494_900_000, 20_000));
+            assert_eq!((channel_peer_balances(&listed).1, rig.chan(UID_A).user_sats_to_come()), (514_900, 510_000));
+            let reads = rig.balance_reads();
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, Some(CutRefusal::SpliceSuspected), 0, 0.0), "the list previews nothing out of figures that stand above the balance to come");
+            assert_eq!(rig.balance_reads(), reads + 1, "one reading of the payments in flight tells a splice from a payment");
+            let before = rig.snapshot();
+            let outcome = rig.review(cut, CutChoice::NotASpend).await;
+            assert_eq!((outcome.refusal, outcome.given_back_sats, outcome.given_back_usd), (Some(CutRefusal::SpliceSuspected), 0, 0.0), "{}", outcome.status);
+            assert_eq!((entry.give_back_refusal.map(CutRefusal::status), outcome.status.as_str()), (Some(UNSETTLED), UNSETTLED));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert!(rig.details("STABLE_CUT_REVIEWED").is_empty(), "nothing is stored");
+            assert_eq!(rig.cuts().iter().map(|open| open.id).collect::<Vec<_>>(), [cut], "the cut stays open");
+            // The splice locks: the user holds 510,000 sats, 10,000 of them outside the stable part, and those are all that goes back.
+            rig.splice_locks(UID_A, format!("{}:0", fresh_hex_id())).await;
+            assert_eq!((rig.chan(UID_A).user_sats(), rig.chan(UID_A).reserve_sats), (510_000, 15_100));
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, None, 10_000));
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 10_000, 10.0);
+            assert_saved(&rig, UID_A, 510.0, 510_000, 0);
+            assert_eq!(rig.chan(UID_A).user_sats(), 510_000, "backing is the sats the user holds after the splice, and no more");
+            // The balance check finds nothing to cut again.
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 510.0, 510_000, 0);
+            assert!(rig.cuts().is_empty());
+            rig.check_reviews(&BTreeSet::from([cut]));
+        }
+
+        #[tokio::test]
+        async fn a_cut_can_be_confirmed_while_a_splice_is_not_locked_and_the_node_is_not_asked() {
+            let _guard = guard();
+            // A cut that stands is measured against nothing: neither the node's channels nor its payments in flight are read, so it is confirmed whether the node answers or not.
+            for node_fails in [false, true] {
+                let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+                rig.negotiate_splice(UID_A, -490_000, 0);
+                assert_eq!(rig.listed_cuts().await[0].give_back_refusal, Some(CutRefusal::SpliceSuspected));
+                let saved = rig.saved(UID_A);
+                rig.fake.list_channels_fails.store(node_fails, Ordering::SeqCst);
+                rig.fake.balances_fail.store(node_fails, Ordering::SeqCst);
+                let (listings, reads) = (rig.fake.list_channels_calls.load(Ordering::SeqCst), rig.balance_reads());
+                let outcome = rig.review(cut, CutChoice::Spend).await;
+                assert!(outcome.ok(), "the node fails {node_fails}: {}", outcome.status);
+                assert_eq!((rig.fake.list_channels_calls.load(Ordering::SeqCst), rig.balance_reads()), (listings, reads), "the node fails {node_fails}");
+                assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
+                assert!(rig.cuts().is_empty(), "the cut is closed");
+            }
+        }
+
+        #[tokio::test]
+        async fn payments_in_flight_on_the_channel_do_not_hold_a_give_back() {
+            let _guard = guard();
+            // 30,000 sats the user sent, or 40,000 sats on their way to the user: unresolved, listed by the node, and far more than a listing may leave out unexplained.
+            for (to_user, native) in [(false, 170_000), (true, 200_000)] {
+                let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+                if to_user {
+                    rig.pay_unresolved(UID_A, 40_000);
+                } else {
+                    rig.hold(UID_A, 30_000, true);
+                }
+                let listed = rig.fake.channels.lock().unwrap()[0].clone();
+                assert!(crate::books::splice_suspected(&listed, 0, 0), "to the user {to_user}: the listing alone reads as a splice");
+                let reads = rig.balance_reads();
+                let entry = rig.listed_cuts().await.remove(0);
+                assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, None, 300_000), "to the user {to_user}");
+                assert_eq!(rig.balance_reads(), reads + 1, "to the user {to_user}");
+                assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 300_000, 300.0);
+                assert_eq!(rig.balance_reads(), reads + 2, "to the user {to_user}: the review reads them once as well");
+                assert_saved(&rig, UID_A, 800.0, 800_000, native);
+                assert!(rig.cuts().is_empty(), "the cut is closed");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_payments_in_flight_are_read_only_for_a_listing_that_falls_short_and_once_for_all_its_cuts() {
+            let _guard = guard();
+            // Two open cuts on the channel, of 100,000 and 50,000 sats, whose payments have failed back.
+            let (mut rig, first) = rig_with_a_cut().await;
+            rig.hold(UID_A, 50_000, false);
+            rig.ticks(2).await;
+            let cuts = rig.cuts();
+            assert_eq!(cuts.iter().map(|cut| cut.sats_deducted).collect::<Vec<_>>(), [100_000, 50_000]);
+            rig.fail_back(UID_A);
+            // The listing makes up the channel's value, so nothing more is asked of the node.
+            let reads = rig.balance_reads();
+            assert_eq!(rig.listed_cuts().await.iter().map(|entry| (entry.give_back_refusal, entry.give_back_sats)).collect::<Vec<_>>(), [(None, 100_000), (None, 50_000)]);
+            assert_eq!(rig.balance_reads(), reads, "no payment is in flight, and none is asked for");
+            // A payment of 20,000 sats from the user is in flight: one reading serves both cuts.
+            rig.hold(UID_A, 20_000, true);
+            assert_eq!(rig.listed_cuts().await.iter().map(|entry| (entry.give_back_refusal, entry.give_back_sats)).collect::<Vec<_>>(), [(None, 100_000), (None, 50_000)]);
+            assert_eq!(rig.balance_reads(), reads + 1);
+            rig.fail_back(UID_A);
+            assert_given_back(&rig.review(first, CutChoice::NotASpend).await, 100_000, 100.0);
+            assert_eq!(rig.balance_reads(), reads + 1, "nor does a review ask for them when the listing makes up the channel's value");
+        }
+
+        #[tokio::test]
+        async fn a_give_back_waits_when_the_payments_in_flight_cannot_be_read_for_a_listing_that_falls_short() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+            rig.hold(UID_A, 30_000, true);
+            let before = rig.snapshot();
+            // The node lists its channels, and then fails to report its balances or reports them without this channel: nothing explains the listing.
+            for report_fails in [true, false] {
+                if report_fails {
+                    rig.fake.balances_fail.store(true, Ordering::SeqCst);
+                } else {
+                    rig.fake.lightning_balances.lock().unwrap().clear();
+                    rig.fake.balances_incomplete.store(true, Ordering::SeqCst);
+                }
+                let entry = rig.listed_cuts().await.remove(0);
+                assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats, entry.give_back_usd), (None, Some(CutRefusal::NodeUnavailable), 0, 0.0), "the report fails: {report_fails}");
+                let outcome = rig.review(cut, CutChoice::NotASpend).await;
+                assert_eq!((outcome.refusal, outcome.given_back_sats), (Some(CutRefusal::NodeUnavailable), 0), "the report fails: {report_fails}");
+                assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+                assert!(rig.details("STABLE_CUT_REVIEWED").is_empty(), "nothing is stored");
+                assert_eq!(rig.cuts().iter().map(|open| open.id).collect::<Vec<_>>(), [cut], "the cut stays open");
+                rig.fake.balances_fail.store(false, Ordering::SeqCst);
+            }
+            // Once the node reports the channel again, its payment in flight explains the listing and the cut goes back.
+            rig.fake.balances_incomplete.store(false, Ordering::SeqCst);
+            rig.show();
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 300_000, 300.0);
+            assert_saved(&rig, UID_A, 800.0, 800_000, 170_000);
+        }
+
+        #[tokio::test]
+        async fn a_give_back_waits_while_a_splice_in_by_the_lsp_is_not_locked_if_it_raises_the_reserve_by_more_than_a_listing_may_leave_out() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+            // The LSP signs a splice of 1,000,000 sats in. The reserve to come is 30,000, so until it locks the node lists 990,000 sats for the user's 1,000,000 and leaves 10,000 of the channel out.
+            rig.negotiate_splice(UID_A, 0, 1_000_000);
+            let listed = rig.fake.channels.lock().unwrap()[0].clone();
+            assert_eq!((channel_peer_balances(&listed).1, rig.chan(UID_A).user_sats_to_come()), (990_000, 1_000_000));
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, Some(CutRefusal::SpliceSuspected), 0));
+            let before = rig.snapshot();
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::SpliceSuspected));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            // Locked, the node lists the balance itself again and the whole cut goes back.
+            rig.splice_locks(UID_A, format!("{}:0", fresh_hex_id())).await;
+            assert_eq!((rig.chan(UID_A).value_sats, rig.chan(UID_A).reserve_sats), (3_000_000, 30_000));
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 300_000, 300.0);
+            assert_saved(&rig, UID_A, 800.0, 800_000, 200_000);
+            drop(rig);
+            // A splice of 100,000 sats in raises the reserve by 1,000 sats, no more than a listing may leave out anyway: the give-back goes through on the 749,000 sats the node lists for a user who holds 750,000.
+            let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+            rig.spend(UID_A, 250_000, true).await;
+            rig.negotiate_splice(UID_A, 0, 100_000);
+            let listed = rig.fake.channels.lock().unwrap()[0].clone();
+            assert_eq!((channel_peer_balances(&listed).1, rig.chan(UID_A).user_sats_to_come()), (749_000, 750_000));
+            let reads = rig.balance_reads();
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 249_000, 249.0);
+            assert_eq!(rig.balance_reads(), reads, "a listing short by no more than that asks for no payments in flight");
+            assert_saved(&rig, UID_A, 749.0, 749_000, 0);
+            assert!(rig.saved(UID_A).1 <= rig.chan(UID_A).user_sats_to_come(), "never more than the user holds");
+        }
+
+        #[tokio::test]
+        async fn a_give_back_waits_while_a_splice_in_by_the_user_is_not_locked_if_it_raises_the_lsps_reserve_by_more_than_a_listing_may_leave_out() {
+            let _guard = guard();
+            // The user's node keeps 20,000 sats back from the LSP as well. A splice of 500,000 sats in by the user raises that to 25,000, one of 100,000 to 21,000; the user's own 1,000,000 sats are listed as they are.
+            for (sats, short_sats, held) in [(500_000, 5_000, true), (100_000, 1_000, false)] {
+                let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+                rig.chan(UID_A).lsp_reserve_sats = 20_000;
+                rig.negotiate_splice(UID_A, sats, 0);
+                let listed = rig.fake.channels.lock().unwrap()[0].clone();
+                let (lsp_sats, user_sats) = channel_peer_balances(&listed);
+                assert_eq!((user_sats, listed.channel_value_sats - lsp_sats - user_sats), (1_000_000, short_sats), "{sats}");
+                let entry = rig.listed_cuts().await.remove(0);
+                if held {
+                    assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, Some(CutRefusal::SpliceSuspected), 0), "{sats}");
+                    let before = rig.snapshot();
+                    assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::SpliceSuspected), "{sats}");
+                    assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+                    rig.splice_locks(UID_A, format!("{}:0", fresh_hex_id())).await;
+                } else {
+                    assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, None, 300_000), "{sats}");
+                }
+                // The cut goes back out of sats the user holds before the splice locks and after it.
+                assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 300_000, 300.0);
+                assert!(close(rig.saved(UID_A).0, 800.0) && rig.saved(UID_A).1 == 800_000 && rig.saved(UID_A).1 <= rig.chan(UID_A).user_sats_to_come(), "{sats}: {:?}", rig.saved(UID_A));
+            }
+        }
+
+        #[tokio::test]
+        async fn a_give_back_is_priced_once_the_payments_in_flight_have_been_read() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_on_a_channel_with_a_reserve().await;
+            rig.hold(UID_A, 30_000, true);
+            // The feed's price is $100,000 until the node is asked for its balances, the last thing a give-back asks of it, and $125,000 from then on.
+            let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook = asked.clone();
+            *rig.fake.balances_hook.lock().unwrap() = Some(Box::new(move || hook.store(true, Ordering::SeqCst)));
+            let price = || if asked.load(Ordering::SeqCst) { 125_000.0 } else { 100_000.0 };
+            let outcome = rig.mgr.review_stable_cut(cut, CutChoice::NotASpend, OPERATOR, "checked against the node's payments", &rig.fake, price).await;
+            // The cut's $300 are 240,000 sats at the later price, and that price is the one stored.
+            assert_given_back(&outcome, 240_000, 300.0);
+            assert_eq!(rig.details("STABLE_CUT_REVIEWED")[0]["btc_price"].as_f64(), Some(125_000.0));
+            assert_eq!(rig.mgr.stable_channels[0].latest_price, 125_000.0);
+        }
+
+        #[tokio::test]
+        async fn the_next_ticks_top_up_is_the_same_before_and_after_a_give_back() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            // The price has fallen 2%: on the $900 the cut left, the LSP owes 18,367 sats, sent now or after a wake.
+            rig.price = 98_000.0;
+            let online = rig.next_tick_pays().await;
+            assert_eq!(online, (BTreeMap::from([(CHAN_A.to_owned(), 18_367)]), 0));
+            rig.chan(UID_A).usable = false;
+            let offline = rig.next_tick_pays().await;
+            assert_eq!(offline, (BTreeMap::new(), 1));
+            rig.chan(UID_A).usable = true;
+
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 100_000, 98.0);
+            assert_saved(&rig, UID_A, 998.0, 1_000_000, 0);
+            // What was given back sits at par, so it adds nothing to pay.
+            assert_eq!(rig.next_tick_pays().await, online);
+            rig.chan(UID_A).usable = false;
+            assert_eq!(rig.next_tick_pays().await, offline);
+        }
+
+        /// The cut whose sats came back, after the user spent 10,000 of them and a 2% fall of the price made a tick send the 18,367 sats owed on the $900: the top-up's id and msat.
+        async fn rig_with_a_top_up_on_its_way() -> (Rig, i64, String, u64) {
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            rig.spend(UID_A, 10_000, true).await;
+            rig.price = 98_000.0;
+            // Minutes have passed, so no cooldown holds the top-up back.
+            for sc in &mut rig.mgr.stable_channels {
+                sc.last_stability_payment = 0;
+            }
+            rig.tick().await;
+            let (payment_id, msat) = rig.top_ups_on_the_way().remove(0);
+            assert_eq!(msat, 18_367_000);
+            let saved = rig.saved(UID_A);
+            assert_eq!((saved.0, saved.1), (900.0, 900_000), "a top-up is booked when it is claimed");
+            (rig, cut, payment_id, msat)
+        }
+
+        #[tokio::test]
+        async fn a_top_up_that_is_not_booked_yet_holds_a_give_back_and_its_sats_are_never_given_back_as_the_users_own() {
+            let _guard = guard();
+            let (mut rig, cut, payment_id, msat) = rig_with_a_top_up_on_its_way().await;
+            // In flight: nothing is given back, and the list says why.
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, Some(CutRefusal::TopUpPending), 0));
+            let before = rig.snapshot();
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::TopUpPending));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            // Claimed by the wallet and not yet handled by the daemon: 18,367 of the 108,367 sats above the backing came from the LSP.
+            rig.wallet_claims(UID_A, &payment_id, msat);
+            assert_eq!((rig.chan(UID_A).user_sats(), rig.claimed_and_not_booked(UID_A)), (1_008_367, 18_367));
+            let before = rig.snapshot();
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::TopUpPending));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            // Booked: the give-back is the user's own 90,000 sats at $98,000, and backing ends at the balance, not above it.
+            rig.hears_of_the_claim(&payment_id, msat).await;
+            let saved = rig.saved(UID_A);
+            assert_eq!((saved.0, saved.1, rig.claimed_and_not_booked(UID_A)), (900.0, 918_367, 0));
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 90_000, 88.2);
+            assert_saved(&rig, UID_A, 988.2, 1_008_367, 0);
+        }
+
+        #[tokio::test]
+        async fn a_cut_can_be_confirmed_while_a_top_up_is_on_its_way() {
+            let _guard = guard();
+            let (mut rig, cut, ..) = rig_with_a_top_up_on_its_way().await;
+            let saved = rig.saved(UID_A);
+            assert!(rig.review(cut, CutChoice::Spend).await.ok());
+            assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
+        }
+
+        #[tokio::test]
+        async fn a_top_up_released_as_not_arrived_is_kept_out_of_a_give_back_so_its_late_claim_stays_within_the_balance() {
+            let _guard = guard();
+            let (mut rig, cut, payment_id, msat) = rig_with_a_top_up_on_its_way().await;
+            // The wallet did claim it, the node lost its record of it, and 15 days on an operator releases it as not arrived.
+            rig.chan(UID_A).user_msat += msat;
+            rig.show();
+            rig.fake.payments.lock().unwrap().retain(|payment| payment.payment_id != payment_id);
+            rig.conn.execute("UPDATE settlement_payments SET recorded_at = recorded_at - 15 * 86400 WHERE payment_id = ?1", [&payment_id]).unwrap();
+            let released = rig.mgr.release_stability_payment(&payment_id, false, true, &rig.fake, rig.price).await;
+            assert!(released.ok, "{}", released.status);
+            assert!(!rig.mgr.stability_payment_pending(UID_A), "a released top-up no longer holds its channel");
+            // Of the 108,367 sats above the backing, the 18,367 a late claim would book are not the user's to give back.
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, None, 90_000));
+            assert_given_back(&rig.review(cut, CutChoice::NotASpend).await, 90_000, 88.2);
+            assert_saved(&rig, UID_A, 988.2, 990_000, 18_367);
+            // The node finds the payment again and reports it claimed: booked, backing is the whole balance and no more.
+            rig.hears_of_the_claim(&payment_id, msat).await;
+            let saved = rig.saved(UID_A);
+            assert!(close(saved.0, 988.2) && saved.1 == 1_008_367 && saved.1 <= rig.chan(UID_A).user_sats(), "{saved:?}");
+            assert_eq!(rig.in_memory(UID_A).1, 1_008_367);
+        }
+
+        #[tokio::test]
+        async fn a_top_up_an_older_daemon_sent_and_never_settled_holds_a_give_back_too() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            // Such a row holds the backing before and after its payment, and no top-up sats.
+            rig.conn
+                .execute(
+                    "INSERT INTO settlement_payments (payment_id, kind, user_channel_id, backing_sats_before, backing_sats_after) VALUES (?1, 'stability', ?2, 881633, 900000)",
+                    [fresh_hex_id(), UID_A.to_string()],
+                )
+                .unwrap();
+            assert_eq!(rig.listed_cuts().await[0].give_back_refusal, Some(CutRefusal::TopUpPending));
+            let before = rig.snapshot();
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::TopUpPending));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert!(rig.review(cut, CutChoice::Spend).await.ok(), "the cut can still be confirmed");
+        }
+
+        #[tokio::test]
+        async fn a_trade_whose_ledger_row_was_never_written_still_leaves_the_cut_confirm_only() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            rig.conn
+                .execute_batch(
+                    "CREATE TRIGGER reject_trade_row BEFORE INSERT ON ledger_events
+                     WHEN NEW.event_type = 'TRADE_ACCEPTED'
+                     BEGIN SELECT RAISE(ABORT, 'forced ledger failure'); END;",
+                )
+                .unwrap();
+            assert_eq!(rig.trade(UID_A, 998.0, &fresh_hex_id(), &fresh_hex_id()).await, Some((true, false)), "the trade is saved and its ledger row is not");
+            let saved = rig.saved(UID_A);
+            assert!(close(saved.0, 998.0) && saved.1 == 998_000 && rig.details("TRADE_ACCEPTED").is_empty(), "{saved:?}");
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.blocked, entry.give_back_refusal, entry.give_back_sats), (None, Some(CutRefusal::TradeAfterCut), 0));
+            let before = rig.snapshot();
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::TradeAfterCut));
+            assert_eq!(rig.snapshot(), before, "a refused review changes nothing");
+            assert!(rig.review(cut, CutChoice::Spend).await.ok());
+            assert_eq!(rig.saved(UID_A), saved, "confirming moves nothing");
+        }
+
+        #[tokio::test]
+        async fn an_edit_is_saved_with_its_ledger_row_or_not_at_all() {
+            let _guard = guard();
+            let (mut rig, cut) = rig_with_a_cut_whose_sats_came_back().await;
+            rig.conn
+                .execute_batch(
+                    "CREATE TRIGGER reject_edit_row BEFORE INSERT ON ledger_events
+                     WHEN NEW.event_type = 'STABLE_EDITED'
+                     BEGIN SELECT RAISE(ABORT, 'forced ledger failure'); END;",
+                )
+                .unwrap();
+            let before = rig.snapshot();
+            for (target, note) in [(Some(950.0), None), (None, Some("called the user".to_owned()))] {
+                let outcome = rig.mgr.edit_stable_channel(CHAN_A, target, note, &rig.fake, rig.price).await;
+                assert!(!outcome.ok, "an edit whose ledger row cannot be written must not be saved: {}", outcome.status);
+                assert_eq!(rig.snapshot(), before, "a failed edit changes nothing");
+            }
+            // No edit was saved, so the cut is as reviewable as before; a saved one always has the row that closes it.
+            assert_eq!(rig.listed_cuts().await[0].give_back_refusal, None);
+            rig.conn.execute_batch("DROP TRIGGER reject_edit_row").unwrap();
+            assert!(rig.mgr.edit_stable_channel(CHAN_A, Some(950.0), None, &rig.fake, rig.price).await.ok);
+            assert_eq!(rig.details("STABLE_EDITED").last().unwrap()["target_usd"], 950.0);
+            assert_eq!(rig.review(cut, CutChoice::NotASpend).await.refusal, Some(CutRefusal::EditAfterCut));
+        }
+
+        #[tokio::test]
+        async fn a_cut_whose_row_cannot_be_written_is_not_saved_until_the_retry_stores_both() {
+            let _guard = guard();
+            let mut rig = Rig::new(vec![Chan::new(CHAN_A, UID_A, 2_000_000, 1_000_000)], 100_000.0);
+            rig.make_stable(CHAN_A, 1_000.0).await;
+            rig.hold(UID_A, 100_000, false);
+            rig.tick().await;
+            rig.conn
+                .execute_batch(
+                    "CREATE TRIGGER reject_cut_row BEFORE INSERT ON ledger_events
+                     WHEN NEW.event_type = 'BACKSTOP_STABLE_DEDUCTED'
+                     BEGIN SELECT RAISE(ABORT, 'forced ledger failure'); END;",
+                )
+                .unwrap();
+            // The second tick decides the cut, and a third retries it: without its row the channel row is not saved.
+            for _ in 0..2 {
+                rig.tick().await;
+                assert_eq!(rig.saved(UID_A), (1_000.0, 1_000_000, 0), "the books are not cut without the cut's row");
+                assert!(rig.details("BACKSTOP_STABLE_DEDUCTED").is_empty() && rig.cuts().is_empty());
+                assert!(rig.mgr.pending_book_updates.contains_key(&UID_A), "the cut waits to be saved");
+                assert!(rig.syncs().is_empty(), "nothing is published before it is saved");
+            }
+            rig.conn.execute_batch("DROP TRIGGER reject_cut_row").unwrap();
+            rig.tick().await;
+            assert_saved(&rig, UID_A, 900.0, 900_000, 0);
+            let rows = rig.details("BACKSTOP_STABLE_DEDUCTED");
+            assert_eq!(rows.len(), 1, "the retry writes the row once");
+            assert_eq!((rows[0]["sats_deducted"].as_u64(), rows[0]["reviewable"].as_bool(), rows[0]["new_backing_sats"].as_u64()), (Some(100_000), Some(true), Some(900_000)));
+            assert!(close(rows[0]["usd_deducted"].as_f64().unwrap(), 100.0));
+            assert_eq!(rows[0]["btc_price"].as_f64(), Some(100_000.0));
+            let syncs = rig.syncs();
+            assert_eq!(syncs.len(), 1, "the saved cut is published");
+            assert_eq!((syncs[0].0.as_str(), syncs[0].2), (CHAN_A, 900_000));
+            // A cut saved by the retry is reviewed like any other.
+            let cuts = rig.cuts();
+            assert_eq!(cuts.len(), 1);
+            rig.fail_back(UID_A);
+            assert_given_back(&rig.review(cuts[0].id, CutChoice::NotASpend).await, 100_000, 100.0);
+            assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 0);
+        }
+
+        #[tokio::test]
+        async fn a_review_touches_only_the_channel_of_its_cut() {
+            let _guard = guard();
+            let mut rig = Rig::new(vec![Chan::new(CHAN_A, UID_A, 2_000_000, 1_000_000), Chan::new(CHAN_B, UID_B, 1_000_000, 500_000)], 100_000.0);
+            rig.make_stable(CHAN_A, 1_000.0).await;
+            rig.make_stable(CHAN_B, 300.0).await;
+            // A payment out of each channel goes unlisted for two ticks: 100,000 sats of the first's backing and 50,000 of the second's.
+            rig.hold(UID_A, 100_000, false);
+            rig.hold(UID_B, 250_000, false);
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 900.0, 900_000, 0);
+            assert_saved(&rig, UID_B, 250.0, 250_000, 0);
+            let cuts = rig.cuts();
+            let cut_of = |uid: u128| cuts.iter().find(|cut| cut.user_channel_id == uid.to_string()).expect("each channel has its cut").id;
+            rig.fail_back(UID_A);
+            rig.fail_back(UID_B);
+            rig.tick().await;
+
+            assert_given_back(&rig.review(cut_of(UID_B), CutChoice::NotASpend).await, 50_000, 50.0);
+            assert_saved(&rig, UID_B, 300.0, 300_000, 200_000);
+            assert_saved(&rig, UID_A, 900.0, 900_000, 0);
+            // A trade on the second channel leaves the first channel's cut open to either answer.
+            assert_eq!(rig.trade(UID_B, 310.0, &fresh_hex_id(), &fresh_hex_id()).await, Some((true, true)));
+            assert_given_back(&rig.review(cut_of(UID_A), CutChoice::NotASpend).await, 100_000, 100.0);
+            assert_saved(&rig, UID_A, 1_000.0, 1_000_000, 0);
+            assert!(close(rig.saved(UID_B).0, 310.0));
+            rig.check_reviews(&cuts.iter().map(|cut| cut.id).collect());
+        }
+
+        /// splitmix64: a seeded stream that is the same on every machine.
+        struct Rng(u64);
+
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+
+            fn below(&mut self, bound: u64) -> u64 {
+                self.next() % bound.max(1)
+            }
+
+            fn between(&mut self, low: u64, high: u64) -> u64 {
+                low + self.below(high.saturating_sub(low) + 1)
+            }
+
+            fn chance(&mut self, percent: u64) -> bool {
+                self.below(100) < percent
+            }
+
+            /// A 32-byte id in hex, as payments and trades carry.
+            fn hex_id(&mut self) -> String {
+                format!("{:016x}{:016x}{:016x}{:016x}", self.next(), self.next(), self.next(), self.next())
+            }
+        }
+
+        /// What a batch of sequences went through, so a run that proved nothing is seen.
+        #[derive(Debug, Default)]
+        struct Tally {
+            steps: usize,
+            cuts: usize,
+            given_back: usize,
+            given_back_in_part: usize,
+            confirmed: usize,
+            refused: BTreeMap<String, usize>,
+            replays: usize,
+            trades: usize,
+            trades_accepted: usize,
+            /// Top-ups and wakes the next tick owed just before a give-back, and top-ups it still owed just after.
+            top_ups_due_before: usize,
+            wakes_due_before: usize,
+            top_ups_compared: usize,
+            /// Give-backs made while the feed's price changed between the start of the review and the node's answer.
+            given_back_as_the_price_changed: usize,
+            /// Cut rows that took under one cent, which are never open for review.
+            cuts_under_one_cent: usize,
+            /// Give-backs refused although sats were on hand for them, because those were worth under one cent.
+            refused_under_one_cent: usize,
+            /// Give-backs refused only because the node listed no inbound capacity: its figure for the balance, the reserve, would have covered one.
+            refused_for_a_hidden_reserve: usize,
+            /// Those of them that would have left backing above the sats the user really holds.
+            refused_above_the_real_balance: usize,
+            /// Give-backs refused only because the channel's listing fell short of its value by more than its payments in flight, and those of them refused while a splice was not locked.
+            refused_for_a_short_listing: usize,
+            refused_before_a_splice_locked: usize,
+            /// Those of them that would have left backing above the sats the user holds once the splice has locked.
+            refused_above_the_balance_to_come: usize,
+            /// Give-backs made while the node listed a payment in flight on the channel, and while a splice of it was not locked.
+            given_back_with_payments_in_flight: usize,
+            given_back_before_a_splice_locked: usize,
+        }
+
+        /// When the node reports a spend the user made through the LSP.
+        #[derive(Clone, Copy)]
+        enum Reported {
+            AtOnce,
+            Later,
+            Never,
+        }
+
+        /// One seeded sequence: a daemon, the peer's channels, and what has happened to them so far.
+        struct Sequence {
+            seed: u64,
+            rng: Rng,
+            rig: Rig,
+            /// Spends that settled and that the node has not reported yet: channel and msat.
+            unreported: Vec<(u128, u64)>,
+            /// Cuts a review closed.
+            reviewed: BTreeSet<i64>,
+            second_channel_seen: bool,
+        }
+
+        impl Sequence {
+            async fn start(seed: u64) -> Self {
+                let mut rng = Rng(seed);
+                let price = rng.between(60_000, 140_000) as f64;
+                let mut first = Chan::new(CHAN_A, UID_A, rng.between(2_500_000, 5_000_000), rng.between(600_000, 1_800_000));
+                // Half the runs hold a reserve for the user, as most channels do; the others none.
+                first.reserve_sats = if rng.chance(50) { first.value_sats / 100 } else { 0 };
+                let mut sequence = Self { seed, rig: Rig::new(vec![first], price), rng, unreported: Vec::new(), reviewed: BTreeSet::new(), second_channel_seen: false };
+                sequence.buy_stable(0).await;
+                if sequence.rng.chance(50) {
+                    sequence.open_second_channel().await;
+                    sequence.buy_stable(1).await;
+                }
+                sequence
+            }
+
+            /// Most of the channel's balance becomes stable, as on a wallet that bought stable once.
+            async fn buy_stable(&mut self, index: usize) {
+                let chan = self.rig.chans[index].clone();
+                let share = self.rng.between(40, 100) as f64 / 100.0;
+                let usd = (chan.user_sats() as f64 / SATS * self.rig.price * share * 100.0).floor() / 100.0;
+                self.rig.make_stable(chan.id, usd).await;
+            }
+
+            async fn open_second_channel(&mut self) {
+                self.second_channel_seen = true;
+                let mut second = Chan::new(CHAN_B, UID_B, self.rng.between(1_500_000, 3_000_000), self.rng.between(300_000, 900_000));
+                second.reserve_sats = if self.rng.chance(50) { second.value_sats / 100 } else { 0 };
+                second.usable = self.rig.chans.iter().all(|chan| chan.usable);
+                self.rig.chans.push(second);
+                self.rig.show();
+                let funding = format!("{}:{}", self.rng.hex_id(), self.rng.below(2));
+                self.rig.mgr.handle_channel_ready(CHAN_B.to_owned(), UID_B.to_string(), Some(funding), &self.rig.fake, self.rig.price).await;
+            }
+
+            /// Sats a give-back of `cut` would take at `price` were there no floor of one cent: none while the node lists no inbound capacity, where the hidden reserve is what refuses it.
+            fn sats_on_hand_for(&self, cut: &OpenStableCut, price: f64) -> u64 {
+                let Some(chan) = self.rig.chans.iter().find(|chan| chan.uid.to_string() == cut.user_channel_id) else { return 0 };
+                if chan.listed().inbound_capacity_msat == 0 {
+                    return 0;
+                }
+                let (target, backing, _) = self.rig.saved(chan.uid);
+                let released = self.rig.mgr.db.released_top_up_sats(&[cut.user_channel_id.as_str(), cut.channel_id.as_str(), chan.id]).unwrap();
+                // The node's figure for the balance, which is the balance itself unless a splice is not locked.
+                cut_give_back(cut, channel_peer_balances(&chan.listed()).1.saturating_sub(released), backing, target, price).0
+            }
+
+            fn pick_channel(&mut self) -> Option<usize> {
+                (!self.rig.chans.is_empty()).then(|| self.rng.below(self.rig.chans.len() as u64) as usize)
+            }
+
+            async fn step(&mut self, tally: &mut Tally) {
+                tally.steps += 1;
+                match self.rng.below(100) {
+                    0..=22 => self.tick().await,
+                    23 => self.negotiate_a_splice(),
+                    24 => self.pay_unresolved(),
+                    25..=26 => {
+                        self.rig.mgr.run_tick_plan(&self.rig.fake, self.rig.price, TickScope::WokenPeer(COUNTERPARTY_HEX)).await;
+                    }
+                    27..=31 => self.spend(Reported::AtOnce).await,
+                    32..=34 => self.spend(Reported::Never).await,
+                    35..=36 => self.spend(Reported::Later).await,
+                    37..=38 => self.report_a_spend().await,
+                    39..=40 => self.hold(true),
+                    41..=49 => self.hold(false),
+                    50 => self.lsp_splices_in().await,
+                    51..=60 => self.resolve_a_held_payment().await,
+                    61..=64 => self.receive().await,
+                    65..=69 => self.move_price(),
+                    70 => {
+                        // The node stops reporting balances for a while.
+                        self.rig.fake.balances_fail.store(true, Ordering::SeqCst);
+                    }
+                    71 => self.peer_goes_offline_or_returns(),
+                    72..=73 => self.pay_back().await,
+                    74..=79 => self.top_up_outcome().await,
+                    80..=82 => self.trade(tally).await,
+                    83 => self.splice().await,
+                    84 => self.edit().await,
+                    85 => self.restart().await,
+                    86 => self.open_or_close_a_channel().await,
+                    _ => self.review(tally).await,
+                }
+            }
+
+            async fn tick(&mut self) {
+                if self.rng.chance(70) {
+                    // Minutes have passed, so no cooldown holds a top-up back.
+                    for sc in &mut self.rig.mgr.stable_channels {
+                        sc.last_stability_payment = 0;
+                    }
+                }
+                self.rig.tick().await;
+                if self.rng.chance(40) {
+                    self.rig.fake.balances_fail.store(false, Ordering::SeqCst);
+                }
+                // A splice that waits has mostly locked within a few minutes.
+                if self.rng.chance(25) {
+                    self.a_splice_locks().await;
+                }
+                // A wallet that went offline is mostly back within minutes.
+                if self.rng.chance(35) && !self.rig.chans.iter().all(|chan| chan.usable) {
+                    self.peer_goes_offline_or_returns();
+                }
+            }
+
+            /// The user spends through the LSP: mostly out of the part that is not stable, now and then into the stable part or all of it.
+            async fn spend(&mut self, reported: Reported) {
+                let Some(index) = self.pick_channel() else { return };
+                let spendable = self.rig.chans[index].spendable_sats();
+                if spendable < 2_000 {
+                    return;
+                }
+                let sats = match self.rng.below(10) {
+                    0 => spendable,
+                    1..=3 => self.rng.between(1_000, spendable),
+                    _ => self.rng.between(1_000, (spendable / 10).max(1_000)),
+                };
+                let uid = self.rig.chans[index].uid;
+                self.rig.chans[index].user_msat -= sats * 1000;
+                self.rig.show();
+                match reported {
+                    Reported::AtOnce => {
+                        let counted = self.rng.chance(50);
+                        self.rig.forward_out(uid, sats * 1000, counted).await;
+                    }
+                    Reported::Later => self.unreported.push((uid, sats * 1000)),
+                    Reported::Never => {}
+                }
+            }
+
+            async fn report_a_spend(&mut self) {
+                if self.unreported.is_empty() {
+                    return;
+                }
+                let (uid, msat) = self.unreported.remove(self.rng.below(self.unreported.len() as u64) as usize);
+                let counted = self.rng.chance(50);
+                self.rig.forward_out(uid, msat, counted).await;
+            }
+
+            /// The user sends a payment that stays unresolved; the node may not list it.
+            fn hold(&mut self, listed: bool) {
+                let Some(index) = self.pick_channel() else { return };
+                let spendable = self.rig.chans[index].spendable_sats();
+                if spendable < 2_000 {
+                    return;
+                }
+                let sats = if self.rng.chance(15) { spendable } else { self.rng.between(1_000, spendable) };
+                let chan = &mut self.rig.chans[index];
+                chan.user_msat -= sats * 1000;
+                chan.held.push((sats * 1000, listed));
+                self.rig.show();
+            }
+
+            /// A payment to the user stays unresolved: out of the LSP's side, not yet in the user's, and listed by the node.
+            fn pay_unresolved(&mut self) {
+                let Some(index) = self.pick_channel() else { return };
+                let available = self.rig.chans[index].lsp_msat() / 1000;
+                if available < 2_000 {
+                    return;
+                }
+                let sats = self.rng.between(1_000, available.min(400_000));
+                self.rig.chans[index].paying.push(sats * 1000);
+                self.rig.show();
+            }
+
+            /// A payment to the user is claimed, with or without a report of its forward, or fails back to the LSP.
+            async fn resolve_a_payment_to_the_user(&mut self, index: usize) {
+                let which = self.rng.below(self.rig.chans[index].paying.len() as u64) as usize;
+                let msat = self.rig.chans[index].paying.remove(which);
+                let uid = self.rig.chans[index].uid;
+                let claimed = self.rng.chance(70);
+                if claimed {
+                    self.rig.chans[index].user_msat += msat;
+                }
+                self.rig.show();
+                if claimed && self.rng.chance(65) {
+                    let counted = self.rng.chance(50);
+                    self.rig.forward_in(uid, msat, counted).await;
+                }
+            }
+
+            /// A held payment fails back to the user, or settles with or without a report of its forward; so does one to the user.
+            async fn resolve_a_held_payment(&mut self) {
+                let holding: Vec<usize> = (0..self.rig.chans.len()).filter(|index| !self.rig.chans[*index].held.is_empty() || !self.rig.chans[*index].paying.is_empty()).collect();
+                if holding.is_empty() {
+                    return;
+                }
+                let index = holding[self.rng.below(holding.len() as u64) as usize];
+                if self.rig.chans[index].held.is_empty() || (!self.rig.chans[index].paying.is_empty() && self.rng.chance(50)) {
+                    return self.resolve_a_payment_to_the_user(index).await;
+                }
+                let which = self.rng.below(self.rig.chans[index].held.len() as u64) as usize;
+                let (msat, _) = self.rig.chans[index].held.remove(which);
+                let uid = self.rig.chans[index].uid;
+                if self.rng.chance(60) {
+                    self.rig.chans[index].user_msat += msat;
+                    self.rig.show();
+                } else {
+                    self.rig.show();
+                    if self.rng.chance(50) {
+                        self.rig.forward_out(uid, msat, true).await;
+                    }
+                }
+            }
+
+            /// The user is paid through the LSP; the node may not report the forward.
+            async fn receive(&mut self) {
+                let Some(index) = self.pick_channel() else { return };
+                let available = self.rig.chans[index].lsp_msat() / 1000;
+                if available < 2_000 {
+                    return;
+                }
+                let sats = self.rng.between(1_000, available.min(400_000));
+                let uid = self.rig.chans[index].uid;
+                self.rig.chans[index].user_msat += sats * 1000;
+                self.rig.show();
+                if self.rng.chance(65) {
+                    let counted = self.rng.chance(50);
+                    self.rig.forward_in(uid, sats * 1000, counted).await;
+                }
+            }
+
+            fn move_price(&mut self) {
+                let moved = self.rig.price * self.rng.between(930, 1_070) as f64 / 1_000.0;
+                self.rig.price = (moved.clamp(20_000.0, 400_000.0) * 100.0).round() / 100.0;
+            }
+
+            fn peer_goes_offline_or_returns(&mut self) {
+                let usable = !self.rig.chans.iter().all(|chan| chan.usable);
+                for chan in &mut self.rig.chans {
+                    chan.usable = usable;
+                }
+                self.rig.show();
+            }
+
+            /// The wallet pays the LSP the sats its books hold above par.
+            async fn pay_back(&mut self) {
+                let Some(index) = self.pick_channel() else { return };
+                let chan = self.rig.chans[index].clone();
+                let (target, backing, _) = self.rig.saved(chan.uid);
+                let surplus = backing.saturating_sub((target / self.rig.price * SATS) as u64);
+                if surplus < 1_000 || chan.spendable_sats() < surplus {
+                    return;
+                }
+                self.rig.chans[index].user_msat -= surplus * 1000;
+                self.rig.show();
+                let records = vec![
+                    stability_marker(),
+                    signed_stability_record(&self.rng.hex_id(), chan.id, surplus * 1000, stable_channels::stable::StabilityPaymentDirection::UserToLsp, target),
+                ];
+                let payment_id = self.rng.hex_id();
+                let _ = self.rig.mgr.handle_payment_received(records, Some(payment_id), Some(surplus * 1000), &self.rig.fake, self.rig.price).await;
+            }
+
+            /// The top-ups on their way, or one of them, are claimed by the wallet or fail.
+            async fn top_up_outcome(&mut self) {
+                let every = self.rng.chance(50);
+                while self.one_top_up_outcome().await && every {}
+            }
+
+            /// One top-up on its way is claimed or fails, and the daemon hears of it at once or finds out at a later tick; false when none is on its way.
+            async fn one_top_up_outcome(&mut self) -> bool {
+                use bitcoin_hashes::{sha256, Hash};
+                let pending: Vec<(String, u64)> = self
+                    .rig
+                    .fake
+                    .payments
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|payment| payment.status == PaymentStatus::Pending as i32)
+                    .map(|payment| (payment.payment_id.clone(), payment.amount_msat.unwrap_or(0)))
+                    .collect();
+                if pending.is_empty() {
+                    return false;
+                }
+                let (payment_id, msat) = pending[self.rng.below(pending.len() as u64) as usize].clone();
+                let channel_id = self.rig.fake.sends.lock().unwrap().iter().find_map(|send| {
+                    let preimage = hex::decode(send.preimage.as_deref()?).ok()?;
+                    (sha256::Hash::hash(&preimage).to_string() == payment_id).then_some(())?;
+                    let envelope = stable_channels::stable::parse_stability_signed_envelope(std::str::from_utf8(&send.custom_tlvs.get(1)?.value).ok()?)?;
+                    Some(stable_channels::stable::parse_stability_payment_payload(&envelope.payload)?.channel_id)
+                });
+                let index = channel_id.and_then(|id| self.rig.chans.iter().position(|chan| chan.id == id));
+                let claimed = match index {
+                    Some(index) if self.rng.chance(75) && self.rig.chans[index].lsp_msat() >= msat => {
+                        self.rig.chans[index].user_msat += msat;
+                        true
+                    }
+                    _ => false,
+                };
+                self.rig.show();
+                let status = if claimed { PaymentStatus::Succeeded } else { PaymentStatus::Failed };
+                for payment in self.rig.fake.payments.lock().unwrap().iter_mut().filter(|payment| payment.payment_id == payment_id) {
+                    payment.status = status as i32;
+                }
+                if self.rng.chance(60) {
+                    use ldk_server_client::ldk_server_grpc::events::{event_envelope::Event, PaymentFailed, PaymentSuccessful};
+                    let payment = Some(GrpcPayment { payment_id: payment_id.clone(), amount_msat: Some(msat), direction: 1, status: status as i32, ..Default::default() });
+                    let event = if claimed {
+                        Event::PaymentSuccessful(PaymentSuccessful { payment_id, payment, ..Default::default() })
+                    } else {
+                        Event::PaymentFailed(PaymentFailed { payment_id, payment, reason: None })
+                    };
+                    let db = self.rig.mgr.db.clone();
+                    crate::event_loop::dispatch_event(Some(event), &mut self.rig.mgr, &db, &self.rig.fake, self.rig.price, None).await;
+                }
+                true
+            }
+
+            /// The wallet asks for a new target: none, less, more, or more than its balance holds.
+            async fn trade(&mut self, tally: &mut Tally) {
+                let Some(index) = self.pick_channel() else { return };
+                let chan = self.rig.chans[index].clone();
+                let (target, _, _) = self.rig.saved(chan.uid);
+                let live_usd = chan.user_sats() as f64 / SATS * self.rig.price;
+                let wanted = match self.rng.below(8) {
+                    0 => 0.0,
+                    1 => live_usd * 1.5,
+                    2..=4 => target * self.rng.between(20, 95) as f64 / 100.0,
+                    _ => target + (live_usd - target).max(0.0) * self.rng.between(5, 100) as f64 / 100.0,
+                };
+                let wanted = (wanted * 100.0).round() / 100.0;
+                let (trade_id, payment_id) = (self.rng.hex_id(), self.rng.hex_id());
+                let Some((main_accepts, accepted)) = self.rig.trade(chan.uid, wanted, &trade_id, &payment_id).await else { return };
+                tally.trades += 1;
+                tally.trades_accepted += usize::from(accepted);
+                assert!(accepted || !main_accepts, "seed {}: main accepts a trade to ${wanted} on channel {} and it was refused", self.seed, chan.id);
+            }
+
+            /// The user or the LSP signs a splice on a channel where none waits, and it does not lock yet: mostly the user takes sats out, else the user or the LSP adds some.
+            fn negotiate_a_splice(&mut self) {
+                let Some(index) = self.pick_channel() else { return };
+                if self.rig.chans[index].splice.is_some() {
+                    return;
+                }
+                let spendable = self.rig.chans[index].spendable_sats();
+                let (user_sats, lsp_sats) = match self.rng.below(4) {
+                    0 => (self.rng.between(20_000, 300_000) as i64, 0),
+                    1 => (0, self.rng.between(1_000_000, 5_000_000) as i64),
+                    _ if spendable >= 20_000 => (-(self.rng.between(10_000, spendable / 2) as i64), 0),
+                    _ => return,
+                };
+                let uid = self.rig.chans[index].uid;
+                self.rig.negotiate_splice(uid, user_sats, lsp_sats);
+            }
+
+            /// A splice that waits locks, and the daemon hears of it.
+            async fn a_splice_locks(&mut self) {
+                let Some(uid) = self.rig.chans.iter().find(|chan| chan.splice.is_some()).map(|chan| chan.uid) else { return };
+                let funding = format!("{}:{}", self.rng.hex_id(), self.rng.below(2));
+                self.rig.splice_locks(uid, funding).await;
+            }
+
+            /// The user splices sats into the channel or out of it, and the new funding locks; not while another splice of the channel waits.
+            async fn splice(&mut self) {
+                let Some(index) = self.pick_channel() else { return };
+                if self.rig.chans[index].splice.is_some() {
+                    return;
+                }
+                let spendable = self.rig.chans[index].spendable_sats();
+                if self.rng.chance(50) {
+                    let sats = self.rng.between(20_000, 300_000);
+                    self.rig.chans[index].value_sats += sats;
+                    self.rig.chans[index].user_msat += sats * 1000;
+                } else if spendable >= 20_000 {
+                    let sats = self.rng.between(10_000, spendable / 2);
+                    self.rig.chans[index].value_sats -= sats;
+                    self.rig.chans[index].user_msat -= sats * 1000;
+                } else {
+                    return;
+                }
+                self.rig.show();
+                let chan = self.rig.chans[index].clone();
+                let funding = format!("{}:{}", self.rng.hex_id(), self.rng.below(2));
+                self.rig.mgr.handle_channel_ready(chan.id.to_owned(), chan.uid.to_string(), Some(funding), &self.rig.fake, self.rig.price).await;
+            }
+
+            /// The LSP splices sats of its own into a channel, and the node keeps 1% of the larger channel back from the user: now and then more than the user holds there.
+            async fn lsp_splices_in(&mut self) {
+                let Some(index) = self.pick_channel() else { return };
+                if self.rig.chans[index].splice.is_some() {
+                    return;
+                }
+                let sats = self.rng.between(1_000_000, 20_000_000);
+                let funding = format!("{}:{}", self.rng.hex_id(), self.rng.below(2));
+                let uid = self.rig.chans[index].uid;
+                self.rig.lsp_splices_in(uid, sats, funding).await;
+            }
+
+            /// Every sequence then takes sats out by a splice: on each channel the user is paid above the reserve again and signs a splice of all the node lets them take out, an operator answers "not a spend" to a cut the node's figures would cover, the splice locks, and the operator answers again.
+            async fn end_with_a_splice_out(&mut self, tally: &mut Tally) {
+                while self.one_top_up_outcome().await {}
+                for index in 0..self.rig.chans.len() {
+                    let chan = self.rig.chans[index].clone();
+                    let paid = chan.reserve_sats.saturating_sub(chan.user_sats()) + self.rng.between(20_000, 200_000);
+                    if chan.lsp_msat() / 1000 < paid {
+                        continue;
+                    }
+                    self.rig.receive(chan.uid, paid).await;
+                    let sats = self.rig.chans[index].spendable_sats();
+                    self.rig.negotiate_splice(chan.uid, -(sats as i64), 0);
+                    // Until it locks the node lists the user above the sats the splice leaves them, by what its reserve falls: a give-back out of that figure would be one out of sats the user will not hold.
+                    let covered = |entry: &OpenCutNow| entry.cut.user_channel_id == chan.uid.to_string() && entry.blocked.is_none() && matches!(entry.give_back_refusal, None | Some(CutRefusal::SpliceSuspected));
+                    let listed = self.rig.listed_cuts().await.into_iter().find(covered);
+                    if let Some(entry) = &listed {
+                        self.review_cut(entry.cut.clone(), CutChoice::NotASpend, tally).await;
+                    }
+                    let funding = format!("{}:{}", self.rng.hex_id(), self.rng.below(2));
+                    self.rig.splice_locks(chan.uid, funding).await;
+                    // Locked, the same cut goes back out of the sats the splice left the user, and no more.
+                    if let Some(cut) = listed.map(|entry| entry.cut).filter(|cut| self.rig.cuts().iter().any(|open| open.id == cut.id)) {
+                        self.review_cut(cut, CutChoice::NotASpend, tally).await;
+                    }
+                }
+            }
+
+            /// Counts a give-back refused because the channel's listing fell short of its value, and whether the node's figure for the balance would have carried it above what a splice leaves the user.
+            fn note_a_short_listing(&self, cut: &OpenStableCut, price: f64, tally: &mut Tally) {
+                let Some(chan) = self.rig.chans.iter().find(|chan| chan.uid.to_string() == cut.user_channel_id) else { return };
+                let (target, backing, _) = self.rig.saved(chan.uid);
+                let released = self.rig.mgr.db.released_top_up_sats(&[cut.user_channel_id.as_str(), chan.id]).unwrap();
+                // What the same arithmetic gives back from the node's figure for the balance; it is worth a cent or more, or the refusal would have been that it is not.
+                let (sats, _) = cut_give_back(cut, channel_peer_balances(&chan.listed()).1.saturating_sub(released), backing, target, price);
+                tally.refused_for_a_short_listing += 1;
+                tally.refused_before_a_splice_locked += usize::from(chan.splice.is_some());
+                tally.refused_above_the_balance_to_come += usize::from(chan.splice.is_some() && backing + sats > chan.user_sats_to_come());
+            }
+
+            /// Near its end every sequence comes under the reserve: the user spends all the node lets them, two ticks cut the stable part of it, the LSP splices sats in, and an operator answers every open cut "not a spend".
+            async fn end_under_the_reserve(&mut self, tally: &mut Tally) {
+                // No top-up is left on its way and no splice waits, and the node reports balances, so that the ticks can tell the spends.
+                while self.one_top_up_outcome().await {}
+                while self.rig.chans.iter().any(|chan| chan.splice.is_some()) {
+                    self.a_splice_locks().await;
+                }
+                self.rig.fake.balances_fail.store(false, Ordering::SeqCst);
+                for index in 0..self.rig.chans.len() {
+                    let (uid, spendable) = (self.rig.chans[index].uid, self.rig.chans[index].spendable_sats());
+                    self.rig.spend(uid, spendable, false).await;
+                }
+                self.rig.ticks(2).await;
+                for index in 0..self.rig.chans.len() {
+                    let uid = self.rig.chans[index].uid;
+                    let (sats, funding) = (self.rng.between(1_000_000, 5_000_000), format!("{}:{}", self.rng.hex_id(), self.rng.below(2)));
+                    self.rig.lsp_splices_in(uid, sats, funding).await;
+                    for cut in self.rig.cuts().into_iter().filter(|cut| cut.user_channel_id == uid.to_string()) {
+                        self.review_cut(cut, CutChoice::NotASpend, tally).await;
+                    }
+                }
+            }
+
+            /// Counts a give-back refused because the node listed no inbound capacity, when its figure for the balance would have covered one.
+            fn note_a_hidden_reserve(&self, cut: &OpenStableCut, price: f64, tally: &mut Tally) {
+                let Some(chan) = self.rig.chans.iter().find(|chan| chan.uid.to_string() == cut.user_channel_id) else { return };
+                if chan.listed().inbound_capacity_msat > 0 {
+                    return;
+                }
+                let (target, backing, _) = self.rig.saved(chan.uid);
+                let released = self.rig.mgr.db.released_top_up_sats(&[cut.user_channel_id.as_str(), chan.id]).unwrap();
+                // What the same arithmetic gives back from the reserve, the node's only figure for a balance at or under it: a give-back only if it is worth one cent or more.
+                let (sats, usd) = cut_give_back(cut, chan.reserve_sats.saturating_sub(released), backing, target, price);
+                let given = stable_channels::stable::at_least_one_cent(usd);
+                tally.refused_for_a_hidden_reserve += usize::from(given);
+                tally.refused_above_the_real_balance += usize::from(given && backing + sats > chan.user_sats());
+            }
+
+            /// An operator edits the channel: a new target, no target, or only a note.
+            async fn edit(&mut self) {
+                let Some(index) = self.pick_channel() else { return };
+                let chan = self.rig.chans[index].clone();
+                let target = match self.rng.below(4) {
+                    0 => None,
+                    1 => Some(0.0),
+                    _ => Some((chan.user_sats() as f64 / SATS * self.rig.price * self.rng.between(10, 100) as f64).floor() / 100.0),
+                };
+                let note = target.is_none().then(|| format!("note {}", self.rng.below(1_000)));
+                self.rig.mgr.edit_stable_channel(chan.id, target, note, &self.rig.fake, self.rig.price).await;
+            }
+
+            /// The daemon restarts; an operator's call may reach it before its channels have loaded.
+            async fn restart(&mut self) {
+                self.rig.mgr = restarted(&self.rig.mgr);
+                let first_open = self.rig.cuts().first().map(|cut| cut.id);
+                if let Some(cut_id) = first_open.filter(|_| self.rng.chance(50)) {
+                    let before = self.rig.snapshot();
+                    let choice = if self.rng.chance(50) { CutChoice::NotASpend } else { CutChoice::Spend };
+                    assert_eq!(self.rig.review(cut_id, choice).await.refusal, Some(CutRefusal::Loading), "seed {}", self.seed);
+                    assert_eq!(self.rig.snapshot(), before, "seed {}: a review before the channels loaded changed something", self.seed);
+                }
+                self.rig.mgr.reconcile_unless_hydrated(&self.rig.fake, self.rig.price).await;
+            }
+
+            /// The peer's second channel opens, once; later one of the two may close.
+            async fn open_or_close_a_channel(&mut self) {
+                if !self.second_channel_seen {
+                    return self.open_second_channel().await;
+                }
+                if self.rig.chans.len() < 2 || self.rng.chance(50) {
+                    return;
+                }
+                let closed = self.rig.chans.remove(self.rng.below(2) as usize);
+                self.rig.show();
+                self.unreported.retain(|(uid, _)| *uid != closed.uid);
+                self.rig.mgr.handle_channel_closed(closed.id.to_owned(), closed.uid.to_string(), None, None, 0, None);
+            }
+
+            /// An operator reviews a cut: an open one, or a replay of a closed one, or an id that is no cut.
+            async fn review(&mut self, tally: &mut Tally) {
+                let seed = self.seed;
+                let open = self.rig.cuts();
+                let choice = if self.rng.chance(65) { CutChoice::NotASpend } else { CutChoice::Spend };
+                if open.is_empty() || self.rng.chance(15) {
+                    let closed: Vec<i64> = self.reviewed.iter().copied().collect();
+                    let cut_id = if closed.is_empty() || self.rng.chance(20) { 7_000_000 + self.rng.below(1_000) as i64 } else { closed[self.rng.below(closed.len() as u64) as usize] };
+                    let before = self.rig.snapshot();
+                    assert_eq!(self.rig.review(cut_id, choice).await.refusal, Some(CutRefusal::NotOpen), "seed {seed}: cut {cut_id} was reviewed again");
+                    assert_eq!(self.rig.snapshot(), before, "seed {seed}: a replayed review of {cut_id} changed something");
+                    tally.replays += 1;
+                    return;
+                }
+                // Mostly a cut of a channel that is still open; the others can only ever be refused.
+                let live: Vec<&OpenStableCut> = open.iter().filter(|cut| self.rig.chans.iter().any(|chan| chan.uid.to_string() == cut.user_channel_id)).collect();
+                let cut = if live.is_empty() || self.rng.chance(10) { open[self.rng.below(open.len() as u64) as usize].clone() } else { live[self.rng.below(live.len() as u64) as usize].clone() };
+                self.review_cut(cut, choice, tally).await;
+            }
+
+            /// One answer to an open cut, held against what the list says it will do and against the channel as it really is.
+            async fn review_cut(&mut self, cut: OpenStableCut, choice: CutChoice, tally: &mut Tally) {
+                let seed = self.seed;
+                let context = format!("seed {seed}, cut {} on {}, {choice:?}", cut.id, cut.channel_id);
+                // Now and then a few sats have just reached the user: on a balance with nothing outside the stable part they are worth under one cent.
+                let few_sats = self.rng.between(1, 8);
+                if self.rng.chance(12) {
+                    if let Some(chan) = self.rig.chans.iter_mut().find(|chan| chan.uid.to_string() == cut.user_channel_id && chan.lsp_msat() >= few_sats * 1000) {
+                        chan.user_msat += few_sats * 1000;
+                        self.rig.show();
+                    }
+                }
+                // By the time an operator reviews, the node mostly lists the payments still in flight on the channel.
+                if self.rng.chance(60) {
+                    if let Some(chan) = self.rig.chans.iter_mut().find(|chan| chan.uid.to_string() == cut.user_channel_id) {
+                        chan.held.iter_mut().for_each(|held| held.1 = true);
+                        self.rig.show();
+                    }
+                }
+                // The price has often moved since the last tick, so a top-up may be due as the review is made.
+                if self.rng.chance(60) {
+                    self.move_price();
+                }
+                // Now and then the node cannot be asked while the operator's call is handled, or no fresh price is at hand.
+                self.rig.fake.list_channels_fails.store(self.rng.chance(4), Ordering::SeqCst);
+                let price = self.rig.price;
+                if self.rng.chance(3) {
+                    self.rig.price = 0.0;
+                }
+                let entry = self.rig.listed_cuts().await.into_iter().find(|entry| entry.cut.id == cut.id);
+                // The list says what each answer would do, and the review must do just that.
+                let expected = match &entry {
+                    None => Err(CutRefusal::ChannelClosed),
+                    Some(entry) => match (entry.blocked, choice, entry.give_back_refusal) {
+                        (Some(refusal), _, _) | (None, CutChoice::NotASpend, Some(refusal)) => Err(refusal),
+                        (None, CutChoice::NotASpend, None) => Ok((entry.give_back_sats, entry.give_back_usd)),
+                        (None, CutChoice::Spend, _) => Ok((0, 0.0)),
+                    },
+                };
+                let before = self.rig.snapshot();
+                let pays_before = if expected.is_ok() && choice == CutChoice::NotASpend { Some(self.rig.next_tick_pays().await) } else { None };
+                // Now and then the feed's price at the start of a give-back is not the one it has once the node has answered; the list above is priced at the later one.
+                let early = (choice == CutChoice::NotASpend && self.rng.chance(30)).then(|| price * (0.9 + self.rng.below(200) as f64 / 1000.0));
+                let outcome = match early {
+                    Some(early) => self.rig.review_as_the_price_changes(cut.id, choice, early).await,
+                    None => self.rig.review(cut.id, choice).await,
+                };
+                self.rig.fake.list_channels_fails.store(false, Ordering::SeqCst);
+                self.rig.price = price;
+                let after = self.rig.snapshot();
+                let sends = |lines: &[String]| lines.iter().find(|line| line.starts_with("sends ")).cloned();
+                assert_eq!(sends(&after), sends(&before), "{context}: the review sent something");
+                let (sats, usd) = match expected {
+                    Err(refusal) => {
+                        assert_eq!(outcome.refusal, Some(refusal), "{context}: {}", outcome.status);
+                        assert_eq!(after, before, "{context}: a refused review changed something");
+                        *tally.refused.entry(format!("{refusal:?}")).or_default() += 1;
+                        tally.refused_under_one_cent += usize::from(refusal == CutRefusal::NotCovered && self.sats_on_hand_for(&cut, price) > 0);
+                        if choice == CutChoice::NotASpend && refusal == CutRefusal::ReserveHidden {
+                            self.note_a_hidden_reserve(&cut, price, tally);
+                        }
+                        if choice == CutChoice::NotASpend && refusal == CutRefusal::SpliceSuspected {
+                            self.note_a_short_listing(&cut, price, tally);
+                        }
+                        return;
+                    }
+                    Ok(given) => given,
+                };
+                assert!(outcome.ok(), "{context}: the list offered this and the review refused it: {}", outcome.status);
+                assert_eq!((outcome.given_back_sats, outcome.given_back_usd), (sats, usd), "{context}");
+                assert!(self.reviewed.insert(cut.id), "{context}: reviewed twice");
+                let uid = parse_user_channel_id(&cut.user_channel_id).unwrap();
+                // The sats really in the user's balance that are still there once a splice has locked, not the node's figure for them, which stands above them while its reserve hides them or a splice out is not locked.
+                let chan = self.rig.chans.iter().find(|chan| chan.uid == uid).expect("a reviewed cut's channel is open").clone();
+                let real_sats = chan.user_sats_to_come();
+                let (target, backing, native) = self.rig.saved(uid);
+                assert_eq!(self.rig.in_memory(uid), (target, backing), "{context}: the manager and the saved row disagree");
+                assert_eq!((outcome.new_expected_usd, outcome.new_backing_sats), (target, backing), "{context}");
+                assert!(sats <= cut.sats_deducted && usd <= cut.usd_deducted, "{context}: gave back {sats} sats and ${usd} of a cut of {} sats and ${}", cut.sats_deducted, cut.usd_deducted);
+                assert!(!self.rig.cuts().iter().any(|open| open.id == cut.id), "{context}: still open");
+                if choice == CutChoice::Spend {
+                    let mut after = after;
+                    after.retain(|line| !line.ends_with(" STABLE_CUT_REVIEWED") || before.contains(line));
+                    assert_eq!(after, before, "{context}: confirming moved something");
+                    tally.confirmed += 1;
+                    return;
+                }
+                assert!(sats > 0, "{context}: a give-back of nothing was stored");
+                assert!(backing <= real_sats, "{context}: backing {backing} is above the {real_sats} sats the user really holds");
+                let to_book = self.rig.claimed_and_not_booked(uid);
+                assert!(backing + to_book <= real_sats, "{context}: once the {to_book} sats of a claimed top-up are booked, backing {backing} passes the {real_sats} sats the user really holds");
+                assert_eq!(native, real_sats - backing, "{context}");
+                assert!(self.rig.mgr.startup_sync_pending.contains(&uid), "{context}: no SYNC is queued");
+                let pays_before = pays_before.expect("read before a give-back");
+                let pays_after = self.rig.next_tick_pays().await;
+                assert_pays_no_more(&pays_before, &pays_after, &context);
+                tally.top_ups_due_before += pays_before.0.len();
+                tally.wakes_due_before += pays_before.1;
+                tally.top_ups_compared += pays_after.0.len();
+                tally.given_back += 1;
+                tally.given_back_with_payments_in_flight += usize::from(chan.held.iter().any(|held| held.1) || !chan.paying.is_empty());
+                tally.given_back_before_a_splice_locked += usize::from(chan.splice.is_some());
+                tally.given_back_as_the_price_changed += usize::from(early.is_some());
+                tally.given_back_in_part += usize::from(sats < cut.sats_deducted);
+            }
+        }
+
+        /// Runs one seeded sequence, checking every review as it is made and the whole ledger after every step.
+        async fn review_sequence(seed: u64, steps: usize, tally: &mut Tally) {
+            let mut sequence = Sequence::start(seed).await;
+            for _ in 0..steps {
+                sequence.step(tally).await;
+                sequence.rig.check_reviews(&sequence.reviewed);
+            }
+            sequence.end_under_the_reserve(tally).await;
+            sequence.rig.check_reviews(&sequence.reviewed);
+            sequence.end_with_a_splice_out(tally).await;
+            sequence.rig.check_reviews(&sequence.reviewed);
+            let rows = sequence.rig.details("BACKSTOP_STABLE_DEDUCTED");
+            for row in &rows {
+                // Every cut has its row; only one that took a cent or more is marked for review.
+                let under_one_cent = row["usd_deducted"].as_f64().unwrap() < 0.01;
+                assert_eq!(row["reviewable"].as_bool(), Some(!under_one_cent), "seed {seed}: {row}");
+                tally.cuts_under_one_cent += usize::from(under_one_cent);
+            }
+            tally.cuts += rows.len();
+        }
+
+        const SEQUENCE_STEPS: usize = 150;
+        const SEQUENCES: u64 = 80;
+        const FIRST_SEED: u64 = 0x5C_C075_2026;
+
+        // More sequences with SC_CUT_REVIEW_SEQUENCES, from another seed with SC_CUT_REVIEW_SEED; a failure names the seed of its sequence.
+        #[tokio::test]
+        async fn reviews_at_random_points_keep_every_cut_reviewed_once_bounded_covered_and_free_for_the_lsp() {
+            let _guard = guard();
+            let number = |name: &str, default: u64| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default);
+            let (sequences, first_seed) = (number("SC_CUT_REVIEW_SEQUENCES", SEQUENCES), number("SC_CUT_REVIEW_SEED", FIRST_SEED));
+            let started = std::time::Instant::now();
+            let mut tally = Tally::default();
+            for seed in first_seed..first_seed + sequences {
+                review_sequence(seed, SEQUENCE_STEPS, &mut tally).await;
+            }
+            eprintln!(
+                "cut review: {sequences} sequences of {SEQUENCE_STEPS} steps from seed {first_seed} in {:?}: {} steps, {} cuts, {} given back ({} in part), {} confirmed, {} replays, refused {:?}, {} of {} trades accepted, top-ups due before a give-back {} and after {}, wakes due before {}, {} given back as the price changed, {} cuts under one cent, {} give-backs refused under one cent, {} give-backs refused for a hidden reserve ({} of them above the real balance), {} refused for a short listing ({} before a splice locked, {} of them above the balance to come), {} given back with payments in flight and {} before a splice locked",
+                started.elapsed(), tally.steps, tally.cuts, tally.given_back, tally.given_back_in_part, tally.confirmed, tally.replays, tally.refused, tally.trades_accepted, tally.trades,
+                tally.top_ups_due_before, tally.top_ups_compared, tally.wakes_due_before, tally.given_back_as_the_price_changed, tally.cuts_under_one_cent, tally.refused_under_one_cent,
+                tally.refused_for_a_hidden_reserve, tally.refused_above_the_real_balance,
+                tally.refused_for_a_short_listing, tally.refused_before_a_splice_locked, tally.refused_above_the_balance_to_come, tally.given_back_with_payments_in_flight, tally.given_back_before_a_splice_locked,
+            );
+            // A batch that never cut, gave back, confirmed, refused or replayed proved nothing.
+            assert!(tally.cuts > 0 && tally.given_back > 0 && tally.given_back_in_part > 0 && tally.confirmed > 0 && tally.replays > 0 && tally.refused.len() >= 5, "{tally:?}");
+            assert!(tally.trades_accepted > 0 && tally.top_ups_compared > 0 && tally.refused.contains_key("TopUpPending") && tally.given_back_as_the_price_changed > 0, "{tally:?}");
+            assert!(tally.cuts_under_one_cent > 0 && tally.refused_under_one_cent > 0, "{tally:?}");
+            // Nor did one that never refused a give-back the node's reserve figure would have carried above the user's real balance.
+            assert!(tally.refused_above_the_real_balance > 0, "{tally:?}");
+            // Nor one that never refused for a hidden balance or a short listing by those names, never refused a give-back above what a splice out leaves the user, or never gave back beside a payment in flight.
+            assert!(tally.refused.contains_key("ReserveHidden") && tally.refused.contains_key("SpliceSuspected"), "{tally:?}");
+            assert!(tally.refused_above_the_balance_to_come > 0 && tally.given_back_with_payments_in_flight > 0, "{tally:?}");
         }
     }
 }

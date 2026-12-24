@@ -177,9 +177,12 @@ pub struct Ctx<'a> {
 	pub aliases: &'a HashMap<String, Option<String>>,
 }
 
+/// How a daemon with token logins refuses a route it does not have: its session check answers before routing can say 404.
+const ROUTE_NOT_OPEN: &str = "this route is not open to GUI sessions";
+
 /// The daemon (or the nginx in front of it) does not know the request: an older deployment.
 pub fn needs_newer_daemon(error: &str) -> bool {
-	error.contains("identifier is required") || error.contains("HTTP 404")
+	error.contains("identifier is required") || error.contains("HTTP 404") || error.contains(ROUTE_NOT_OPEN)
 }
 
 impl Ctx<'_> {
@@ -821,6 +824,28 @@ mod tests {
 	}
 
 	#[test]
+	fn a_top_up_whose_record_cannot_be_read_is_a_danger_until_it_has_an_outcome() {
+		let channels = ListChannelsResponse { channels: vec![channel("a", "02aa")] };
+		// A record damaged by hand or by storage may have no row for its send, so the alarm stands alone.
+		let mut events = vec![ev(1, "STABILITY_TOP_UP_READ_FAILED", "a", 200_000, serde_json::json!({"payment_id": "p1"}))];
+		let aliases: HashMap<String, Option<String>> = [("02aa".to_string(), Some("Alice".to_string()))].into();
+		let feed = feed(&events);
+		let c = ctx(Some(&channels), Some(&feed), &aliases);
+		let items = feed_attention(&c, None, &fmt);
+		assert_eq!(items.len(), 1);
+		assert_eq!(items[0].title, "Stability payment to Alice needs a look");
+		assert_eq!(items[0].severity, Severity::Danger);
+		assert!(items[0].detail.contains("its record cannot be read") && items[0].detail.contains("repaired in the database"), "{}", items[0].detail);
+		assert_eq!(items[0].target, Target::Channel("a".into()));
+
+		// Once the record is repaired the node's outcome is booked, which ends it.
+		events.push(ev(2, "STABILITY_PAYMENT_SETTLED", "a", 100, serde_json::json!({"direction": "outbound", "amount_msat": 20_000, "payment_id": "p1"})));
+		let feed = self::feed(&events);
+		let c = ctx(Some(&channels), Some(&feed), &aliases);
+		assert!(feed_attention(&c, None, &fmt).is_empty());
+	}
+
+	#[test]
 	fn a_top_up_the_node_cannot_report_on_is_a_danger_until_it_is_released() {
 		let channels = ListChannelsResponse { channels: vec![channel("a", "02aa")] };
 		let mut events = vec![
@@ -895,6 +920,10 @@ mod tests {
 	fn an_old_daemon_is_recognised_by_its_refusal_or_a_missing_route() {
 		assert!(needs_newer_daemon("Error: [InvalidRequestError]: An exact ledger identifier is required"));
 		assert!(needs_newer_daemon("Error: [InternalError]: HTTP 404 Not Found"), "an empty 404 body carries its status");
+		assert!(needs_newer_daemon("Error: [AuthError]: this route is not open to GUI sessions"), "a daemon with token logins refuses a route it lacks before routing");
+		assert!(!needs_newer_daemon("Error: [AuthError]: this token lacks channels:read"), "a missing permission is the token's, not an older daemon");
+		assert!(!needs_newer_daemon("Error: [AuthError]: token revoked or expired"));
+		assert!(!needs_newer_daemon("Error: [InternalServerError]: DB read failed: disk I/O error"));
 		assert!(!needs_newer_daemon("HTTP request failed: connection reset"));
 		assert!(!needs_newer_daemon("Error: [InvalidRequestError]: unknown channel 4041"), "a 404 inside other text is not a missing route");
 	}

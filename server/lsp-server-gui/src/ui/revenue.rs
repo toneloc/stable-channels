@@ -280,7 +280,7 @@ pub fn Revenue() -> Element {
 			}
 		}
 		if resp.partial {
-			div { class: "card inner small", style: "margin-bottom: 12px;", "Totals for this window miss older movements. The LSP keeps a year of routing fees, the newest 50,000 movements and a capped payment scan." }
+			div { class: "card inner small", style: "margin-bottom: 12px;", "Totals for this window miss older movements. The LSP keeps a year of routing fees and payments, its newest 100,000 payments, the newest 50,000 movements and a capped payment scan." }
 		}
 		div { class: "grid-4",
 			Stat { title: "Earned", value: ctx.fmt_msat(earned), sub: if jit_msat > 0 { "Trade, routing and JIT fees" } else { "Trade and routing fees" } }
@@ -475,6 +475,23 @@ mod tests {
 		];
 		assert_eq!(totals(&lines), (3_003_000, 787_010, 2_215_990));
 		assert_eq!(stability_net(&lines), -60_000_000);
+	}
+
+	#[test]
+	fn revenue_text_that_is_a_formula_is_exported_as_text() {
+		let item = RevenueItem {
+			occurred_at: -5,
+			category: "=1".into(),
+			direction: "+a".into(),
+			amount_msat: 7,
+			node_id: "-1+1".into(),
+			user_channel_id: "@a".into(),
+			payment_id: "=2".into(),
+			txid: "=3".into(),
+			refund_status: "=4".into(),
+			..Default::default()
+		};
+		assert_eq!(revenue_csv(&[item]).lines().nth(1).unwrap(), "-5,'=1,'+a,7,'-1+1,'@a,'=2,'=3,false,false,'=4", "a number keeps its sign");
 	}
 
 	#[test]

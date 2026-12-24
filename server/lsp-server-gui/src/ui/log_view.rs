@@ -32,6 +32,8 @@ fn update(ctx: AppCtx, kind: LogKind, f: impl FnOnce(&mut LogViewState)) {
 pub fn LogView(kind: LogKind, text: String) -> Element {
 	let ctx = use_context::<AppCtx>();
 	let s = state(ctx, kind);
+	// A line is one record on screen, in the filter and in a copy, so nothing in it may break the line or turn its text around.
+	let text = text.lines().map(crate::format::one_line).collect::<Vec<_>>().join("\n");
 	let display: String = if s.filter.is_empty() {
 		text.clone()
 	} else {

@@ -72,7 +72,7 @@ pub struct GetRevenueResponse {
 	pub next_cursor: ::core::option::Option<::prost::alloc::string::String>,
 	#[prost(int64, tag = "4")]
 	pub snapshot_at: i64,
-	/// Totals for this window miss older history: a capped payment scan, dropped items or pruned forwards.
+	/// Totals for this window miss older history: a capped payment scan, dropped items, or pruned forwards or payments.
 	#[prost(bool, tag = "5")]
 	pub partial: bool,
 	/// Categories the node cannot report; show them as not tracked rather than zero.

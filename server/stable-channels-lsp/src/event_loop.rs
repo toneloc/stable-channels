@@ -629,7 +629,7 @@ pub(crate) enum DispatchOutcome {
     NotMarked,
     /// A write for this event failed: reconcile from LDK Server's records before the next event, keeping the stream.
     Reconcile,
-    /// LDK Server didn't answer a read this event needs: handle it again after a pause, keeping the stream.
+    /// LDK Server didn't answer a read this event needs, or a trade's decision couldn't be saved: handle it again after a pause, keeping the stream.
     Retry,
     /// The daemon is stopping: the handler did not start and the row is not marked, so the restart handles it.
     Stopping,
@@ -1139,7 +1139,7 @@ async fn serve(
 /// Longest an event waits for LDK Server: as long as a wallet waits for a trade's result.
 const MAX_EVENT_RETRY: Duration = Duration::from_secs(stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS);
 
-/// Handle one saved event, received at `received_ms`, trying again while LDK Server doesn't answer for it; its row is marked started only while its handler can change something. False when a stop left it unhandled and unmarked; a handler that started always runs to its end.
+/// Handle one saved event, received at `received_ms`, trying again while LDK Server doesn't answer for it or a trade's decision can't be saved; its row is marked started only while its handler can change something. False when a stop left it unhandled and unmarked; a handler that started always runs to its end.
 #[allow(clippy::too_many_arguments)]
 async fn handle(
     id: i64,
@@ -3699,6 +3699,77 @@ mod tests {
         assert!(db.trade_decision_by_payment(&payment_id).unwrap().is_none());
     }
 
+    /// The failed saves of a trade's rejection among the captured records.
+    fn failed_rejection_saves(rows: &[(String, serde_json::Value)]) -> usize {
+        rows.iter().filter(|(name, data)| name == "DB_WRITE_FAILED" && data["op"] == "persist_trade_rejection").count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trade_request_whose_decision_cannot_be_saved_keeps_its_row_until_it_is_saved() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let (ldk, request, fee) = crate::stable_manager::tests::trade_request(&mut *manager.lock().await);
+        let refusing = crate::stable_manager::tests::refuse_trade_decisions(&*manager.lock().await);
+        let payment_id = "851f49b012ed7525a05760752e6fcb4dc4cdfcfdb18026f481237e475fe61a66";
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let inbox = Arc::new(Inbox::in_memory());
+        let id = save_only(&inbox, &paid_request(payment_id, &request, fee));
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let asks = Arc::new(AtomicUsize::new(0));
+        let (_reader, mut events, active) = buffer_events_with_health(CountingSource(receiver, Arc::clone(&asks)), Arc::clone(&inbox), LIMITS);
+        stable_channels::audit::enable_test_capture();
+        let started = tokio::time::Instant::now();
+        // The database takes writes again after 10 s; tries run at 0, 1, 3, 7 and 15 s.
+        let recover = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let row = inbox.oldest().unwrap().expect("the row is kept while the save fails");
+            assert_eq!((row.id, row.started), (id, false), "and unmarked between tries, so a crash replays it");
+            assert!(db.trade_decision_by_payment(payment_id).unwrap().is_none());
+            assert!(manager.try_lock().is_ok(), "the lock is free between tries, so the stability tick still runs");
+            crate::stable_manager::tests::accept_trade_decisions(&refusing);
+        };
+        let (handled, ()) = tokio::join!(serve_until_handled(&mut events, &active, &asks, 0, sender, &manager, &db, &ldk, &mut health), recover);
+        let waited = handled - started;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(waited >= Duration::from_secs(15) && waited < Duration::from_secs(16), "{waited:?}");
+        assert_eq!(failed_rejection_saves(&rows), 4, "each failed save is recorded");
+        assert!(!rows.iter().any(|(name, _)| name == "EVENT_RETRY_ABANDONED"), "{rows:?}");
+        assert_eq!(inbox.oldest().unwrap(), None, "the row is deleted once the decision is saved");
+        let saved: i64 = refusing.query_row("SELECT COUNT(*) FROM trade_decisions WHERE inbound_payment_id = ?1", [payment_id], |row| row.get(0)).unwrap();
+        assert_eq!(saved, 1, "decided once");
+        StableChannelManager::retry_pending_trade_responses(&db, &ldk).await;
+        assert_eq!(trade_responses(&ldk), 1, "and answered once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trade_request_whose_decision_can_never_be_saved_is_given_up_after_fifteen_minutes() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let (ldk, request, fee) = crate::stable_manager::tests::trade_request(&mut *manager.lock().await);
+        let _refusing = crate::stable_manager::tests::refuse_trade_decisions(&*manager.lock().await);
+        let payment_id = "a110d9cce38cfe3411f2c9c51d2c36e15f47c298def47dda794252304dfa6edc";
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        stable_channels::audit::enable_test_capture();
+        let envelope = paid_request(payment_id, &request, fee);
+        let inbox = Arc::new(Inbox::in_memory());
+        let id = save_only(&inbox, &envelope);
+        let started = tokio::time::Instant::now();
+        let moved_on = tokio::time::timeout(Duration::from_secs(3_600), handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health, never_stops()))
+            .await
+            .expect("handling gives up");
+        let waited = tokio::time::Instant::now() - started;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(moved_on, "the loop moves on to the next row");
+        assert!(waited >= MAX_EVENT_RETRY && waited < MAX_EVENT_RETRY + MAX_RETRY_WAIT, "{waited:?}");
+        let abandoned: Vec<_> = rows.iter().filter(|(name, _)| name == "EVENT_RETRY_ABANDONED").collect();
+        assert_eq!(abandoned.len(), 1);
+        assert_eq!(abandoned[0].1["payment_id"], payment_id);
+        assert!(failed_rejection_saves(&rows) > 1, "each failed save before it is recorded");
+        assert!(db.trade_decision_by_payment(payment_id).unwrap().is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn unsafe_settlement_outcomes_are_retried_in_place_backing_off_to_a_minute() {
         let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -4858,6 +4929,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_event_dispatched_after_the_stop_does_not_wait_for_the_lock() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (manager, db) = serving_fixture();
         let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
         let stop = Shutdown::default();

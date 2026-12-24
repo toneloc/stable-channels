@@ -194,6 +194,9 @@ fn has(events: &[ChannelLedgerEvent], names: &[&str]) -> bool {
 	events.iter().any(|e| names.contains(&e.event_type.as_str()))
 }
 
+/// The alarm of a top-up whose record the daemon cannot read.
+const TOP_UP_READ_FAILED: &str = "its record cannot be read, so nothing else is sent to this channel until the record is repaired in the database";
+
 /// What an operator should know about a top-up that raised an alarm, or None once its own flow shows the alarm no longer applies.
 pub fn top_up_alarm(events: &[ChannelLedgerEvent]) -> Option<&'static str> {
 	let settled = has(events, &["STABILITY_PAYMENT_SETTLED"]);
@@ -209,6 +212,8 @@ pub fn top_up_alarm(events: &[ChannelLedgerEvent]) -> Option<&'static str> {
 		Some("its outcome could not be checked before another event was handled, so verify this channel's books")
 	} else if !settled && has(events, &["STABILITY_TOP_UP_BOOKING_FAILED"]) {
 		Some("it was claimed but not booked, as the channel record was not found")
+	} else if !over && has(events, &["STABILITY_TOP_UP_READ_FAILED"]) {
+		Some(TOP_UP_READ_FAILED)
 	} else if !over && has(events, &["STABILITY_TOP_UP_DEFERRED_OUTCOME_UNKNOWN"]) {
 		Some("the node will not report what happened to it, so nothing is resent until an operator releases it")
 	} else if !over && has(events, &["STABILITY_TOP_UP_DEFERRED_STILL_PENDING"]) {
@@ -218,11 +223,12 @@ pub fn top_up_alarm(events: &[ChannelLedgerEvent]) -> Option<&'static str> {
 	}
 }
 
-/// Whether the top-up's alarm is one that waiting will not clear: the node will not report on it, it was claimed and could not be booked, or the node contradicted what was booked or released.
+/// Whether the top-up's alarm is one that waiting will not clear: the node will not report on it, it was claimed and could not be booked, its record cannot be read, or the node contradicted what was booked or released.
 pub fn top_up_alarm_is_urgent(events: &[ChannelLedgerEvent]) -> bool {
 	let settled = has(events, &["STABILITY_PAYMENT_SETTLED"]);
 	top_up_to_release(events).is_some()
 		|| (!settled && has(events, &["STABILITY_TOP_UP_BOOKING_FAILED"]))
+		|| top_up_alarm(events) == Some(TOP_UP_READ_FAILED)
 		|| has(events, &["STABILITY_TOP_UP_RELEASE_CONFLICT", "STABILITY_TOP_UP_FAILED_AFTER_BOOKING"])
 }
 
@@ -418,6 +424,7 @@ fn describe(events: &[ChannelLedgerEvent], channel: &str, amount: Option<u64>, t
 		"STABILITY_TOP_UP_DEFERRED_STILL_PENDING" => (EntryKind::Other, "Stability payment without an outcome for over an hour. Waiting, nothing resent".to_owned()),
 		"STABILITY_TOP_UP_BOOKING_FAILED" => (EntryKind::Other, "Claimed stability payment not booked: channel record not found".to_owned()),
 		"STABILITY_TOP_UP_LOOKUP_FAILED" => (EntryKind::Other, "Stability payment outcome could not be checked. Verify this channel's books".to_owned()),
+		"STABILITY_TOP_UP_READ_FAILED" => (EntryKind::Other, "Stability payment's record cannot be read. Nothing else is sent to this channel until it is repaired".to_owned()),
 		"SYNC_RETRY_EXHAUSTED" => (EntryKind::Sync, "Stopped retrying the balance sync".to_owned()),
 		"SYNC_RETRY_BLOCKED" => (EntryKind::Sync, "Balance sync blocked: the channel cannot carry it".to_owned()),
 		"BOOKED_BALANCE_ANCHORED" => (EntryKind::Other, "Books started".to_owned()),
@@ -447,6 +454,8 @@ fn describe(events: &[ChannelLedgerEvent], channel: &str, amount: Option<u64>, t
 		"BOOKED_BALANCE_RESTARTED" => (EntryKind::Other, "Books started again from the channel balance (logged only)".to_owned()),
 		"BOOKED_BALANCE_NOT_STARTED" => (EntryKind::Other, "Books not started".to_owned()),
 		"BOOKED_BALANCE_SKIPPED" => (EntryKind::Other, "Books change skipped".to_owned()),
+		// A give-back writes no accounting row, so this row is the one that shows the target change.
+		"STABLE_CUT_REVIEWED" => (EntryKind::Target, cut_review_words(detail(only))),
 		"CHANNEL_ACCOUNTING_STATE_COMMITTED"
 		| "STABLE_EDITED"
 		| "BACKSTOP_STABLE_DEDUCTED"
@@ -468,6 +477,26 @@ fn describe(events: &[ChannelLedgerEvent], channel: &str, amount: Option<u64>, t
 		},
 		_ => (EntryKind::Other, human_summary(only)),
 	}
+}
+
+/// What an operator's review of a balance-check cut did, the token that made it and why; it names only figures the row holds.
+fn cut_review_words(d: Value) -> String {
+	let who = d["reviewed_by"].as_str().filter(|id| !id.is_empty()).map(|id| format!(" (token {})", crate::format::truncate_id(id, 8, 4))).unwrap_or_default();
+	let amount = |sats: &str, dollars: &str| Some(format!("{} sats ({})", crate::format::format_sats(d[sats].as_u64()?), usd(d[dollars].as_f64()?)));
+	let cut = amount("cut_sats_deducted", "cut_usd_deducted").map(|cut| format!(" of {cut}")).unwrap_or_default();
+	let what = match d["choice"].as_str() {
+		Some("not_a_spend") => {
+			let back = amount("given_back_sats", "given_back_usd").map(|back| format!(" {back} of")).unwrap_or_default();
+			let target = d["old_expected_usd"].as_f64().zip(d["new_expected_usd"].as_f64()).map(|(old, new)| format!(". Target raised from {} to {}", usd(old), usd(new)));
+			let backing = d["old_backing_sats"].as_u64().zip(d["new_backing_sats"].as_u64()).filter(|_| target.is_some());
+			let backing = backing.map(|(old, new)| format!(", backing from {} to {} sats", crate::format::format_sats(old), crate::format::format_sats(new)));
+			format!("Operator{who} gave back{back} a balance-check cut{cut}{}{}", target.unwrap_or_default(), backing.unwrap_or_default())
+		},
+		Some("spend") => format!("Operator{who} confirmed a balance-check cut{cut} as the user's spend. Nothing moved"),
+		_ => format!("Operator{who} reviewed a balance-check cut{cut}"),
+	};
+	let why = d["reason"].as_str().map(str::trim).filter(|reason| !reason.is_empty()).map(|reason| format!(". Reason: {reason}")).unwrap_or_default();
+	format!("{what}{why}")
 }
 
 /// Calendar day in UTC, used as the timeline's section heading.
@@ -592,6 +621,72 @@ mod tests {
 	}
 
 	#[test]
+	fn a_balance_check_cut_reads_the_same_with_the_price_its_row_stores() {
+		// The row as the daemon fills it: the cut took 100,000 sats ($100) at $100,000 and left $900 on 900,000 sats.
+		let detail = serde_json::json!({
+			"channel_id": "5d0c3e7a91b2f46c8e1a37d905bf62c4a8e3d17f6b09c25e4f8a1d3c7b6e9052", "user_channel_id": "7",
+			"their_sats": 880_000, "received_msat": 0, "usd_deducted": 100.0, "sats_deducted": 100_000, "reviewable": true,
+			"btc_price": 100_000.0, "new_expected_usd": 900.0, "new_backing_sats": 900_000,
+		});
+		let cut = build_entries(&[ev(1, "BACKSTOP_STABLE_DEDUCTED", detail, &[("user_channel_id", "7")])], "7").remove(0);
+		// The price is the cut's own; the row names no amount, so none is priced with it.
+		assert_eq!(
+			(cut.summary.as_str(), cut.kind, cut.btc_price, cut.amount_msat, cut.target_after),
+			("Balance fell below the stable target: target lowered to $900.00", EntryKind::Target, Some(100_000.0), None, Some(900.0))
+		);
+	}
+
+	/// The row a review of cut 4117 writes on a channel the cut left at $900 on 900,000 sats, as the daemon fills it.
+	fn cut_review(choice: &str, given_back: (u64, f64), after: (f64, u64), reason: &str) -> serde_json::Value {
+		serde_json::json!({
+			"cut_id": 4_117, "choice": choice, "reviewed_by": "51eec0de00010203040506070809beef", "reason": reason,
+			"channel_id": "5d0c3e7a91b2f46c8e1a37d905bf62c4a8e3d17f6b09c25e4f8a1d3c7b6e9052", "user_channel_id": "7",
+			"cut_sats_deducted": 100_000, "cut_usd_deducted": 100.0,
+			"given_back_sats": given_back.0, "given_back_usd": given_back.1, "btc_price": 125_000.0, "live_sats": 1_000_000,
+			"old_expected_usd": 900.0, "old_backing_sats": 900_000, "old_native_sats": 100_000,
+			"new_expected_usd": after.0, "new_backing_sats": after.1, "new_native_sats": 1_000_000 - after.1,
+		})
+	}
+
+	#[test]
+	fn a_cut_review_reads_who_chose_what_and_what_moved() {
+		let cut = ev(1, "BACKSTOP_STABLE_DEDUCTED", serde_json::json!({"new_expected_usd": 900.0, "new_backing_sats": 900_000, "reviewable": true}), &[("user_channel_id", "7")]);
+		let story = |review: serde_json::Value| build_entries(&[cut.clone(), ev(2, "STABLE_CUT_REVIEWED", review, &[("user_channel_id", "7")])], "7");
+		// A give-back writes no accounting row, so its own row carries the target change into the history.
+		let given_back = story(cut_review("not_a_spend", (80_000, 100.0), (1_000.0, 980_000), "the payment failed back"));
+		assert_eq!(given_back.len(), 2);
+		assert_eq!(
+			given_back[1].summary,
+			"Operator (token 51eec0de..beef) gave back 80,000 sats ($100.00) of a balance-check cut of 100,000 sats ($100.00). Target raised from $900.00 to $1,000.00, backing from 900,000 to 980,000 sats. Reason: the payment failed back"
+		);
+		assert_eq!((given_back[1].kind, given_back[1].target_after, given_back[1].target_changed), (EntryKind::Target, Some(1_000.0), true));
+		// A confirmed cut moved nothing, and says so.
+		let confirmed = story(cut_review("spend", (0, 0.0), (900.0, 900_000), "  the user confirmed it "));
+		assert_eq!(
+			confirmed[1].summary,
+			"Operator (token 51eec0de..beef) confirmed a balance-check cut of 100,000 sats ($100.00) as the user's spend. Nothing moved. Reason: the user confirmed it"
+		);
+		assert_eq!((confirmed[1].kind, confirmed[1].target_after, confirmed[1].target_changed), (EntryKind::Target, Some(900.0), false));
+		// No reason given, none shown.
+		let silent = story(cut_review("spend", (0, 0.0), (900.0, 900_000), ""));
+		assert_eq!(silent[1].summary, "Operator (token 51eec0de..beef) confirmed a balance-check cut of 100,000 sats ($100.00) as the user's spend. Nothing moved");
+		assert!(!is_routine(&given_back[1]) && !is_routine(&confirmed[1]), "a review stays in the activity feed");
+	}
+
+	#[test]
+	fn a_cut_review_claims_only_the_figures_its_row_holds_and_each_review_keeps_its_own_entry() {
+		let summary = |detail: serde_json::Value| build_entries(&[ev(1, "STABLE_CUT_REVIEWED", detail, &[("user_channel_id", "7")])], "7").remove(0).summary;
+		assert_eq!(summary(serde_json::json!({ "choice": "not_a_spend" })), "Operator gave back a balance-check cut");
+		assert_eq!(summary(serde_json::json!({ "choice": "spend", "reviewed_by": "" })), "Operator confirmed a balance-check cut as the user's spend. Nothing moved");
+		assert_eq!(summary(serde_json::json!({ "choice": "later", "cut_sats_deducted": 100_000, "cut_usd_deducted": 100.0 })), "Operator reviewed a balance-check cut of 100,000 sats ($100.00)");
+		assert_eq!(summary(serde_json::json!({})), "Operator reviewed a balance-check cut");
+		// Two cuts confirmed one after the other stay two entries.
+		let confirm = |id: i64| ev(id, "STABLE_CUT_REVIEWED", cut_review("spend", (0, 0.0), (900.0, 900_000), ""), &[("user_channel_id", "7")]);
+		let both = build_entries(&[confirm(1), confirm(2)], "7");
+		assert_eq!((both.len(), both[0].repeats, both[1].repeats), (2, 1, 1));
+	}
+
+	#[test]
 	fn repeated_peer_states_collapse() {
 		let entries = build_entries(&[
 			ev(1, "PEER_CONNECTED", serde_json::json!({}), &[]),
@@ -680,6 +775,7 @@ mod tests {
 			("STABILITY_TOP_UP_DEFERRED_STILL_PENDING", "it has had no outcome for over an hour, so it waits and nothing is resent"),
 			("STABILITY_TOP_UP_DEFERRED_OUTCOME_UNKNOWN", "the node will not report what happened to it, so nothing is resent until an operator releases it"),
 			("STABILITY_TOP_UP_BOOKING_FAILED", "it was claimed but not booked, as the channel record was not found"),
+			("STABILITY_TOP_UP_READ_FAILED", "its record cannot be read, so nothing else is sent to this channel until the record is repaired in the database"),
 			("STABILITY_TOP_UP_LOOKUP_FAILED", "verify this channel's books"),
 		] {
 			assert!(flow(alarm, false).ends_with(text), "{alarm}: {}", flow(alarm, false));
@@ -687,6 +783,7 @@ mod tests {
 		// A settled payment clears the waiting and booking alarms, but not an event handled without knowing its outcome.
 		assert_eq!(flow("STABILITY_TOP_UP_DEFERRED_STILL_PENDING", true), "LSP paid 520 sats to keep the peg");
 		assert_eq!(flow("STABILITY_TOP_UP_BOOKING_FAILED", true), "LSP paid 520 sats to keep the peg");
+		assert_eq!(flow("STABILITY_TOP_UP_READ_FAILED", true), "LSP paid 520 sats to keep the peg");
 		assert!(flow("STABILITY_TOP_UP_LOOKUP_FAILED", true).ends_with("verify this channel's books"));
 		// A top-up booked the old way whose failure was recovered from the node has only its rollback row to end the flow.
 		for rollback in ["STABILITY_PAYMENT_ROLLED_BACK", "STABILITY_PAYMENT_ROLLBACK_SKIPPED"] {
@@ -712,6 +809,12 @@ mod tests {
 		let unbooked = [sent.clone(), alarm(2, "STABILITY_TOP_UP_BOOKING_FAILED")];
 		assert!(top_up_alarm_is_urgent(&unbooked) && top_up_to_release(&unbooked).is_none());
 		assert!(!top_up_alarm_is_urgent(&[sent.clone(), alarm(2, "STABILITY_TOP_UP_BOOKING_FAILED"), alarm(3, "STABILITY_PAYMENT_SETTLED")]), "booked after all");
+		// A payment whose record cannot be read is stuck until that record is repaired, which no release can do.
+		let unreadable = [sent.clone(), alarm(2, "STABILITY_TOP_UP_READ_FAILED")];
+		assert!(top_up_alarm_is_urgent(&unreadable) && top_up_to_release(&unreadable).is_none());
+		for outcome in ["STABILITY_PAYMENT_SETTLED", "STABILITY_PAYMENT_FAILED"] {
+			assert!(!top_up_alarm_is_urgent(&[sent.clone(), alarm(2, "STABILITY_TOP_UP_READ_FAILED"), alarm(3, outcome)]), "{outcome}: repaired, and the node's outcome booked");
+		}
 		// A payment that is merely unclaimed is the node's to settle.
 		let unclaimed = [sent.clone(), alarm(2, "STABILITY_TOP_UP_DEFERRED_STILL_PENDING")];
 		assert!(!top_up_alarm_is_urgent(&unclaimed) && top_up_to_release(&unclaimed).is_none());
