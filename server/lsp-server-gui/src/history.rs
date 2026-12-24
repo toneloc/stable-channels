@@ -194,6 +194,9 @@ fn has(events: &[ChannelLedgerEvent], names: &[&str]) -> bool {
 	events.iter().any(|e| names.contains(&e.event_type.as_str()))
 }
 
+/// The alarm of a top-up whose record the daemon cannot read.
+const TOP_UP_READ_FAILED: &str = "its record cannot be read, so nothing else is sent to this channel until the record is repaired in the database";
+
 /// What an operator should know about a top-up that raised an alarm, or None once its own flow shows the alarm no longer applies.
 pub fn top_up_alarm(events: &[ChannelLedgerEvent]) -> Option<&'static str> {
 	let settled = has(events, &["STABILITY_PAYMENT_SETTLED"]);
@@ -209,6 +212,8 @@ pub fn top_up_alarm(events: &[ChannelLedgerEvent]) -> Option<&'static str> {
 		Some("its outcome could not be checked before another event was handled, so verify this channel's books")
 	} else if !settled && has(events, &["STABILITY_TOP_UP_BOOKING_FAILED"]) {
 		Some("it was claimed but not booked, as the channel record was not found")
+	} else if !over && has(events, &["STABILITY_TOP_UP_READ_FAILED"]) {
+		Some(TOP_UP_READ_FAILED)
 	} else if !over && has(events, &["STABILITY_TOP_UP_DEFERRED_OUTCOME_UNKNOWN"]) {
 		Some("the node will not report what happened to it, so nothing is resent until an operator releases it")
 	} else if !over && has(events, &["STABILITY_TOP_UP_DEFERRED_STILL_PENDING"]) {
@@ -218,11 +223,12 @@ pub fn top_up_alarm(events: &[ChannelLedgerEvent]) -> Option<&'static str> {
 	}
 }
 
-/// Whether the top-up's alarm is one that waiting will not clear: the node will not report on it, it was claimed and could not be booked, or the node contradicted what was booked or released.
+/// Whether the top-up's alarm is one that waiting will not clear: the node will not report on it, it was claimed and could not be booked, its record cannot be read, or the node contradicted what was booked or released.
 pub fn top_up_alarm_is_urgent(events: &[ChannelLedgerEvent]) -> bool {
 	let settled = has(events, &["STABILITY_PAYMENT_SETTLED"]);
 	top_up_to_release(events).is_some()
 		|| (!settled && has(events, &["STABILITY_TOP_UP_BOOKING_FAILED"]))
+		|| top_up_alarm(events) == Some(TOP_UP_READ_FAILED)
 		|| has(events, &["STABILITY_TOP_UP_RELEASE_CONFLICT", "STABILITY_TOP_UP_FAILED_AFTER_BOOKING"])
 }
 
@@ -418,6 +424,7 @@ fn describe(events: &[ChannelLedgerEvent], channel: &str, amount: Option<u64>, t
 		"STABILITY_TOP_UP_DEFERRED_STILL_PENDING" => (EntryKind::Other, "Stability payment without an outcome for over an hour. Waiting, nothing resent".to_owned()),
 		"STABILITY_TOP_UP_BOOKING_FAILED" => (EntryKind::Other, "Claimed stability payment not booked: channel record not found".to_owned()),
 		"STABILITY_TOP_UP_LOOKUP_FAILED" => (EntryKind::Other, "Stability payment outcome could not be checked. Verify this channel's books".to_owned()),
+		"STABILITY_TOP_UP_READ_FAILED" => (EntryKind::Other, "Stability payment's record cannot be read. Nothing else is sent to this channel until it is repaired".to_owned()),
 		"SYNC_RETRY_EXHAUSTED" => (EntryKind::Sync, "Stopped retrying the balance sync".to_owned()),
 		"SYNC_RETRY_BLOCKED" => (EntryKind::Sync, "Balance sync blocked: the channel cannot carry it".to_owned()),
 		"BOOKED_BALANCE_ANCHORED" => (EntryKind::Other, "Books started".to_owned()),
@@ -768,6 +775,7 @@ mod tests {
 			("STABILITY_TOP_UP_DEFERRED_STILL_PENDING", "it has had no outcome for over an hour, so it waits and nothing is resent"),
 			("STABILITY_TOP_UP_DEFERRED_OUTCOME_UNKNOWN", "the node will not report what happened to it, so nothing is resent until an operator releases it"),
 			("STABILITY_TOP_UP_BOOKING_FAILED", "it was claimed but not booked, as the channel record was not found"),
+			("STABILITY_TOP_UP_READ_FAILED", "its record cannot be read, so nothing else is sent to this channel until the record is repaired in the database"),
 			("STABILITY_TOP_UP_LOOKUP_FAILED", "verify this channel's books"),
 		] {
 			assert!(flow(alarm, false).ends_with(text), "{alarm}: {}", flow(alarm, false));
@@ -775,6 +783,7 @@ mod tests {
 		// A settled payment clears the waiting and booking alarms, but not an event handled without knowing its outcome.
 		assert_eq!(flow("STABILITY_TOP_UP_DEFERRED_STILL_PENDING", true), "LSP paid 520 sats to keep the peg");
 		assert_eq!(flow("STABILITY_TOP_UP_BOOKING_FAILED", true), "LSP paid 520 sats to keep the peg");
+		assert_eq!(flow("STABILITY_TOP_UP_READ_FAILED", true), "LSP paid 520 sats to keep the peg");
 		assert!(flow("STABILITY_TOP_UP_LOOKUP_FAILED", true).ends_with("verify this channel's books"));
 		// A top-up booked the old way whose failure was recovered from the node has only its rollback row to end the flow.
 		for rollback in ["STABILITY_PAYMENT_ROLLED_BACK", "STABILITY_PAYMENT_ROLLBACK_SKIPPED"] {
@@ -800,6 +809,12 @@ mod tests {
 		let unbooked = [sent.clone(), alarm(2, "STABILITY_TOP_UP_BOOKING_FAILED")];
 		assert!(top_up_alarm_is_urgent(&unbooked) && top_up_to_release(&unbooked).is_none());
 		assert!(!top_up_alarm_is_urgent(&[sent.clone(), alarm(2, "STABILITY_TOP_UP_BOOKING_FAILED"), alarm(3, "STABILITY_PAYMENT_SETTLED")]), "booked after all");
+		// A payment whose record cannot be read is stuck until that record is repaired, which no release can do.
+		let unreadable = [sent.clone(), alarm(2, "STABILITY_TOP_UP_READ_FAILED")];
+		assert!(top_up_alarm_is_urgent(&unreadable) && top_up_to_release(&unreadable).is_none());
+		for outcome in ["STABILITY_PAYMENT_SETTLED", "STABILITY_PAYMENT_FAILED"] {
+			assert!(!top_up_alarm_is_urgent(&[sent.clone(), alarm(2, "STABILITY_TOP_UP_READ_FAILED"), alarm(3, outcome)]), "{outcome}: repaired, and the node's outcome booked");
+		}
 		// A payment that is merely unclaimed is the node's to settle.
 		let unclaimed = [sent.clone(), alarm(2, "STABILITY_TOP_UP_DEFERRED_STILL_PENDING")];
 		assert!(!top_up_alarm_is_urgent(&unclaimed) && top_up_to_release(&unclaimed).is_none());

@@ -593,7 +593,7 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(2), "the top-up in hand finished and no later round ran");
         assert_eq!(top_ups_sent(&ldk), 1);
         let books = stable_channels::db::Database::open(state.stable_manager.lock().await.data_dir()).unwrap();
-        assert_eq!(books.stability_top_ups_in_flight().unwrap().len(), 1, "booked as on its way");
+        assert_eq!(books.stability_top_ups_in_flight().unwrap().readable.len(), 1, "booked as on its way");
         timeout(Duration::from_secs(1), watch_wakes(state.clone(), plans)).await.expect("the wake watcher ends too");
     }
 
@@ -696,7 +696,7 @@ mod tests {
             // A $50 channel with a 12,500-sat top-up on its way, which the node now reports claimed.
             let (mgr, ldk, _push) = top_up_in_flight().await;
             let books = stable_channels::db::Database::open(mgr.data_dir()).unwrap();
-            let in_flight = books.stability_top_ups_in_flight().unwrap();
+            let in_flight = books.stability_top_ups_in_flight().unwrap().readable;
             assert_eq!(in_flight.len(), 1);
             *ldk.payments.lock().unwrap() = vec![Payment {
                 payment_id: in_flight[0].payment_id.clone(), amount_msat: Some(12_500_000), direction: 1, status: PaymentStatus::Succeeded as i32, ..Default::default()
@@ -712,7 +712,7 @@ mod tests {
             let feed = std::cell::Cell::new(80_000.0);
             regular_tick_behind_a_handler(&state, &ldk, || feed.get(), || feed.set(withdrawn)).await;
             let mgr = state.stable_manager.lock().await;
-            assert!(books.stability_top_ups_in_flight().unwrap().is_empty(), "the claimed top-up is booked without a price ({withdrawn})");
+            assert!(books.stability_top_ups_in_flight().unwrap().readable.is_empty(), "the claimed top-up is booked without a price ({withdrawn})");
             assert_eq!(saved_target_and_backing(&mgr, USER_CHANNEL_ID_DECIMAL), (50.0, 62_500));
             assert!(state.push_registrations.has_channel(&peer), "the peers are shared ({withdrawn})");
             assert!(!state.push.lock().await.stability_wake_due("peer"), "no wake is due after a tick without a plan ({withdrawn})");

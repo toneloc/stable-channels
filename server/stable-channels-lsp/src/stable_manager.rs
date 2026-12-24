@@ -170,7 +170,7 @@ fn books_db_failed(read: bool, op: &str, uid: u128, channel_id: &str, error: &ru
 }
 
 /// A node-wide read the books need that failed; the key changes once a day, so each read keeps one record a day, and the books skip what needed it.
-fn books_node_read_failed(op: &str, error: &rusqlite::Error) {
+fn books_node_read_failed(op: &str, error: &dyn std::fmt::Display) {
     tracing::warn!("[stable] books: {} failed: {}", op, error);
     let day = StableChannelManager::unix_time_secs() / STABILITY_TOP_UP_ALARM_REPEAT_SECS;
     stable_channels::audit::audit_event(
@@ -1628,6 +1628,58 @@ impl StableChannelManager {
         }
     }
 
+    /// The channels with a top-up on the way, a row that cannot be read counting for the channel it names; None when such a row names no channel, which leaves every channel in doubt.
+    fn channels_with_top_up_in_flight(top_ups: &stable_channels::db::TopUpsInFlight) -> Option<std::collections::HashSet<u128>> {
+        let mut channels: std::collections::HashSet<u128> = top_ups.readable.iter().filter_map(|top_up| parse_user_channel_id(&top_up.user_channel_id)).collect();
+        for row in &top_ups.unreadable {
+            channels.insert(parse_user_channel_id(&row.user_channel_id)?);
+        }
+        Some(channels)
+    }
+
+    /// The channels with a top-up on the way as stored now, for the books; None, recorded once a day, when the list cannot be read or a row that cannot be read names no channel.
+    fn channels_with_top_up_in_flight_for_books(&self) -> Option<std::collections::HashSet<u128>> {
+        let unread = match self.db.stability_top_ups_in_flight() {
+            Ok(top_ups) => match Self::channels_with_top_up_in_flight(&top_ups) {
+                Some(channels) => return Some(channels),
+                None => "a pending top-up row that cannot be read names no channel".to_owned(),
+            },
+            Err(e) => e.to_string(),
+        };
+        books_node_read_failed("stability_top_ups_in_flight", &unread);
+        None
+    }
+
+    /// The top-ups on the way cannot be told apart by channel, so until they can no top-up is sent or booked for any channel; recorded once per episode.
+    fn top_ups_unreadable(&mut self, error: &str) -> Option<std::collections::HashSet<u128>> {
+        tracing::error!("[stable] failed to list top-ups in flight: {}", error);
+        self.top_up_lookup_failed = true;
+        if !std::mem::replace(&mut self.top_ups_unreadable_reported, true) {
+            stable_channels::audit::audit_event(
+                "STABILITY_TOP_UP_LOOKUP_FAILED",
+                serde_json::json!({ "reason": "top_ups_unreadable", "error": error }),
+            );
+        }
+        None
+    }
+
+    /// Record that a pending top-up's row cannot be read, again each day it lasts: nothing books or releases it, and its channel gets no other top-up, until the row is repaired.
+    fn report_unreadable_top_up(&mut self, row: &stable_channels::db::UnreadableTopUp) {
+        // A row whose payment id cannot be read either is told apart by its channel.
+        let key = if row.payment_id.is_empty() { &row.user_channel_id } else { &row.payment_id };
+        if let Some(day) = self.top_up_alarm_due(key, "unreadable") {
+            tracing::error!("[stable] pending top-up {:?} on channel {} cannot be read", row.payment_id, row.user_channel_id);
+            stable_channels::audit::audit_event(
+                "STABILITY_TOP_UP_READ_FAILED",
+                serde_json::json!({
+                    "payment_id": row.payment_id,
+                    "user_channel_id": row.user_channel_id,
+                    "dedup_key": format!("lsp:stability-top-up-read-failed:{key}:{day}"),
+                }),
+            );
+        }
+    }
+
     /// Ask the node about every top-up still on the way and book the ones it reports claimed or failed. Returns the channels that still have one outstanding, or None when that cannot be established.
     pub(crate) async fn resolve_top_ups_in_flight(
         &mut self,
@@ -1636,24 +1688,25 @@ impl StableChannelManager {
         self.top_up_lookup_failed = false;
         self.top_ups_unresolved.clear();
         let top_ups = match self.db.stability_top_ups_in_flight() {
-            Ok(top_ups) => top_ups,
-            Err(error) => {
-                tracing::error!("[stable] failed to list top-ups in flight: {}", error);
-                self.top_up_lookup_failed = true;
-                if !std::mem::replace(&mut self.top_ups_unreadable_reported, true) {
-                    // Until the list can be read no top-up is sent or booked for any channel.
-                    stable_channels::audit::audit_event(
-                        "STABILITY_TOP_UP_LOOKUP_FAILED",
-                        serde_json::json!({ "reason": "top_ups_unreadable", "error": error.to_string() }),
-                    );
+            // A row that cannot be read and names no channel could be any channel's top-up, so it holds every channel as an unreadable list does.
+            Ok(top_ups) => match Self::channels_with_top_up_in_flight(&top_ups) {
+                Some(_) => top_ups,
+                None => {
+                    let nameless: Vec<&str> = top_ups.unreadable.iter().filter(|row| parse_user_channel_id(&row.user_channel_id).is_none()).map(|row| row.payment_id.as_str()).collect();
+                    return self.top_ups_unreadable(&format!("pending top-up rows that cannot be read name no channel: {nameless:?}"));
                 }
-                return None;
-            }
+            },
+            Err(error) => return self.top_ups_unreadable(&error.to_string()),
         };
         self.top_ups_unreadable_reported = false;
         let now = Self::unix_time_secs();
         let mut outstanding = std::collections::HashSet::new();
-        for top_up in top_ups {
+        // A row that cannot be read may be a real payment, so its own channel gets no other top-up until the row is repaired.
+        for row in &top_ups.unreadable {
+            outstanding.extend(parse_user_channel_id(&row.user_channel_id));
+            self.report_unreadable_top_up(row);
+        }
+        for top_up in top_ups.readable {
             let payment_id = top_up.payment_id.as_str();
             if self.correction_pending(&top_up.user_channel_id) {
                 outstanding.extend(parse_user_channel_id(&top_up.user_channel_id));
@@ -2333,13 +2386,21 @@ impl StableChannelManager {
             Err(e) => return refused(format!("list_channels failed: {}", e)),
         };
         self.resolve_top_ups_in_flight(ldk).await;
-        let waiting = self.db.stability_top_ups_in_flight().and_then(|top_ups| {
-            let legacy = self.db.legacy_stability_payments_pending()?;
-            Ok(top_ups
+        let top_ups = match self.db.stability_top_ups_in_flight() {
+            Ok(top_ups) => top_ups,
+            Err(e) => return refused(format!("DB read failed: {}", e)),
+        };
+        // A release books or drops the amount and goes by the time it was sent, so neither can be done from a row that does not give them.
+        if top_ups.unreadable.iter().any(|row| row.payment_id == payment_id) {
+            return refused("This payment's record cannot be read, so it cannot be released; the record has to be repaired in the database first".to_owned());
+        }
+        let waiting = self.db.legacy_stability_payments_pending().map(|legacy| {
+            top_ups
+                .readable
                 .into_iter()
                 .find(|top_up| top_up.payment_id == payment_id)
                 .map(|top_up| (top_up.user_channel_id, Some(top_up.top_up_sats.saturating_sub(top_up.offset_sats)), top_up.recorded_at))
-                .or_else(|| legacy.into_iter().find(|(id, _, _)| id == payment_id).map(|(_, user_channel_id, recorded_at)| (user_channel_id, None, recorded_at))))
+                .or_else(|| legacy.into_iter().find(|(id, _, _)| id == payment_id).map(|(_, user_channel_id, recorded_at)| (user_channel_id, None, recorded_at)))
         });
         let (user_channel_id, top_up_sats, recorded_at) = match waiting {
             Ok(Some(found)) => found,
@@ -4447,13 +4508,7 @@ impl StableChannelManager {
             }
         };
         // Top-ups the node has not reported on yet, as stored now, since one may have gone out since the plan.
-        let top_ups_in_flight: Option<std::collections::HashSet<u128>> = match self.db.stability_top_ups_in_flight() {
-            Ok(top_ups) => Some(top_ups.iter().filter_map(|top_up| parse_user_channel_id(&top_up.user_channel_id)).collect()),
-            Err(e) => {
-                books_node_read_failed("stability_top_ups_in_flight", &e);
-                None
-            }
-        };
+        let top_ups_in_flight = self.channels_with_top_up_in_flight_for_books();
         let held_msat = in_flight.as_ref().map(|(held, paying)| (held, paying));
         self.run_books_pass(ldk, deadline, listed_at_ms, &channels, held_msat, top_ups_in_flight.as_ref()).await;
     }
@@ -5676,13 +5731,8 @@ impl StableChannelManager {
         if events_waiting {
             return Some("events_waiting");
         }
-        match self.db.stability_top_ups_in_flight() {
-            Ok(top_ups) if top_ups.iter().any(|top_up| parse_user_channel_id(&top_up.user_channel_id) == Some(uid)) => return Some("top_up_on_the_way"),
-            Ok(_) => {}
-            Err(e) => {
-                books_node_read_failed("stability_top_ups_in_flight", &e);
-                return Some("top_up_on_the_way");
-            }
+        if self.channels_with_top_up_in_flight_for_books().is_none_or(|channels| channels.contains(&uid)) {
+            return Some("top_up_on_the_way");
         }
         self.lsp_money_unbooked(ldk, lookups, uid, false).await
     }
@@ -7573,7 +7623,7 @@ pub(crate) mod tests {
         .await
         .expect("the lock comes back at the stop");
         assert_eq!(ldk.payment_lookups.load(Ordering::SeqCst), asked, "no top-up is looked up or booked once a stop is asked for");
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "it is still on its way for the restart");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "it is still on its way for the restart");
     }
 
     #[tokio::test]
@@ -7612,7 +7662,7 @@ pub(crate) mod tests {
             },
         );
         assert_eq!(ldk.payment_lookups.load(Ordering::SeqCst), asked, "no top-up is looked up once a stop is asked for");
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "it is still on its way for the restart");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "it is still on its way for the restart");
     }
 
     #[tokio::test(start_paused = true)]
@@ -9276,7 +9326,7 @@ pub(crate) mod tests {
             mgr.stable_channels[0].last_stability_payment, 0,
             "failed send must not start cooldown"
         );
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "whether it left is asked of the node, so it is not paid again meanwhile");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "whether it left is asked of the node, so it is not paid again meanwhile");
     }
 
     #[tokio::test]
@@ -9589,7 +9639,7 @@ pub(crate) mod tests {
         // The history pass has no access to the cached books, so it must not settle the top-up on its own.
         let db = mgr.db.clone();
         crate::backfill::reconcile_event_history(&ldk, &db, None).await;
-        assert_eq!(db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_channel_books(&mgr, 50.0, 50_000);
 
         assert_eq!(mgr.resolve_top_ups_in_flight(&ldk).await, Some(std::collections::HashSet::new()));
@@ -9639,7 +9689,7 @@ pub(crate) mod tests {
         stable_channels::audit::disable_test_capture();
 
         assert_eq!(top_up_sats_sent(&ldk), [12_500], "a claim that could not be booked must not be paid again");
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_eq!(mgr.stable_channels[0].backing_sats, 50_000);
         assert_eq!(events.iter().filter(|(e, _)| e == "STABILITY_TOP_UP_BOOKING_FAILED").count(), 1);
         assert_daily_key(&events, "STABILITY_TOP_UP_BOOKING_FAILED");
@@ -9649,7 +9699,7 @@ pub(crate) mod tests {
             let outcome = release(&mut mgr, &ldk, "fake-payment-id", arrived, true).await;
             assert!(!outcome.ok, "arrived={arrived}");
         }
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_eq!(mgr.stable_channels[0].backing_sats, 50_000);
 
         // The row can be found again: the next tick books the claim.
@@ -9672,7 +9722,7 @@ pub(crate) mod tests {
         assert_eq!(mgr.stable_channels[0].backing_sats, 62_500);
         let saved: i64 = conn.query_row("SELECT stable_sats FROM channels", [], |row| row.get(0)).unwrap();
         assert_eq!(saved, 62_500);
-        assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty());
+        assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty());
     }
 
     #[tokio::test]
@@ -9713,7 +9763,7 @@ pub(crate) mod tests {
             )
             .await
             .expect("events must keep flowing while one lookup is broken");
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "it stays on the way");
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "it stays on the way");
         }
         let events = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
@@ -9728,24 +9778,117 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unreadable_list_of_top_ups_makes_an_event_wait_and_is_reported_once() {
         let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (mut mgr, ldk, _push) = top_up_in_flight().await;
-        save_test_connection(&mgr).execute(
-            "INSERT INTO settlement_payments (payment_id, kind, user_channel_id, top_up_sats) VALUES ('unreadable', 'stability', '7', -1)",
-            [],
-        ).unwrap();
+        // A row that cannot be read and names no channel, or none that is a channel id, could be any channel's top-up.
+        for channel in [None, Some("not-a-channel")] {
+            let (mut mgr, ldk, push) = top_up_in_flight().await;
+            unreadable_top_up_row(&mgr, "unreadable", channel);
+            node_reports(&ldk, "fake-payment-id", PaymentStatus::Failed);
+
+            stable_channels::audit::enable_test_capture();
+            for _ in 0..2 {
+                assert_eq!(mgr.resolve_top_ups_in_flight(&ldk).await, None, "{channel:?}");
+                assert!(mgr.top_up_lookup_failed, "{channel:?}: an event must not be handled at once when the top-ups on the way are unknown");
+            }
+            tick_past_cooldown(&mut mgr, &ldk, &push, 2).await;
+            let events = stable_channels::audit::drain_test_capture();
+            stable_channels::audit::disable_test_capture();
+
+            // No top-up can be sent or booked for any channel while the list is unreadable, so it is never silent.
+            assert_eq!(top_up_sats_sent(&ldk), [12_500], "{channel:?}");
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "{channel:?}: the failed one is not dropped either");
+            let alarms: Vec<_> = events.iter().filter(|(e, _)| e == "STABILITY_TOP_UP_LOOKUP_FAILED").collect();
+            assert_eq!(alarms.len(), 1, "{channel:?}: once per episode");
+            assert_eq!(alarms[0].1["reason"], "top_ups_unreadable");
+            assert!(alarms[0].1["error"].as_str().unwrap().contains("\"unreadable\""), "{channel:?}: the row is named: {}", alarms[0].1["error"]);
+            assert_eq!(count_events(&events, "STABILITY_TOP_UP_READ_FAILED"), 0, "{channel:?}");
+        }
+    }
+
+    /// A pending top-up row for `user_channel_id` whose amount cannot be read.
+    fn unreadable_top_up_row(mgr: &StableChannelManager, payment_id: &str, user_channel_id: Option<&str>) {
+        save_test_connection(mgr)
+            .execute(
+                "INSERT INTO settlement_payments (payment_id, kind, user_channel_id, top_up_sats) VALUES (?1, 'stability', ?2, -1)",
+                rusqlite::params![payment_id, user_channel_id],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_top_up_row_that_cannot_be_read_holds_no_other_channel() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, ldk, push) = top_up_in_flight().await;
+        unreadable_top_up_row(&mgr, "unreadable", Some(OTHER_USER_CHANNEL_ID_DECIMAL));
+        let this = parse_user_channel_id(USER_CHANNEL_ID_DECIMAL).unwrap();
+        let other = parse_user_channel_id(OTHER_USER_CHANNEL_ID_DECIMAL).unwrap();
 
         stable_channels::audit::enable_test_capture();
         for _ in 0..2 {
-            assert_eq!(mgr.resolve_top_ups_in_flight(&ldk).await, None);
-            assert!(mgr.top_up_lookup_failed, "an event must not be handled at once when the top-ups on the way are unknown");
+            assert_eq!(mgr.resolve_top_ups_in_flight(&ldk).await, Some([this, other].into()));
+            assert!(!mgr.top_up_lookup_failed, "no event waits on a row that waiting will not repair");
         }
+        // This channel's own top-up is still dropped once the node reports it failed, and what it owed is paid again.
+        node_reports(&ldk, "fake-payment-id", PaymentStatus::Failed);
+        assert_eq!(mgr.resolve_top_ups_in_flight(&ldk).await, Some([other].into()));
+        tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
         let events = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
+        assert_eq!(top_up_sats_sent(&ldk), [12_500, 12_500]);
 
-        // No top-up can be sent or booked for any channel while the list is unreadable, so it is never silent.
-        let alarms: Vec<_> = events.iter().filter(|(e, _)| e == "STABILITY_TOP_UP_LOOKUP_FAILED").collect();
-        assert_eq!(alarms.len(), 1, "once per episode");
-        assert_eq!(alarms[0].1["reason"], "top_ups_unreadable");
+        // The row is reported by its payment and channel, once a day and not on every pass.
+        let alarms: Vec<_> = events.iter().filter(|(e, _)| e == "STABILITY_TOP_UP_READ_FAILED").collect();
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(alarms[0].1["payment_id"], "unreadable");
+        assert_eq!(alarms[0].1["user_channel_id"], OTHER_USER_CHANNEL_ID_DECIMAL);
+        assert_daily_key(&events, "STABILITY_TOP_UP_READ_FAILED");
+        assert!(events.iter().all(|(e, detail)| e != "STABILITY_TOP_UP_LOOKUP_FAILED" || detail["reason"] != "top_ups_unreadable"), "the list was read");
+    }
+
+    #[tokio::test]
+    async fn a_top_up_row_that_cannot_be_read_keeps_its_own_channel_from_another_top_up_until_it_is_repaired() {
+        let (mut mgr, ldk, push) = top_up_in_flight().await;
+        // It may be a real payment, so its channel is not paid again while it cannot be read, even once the channel's other top-up has failed.
+        unreadable_top_up_row(&mgr, "unreadable", Some(USER_CHANNEL_ID_DECIMAL));
+        node_reports(&ldk, "fake-payment-id", PaymentStatus::Failed);
+        tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
+        assert_eq!(top_up_sats_sent(&ldk), [12_500]);
+        assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty(), "the failed one is dropped all the same");
+
+        save_test_connection(&mgr).execute("UPDATE settlement_payments SET outcome = 'failed' WHERE payment_id = 'unreadable'", []).unwrap();
+        tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+        assert_eq!(top_up_sats_sent(&ldk), [12_500, 12_500]);
+    }
+
+    #[tokio::test]
+    async fn a_top_up_row_that_cannot_be_read_is_not_released_and_keeps_no_other_payment_from_a_release() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, ldk, _push) = top_up_too_old_to_be_in_flight().await;
+        unreadable_top_up_row(&mgr, "unreadable", Some(OTHER_USER_CHANNEL_ID_DECIMAL));
+
+        for arrived in [true, false] {
+            let refused = release(&mut mgr, &ldk, "unreadable", arrived, true).await;
+            assert!(!refused.ok && !refused.needs_acknowledgement && refused.status.contains("cannot be read"), "arrived={arrived}: {}", refused.status);
+        }
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().unreadable.len(), 1, "the row is left for its repair");
+
+        let released = release(&mut mgr, &ldk, "fake-payment-id", false, true).await;
+        assert!(released.ok, "{}", released.status);
+    }
+
+    #[test]
+    fn a_top_up_row_that_cannot_be_read_counts_for_the_channel_it_names() {
+        let top_up = |channel: &str| stable_channels::db::StabilityTopUp { payment_id: "whole".into(), user_channel_id: channel.into(), top_up_sats: 1, offset_sats: 0, recorded_at: 0 };
+        let row = |channel: &str| stable_channels::db::UnreadableTopUp { payment_id: "unreadable".into(), user_channel_id: channel.into() };
+        let channels = |readable: Vec<stable_channels::db::StabilityTopUp>, unreadable: Vec<stable_channels::db::UnreadableTopUp>| {
+            StableChannelManager::channels_with_top_up_in_flight(&stable_channels::db::TopUpsInFlight { readable, unreadable })
+        };
+        assert_eq!(channels(vec![], vec![]), Some([].into()));
+        assert_eq!(channels(vec![top_up("7")], vec![row("9")]), Some([7, 9].into()));
+        // A whole row that names no channel holds none, as before; one that cannot be read leaves every channel in doubt.
+        assert_eq!(channels(vec![top_up(""), top_up("7")], vec![]), Some([7].into()));
+        for nameless in ["", "not-a-channel"] {
+            assert_eq!(channels(vec![top_up("7")], vec![row("9"), row(nameless)]), None, "{nameless:?}");
+        }
     }
 
     #[tokio::test]
@@ -9917,12 +10060,9 @@ pub(crate) mod tests {
         let push = std::sync::Arc::new(tokio::sync::Mutex::new(
             crate::push::PushService::new(&crate::config::PushConfig::default(), mgr.data_dir()),
         ));
-        // A row for another channel that cannot be read makes the whole list unreadable.
+        // A row that cannot be read and names no channel could be this channel's top-up.
         let conn = save_test_connection(&mgr);
-        conn.execute(
-            "INSERT INTO settlement_payments (payment_id, kind, user_channel_id, top_up_sats) VALUES ('unreadable', 'stability', '7', -1)",
-            [],
-        ).unwrap();
+        unreadable_top_up_row(&mgr, "unreadable", None);
 
         mgr.run_tick(&ldk as &dyn LdkServerCalls, &push, 80_000.0).await;
         assert!(top_up_sats_sent(&ldk).is_empty(), "without the list nothing proves this drift is not already being paid");
@@ -9975,7 +10115,7 @@ pub(crate) mod tests {
         conn.execute_batch("DROP TRIGGER reject_top_up_record").unwrap();
         tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
         assert_eq!(top_up_sats_sent(&ldk), [12_500]);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap()[0].payment_id, id_of_send(&ldk, 0), "recorded under the id the node gives it");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].payment_id, id_of_send(&ldk, 0), "recorded under the id the node gives it");
         assert_channel_books(&mgr, 50.0, 50_000);
     }
 
@@ -9986,7 +10126,7 @@ pub(crate) mod tests {
 
         tick_past_cooldown(&mut mgr, &ldk, &push, 4).await;
         assert_eq!(ldk.send_calls.load(Ordering::SeqCst), 1, "the node has the payment, so it is neither sent again nor replaced");
-        let in_flight = mgr.db.stability_top_ups_in_flight().unwrap();
+        let in_flight = mgr.db.stability_top_ups_in_flight().unwrap().readable;
         assert_eq!(in_flight.len(), 1);
         assert_eq!(in_flight[0].payment_id, id_of_send(&ldk, 0));
         assert_channel_books(&mgr, 50.0, 50_000);
@@ -10005,7 +10145,7 @@ pub(crate) mod tests {
 
         tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
         assert!(top_up_sats_sent(&ldk).is_empty());
-        let refused = mgr.db.stability_top_ups_in_flight().unwrap()[0].payment_id.clone();
+        let refused = mgr.db.stability_top_ups_in_flight().unwrap().readable[0].payment_id.clone();
 
         tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
         assert_eq!(stability_outcome(&mgr, &refused), "failed");
@@ -10029,7 +10169,7 @@ pub(crate) mod tests {
 
         assert_eq!(ldk.send_calls.load(Ordering::SeqCst), 1);
         assert_eq!(top_up_sats_sent(&ldk), [12_500], "it went out, so nothing is paid in its place");
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_eq!(count_events(&events, "STABILITY_TOP_UP_DEFERRED_OUTCOME_UNKNOWN"), 1, "with no record at the node, an operator decides");
         assert_channel_books(&mgr, 50.0, 50_000);
     }
@@ -10042,7 +10182,7 @@ pub(crate) mod tests {
         stable_channels::audit::enable_test_capture();
 
         tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
-        let lost = mgr.db.stability_top_ups_in_flight().unwrap();
+        let lost = mgr.db.stability_top_ups_in_flight().unwrap().readable;
         let events = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
         assert_eq!(lost.len(), 1);
@@ -10123,7 +10263,7 @@ pub(crate) mod tests {
 
         // The cold-price tick resolves top-ups without first finishing corrections.
         assert_eq!(mgr.resolve_top_ups_in_flight(&ldk).await, Some(std::collections::HashSet::from([uid])));
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "booking now would be overwritten by the correction");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "booking now would be overwritten by the correction");
 
         tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
         assert!(mgr.pending_book_updates.is_empty());
@@ -10221,7 +10361,7 @@ pub(crate) mod tests {
 
         assert_eq!(top_up_sats_sent(&ldk), [12_500], "an unknown outcome is never treated as a failure");
         assert_channel_books(&mgr, 50.0, 50_000);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "only a release ends the wait");
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "only a release ends the wait");
     }
 
     /// Make every recorded stability payment older by this many seconds.
@@ -10272,7 +10412,7 @@ pub(crate) mod tests {
             for figure in ["The node has no record of this payment".to_owned(), their_sats.to_string(), "with 0 sats in neither side's balance".to_owned(), "50000 sats of backing".to_owned(), "12500 sats of this payment are not in the books yet".to_owned(), expected.to_owned()] {
                 assert!(outcome.status.contains(&figure), "{figure:?} missing from: {}", outcome.status);
             }
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
             assert_channel_books(&mgr, 50.0, 50_000);
         }
         let events = stable_channels::audit::drain_test_capture();
@@ -10301,7 +10441,7 @@ pub(crate) mod tests {
         assert_eq!(released[0].1["node_answer"], "no_record");
         assert_eq!(count_events(&events, "STABILITY_PAYMENT_FAILED"), 0, "the node never reported a failure");
         assert_channel_books(&mgr, 50.0, 50_000);
-        assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty());
+        assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty());
         for arrived in [false, true] {
             let again = release(&mut mgr, &ldk, "fake-payment-id", arrived, true).await;
             assert!(!again.ok, "a released payment cannot be released again");
@@ -10353,7 +10493,7 @@ pub(crate) mod tests {
             assert!(!outcome.ok && !outcome.needs_acknowledgement && outcome.status.contains("may still be in flight"), "{}", outcome.status);
             assert!(outcome.status.contains(&format!("in about {days_left} day(s)")), "{}", outcome.status);
         }
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
         assert_eq!(top_up_sats_sent(&ldk), [12_500], "nothing is sent in its place while it can still land");
 
@@ -10442,16 +10582,16 @@ pub(crate) mod tests {
         // The price is back at $100k, so the wallet returns the whole 12,500; the books, still without the top-up, have nothing to give up.
         wallet_pays_back(&mut mgr, &ldk, "c1", 12_500, 50_000, 100_000.0).await;
         assert_channel_books(&mgr, 50.0, 50_000);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 12_500);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 12_500);
         // A replay of the same payment takes nothing more off the top-up.
         wallet_pays_back(&mut mgr, &ldk, "c1", 12_500, 50_000, 100_000.0).await;
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 12_500);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 12_500);
 
         // The node answers on the next tick: the top-up is settled, and nothing of it is left to book.
         ticks_at(&mut mgr, &ldk, &push, 100_000.0, 4).await;
         let events = stable_channels::audit::drain_test_capture();
         stable_channels::audit::disable_test_capture();
-        assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty());
+        assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty());
         assert_channel_books(&mgr, 50.0, 50_000);
         assert_eq!(count_events(&events, "BACKSTOP_STABLE_DEDUCTED"), 0, "sats the wallet paid back are not a spend");
         assert_eq!(top_up_sats_sent(&ldk), [12_500]);
@@ -10463,7 +10603,7 @@ pub(crate) mod tests {
         let (mut mgr, ldk, push) = top_up_in_flight().await;
         wallet_pays_back(&mut mgr, &ldk, "b1", 6_944, 55_556, 90_000.0).await;
         assert_channel_books(&mgr, 50.0, 50_000);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 6_944);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 6_944);
 
         // The operator counts it as arrived: only the 5,556 sats still in the channel are booked.
         let preview = release(&mut mgr, &ldk, "fake-payment-id", true, false).await;
@@ -10492,7 +10632,7 @@ pub(crate) mod tests {
                 ).await;
             }
             assert_channel_books(&mgr, 50.0, 40_000);
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 2_000, "signed={signed}");
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 2_000, "signed={signed}");
 
             // The top-up is then booked for the 10,500 sats of it still in the channel.
             node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
@@ -10500,6 +10640,116 @@ pub(crate) mod tests {
             assert_channel_books(&mgr, 50.0, 50_500);
             assert_eq!(top_up_sats_sent(&ldk), [12_500], "signed={signed}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_pay_back_waits_while_its_channels_top_up_row_cannot_be_read_and_is_applied_once_it_is_repaired() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The repaired top-up is booked by the tick, after it retries the pay-back, or by the node's own event before that.
+        for claimed_first in [false, true] {
+            let (mut mgr, ldk, push) = top_up_in_flight().await;
+            node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
+            let set_amount = |mgr: &StableChannelManager, sats: i64| {
+                assert_eq!(save_test_connection(mgr).execute("UPDATE settlement_payments SET top_up_sats = ?1 WHERE payment_id = 'fake-payment-id'", [sats]).unwrap(), 1);
+            };
+            set_amount(&mgr, -1);
+            stable_channels::audit::enable_test_capture();
+            // The top-up landed, and at $100k the wallet returns all 12,500 sats of it, which the books have not taken in.
+            wallet_pays_back(&mut mgr, &ldk, "a7", 12_500, 50_000, 100_000.0).await;
+            ticks_at(&mut mgr, &ldk, &push, 100_000.0, 3).await;
+            let state = |mgr: &StableChannelManager| mgr.db.inbound_stability_settlement_state(&"a7".repeat(32)).unwrap().unwrap();
+            assert_eq!(state(&mgr), "pending", "claimed_first={claimed_first}: it is kept, not applied without the row it belongs to");
+            assert_channel_books(&mgr, 50.0, 50_000);
+
+            set_amount(&mgr, 12_500);
+            if claimed_first {
+                dispatch_sync_outcome(&mut mgr, &ldk, "fake-payment-id", true).await;
+                assert_channel_books(&mgr, 50.0, 62_500);
+            }
+            ticks_at(&mut mgr, &ldk, &push, 100_000.0, 3).await;
+            let events = stable_channels::audit::drain_test_capture();
+            stable_channels::audit::disable_test_capture();
+            assert_eq!(state(&mgr), "applied", "claimed_first={claimed_first}");
+            assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty(), "claimed_first={claimed_first}");
+            // Backing never keeps sats the wallet has paid back.
+            assert_channel_books(&mgr, 50.0, 50_000);
+            assert_eq!(count_events(&events, "BACKSTOP_STABLE_DEDUCTED"), 0, "claimed_first={claimed_first}");
+            assert_eq!(top_up_sats_sent(&ldk), [12_500], "claimed_first={claimed_first}");
+        }
+    }
+
+    /// The wallet pays `sats` back with the unsigned marker at `price`, leaving `their_sats_after` on its side, which the last tick saw before.
+    async fn old_wallet_pays_back(mgr: &mut StableChannelManager, ldk: &FakeLdkServer, sats: u64, their_sats_after: u64, price: f64) {
+        set_receiver_sats(ldk, their_sats_after);
+        mgr.handle_payment_received(vec![stability_marker()], Some("unsigned-pay-back".to_owned()), Some(sats * 1000), ldk as &dyn LdkServerCalls, price).await;
+    }
+
+    #[tokio::test]
+    async fn a_pay_back_its_channels_own_top_up_can_take_is_not_held_by_another_row_that_cannot_be_read() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for named in [None, Some(USER_CHANNEL_ID_DECIMAL)] {
+            for signed in [true, false] {
+                let case = format!("row on {named:?}, signed={signed}");
+                let (mut mgr, ldk, push) = top_up_in_flight().await;
+                unreadable_top_up_row(&mgr, "unreadable", named);
+                set_receiver_sats(&ldk, 62_500);
+                ticks_at(&mut mgr, &ldk, &push, 80_000.0, 1).await;
+                stable_channels::audit::enable_test_capture();
+                if signed {
+                    wallet_pays_back(&mut mgr, &ldk, "a8", 12_500, 50_000, 100_000.0).await;
+                } else {
+                    old_wallet_pays_back(&mut mgr, &ldk, 12_500, 50_000, 100_000.0).await;
+                }
+                assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 12_500, "{case}");
+
+                // The node's own event books the top-up, of which nothing is left, so no sats are missing later.
+                node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
+                dispatch_sync_outcome(&mut mgr, &ldk, "fake-payment-id", true).await;
+                ticks_at(&mut mgr, &ldk, &push, 100_000.0, 3).await;
+                let events = stable_channels::audit::drain_test_capture();
+                stable_channels::audit::disable_test_capture();
+                assert_channel_books(&mgr, 50.0, 50_000);
+                for event in ["BACKSTOP_STABLE_DEDUCTED", "STABILITY_PAYMENT_PERSIST_FAILED", "DB_WRITE_FAILED"] {
+                    assert_eq!(count_events(&events, event), 0, "{case}: {event}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_pay_back_that_may_belong_to_a_row_that_cannot_be_read_is_recorded() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, ldk, push) = top_up_in_flight().await;
+        save_test_connection(&mgr).execute("UPDATE settlement_payments SET top_up_sats = 1.5", []).unwrap();
+        set_receiver_sats(&ldk, 62_500);
+        ticks_at(&mut mgr, &ldk, &push, 80_000.0, 1).await;
+        stable_channels::audit::enable_test_capture();
+        old_wallet_pays_back(&mut mgr, &ldk, 12_500, 50_000, 100_000.0).await;
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let failed: Vec<_> = events.iter().filter(|(event, _)| event == "DB_WRITE_FAILED").collect();
+        assert_eq!(failed.len(), 1, "{events:?}");
+        assert_eq!((failed[0].1["op"].as_str(), failed[0].1["user_channel_id"].as_str()), (Some("offset_stability_top_up"), Some(USER_CHANNEL_ID_DECIMAL)));
+        assert_channel_books(&mgr, 50.0, 50_000);
+    }
+
+    #[tokio::test]
+    async fn a_row_whose_payment_id_cannot_be_read_either_is_reported_by_its_channel() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, ldk, _push) = top_up_in_flight().await;
+        for channel in ["7", "9"] {
+            unreadable_top_up_row(&mgr, channel, Some(channel));
+        }
+        save_test_connection(&mgr).execute("UPDATE settlement_payments SET payment_id = CAST(payment_id AS BLOB) WHERE top_up_sats = -1", []).unwrap();
+        stable_channels::audit::enable_test_capture();
+        for _ in 0..2 {
+            mgr.resolve_top_ups_in_flight(&ldk).await;
+        }
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let mut reported: Vec<_> = events.iter().filter(|(event, _)| event == "STABILITY_TOP_UP_READ_FAILED").map(|(_, detail)| (detail["user_channel_id"].as_str().unwrap(), detail["payment_id"].as_str().unwrap(), detail["dedup_key"].as_str().unwrap().split(':').nth(2).unwrap())).collect();
+        reported.sort();
+        assert_eq!(reported, [("7", "", "7"), ("9", "", "9")], "one record a channel, not one for all rows without an id");
     }
 
     #[tokio::test]
@@ -10528,7 +10778,7 @@ pub(crate) mod tests {
             &ldk as &dyn LdkServerCalls, 100_000.0,
         ).await;
         assert_channel_books(&mgr, 50.0, 50_000);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap()[0].offset_sats, 12_500);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 12_500);
 
         node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
         ticks_at(&mut mgr, &ldk, &push, 100_000.0, 4).await;
@@ -10545,7 +10795,7 @@ pub(crate) mod tests {
             let outcome = release(&mut mgr, &ldk, "fake-payment-id", arrived, true).await;
             assert!(!outcome.ok && !outcome.needs_acknowledgement, "a payment still in flight can land later, so dropping it could pay twice");
         }
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_channel_books(&mgr, 50.0, 50_000);
 
         // The node's own answer is applied whatever the operator chose.
@@ -10564,9 +10814,9 @@ pub(crate) mod tests {
             ldk.payment_lookup_failures.store(1, Ordering::SeqCst);
             let outcome = release(&mut mgr, &ldk, "fake-payment-id", status == PaymentStatus::Failed, true).await;
             assert!(!outcome.ok && outcome.status.contains("so it is not released"), "{}", outcome.status);
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
             tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
-            assert!(mgr.db.stability_top_ups_in_flight().unwrap().iter().all(|top_up| top_up.payment_id != "fake-payment-id"));
+            assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.iter().all(|top_up| top_up.payment_id != "fake-payment-id"));
             assert_eq!(mgr.stable_channels[0].backing_sats, if status == PaymentStatus::Succeeded { 62_500 } else { 50_000 });
         }
     }
@@ -10591,7 +10841,7 @@ pub(crate) mod tests {
                 assert!(!outcome.ok && !outcome.needs_acknowledgement, "the node may still hold the payment: {}", outcome.status);
             }
         }
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         tick_past_cooldown(&mut mgr, &ldk, &push, 2).await;
         assert_eq!(top_up_sats_sent(&ldk), [12_500], "nothing is sent in its place");
 
@@ -10629,10 +10879,10 @@ pub(crate) mod tests {
             }
             let preview = release(&mut mgr, &ldk, "fake-payment-id", arrived, false).await;
             assert!(preview.needs_acknowledgement && preview.status.contains("The node cannot be asked about this payment"), "{}", preview.status);
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
             let outcome = release(&mut mgr, &ldk, "fake-payment-id", arrived, true).await;
             assert!(outcome.ok, "arrived={arrived}: {}", outcome.status);
-            assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty());
+            assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty());
 
             tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
             if arrived {
@@ -10771,7 +11021,7 @@ pub(crate) mod tests {
 
         let outcome = release(&mut mgr, &ldk, "fake-payment-id", false, true).await;
         assert!(!outcome.ok, "saving the correction later would replace books the release was decided on");
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
 
         // Once the correction is saved the release goes through on the corrected books.
         conn.execute_batch("DROP TRIGGER reject_book_save").unwrap();
@@ -10789,7 +11039,7 @@ pub(crate) mod tests {
             let outcome = release(&mut mgr, &ldk, "fake-payment-id", true, acknowledged).await;
             assert!(!outcome.ok && !outcome.needs_acknowledgement, "{}", outcome.status);
         }
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         let preview = release(&mut mgr, &ldk, "fake-payment-id", false, false).await;
         assert!(preview.needs_acknowledgement && preview.status.contains("The channel is not open") && !preview.status.contains("holds enough"), "{}", preview.status);
         assert!(release(&mut mgr, &ldk, "fake-payment-id", false, true).await.ok);
@@ -10800,7 +11050,7 @@ pub(crate) mod tests {
         save_test_connection(&mgr).execute("UPDATE channels SET user_channel_id = 'unreadable'", []).unwrap();
         let outcome = release(&mut mgr, &ldk, "fake-payment-id", true, true).await;
         assert!(!outcome.ok, "{}", outcome.status);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
         assert_eq!(mgr.stable_channels[0].backing_sats, 50_000);
 
         // The channel is open but its books are not loaded: there is nothing to add the payment to.
@@ -10809,13 +11059,13 @@ pub(crate) mod tests {
         mgr.stable_channels.clear();
         let outcome = release(&mut mgr, &ldk, "fake-payment-id", true, true).await;
         assert!(!outcome.ok, "{}", outcome.status);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
 
         // Without a reachable node nothing can be checked, so nothing is released.
         let (mut mgr, ldk, _push) = top_up_too_old_to_be_in_flight().await;
         ldk.list_channels_fails.store(true, Ordering::SeqCst);
         assert!(!release(&mut mgr, &ldk, "fake-payment-id", false, true).await.ok);
-        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+        assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1);
     }
 
     #[tokio::test]
@@ -10850,7 +11100,7 @@ pub(crate) mod tests {
         ).unwrap());
         mgr.stable_channels[0].backing_sats = 62_500;
         mgr.stable_channels[0].last_stability_payment = 1_700_000_000;
-        assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty(), "it is not treated as booked on claim");
+        assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty(), "it is not treated as booked on claim");
         let edit = mgr.edit_stable_channel(CHANNEL_ID_HEX, Some(45.0), None, &ldk as &dyn LdkServerCalls, 80_000.0).await;
         assert!(!edit.ok, "a target edit would make its rollback skip");
 
@@ -11566,7 +11816,7 @@ pub(crate) mod tests {
         let sends = ldk.sends.lock().unwrap();
         assert_eq!(sends.len(), 1, "a wake pass pays the woken peer only");
         assert_eq!(sends[0].node_id, COUNTERPARTY_HEX);
-        let on_the_way = mgr.db.stability_top_ups_in_flight().unwrap();
+        let on_the_way = mgr.db.stability_top_ups_in_flight().unwrap().readable;
         assert_eq!(on_the_way.len(), 1, "the other peer is left to the regular tick");
         assert_eq!(on_the_way[0].user_channel_id, USER_CHANNEL_ID_DECIMAL);
         assert_eq!((mgr.stable_channels[0].backing_sats, mgr.stable_channels[1].backing_sats), (50_000, 50_000), "sending moves no books");
@@ -18225,7 +18475,7 @@ pub(crate) mod tests {
         async fn a_payment_from_the_lsp_that_may_have_landed_unbooked_holds_a_splice_no_record_names() {
             let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // Money from the LSP may be on the user's side before the books take it: a top-up, one sent the old way whose outcome is still to come, an event still to be handled, or a payment kept for a books pass.
-            for landing in ["top_up_on_the_way", "lsp_payment_pending", "events_waiting", "lsp_payment_kept"] {
+            for landing in ["top_up_on_the_way", "top_up_unreadable", "top_up_unreadable_and_nameless", "lsp_payment_pending", "events_waiting", "lsp_payment_kept"] {
                 for by_tick in [false, true] {
                     // A pass books its kept payments before it weighs any splice.
                     if landing == "lsp_payment_kept" && by_tick {
@@ -18236,6 +18486,9 @@ pub(crate) mod tests {
                     queued_splice_in_unheard(&mgr);
                     match landing {
                         "top_up_on_the_way" => assert!(mgr.db.record_stability_top_up_in_flight("top-up-landed", USER_CHANNEL_ID_DECIMAL, CHANNEL_ID_HEX, 50_000, 10.0, 10_000, 40_000, 50_000_000, "lsp_to_user", COUNTERPARTY_HEX).unwrap()),
+                        // A pending top-up row that cannot be read counts for the channel it names, and for every channel when it names none.
+                        "top_up_unreadable" => unreadable_top_up_row(&mgr, "unreadable", Some(USER_CHANNEL_ID_DECIMAL)),
+                        "top_up_unreadable_and_nameless" => unreadable_top_up_row(&mgr, "unreadable", None),
                         "lsp_payment_pending" => assert!(mgr
                             .db
                             .record_stability_settlement_with_rollback("legacy-landed", USER_CHANNEL_ID_DECIMAL, CHANNEL_ID_HEX, 10_000, 60_000, 40_000, 10.0, 0, 50_000_000, "lsp_to_user", COUNTERPARTY_HEX, None)
@@ -18257,8 +18510,12 @@ pub(crate) mod tests {
                     assert!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").is_empty(), "{landing} {by_tick}: the splice waits");
                     assert_eq!(booked(&mgr).unwrap().channel_value_sats, 100_000, "{landing} {by_tick}");
                     // The lock says why it left the splice to the books pass.
-                    let waits = if by_tick { vec![] } else { vec![(serde_json::json!("splice_weighing"), serde_json::json!(landing))] };
+                    let reason = if landing.starts_with("top_up") { "top_up_on_the_way" } else { landing };
+                    let waits = if by_tick { vec![] } else { vec![(serde_json::json!("splice_weighing"), serde_json::json!(reason))] };
                     assert_eq!(skipped(&events), waits, "{landing} {by_tick}");
+                    // Only a row that names no channel leaves the list unread for the books, which they record.
+                    let unread = events.iter().filter(|(event, detail)| event == "DB_READ_FAILED" && detail["op"] == "stability_top_ups_in_flight").count();
+                    assert_eq!(unread, usize::from(landing == "top_up_unreadable_and_nameless"), "{landing} {by_tick}");
                     if landing == "top_up_on_the_way" {
                         // The top-up's claim keeps it for the pass, which books it, and the splice that then waits no more is not the user's.
                         mgr.settle_stability_top_up("top-up-landed", Some(50_000_000), None).unwrap();
@@ -19054,7 +19311,7 @@ pub(crate) mod tests {
             mgr.attach_event_inbox(std::sync::Arc::new(Inbox::in_memory()));
             ticks_at(&mut mgr, &fake, 80_000.0, 62).await;
             assert_eq!(top_up_sats_sent(&fake), [2_500]);
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1, "still on the way");
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable.len(), 1, "still on the way");
             assert!(booked(&mgr).is_none());
             assert!(ledger_rows(&mgr, "BOOKED_BALANCE_NOT_STARTED").is_empty());
         }
@@ -19436,7 +19693,7 @@ pub(crate) mod tests {
             let events = stable_channels::audit::drain_test_capture();
             stable_channels::audit::disable_test_capture();
             // The claim lands as on main: the top-up is settled and backing takes it.
-            assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty());
+            assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty());
             assert_eq!(mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap().backing_sats, backing_sats + 2_500);
             // The claim kept it whole, and the booking after main's writes failed, with one record a day.
             let failed: Vec<_> = events.iter().filter(|(name, data)| name == "DB_WRITE_FAILED" && data["context"] == "books").collect();
@@ -20230,7 +20487,7 @@ pub(crate) mod tests {
                 };
                 // The tick lists nothing for it; the event's listing comes after the claim, so its drop leaves the claim done.
                 assert_eq!((finished, listing_calls(&fake)), (by_tick, usize::from(!by_tick)), "{by_tick}");
-                assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty(), "{by_tick}: claimed");
+                assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty(), "{by_tick}: claimed");
                 assert_eq!(mgr.stable_channels[0].backing_sats, backing + 2_500, "{by_tick}");
                 assert!(booked_as(&mgr).is_empty(), "{by_tick}");
                 assert_eq!(kept_ids(&mgr), [payment_id], "{by_tick}");
@@ -20274,7 +20531,7 @@ pub(crate) mod tests {
                 assert!(finished, "{case}: the prelude waits on no books read");
                 assert_eq!((listing_calls(&fake), stats_reads(&fake)), (mains_listings, 0), "{case}: the books read nothing in the tick");
                 assert!(mgr.pending_splices.is_empty() && mgr.db.list_pending_sync_payments().unwrap().is_empty(), "{case}: reconciled and settled as on main");
-                assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty() && mgr.db.legacy_stability_payments_pending().unwrap().is_empty(), "{case}: claimed and marked as on main");
+                assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty() && mgr.db.legacy_stability_payments_pending().unwrap().is_empty(), "{case}: claimed and marked as on main");
                 assert!(booked_as(&mgr).is_empty() && refusals(&mgr).is_empty(), "{case}");
                 let mut kept = kept_ids(&mgr);
                 kept.sort();
@@ -21235,7 +21492,7 @@ pub(crate) mod tests {
                 }
                 let started = books_reads_hang(&fake);
                 mgr.resolve_top_ups_in_flight(&fake).await;
-                assert!(mgr.db.stability_top_ups_in_flight().unwrap().is_empty(), "{second}: claimed, as without the books");
+                assert!(mgr.db.stability_top_ups_in_flight().unwrap().readable.is_empty(), "{second}: claimed, as without the books");
                 assert!(mgr.db.legacy_stability_payments_pending().unwrap().is_empty(), "{second}: marked, as without the books");
                 kept_with_no_books_read_and_booked_by_the_next_pass_as(&mut mgr, &fake, started, &payments).await;
             }
