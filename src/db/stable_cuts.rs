@@ -1,11 +1,11 @@
-//! Balance-check cuts an operator can review, read from the ledger rows that record them; no table of their own.
+//! Balance-check cuts, and cuts a payment or splice made in doubt, that an operator can review, read from the ledger rows that record them; no table of their own.
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Result};
 use serde_json::Value;
 
 use crate::ledger::{self, LedgerEventDraft};
 
-/// The ledger row a balance-check cut writes.
+/// The ledger row a balance-check cut writes, as does a cut a payment or splice made while the node's figures were in doubt.
 pub const STABLE_CUT_EVENT: &str = "BACKSTOP_STABLE_DEDUCTED";
 /// The ledger row that closes one cut, whatever the choice.
 pub const STABLE_CUT_REVIEWED_EVENT: &str = "STABLE_CUT_REVIEWED";

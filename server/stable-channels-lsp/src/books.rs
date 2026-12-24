@@ -397,16 +397,20 @@ const SPLICE_ALLOWANCE_MSAT: u64 = (2 * ANCHOR_SATS + SPLICE_SUSPECT_MARGIN_SATS
 
 /// Whether the listing leaves out more of the channel than its anchors and the payments in flight from the user (`held_msat`) and to them (`paying_msat`), beyond an allowance: LDK holds a side to a negotiated splice-out while the value stays on the old funding.
 pub(crate) fn splice_suspected(channel: &Channel, held_msat: u64, paying_msat: u64) -> bool {
-    let listed_msat = channel
-        .outbound_capacity_msat
-        .saturating_add(channel.unspendable_punishment_reserve.unwrap_or(0).saturating_mul(1000))
-        .saturating_add(channel.inbound_capacity_msat)
-        .saturating_add(channel.counterparty_unspendable_punishment_reserve.saturating_mul(1000))
-        .saturating_add(held_msat)
-        .saturating_add(paying_msat);
-    let shortfall_msat = channel.channel_value_sats.saturating_mul(1000).saturating_sub(listed_msat);
+    let lsp_msat = channel.outbound_capacity_msat.saturating_add(channel.unspendable_punishment_reserve.unwrap_or(0).saturating_mul(1000));
     // LDK lists both sides before the commitment fee, so a healthy channel falls short only by its anchors.
-    shortfall_msat > SPLICE_ALLOWANCE_MSAT
+    left_out_msat(channel, lsp_msat, held_msat, paying_msat) > i128::from(SPLICE_ALLOWANCE_MSAT)
+}
+
+/// Msat of the channel's value that the user's side as listed, `lsp_msat` on the LSP's side and the payments in flight from the user (`held_msat`) and to them (`paying_msat`) leave out; below zero when together they are more than the channel holds.
+fn left_out_msat(channel: &Channel, lsp_msat: u64, held_msat: u64, paying_msat: u64) -> i128 {
+    let user_msat = i128::from(channel.inbound_capacity_msat) + i128::from(channel.counterparty_unspendable_punishment_reserve) * 1000;
+    i128::from(channel.channel_value_sats) * 1000 - user_msat - i128::from(lsp_msat) - i128::from(held_msat) - i128::from(paying_msat)
+}
+
+/// Whether both sides and the payments in flight come to the channel's value, within the allowance either way. They don't while a splice is not locked, or when a payment moved between the two reads or failed and is not acknowledged.
+pub(crate) fn figures_add_up(channel: &Channel, lsp_msat: u64, held_msat: u64, paying_msat: u64) -> bool {
+    left_out_msat(channel, lsp_msat, held_msat, paying_msat).unsigned_abs() <= u128::from(SPLICE_ALLOWANCE_MSAT)
 }
 
 /// Whether a side that moved by `moved_msat` moved by a splice part of `delta_msat`: no less than the part less the splice allowance, and no more than the part plus the allowance and the money on its way (`on_the_way_msat`); a part the allowance covers is no evidence either way.
@@ -886,6 +890,23 @@ mod tests {
             assert!(splice_suspected(&ch, 0, 0), "{feerate}");
             ch.inbound_capacity_msat += 1000;
             assert!(!splice_suspected(&ch, 0, 0), "{feerate}: the margin itself is allowed");
+        }
+    }
+
+    #[test]
+    fn figures_add_up_only_near_the_channels_value() {
+        // A 100,000-sat channel with 40,000 on the user's side, 1,000 of them their reserve.
+        let ch = Channel { channel_value_sats: 100_000, inbound_capacity_msat: 39_000_000, counterparty_unspendable_punishment_reserve: 1_000, ..Default::default() };
+        for (lsp_msat, held_msat, paying_msat, adds_up, case) in [
+            (52_000_000, 8_000_000, 0, true, "a payment pending from the user"),
+            (50_000_000, 8_000_000, 2_000_000, true, "and one to them"),
+            (51_340_000, 8_000_000, 0, true, "with the two anchors left out"),
+            (58_340_000, 0, 0, true, "short by the whole allowance"),
+            (58_339_999, 0, 0, false, "short by more"),
+            (61_660_000, 0, 0, true, "over by the whole allowance"),
+            (61_660_001, 0, 0, false, "over by more, as beside an LSP splice-in that is not locked"),
+        ] {
+            assert_eq!(figures_add_up(&ch, lsp_msat, held_msat, paying_msat), adds_up, "{case}");
         }
     }
 
