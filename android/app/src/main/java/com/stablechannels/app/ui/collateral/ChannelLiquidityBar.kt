@@ -1,6 +1,7 @@
 package com.stablechannels.app.ui.collateral
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,7 +24,8 @@ import com.stablechannels.app.R
 import com.stablechannels.app.domain.ChannelSides
 import com.stablechannels.app.domain.collateral.ChannelLiquidityLayout
 import com.stablechannels.app.models.Bitcoin
-import com.stablechannels.app.ui.onboarding.rememberReduceMotion
+import com.stablechannels.app.ui.components.rememberReduceMotion
+import com.stablechannels.app.ui.theme.LocalDarkTheme
 import com.stablechannels.app.util.usdFormatted
 
 private val UserFill = Color(0xFF00A3E0)
@@ -36,12 +38,12 @@ fun ChannelLiquidityBar(
     price: Double,
     modifier: Modifier = Modifier,
 ) {
-    val providerFill = if (isDarkScheme()) Color(0xFF5E5CE6) else Color(0xFF5856D6)
+    val providerFill = if (LocalDarkTheme.current) Color(0xFF5E5CE6) else Color(0xFF5856D6)
     val reduceMotion = rememberReduceMotion()
     val reveal = remember { Animatable(0f) }
     LaunchedEffect(Unit) {
         if (reduceMotion) reveal.snapTo(1f)
-        else reveal.animateTo(1f, tween(600, delayMillis = 150, easing = CollateralEaseOut))
+        else reveal.animateTo(1f, tween(600, delayMillis = 150, easing = EaseOut))
     }
     val shape = RoundedCornerShape(4.dp)
 

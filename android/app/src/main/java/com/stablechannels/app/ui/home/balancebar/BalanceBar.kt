@@ -15,16 +15,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.USD
 import com.stablechannels.app.services.StabilizationPolicy
+import com.stablechannels.app.ui.components.rememberReduceMotion
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -88,41 +85,7 @@ fun BalanceBar(
 
     val animator = rememberBalanceBarAnimationCoordinator()
 
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var reduceMotion by remember {
-        mutableStateOf(
-            try {
-                android.provider.Settings.Global.getFloat(
-                    context.contentResolver,
-                    android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
-                    1f,
-                ) == 0f
-            } catch (_: Exception) {
-                false
-            }
-        )
-    }
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                reduceMotion =
-                    try {
-                        android.provider.Settings.Global.getFloat(
-                            context.contentResolver,
-                            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
-                            1f,
-                        ) == 0f
-                    } catch (_: Exception) {
-                        false
-                    }
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
-    }
+    val reduceMotion = rememberReduceMotion()
 
     var wasEmpty by remember { mutableStateOf(isEmpty) }
     LaunchedEffect(isEmpty) {

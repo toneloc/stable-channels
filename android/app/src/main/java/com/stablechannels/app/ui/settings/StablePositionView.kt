@@ -15,11 +15,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -37,8 +35,9 @@ import com.stablechannels.app.services.StabilityService
 import com.stablechannels.app.services.StabilityService.StabilityAction
 import com.stablechannels.app.ui.collateral.*
 import com.stablechannels.app.ui.components.SectionCard
+import com.stablechannels.app.ui.components.rememberCopyFeedback
+import com.stablechannels.app.ui.theme.SystemColors
 import com.stablechannels.app.util.abbreviatedID
-import kotlinx.coroutines.delay
 
 private val PositionCardPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)
 
@@ -177,10 +176,10 @@ private fun PositionSection(
 @Composable
 private fun pegColor(action: StabilityAction): Color =
     when (action) {
-        StabilityAction.STABLE -> Color(0xFF34C759)
-        StabilityAction.PAY -> Color(0xFFFF9500)
+        StabilityAction.STABLE -> SystemColors.green
+        StabilityAction.PAY -> SystemColors.orange
         StabilityAction.CHECK_ONLY -> MaterialTheme.colorScheme.onSurfaceVariant
-        StabilityAction.HIGH_RISK_NO_ACTION -> Color(0xFFFF3B30)
+        StabilityAction.HIGH_RISK_NO_ACTION -> SystemColors.red
     }
 
 @Composable
@@ -212,15 +211,8 @@ private fun PositionRow(label: String, value: @Composable RowScope.() -> Unit) {
 /** A label with a shortened id. Only the id and its copy icon copy it. */
 @Composable
 private fun CopyableIdRow(label: String, value: String) {
-    val clipboard = LocalClipboardManager.current
     val haptics = LocalHapticFeedback.current
-    var copied by remember { mutableStateOf(false) }
-    LaunchedEffect(copied) {
-        if (copied) {
-            delay(2_000)
-            copied = false
-        }
-    }
+    val feedback = rememberCopyFeedback(value)
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
 
     PositionRow(label) {
@@ -229,14 +221,13 @@ private fun CopyableIdRow(label: String, value: String) {
                 Modifier.heightIn(min = 48.dp).clickable(
                     onClickLabel = stringResource(R.string.button_copy)
                 ) {
-                    clipboard.setText(AnnotatedString(value))
+                    feedback.copy()
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    copied = true
                 },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (!copied) {
+            if (!feedback.copied) {
                 Text(
                     value.abbreviatedID(),
                     style = MaterialTheme.typography.bodySmall,
@@ -245,12 +236,12 @@ private fun CopyableIdRow(label: String, value: String) {
                 )
             }
             Icon(
-                if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                if (feedback.copied) Icons.Default.Check else Icons.Default.ContentCopy,
                 contentDescription = null,
                 tint = secondary,
                 modifier = Modifier.size(14.dp),
             )
-            if (copied) {
+            if (feedback.copied) {
                 Text(
                     stringResource(R.string.button_copied),
                     style = MaterialTheme.typography.bodySmall,

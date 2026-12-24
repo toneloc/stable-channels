@@ -1,7 +1,7 @@
 package com.stablechannels.app.ui.collateral
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
@@ -18,7 +18,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipPath
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -33,24 +32,17 @@ import com.stablechannels.app.R
 import com.stablechannels.app.domain.collateral.CollateralRingContent
 import com.stablechannels.app.domain.collateral.LspCollateralHealth
 import com.stablechannels.app.domain.collateral.LspCollateralStatus
-import com.stablechannels.app.ui.onboarding.rememberReduceMotion
-
-/** SwiftUI's easeOut curve. */
-internal val CollateralEaseOut = CubicBezierEasing(0f, 0f, 0.58f, 1f)
+import com.stablechannels.app.ui.components.rememberReduceMotion
+import com.stablechannels.app.ui.theme.LocalDarkTheme
+import com.stablechannels.app.ui.theme.SystemColors
 
 @Composable
-internal fun isDarkScheme(): Boolean = MaterialTheme.colorScheme.background.luminance() < 0.5f
-
-/** The iOS system green, yellow and red. */
-@Composable
-private fun healthColor(health: LspCollateralHealth): Color {
-    val dark = isDarkScheme()
-    return when (health) {
-        LspCollateralHealth.HEALTHY -> if (dark) Color(0xFF30D158) else Color(0xFF34C759)
-        LspCollateralHealth.CAUTION -> if (dark) Color(0xFFFFD60A) else Color(0xFFFFCC00)
-        LspCollateralHealth.LOW -> if (dark) Color(0xFFFF453A) else Color(0xFFFF3B30)
+private fun healthColor(health: LspCollateralHealth): Color =
+    when (health) {
+        LspCollateralHealth.HEALTHY -> SystemColors.green
+        LspCollateralHealth.CAUTION -> SystemColors.yellow
+        LspCollateralHealth.LOW -> SystemColors.red
     }
-}
 
 /** Eight petal radial collateral gauge. */
 @Composable
@@ -70,11 +62,12 @@ fun CollateralRing(
         val millis = if (animatesIn && !hasAppeared) 800 else 250
         hasAppeared = true
         if (reduceMotion) progress.snapTo(target)
-        else progress.animateTo(target, tween(millis, easing = CollateralEaseOut))
+        else progress.animateTo(target, tween(millis, easing = EaseOut))
     }
 
     val track =
-        if (isDarkScheme()) Color.White.copy(alpha = 0.11f) else Color.Black.copy(alpha = 0.08f)
+        if (LocalDarkTheme.current) Color.White.copy(alpha = 0.11f)
+        else Color.Black.copy(alpha = 0.08f)
     val fill = status?.let { healthColor(it.health) }
     val label = stringResource(R.string.a11y_collateral_ring_label)
     val value =
