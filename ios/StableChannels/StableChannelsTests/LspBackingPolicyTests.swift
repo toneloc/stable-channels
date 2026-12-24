@@ -72,6 +72,34 @@ final class LspBackingPolicyTests: XCTestCase {
         XCTAssertTrue(liquidity.isLspSideUnfunded)
     }
 
+    func testStableSidesReadOnlyTheReadyStableChannel() {
+        let other = ChannelSnapshot(ChannelDetailsFixture.channel(
+            id: "other",
+            outboundSats: 20_000,
+            inboundSats: 90_000
+        ))
+        let stable = ChannelSnapshot(ChannelDetailsFixture.channel(
+            id: "stable",
+            outboundSats: 30_000,
+            inboundSats: 10_000
+        ))
+        let opening = ChannelSnapshot(ChannelDetailsFixture.channel(id: "stable", isReady: false, inboundSats: 2_000))
+        let sides = ChannelSides(userSats: 30_000, providerSats: 10_000)
+
+        XCTAssertEqual(LspBackingPolicy.stableSides(channels: [other, stable], stableChannelId: "stable"), sides)
+        XCTAssertNil(LspBackingPolicy.stableSides(channels: [other, opening], stableChannelId: "stable"))
+        XCTAssertNil(LspBackingPolicy.stableSides(channels: [], stableChannelId: ""))
+        XCTAssertEqual(LspLiquidity(channels: [other, stable], stableChannelId: "stable").stableSides, sides)
+        XCTAssertEqual(LspLiquidity(channels: [other, stable], stableChannelId: "stable").backingSats, 10_000)
+    }
+
+    func testUserShareIsNilForAnEmptyChannelAndSplitsOtherwise() throws {
+        XCTAssertNil(ChannelSides(userSats: 0, providerSats: 0).userShare)
+        XCTAssertEqual(try XCTUnwrap(ChannelSides(userSats: 0, providerSats: 10).userShare), 0)
+        XCTAssertEqual(try XCTUnwrap(ChannelSides(userSats: 10, providerSats: 0).userShare), 1)
+        XCTAssertEqual(try XCTUnwrap(ChannelSides(userSats: 30, providerSats: 10).userShare), 0.75, accuracy: 0.0001)
+    }
+
     func testLiquidityIsFundedOnceTheStableChannelHasAnLspSide() {
         let stable = ChannelSnapshot(ChannelDetailsFixture.channel(id: "stable", inboundSats: 2_000))
         XCTAssertFalse(LspLiquidity(channels: [stable], stableChannelId: "stable").isLspSideUnfunded)
