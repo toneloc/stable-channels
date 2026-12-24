@@ -1206,7 +1206,10 @@ impl StableChannelManager {
             .iter()
             .find(|(event, _)| *event == stable_channels::db::STABLE_CUT_EVENT)
             .map(|(event, data)| stable_channels::ledger::LedgerEventDraft::from_audit_event(event, data.clone()));
+        let by_forward = pending.context == "handle_payment_forwarded";
         let saved = match &cut {
+            // As the forward's first try, so a top-up still in flight stays undoable.
+            _ if by_forward => self.db.save_channel_after_spend(&pending.channel_id, &uid.to_string(), sc.expected_usd.0, sc.backing_sats, sc.native_sats, sc.note.as_deref(), cut.as_ref()),
             Some(cut) => self.db.save_channel_with_event(&pending.channel_id, &uid.to_string(), sc.expected_usd.0, sc.backing_sats, sc.native_sats, sc.note.as_deref(), cut),
             None => self.db.save_channel(&pending.channel_id, &uid.to_string(), sc.expected_usd.0, sc.backing_sats, sc.native_sats, sc.note.as_deref()),
         };
@@ -1227,7 +1230,6 @@ impl StableChannelManager {
             return false;
         }
         // A forward weighs only its own spend, so a splice still to be reconciled and an open check stay; the next tick ends a check its cut explained.
-        let by_forward = pending.context == "handle_payment_forwarded";
         let nothing_stable = nothing_stable(sc);
         self.stable_channels[idx] = pending.proposed;
         self.pending_book_updates.remove(&uid);
@@ -12621,6 +12623,33 @@ pub(crate) mod tests {
             assert_eq!(doubted_cut(&mgr).1, 3_000);
             assert!(mgr.pending_book_updates.is_empty());
             assert_book_sync(&fake, 47.0, 47_000);
+        }
+    }
+
+    // The retry must save as the first try does, which moves an older daemon's rollback record with the spend.
+    #[tokio::test]
+    async fn retried_cut_of_a_forward_keeps_an_old_style_top_up_undoable() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for save_fails in [false, true] {
+            let (mut mgr, fake) = settled_forwards_fixture(10_000, 60_000);
+            mgr.db.save_channel(CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, 50.0, 45_000, 10_000, None).unwrap();
+            book_top_up_the_old_way(&mut mgr, 45_000, 50_000);
+            let conn = save_test_connection(&mgr);
+            if save_fails {
+                refuse_book_saves(&conn);
+            }
+            spend_with_sats_missing(&mut mgr, &fake, false, true).await;
+            assert_eq!(mgr.pending_book_updates.len(), usize::from(save_fails));
+            conn.execute_batch("DROP TRIGGER IF EXISTS reject_book_save").unwrap();
+            mgr.persist_pending_book_updates();
+            assert_books(&mgr, 47.0, 47_000, 0);
+            assert_eq!(doubted_cut(&mgr).1, 3_000);
+
+            let rollback = mgr.handle_failed_stability_payment("old-top-up").expect("rollback metadata");
+            assert!(rollback.applied, "save_fails={save_fails}: the top-up that failed is stranded in backing");
+            assert_books(&mgr, 47.0, 42_000, 0);
+            let saved = mgr.db.load_channel(USER_CHANNEL_ID_DECIMAL).unwrap().unwrap();
+            assert_eq!((saved.expected_usd, saved.backing_sats, saved.native_sats), (47.0, 42_000, 0), "save_fails={save_fails}");
         }
     }
 
