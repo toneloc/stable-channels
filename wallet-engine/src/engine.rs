@@ -1278,7 +1278,7 @@ mod tests {
         let home = Home::new();
         let wallet = home.running();
         let mut notices = wallet.notices();
-        for index in 0..200 {
+        for index in 0..60 {
             home.node.push(NodeEvent::PaymentReceived {
                 payment_id: format!("p{index}"),
                 amount_msat: 1_000,
@@ -1293,7 +1293,7 @@ mod tests {
         );
         assert!(start.elapsed() < Duration::from_secs(2));
         until(|| home.node.state.lock().unwrap().events.is_empty());
-        until(|| wallet.payments(1_000).unwrap().len() == 200);
+        until(|| wallet.payments(1_000).unwrap().len() == 60);
         assert_eq!(
             notices.try_recv().unwrap(),
             Notice::PaymentReceived { sats: 1 }

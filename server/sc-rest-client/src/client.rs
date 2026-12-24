@@ -797,6 +797,7 @@ mod tests {
 		hello[suites + 2..suites + 2 + len].chunks(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect()
 	}
 
+	// Only a run together with lsp-server-gui, as in CI, can fail: it turns on reqwest's own default.
 	#[test]
 	fn the_client_talks_rustls_whatever_the_other_crates_turn_on() {
 		use std::io::Read;
