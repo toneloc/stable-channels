@@ -18,24 +18,58 @@ const HIDDEN_IP: &str = "[ip hidden]";
 
 /// Log text with IP addresses, byte lists, Lightning invoices and unlabelled 32-byte hex (preimages, secrets) hidden.
 pub fn redact_log(text: &str) -> String {
-	text.lines().map(|line| hide_ips(&hide_secrets(&hide_invoices(&hide_byte_lists(line))))).collect::<Vec<_>>().join("\n")
+	text.lines().map(|line| between_escapes(&hide_byte_lists(line), |part| hide_ips(&hide_secrets(&hide_invoices(part))))).collect::<Vec<_>>().join("\n")
+}
+
+/// The line with `hide` applied between its escapes (`\n`, `\u000b`, `\u{202e}`), whose letters would otherwise read as part of the word after them.
+fn between_escapes(line: &str, hide: impl Fn(&str) -> String) -> String {
+	let mut out = String::with_capacity(line.len());
+	let (mut start, mut i) = (0, 0);
+	while let Some(at) = line[i..].find('\\') {
+		let len = escape_len(&line[i + at..]);
+		if len > 1 {
+			out.push_str(&hide(&line[start..i + at]));
+			out.push_str(&line[i + at..i + at + len]);
+			start = i + at + len;
+		}
+		i += at + len;
+	}
+	out.push_str(&hide(&line[start..]));
+	out
+}
+
+/// How long the escape at the start of `rest` is; 1 for a backslash that starts none.
+fn escape_len(rest: &str) -> usize {
+	let b = rest.as_bytes();
+	let hex = |from: usize, n: usize| b.len() >= from + n && b[from..from + n].iter().all(u8::is_ascii_hexdigit);
+	match b.get(1) {
+		Some(b'n' | b'r' | b't' | b'b' | b'f' | b'v' | b'0') => 2,
+		Some(b'x') if hex(2, 2) => 4,
+		Some(b'u') if hex(2, 4) => 6,
+		Some(b'u') if b.get(2) == Some(&b'{') => match b[3..].iter().take(7).position(|&c| c == b'}') {
+			Some(n) if n > 0 && hex(3, n) => n + 4,
+			_ => 1,
+		},
+		_ => 1,
+	}
 }
 
 fn word_char(c: u8) -> bool {
 	c.is_ascii_alphanumeric() || c == b'_'
 }
 
-/// BOLT11 invoices carry the payment secret, so a whole invoice becomes "[invoice hidden]".
+/// BOLT11 invoices carry the payment secret, so a whole invoice becomes "[invoice hidden]", also with other text joined in front.
 fn hide_invoices(line: &str) -> String {
 	let b = line.as_bytes();
 	let mut out = String::with_capacity(line.len());
 	let mut i = 0;
 	while i < b.len() {
-		if b[i].is_ascii_alphanumeric() && (i == 0 || !word_char(b[i - 1])) {
+		if b[i].is_ascii_alphanumeric() {
 			let len = b[i..].iter().take_while(|c| c.is_ascii_alphanumeric()).count();
 			let word = line[i..i + len].to_ascii_lowercase();
-			let invoice = ["lnbc", "lntb", "lnsb"].iter().any(|p| word.starts_with(p)) && word.len() >= 30 && word.contains('1');
-			out.push_str(if invoice { "[invoice hidden]" } else { &line[i..i + len] });
+			let invoice = ["lnbc", "lntb", "lnsb"].iter().filter_map(|p| word.find(p)).min().filter(|&at| word.len() - at >= 30 && word[at..].contains('1'));
+			out.push_str(&line[i..i + invoice.unwrap_or(len)]);
+			out.push_str(if invoice.is_some() { "[invoice hidden]" } else { "" });
 			i += len;
 			continue;
 		}
@@ -77,13 +111,18 @@ fn hide_ips(line: &str) -> String {
 				}
 			}
 		}
-		let starts_word = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'.');
-		if b[i].is_ascii_digit() && starts_word {
-			let run = b[i..].iter().take_while(|c| c.is_ascii_digit() || **c == b'.' || **c == b':').count();
-			let token = line[i..i + run].trim_end_matches(['.', ':']);
-			if token.parse::<std::net::SocketAddrV4>().is_ok() || token.parse::<std::net::Ipv4Addr>().is_ok() {
+		// An IPv4 address is hidden whatever is joined in front of it, and its port goes with it.
+		if b[i].is_ascii_digit() {
+			let run = b[i..].iter().take_while(|c| c.is_ascii_digit() || **c == b'.').count();
+			let token = line[i..i + run].trim_end_matches('.');
+			if token.parse::<std::net::Ipv4Addr>().is_ok() {
 				out.push_str(HIDDEN_IP);
 				i += token.len();
+				let port = if b.get(i) == Some(&b':') { b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count() } else { 0 };
+				let another_ip = b.get(i + 1 + port) == Some(&b'.') && b.get(i + 2 + port).is_some_and(u8::is_ascii_digit);
+				if port > 0 && !another_ip {
+					i += 1 + port;
+				}
 			} else {
 				out.push_str(&line[i..i + run]);
 				i += run;
@@ -674,6 +713,35 @@ mod tests {
 		let audit = format!("{{\"ts\":\"2026-12-14T10:00:00Z\",\"event\":\"PEER_SEEN\",\"data\":{{\"addr\":\"{IP}:1\"}}}}");
 		let out = audit_view(&audit);
 		assert!(out.contains("PEER_SEEN") && !out.contains(IP) && !out.contains('{'), "audit lines are compacted like the page, then redacted: {out}");
+	}
+
+	#[test]
+	fn nothing_private_shows_behind_an_escape_or_joined_text() {
+		let invoice = format!("lntbs10u1p{}", "qpzry9x8gf2tvdw0s3jn54khce6mua7l".repeat(4));
+		let private = [format!("{IP}:9735"), IP.to_string(), "[2001:db8::7]:9735".into(), "2001:db8::7".into(), PREIMAGE.into(), invoice.clone(), invoice.to_uppercase()];
+		let shown = |out: &str, value: &str| out.contains(value.trim_start_matches('[').split(']').next().unwrap()) || out.contains(IP);
+		for value in &private {
+			// Escapes as Rust and JSON write them, one inside the other too.
+			for before in ["\\n", "\\t", "\\r\\n", "\\\\n", "\\0", "\\b", "\\f", "\\u000b", "\\u{b}", "\\u{202e}", "\\x0b", "\\\"", "\\"] {
+				let out = redact_log(&format!("error=\"failed{before}{value}{before}then\""));
+				assert!(!shown(&out, value), "{before} {value}: {out}");
+				assert!(out.starts_with(&format!("error=\"failed{before}")) && out.ends_with(&format!("{before}then\"")), "the text around it stays: {out}");
+			}
+			// A value as the daemon logs it, at the top and nested.
+			for space in ["\n", "\t", "\r\n", "\u{b}", "\u{2028}"] {
+				let text = format!("failed{space}{value}");
+				let out = audit_view(&serde_json::json!({"ts": "2026-12-14T10:00:00Z", "event": "X", "data": {"error": text, "nested": {"deep": [text]}}}).to_string());
+				assert!(out.contains("failed") && !shown(&out, value), "{space:?} {value}: {out}");
+			}
+		}
+		for joined in [format!("9735:{IP}"), format!("10:00:01:{IP}:9735"), format!("ip{IP}"), format!("ip_{IP}:9735,"), format!("x.{IP}"), format!("{IP}:{IP}"), format!("bolt11{invoice}"), format!("to_{invoice}")] {
+			let out = redact_log(&joined);
+			assert!(!out.contains(IP) && !out.contains("qpzry9x8"), "{joined}: {out}");
+		}
+		assert_eq!(redact_log(&format!("9735:{IP}:9735, ok")), "9735:[ip hidden], ok");
+		for kept in ["10:20:30 v0.3.0 1.2.3.4.5 12.50 0.7.0-rc3 256.1.1.1", "C:\\new\\table\\u12 \\u{zz} \\x 100\\", "lnbc1short lno1offer lightning::ln::c1 fee::cache\\u", "caf\u{e9} \u{1f642}\\u{1f642}\\n\u{e9}"] {
+			assert_eq!(redact_log(kept), kept);
+		}
 	}
 
 	#[test]
