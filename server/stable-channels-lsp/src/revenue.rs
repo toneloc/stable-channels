@@ -62,8 +62,17 @@ pub struct LedgerFacts {
     pub first_funding: HashMap<String, String>,
     /// Recorded "the LSP opened it privately" flag per user_channel_id, kept for channels that later close.
     pub private_outbound: HashMap<String, bool>,
-    /// Forward rows whose twin from the other source has not arrived, per fingerprint: (from history, time in ms, row time in ms).
-    pub unpaired: HashMap<String, Vec<(bool, Option<i64>, i64)>>,
+    /// Forward rows whose twin from the other source has not arrived, per fingerprint; each is the row of a forward still in `forwards`.
+    pub unpaired: HashMap<String, Waiting>,
+    /// Sticky: forwards before this unix time have been dropped.
+    pub pruned_before: Option<i64>,
+}
+
+/// Rows of one fingerprint waiting for a twin, live rows apart from history rows, each in ledger order: (ledger row id, time in ms, row time in ms).
+#[derive(Default)]
+pub struct Waiting {
+    pub live: Vec<(i64, Option<i64>, i64)>,
+    pub history: Vec<(i64, Option<i64>, i64)>,
 }
 
 impl LedgerFacts {
@@ -81,15 +90,14 @@ impl LedgerFacts {
                     // One forward can leave a live row and a history row; the second one to arrive books nothing.
                     if let Some(key) = forward_detail_fingerprint(&detail) {
                         let waiting = self.unpaired.entry(key).or_default();
-                        let twin = waiting.iter().position(|&(other, other_at, _)| {
-                            other != history && if history { twins(at, other_at) } else { twins(other_at, at) }
-                        });
-                        match twin {
-                            Some(i) => {
-                                waiting.remove(i);
+                        // Only a row from the other source can be the twin, so only those are searched.
+                        let (same, other) = if history { (&mut waiting.history, &mut waiting.live) } else { (&mut waiting.live, &mut waiting.history) };
+                        match other.iter().position(|&(_, other_at, _)| if history { twins(at, other_at) } else { twins(other_at, at) }) {
+                            Some(twin) => {
+                                other.remove(twin);
                                 continue;
                             },
-                            None => waiting.push((history, at, row.occurred_at_ms)),
+                            None => same.push((row.id, at, row.occurred_at_ms)),
                         }
                     }
                     let fee = number("fee_msat").or_else(|| number("total_fee_msat")).unwrap_or(0);
@@ -129,6 +137,56 @@ impl LedgerFacts {
             }
         }
     }
+
+    /// Drops forwards older than `cutoff` or over the item cap, and every row waiting on a twin whose own forward went with them; true when the cap cut any.
+    pub fn prune(&mut self, cutoff: i64) -> bool {
+        let before = self.forwards.len();
+        self.forwards.retain(|f| f.occurred_at >= cutoff || f.occurred_at == 0);
+        let mut pruned_before = (self.forwards.len() < before).then_some(cutoff);
+        // Keep the newest forwards under the item cap, so the copy classify takes is bounded too.
+        let capped = self.forwards.len() > REVENUE_MAX_ITEMS;
+        if capped {
+            self.forwards.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at));
+            pruned_before = pruned_before.max(Some(self.forwards[REVENUE_MAX_ITEMS].occurred_at + 1));
+            self.forwards.truncate(REVENUE_MAX_ITEMS);
+        }
+        self.pruned_before = self.pruned_before.max(pruned_before);
+        // A row whose forward was dropped waits no more: its twin then books the fee once, and no more rows wait than forwards are kept.
+        if pruned_before.is_some() {
+            let kept: HashSet<i64> = self.forwards.iter().filter_map(|f| f.key.split_once(':')?.1.parse().ok()).collect();
+            self.keep_waiting(|id, _, _| kept.contains(&id));
+        }
+        capped
+    }
+
+    /// Stops rows waiting that are too old to find a twin; run only once every new row is in, since one of those may be the twin.
+    fn stop_old_rows_waiting(&mut self, cutoff: i64, now: i64) {
+        // An undated history row can only twin a live row delivered within LIVE_FORWARD_DELAY_MS of its reconstruction.
+        self.keep_waiting(|_, at, row_ms| at.map_or(row_ms >= now * 1000 - LIVE_FORWARD_DELAY_MS, |ms| ms >= cutoff * 1000));
+    }
+
+    fn keep_waiting(&mut self, keep: impl Fn(i64, Option<i64>, i64) -> bool) {
+        self.unpaired.retain(|_, waiting| {
+            for rows in [&mut waiting.live, &mut waiting.history] {
+                rows.retain(|&(id, at, row_ms)| keep(id, at, row_ms));
+            }
+            !(waiting.live.is_empty() && waiting.history.is_empty())
+        });
+    }
+}
+
+/// Folds the ledger rows past `ledger.after_id` in, `chunk_ids` ids at a time, pruning after each chunk so a cold start holds no more than the item cap and one chunk; true when the cap cut forwards.
+fn absorb_new_rows(ledger: &mut LedgerFacts, db: &Database, cutoff: i64, now: i64, chunk_ids: i64) -> rusqlite::Result<bool> {
+    let max_id = db.max_ledger_event_id()?;
+    let mut capped = ledger.prune(cutoff);
+    while ledger.after_id < max_id {
+        let up_to = (ledger.after_id + chunk_ids).min(max_id);
+        ledger.absorb(&db.revenue_ledger_rows_between(ledger.after_id, up_to)?);
+        ledger.after_id = up_to;
+        capped |= ledger.prune(cutoff);
+    }
+    ledger.stop_old_rows_waiting(cutoff, now);
+    Ok(capped)
 }
 
 /// Everything one rebuild read; classification is a pure function of it.
@@ -360,14 +418,14 @@ pub struct Snapshot {
     pub partial_scan: bool,
     /// More than `REVENUE_MAX_ITEMS` were classified and the oldest dropped.
     pub truncated: bool,
-    /// Forwards before this unix time have left the cache; None until a rebuild prunes one.
+    /// Forwards or payments before this unix time have left the cache; None until a rebuild drops one.
     pub pruned_before: Option<i64>,
     /// Categories this node's LDK Server cannot report, so their totals are not facts.
     pub untracked: Vec<String>,
 }
 
 impl Snapshot {
-    /// True when totals from `since` on miss something: a capped scan, dropped items or pruned forwards.
+    /// True when totals from `since` on miss something: a capped scan, dropped items, or pruned forwards or payments.
     pub fn partial(&self, since: i64) -> bool {
         self.partial_scan || self.truncated || self.pruned_before.is_some_and(|cutoff| since < cutoff)
     }
@@ -382,26 +440,49 @@ struct Cache {
     /// Wallet payments of funding txids, one per funding transaction like `LedgerFacts::funding_txids`; kept so each is fetched once.
     onchain: HashMap<String, Payment>,
     payments: PaymentBook,
-    /// Sticky: the cutoff of the last prune that dropped a forward.
-    pruned_before: Option<i64>,
 }
 
+/// The most settled payments the book keeps; past it the oldest are dropped and totals that far back are marked partial.
+const PAYMENT_BOOK_MAX: usize = 2 * REVENUE_MAX_ITEMS;
+/// The most listed payment ids the book remembers, the failed protocol attempts it drops included.
+const PAYMENT_SEEN_MAX: usize = 10 * REVENUE_MAX_ITEMS;
+
 /// Payments read from ListPayments, kept across rebuilds so a warm rebuild only fetches new pages.
-#[derive(Default)]
 struct PaymentBook {
     /// Everything revenue can use; failed 1-msat protocol attempts are dropped.
     by_id: HashMap<String, Payment>,
-    /// Hash and last update time of every payment id listed inside the lookback, dropped ones included.
+    /// Hash and last update time of every payment id listed since the floor, dropped ones included.
     seen: HashMap<u64, u64>,
     /// Set once a scan reached the end of the history.
     complete: bool,
+    /// Settled payments last updated before this are not kept: the start of the lookback, raised whenever the book is over its size.
+    floor: i64,
+    /// Sticky: a payment last updated before this unix time was dropped or left out.
+    pruned_before: Option<i64>,
+    max_kept: usize,
+    max_seen: usize,
+}
+
+impl Default for PaymentBook {
+    fn default() -> Self {
+        Self { by_id: HashMap::new(), seen: HashMap::new(), complete: false, floor: 0, pruned_before: None, max_kept: PAYMENT_BOOK_MAX, max_seen: PAYMENT_SEEN_MAX }
+    }
 }
 
 impl PaymentBook {
-    /// Keeps the payment's latest state; true when it had not been listed before.
+    /// Keeps the payment's latest state; true when it had not been listed before. A settled one from before the floor is left out.
     fn absorb(&mut self, payment: Payment) -> bool {
+        let unused = is_failed_protocol_message(&payment);
+        if (payment.latest_update_timestamp as i64) < self.floor && payment.status != PaymentStatus::Pending as i32 {
+            // The book may hold it as pending from before it settled.
+            self.by_id.remove(&payment.payment_id);
+            if !unused {
+                self.pruned_before = self.pruned_before.max(Some(self.floor));
+            }
+            return false;
+        }
         let new = self.seen.insert(id_hash(&payment.payment_id), payment.latest_update_timestamp).is_none();
-        if is_failed_protocol_message(&payment) {
+        if unused {
             self.by_id.remove(&payment.payment_id);
         } else {
             self.by_id.insert(payment.payment_id.clone(), payment);
@@ -409,13 +490,37 @@ impl PaymentBook {
         new
     }
 
-    /// Drops payments last updated before `cutoff`; true when the book held one.
-    fn prune(&mut self, cutoff: i64) -> bool {
+    /// Drops payments last updated before `cutoff`, pending ones too.
+    fn prune(&mut self, cutoff: i64) {
         let before = self.by_id.len();
         self.by_id.retain(|_, p| p.latest_update_timestamp as i64 >= cutoff);
         self.seen.retain(|_, at| *at as i64 >= cutoff);
-        self.by_id.len() < before
+        if self.by_id.len() < before {
+            self.pruned_before = self.pruned_before.max(Some(cutoff));
+        }
     }
+
+    /// Raises the floor until no more than `max_kept` settled payments are kept and `max_seen` ids remembered; a payment still pending stays.
+    fn cap(&mut self) {
+        let pending = PaymentStatus::Pending as i32;
+        let kept: Option<Vec<u64>> =
+            (self.by_id.len() > self.max_kept).then(|| self.by_id.values().filter(|p| p.status != pending).map(|p| p.latest_update_timestamp).collect());
+        let seen: Option<Vec<u64>> = (self.seen.len() > self.max_seen).then(|| self.seen.values().copied().collect());
+        let over = [(kept, self.max_kept), (seen, self.max_seen)].into_iter().filter_map(|(times, max)| floor_over(times?, max)).max();
+        let Some(over) = over else { return };
+        self.floor = self.floor.max(over);
+        let (floor, before) = (self.floor, self.by_id.len());
+        self.by_id.retain(|_, p| p.status == pending || p.latest_update_timestamp as i64 >= floor);
+        self.seen.retain(|_, at| *at as i64 >= floor);
+        if self.by_id.len() < before {
+            self.pruned_before = self.pruned_before.max(Some(floor));
+        }
+    }
+}
+
+/// The time just after the newest of `times` that is over `max`, when there are more than `max`.
+fn floor_over(mut times: Vec<u64>, max: usize) -> Option<i64> {
+    (times.len() > max).then(|| (*times.select_nth_unstable_by(max, |a, b| b.cmp(a)).1 as i64).saturating_add(1))
 }
 
 fn id_hash(id: &str) -> u64 {
@@ -427,14 +532,22 @@ fn id_hash(id: &str) -> u64 {
 
 /// Walks ListPayments newest first. After one full walk, a page with nothing new ends it; true when the cap cut it short.
 async fn scan_payments(book: &mut PaymentBook, ldk: &dyn LdkServerCalls, cutoff: i64) -> Result<bool, String> {
+    book.floor = book.floor.max(cutoff);
     let mut page_token = None;
     for _ in 0..PAYMENT_PAGE_CAP {
         let response = ldk.list_payments(ListPaymentsRequest { page_token }).await.map_err(|e| e.to_string())?;
         let mut unseen = response.payments.is_empty();
+        let mut grew = false;
         for payment in response.payments {
-            // A payment past the lookback was pruned, not new: listing it again must not extend the walk.
-            let recent = payment.latest_update_timestamp as i64 >= cutoff;
-            unseen |= book.absorb(payment) && recent;
+            // A payment from before the floor was dropped, not new: listing it again must not extend the walk.
+            let recent = payment.latest_update_timestamp as i64 >= book.floor;
+            let new = book.absorb(payment);
+            grew |= new;
+            unseen |= new && recent;
+        }
+        // Capped after every page that added to the book, so a cold start never holds more than the book's size and one page.
+        if grew {
+            book.cap();
         }
         match response.next_page_token {
             Some(_) if book.complete && !unseen => return Ok(false),
@@ -504,7 +617,8 @@ pub async fn rebuild(store: &RevenueStore, ldk: &dyn LdkServerCalls, db: &Arc<Da
     let cutoff = now - REVENUE_LOOKBACK_SECS;
     let partial_scan = scan_payments(&mut cache.payments, ldk, cutoff).await?;
     refresh_pending(&mut cache.payments, ldk).await;
-    let payments_pruned = cache.payments.prune(cutoff);
+    cache.payments.prune(cutoff);
+    cache.payments.cap();
     let mut payments: Vec<Payment> = cache.payments.by_id.values().cloned().collect();
     let channels = ldk.list_channels(ListChannelsRequest {}).await.map_err(|e| e.to_string())?.channels;
     // Coverage is what ListPayments reports, so it is judged before the wallet lookups below add funding payments.
@@ -512,41 +626,21 @@ pub async fn rebuild(store: &RevenueStore, ldk: &dyn LdkServerCalls, db: &Arc<Da
     // An LDK Server that classifies on-chain payments reports close, bump and sweep fees; an older one never does.
     let typed_onchain = payments.iter().any(|p| onchain_tx(p).is_some_and(|(_, kind)| kind.is_some()));
     let reader = Arc::clone(db);
-    let (after, labels_after) = (cache.ledger.after_id, cache.labels_after);
-    let (rows, max_id, new_labels, decisions, refunds) = tokio::task::spawn_blocking(move || -> rusqlite::Result<_> {
-        let max_id = reader.max_ledger_event_id()?;
-        let mut rows = Vec::new();
-        let mut cursor = after;
-        while cursor < max_id {
-            let up_to = (cursor + LEDGER_CHUNK_IDS).min(max_id);
-            rows.extend(reader.revenue_ledger_rows_between(cursor, up_to)?);
-            cursor = up_to;
-        }
-        let labels = reader.list_settlement_labels_after(labels_after)?;
-        Ok((rows, max_id, labels, reader.list_trade_decision_summaries()?, reader.list_trade_fee_refunds()?))
+    let labels_after = cache.labels_after;
+    // The ledger facts go to the blocking thread with the reads, so matching forwards never runs on the runtime; what they took in stays if a later read fails.
+    let mut ledger = std::mem::take(&mut cache.ledger);
+    let (ledger, read) = tokio::task::spawn_blocking(move || {
+        let read = (|| -> rusqlite::Result<_> {
+            let forwards_capped = absorb_new_rows(&mut ledger, &reader, cutoff, now, LEDGER_CHUNK_IDS)?;
+            let labels = reader.list_settlement_labels_after(labels_after)?;
+            Ok((forwards_capped, labels, reader.list_trade_decision_summaries()?, reader.list_trade_fee_refunds()?))
+        })();
+        (ledger, read)
     })
     .await
-    .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
-    cache.ledger.absorb(&rows);
-    cache.ledger.after_id = cache.ledger.after_id.max(max_id);
-    let forwards_before = cache.ledger.forwards.len();
-    cache.ledger.forwards.retain(|f| f.occurred_at >= cutoff || f.occurred_at == 0);
-    cache.ledger.unpaired.retain(|_, rows| {
-        // An undated history row can only twin a live row delivered within LIVE_FORWARD_DELAY_MS of its reconstruction.
-        rows.retain(|&(_, at, row_ms)| at.map_or(row_ms >= now * 1000 - LIVE_FORWARD_DELAY_MS, |ms| ms >= cutoff * 1000));
-        !rows.is_empty()
-    });
-    let mut pruned_before = (payments_pruned || cache.ledger.forwards.len() < forwards_before).then_some(cutoff);
-    // Keep the newest forwards under the item cap, so the copy classify takes is bounded too.
-    let forwards_capped = cache.ledger.forwards.len() > REVENUE_MAX_ITEMS;
-    if forwards_capped {
-        let forwards = &mut cache.ledger.forwards;
-        forwards.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at));
-        pruned_before = pruned_before.max(Some(forwards[REVENUE_MAX_ITEMS].occurred_at + 1));
-        forwards.truncate(REVENUE_MAX_ITEMS);
-    }
-    cache.pruned_before = cache.pruned_before.max(pruned_before);
+    cache.ledger = ledger;
+    let (forwards_capped, new_labels, decisions, refunds) = read.map_err(|e| e.to_string())?;
     // Labels carry no time; keep those whose payment is still in the book, so they age out with it.
     let Cache { labels, payments: book, .. } = &mut *cache;
     labels.retain(|l| book.by_id.contains_key(&l.payment_id));
@@ -587,7 +681,7 @@ pub async fn rebuild(store: &RevenueStore, ldk: &dyn LdkServerCalls, db: &Arc<Da
         channels: &channels,
         ledger: &cache.ledger,
     });
-    let pruned_before = cache.pruned_before;
+    let pruned_before = cache.ledger.pruned_before.max(cache.payments.pruned_before);
     drop(cache);
     if partial_scan {
         warn!("[revenue] payment scan stopped after {} pages; totals are partial", PAYMENT_PAGE_CAP);
@@ -1136,6 +1230,7 @@ mod tests {
         pub channels: Vec<Channel>,
         pub endless: bool,
         pub fail_list: AtomicBool,
+        pub fail_channels: AtomicBool,
         pub send_fails: bool,
         pub send_denied: bool,
         pub ambiguous_send: bool,
@@ -1151,6 +1246,9 @@ mod tests {
     #[async_trait::async_trait]
     impl LdkServerCalls for Fake {
         async fn list_channels(&self, _req: ListChannelsRequest) -> Result<ListChannelsResponse, LdkServerError> {
+            if self.fail_channels.load(Ordering::SeqCst) {
+                return Err(LdkServerError::new(LdkServerErrorCode::InternalServerError, "down".to_string()));
+            }
             Ok(ListChannelsResponse { channels: self.channels.clone() })
         }
         async fn spontaneous_send(&self, req: SpontaneousSendRequest) -> Result<SpontaneousSendResponse, LdkServerError> {
@@ -1242,18 +1340,42 @@ mod tests {
     async fn payments_older_than_the_lookback_leave_the_book() {
         let (_dir, db) = temp_db();
         let now = 2 * REVENUE_LOOKBACK_SECS;
-        let fake = Fake::default();
+        let fake = Fake { page_size: Some(1), ..Default::default() };
         fake.payments.lock().unwrap().extend([
-            pay("new", false, PaymentStatus::Succeeded, Some(1), Some(3), (now - 10) as u64, None),
             pay("old", false, PaymentStatus::Succeeded, Some(1), Some(7), (now - REVENUE_LOOKBACK_SECS - 10) as u64, None),
+            pay("new", false, PaymentStatus::Succeeded, Some(1), Some(3), (now - 10) as u64, None),
         ]);
         let store = RevenueStore::default();
         rebuild(&store, &fake, &db, now).await.unwrap();
         let snap = store.snapshot().unwrap();
         assert_eq!(snap.items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["new"]);
         assert!(snap.partial(0) && !snap.partial(now - 86_400));
-        let cache = store.cache.lock().await;
-        assert_eq!((cache.payments.by_id.len(), cache.payments.seen.len()), (1, 1));
+        {
+            let cache = store.cache.lock().await;
+            assert_eq!((cache.payments.by_id.len(), cache.payments.seen.len()), (1, 1));
+        }
+        rebuild(&store, &fake, &db, now + 60).await.unwrap();
+        assert_eq!(fake.list_calls.load(Ordering::SeqCst), 3, "the old payment on the first page is not new, so the walk ends there");
+    }
+
+    #[tokio::test]
+    async fn a_payment_that_ages_out_without_being_listed_again_marks_the_snapshot_partial() {
+        let (_dir, db) = temp_db();
+        let now = 2 * REVENUE_LOOKBACK_SECS;
+        let fake = Fake { page_size: Some(1), ..Default::default() };
+        fake.payments.lock().unwrap().extend([
+            pay("new", false, PaymentStatus::Succeeded, Some(1), Some(3), (now - 10) as u64, None),
+            pay("aging", false, PaymentStatus::Succeeded, Some(1), Some(7), (now - REVENUE_LOOKBACK_SECS + 30) as u64, None),
+        ]);
+        let store = RevenueStore::default();
+        rebuild(&store, &fake, &db, now).await.unwrap();
+        assert!(!store.snapshot().unwrap().partial(0), "both are inside the year");
+        // A minute on the older one is past the year; the walk stops at the first page and never lists it.
+        rebuild(&store, &fake, &db, now + 60).await.unwrap();
+        assert_eq!(fake.list_calls.load(Ordering::SeqCst), 3);
+        let snap = store.snapshot().unwrap();
+        assert_eq!(snap.items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["new"]);
+        assert!(snap.partial(0) && !snap.partial(now - 86_400));
     }
 
     #[tokio::test]
@@ -1343,6 +1465,284 @@ mod tests {
         }
         rebuild(&store, &fake, &db, 160).await.unwrap();
         assert_eq!(by_key(&store.snapshot().unwrap().items, "slow").category, LIGHTNING_SEND_FEE);
+    }
+
+    /// The matching as it was with one list per route, kept to prove the split lists book the same fees.
+    fn booked_with_one_list(rows: &[RevenueLedgerRow]) -> Vec<String> {
+        let mut unpaired: HashMap<String, Vec<(bool, Option<i64>)>> = HashMap::new();
+        let mut booked = Vec::new();
+        for row in rows {
+            let detail: serde_json::Value = serde_json::from_str(&row.detail_json).unwrap();
+            let history = row.event_type == "PAYMENT_FORWARDED_BACKFILL";
+            let at = if history { detail.get("occurred_at_ms").and_then(|v| v.as_i64()) } else { Some(row.occurred_at_ms) };
+            let waiting = unpaired.entry(forward_detail_fingerprint(&detail).unwrap()).or_default();
+            match waiting.iter().position(|&(other, other_at)| other != history && if history { twins(at, other_at) } else { twins(other_at, at) }) {
+                Some(twin) => {
+                    waiting.remove(twin);
+                },
+                None => {
+                    waiting.push((history, at));
+                    booked.push(format!("fwd:{}", row.id));
+                },
+            }
+        }
+        booked
+    }
+
+    #[test]
+    fn waiting_rows_split_by_source_book_the_same_fees_as_one_list() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below
+        };
+        for round in 0..20 {
+            // Three routes, live and history rows in any order within three days, one history row in eight undated.
+            let rows: Vec<RevenueLedgerRow> = (1..=400)
+                .map(|id| {
+                    let history = next(2) == 0;
+                    let at = 1_000_000_000 + next(3 * 86_400_000) as i64;
+                    let mut detail = serde_json::json!({"prev_channel_id": "aa", "next_channel_id": format!("b{}", next(3)), "forwarded_msat": 1_000, "fee_msat": 7});
+                    if history && next(8) != 0 {
+                        detail["occurred_at_ms"] = at.into();
+                    }
+                    row(id, if history { "PAYMENT_FORWARDED_BACKFILL" } else { "PAYMENT_FORWARDED" }, at, detail)
+                })
+                .collect();
+            let mut facts = LedgerFacts::default();
+            // Absorbed in batches of another size each round and pruned after each, as a read in chunks does.
+            for batch in rows.chunks(1 + round) {
+                facts.absorb(batch);
+                assert!(!facts.prune(0));
+            }
+            let booked: Vec<String> = facts.forwards.iter().map(|f| f.key.clone()).collect();
+            assert_eq!(booked, booked_with_one_list(&rows), "round {round}");
+            assert!((200..400).contains(&booked.len()), "round {round}: some rows found their twin, {} booked", booked.len());
+        }
+    }
+
+    fn on_route(route: i64) -> serde_json::Value {
+        serde_json::json!({"prev_channel_id": "aa", "next_channel_id": format!("b{route}"), "forwarded_msat": 1_000, "fee_msat": 7})
+    }
+
+    #[test]
+    fn a_forward_row_is_only_matched_against_rows_from_the_other_source() {
+        let mut facts = LedgerFacts::default();
+        // 20,000 identical live forwards with no history row: each is checked against the history rows waiting, and there are none.
+        let rows: Vec<RevenueLedgerRow> = (1..=20_000).map(|id| row(id, "PAYMENT_FORWARDED", 1_000_000 + id, on_route(0))).collect();
+        facts.absorb(&rows);
+        let waiting = &facts.unpaired[&forward_detail_fingerprint(&on_route(0)).unwrap()];
+        assert_eq!((facts.forwards.len(), waiting.live.len(), waiting.history.len()), (20_000, 20_000, 0));
+    }
+
+    #[test]
+    fn a_row_stops_waiting_for_its_twin_once_its_own_forward_is_dropped() {
+        let mut facts = LedgerFacts::default();
+        // One live forward more than the cap, each on its own route, a second apart.
+        let rows: Vec<RevenueLedgerRow> = (0..=REVENUE_MAX_ITEMS as i64).map(|i| row(i + 1, "PAYMENT_FORWARDED", (1_000 + i) * 1_000, on_route(i))).collect();
+        facts.absorb(&rows);
+        assert_eq!(facts.unpaired.len(), REVENUE_MAX_ITEMS + 1);
+        assert!(facts.prune(0));
+        let waiting: usize = facts.unpaired.values().map(|w| w.live.len() + w.history.len()).sum();
+        assert_eq!((facts.forwards.len(), waiting, facts.pruned_before), (REVENUE_MAX_ITEMS, REVENUE_MAX_ITEMS, Some(1_001)));
+        let history_row = |id: i64, route: i64| {
+            let mut detail = on_route(route);
+            detail["occurred_at_ms"] = ((1_000 + route) * 1_000).into();
+            row(id, "PAYMENT_FORWARDED_BACKFILL", 2_000_000, detail)
+        };
+        // The dropped forward's history row books its fee, once; a kept forward's history row still books nothing.
+        facts.absorb(&[history_row(900_000, 0), history_row(900_001, 1)]);
+        let late: Vec<&str> = facts.forwards.iter().map(|f| f.key.as_str()).filter(|key| ["fwd:900000", "fwd:900001"].contains(key)).collect();
+        assert_eq!(late, ["fwd:900000"]);
+        // That fee is the oldest again, so the next prune cuts it and its row stops waiting too.
+        assert!(facts.prune(0));
+        let waiting: usize = facts.unpaired.values().map(|w| w.live.len() + w.history.len()).sum();
+        assert_eq!((facts.forwards.len(), waiting), (REVENUE_MAX_ITEMS, REVENUE_MAX_ITEMS - 1));
+    }
+
+    #[test]
+    fn an_undated_history_row_waits_for_a_live_row_read_in_a_later_chunk() {
+        let (_dir, db) = temp_db();
+        forward(&db, Some("h1"), None);
+        forward(&db, None, Some(60_000_000));
+        // Read a row at a time, two days after the history row was written: it is too old to wait on, but its live row is in this same read.
+        let mut ledger = LedgerFacts::default();
+        assert!(!absorb_new_rows(&mut ledger, &db, 0, now_secs() + 2 * 86_400, 1).unwrap());
+        assert_eq!(ledger.forwards.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(), ["fwd:1"], "one forward, one fee");
+        assert!(ledger.unpaired.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_undated_history_row_waits_for_a_live_row_read_by_the_rebuild_that_ends_its_wait() {
+        let (_dir, db) = temp_db();
+        forward(&db, Some("h1"), None);
+        let (store, now) = (RevenueStore::default(), now_secs());
+        rebuild(&store, &Fake::default(), &db, now).await.unwrap();
+        // Its live row is in the ledger when the rebuild that would stop the wait runs.
+        forward(&db, None, Some(now * 1_000));
+        rebuild(&store, &Fake::default(), &db, now + LIVE_FORWARD_DELAY_MS / 1000 + 60).await.unwrap();
+        let snap = store.snapshot().unwrap();
+        assert_eq!(snap.items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["fwd:1"], "one forward, one fee");
+        assert!(store.cache.lock().await.ledger.unpaired.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_forwards_a_rebuild_took_in_stay_when_a_later_read_of_it_fails() {
+        let (dir, db) = temp_db();
+        forward(&db, None, Some(60_000_000));
+        // The refund records cannot be read, which fails the rebuild after the ledger was read.
+        rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap().execute("ALTER TABLE trade_fee_refunds RENAME TO moved", []).unwrap();
+        let store = RevenueStore::default();
+        assert!(rebuild(&store, &Fake::default(), &db, 100_000).await.is_err());
+        let cache = store.cache.lock().await;
+        assert_eq!((cache.ledger.forwards.len(), cache.ledger.after_id), (1, db.max_ledger_event_id().unwrap()), "the next rebuild does not read the ledger again");
+    }
+
+    #[test]
+    fn a_cold_read_prunes_after_every_chunk() {
+        let (_dir, db) = temp_db();
+        // A history row LDK gave no time, then the live row of the same forward.
+        forward(&db, Some("h1"), None);
+        forward(&db, None, Some(60_000_000));
+        let full: Vec<RevenueItem> = (0..REVENUE_MAX_ITEMS as i64).map(|i| item(&format!("fwd:{}", 1_000 + i), 4_000 + i, ROUTING_FEE, 1)).collect();
+        let mut ledger = LedgerFacts { forwards: full, ..Default::default() };
+        // Read a row at a time into a full cache: the undated forward is cut before its live row comes, which then books the fee with its time.
+        assert!(absorb_new_rows(&mut ledger, &db, 0, 100_000, 1).unwrap());
+        assert_eq!((ledger.forwards.len(), ledger.after_id), (REVENUE_MAX_ITEMS, db.max_ledger_event_id().unwrap()));
+        assert_eq!(by_key(&ledger.forwards, "fwd:2").occurred_at, 60_000);
+        assert!(ledger.forwards.iter().all(|f| f.key != "fwd:1"));
+        assert_eq!(ledger.unpaired.values().map(|w| w.live.len() + w.history.len()).sum::<usize>(), 1, "only the live row waits");
+    }
+
+    #[tokio::test]
+    async fn a_book_over_its_size_drops_its_oldest_settled_payments_and_marks_the_snapshot_partial() {
+        let (_dir, db) = temp_db();
+        let fake = Fake::default();
+        // Six sends a second apart, newest first, the oldest and the newest still pending.
+        let status = |i: u64| if i == 0 || i == 5 { PaymentStatus::Pending } else { PaymentStatus::Succeeded };
+        *fake.payments.lock().unwrap() = (0..6u64).rev().map(|i| pay(&format!("send-{i}"), false, status(i), Some(5_000), Some(7), 1_000 + i, None)).collect();
+        let store = RevenueStore::default();
+        store.cache.lock().await.payments.max_kept = 2;
+        rebuild(&store, &fake, &db, 2_000).await.unwrap();
+        let snap = store.snapshot().unwrap();
+        assert_eq!(snap.items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["send-4", "send-3"]);
+        assert_eq!(snap.pruned_before, Some(1_003));
+        assert!(snap.partial(1_002) && !snap.partial(1_003), "totals are whole from the oldest payment kept");
+        {
+            let cache = store.cache.lock().await;
+            let mut kept: Vec<&str> = cache.payments.by_id.keys().map(String::as_str).collect();
+            kept.sort_unstable();
+            assert_eq!(kept, ["send-0", "send-3", "send-4", "send-5"], "a pending payment stays and takes no settled payment's place");
+        }
+        // The older pending payment lands: it is in the report, and the oldest settled payment makes room for it.
+        {
+            let mut payments = fake.payments.lock().unwrap();
+            let slow = payments.last_mut().unwrap();
+            (slow.status, slow.latest_update_timestamp) = (PaymentStatus::Succeeded as i32, 2_050);
+        }
+        rebuild(&store, &fake, &db, 2_060).await.unwrap();
+        let snap = store.snapshot().unwrap();
+        assert_eq!(snap.items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["send-0", "send-4"]);
+        assert_eq!(snap.pruned_before, Some(1_004));
+        assert_eq!(store.cache.lock().await.payments.by_id.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_that_fails_does_not_forget_that_old_payments_were_left_out() {
+        let (_dir, db) = temp_db();
+        let now = 2 * REVENUE_LOOKBACK_SECS;
+        let fake = Fake { page_size: Some(1), ..Default::default() };
+        fake.payments.lock().unwrap().extend([
+            pay("new", false, PaymentStatus::Succeeded, Some(1), Some(3), (now - 10) as u64, None),
+            pay("old", false, PaymentStatus::Succeeded, Some(1), Some(7), (now - REVENUE_LOOKBACK_SECS - 10) as u64, None),
+        ]);
+        let store = RevenueStore::default();
+        // The first rebuild walks to the old payment and then fails; the next one stops at the first page and never lists it again.
+        fake.fail_channels.store(true, Ordering::SeqCst);
+        assert!(rebuild(&store, &fake, &db, now).await.is_err());
+        fake.fail_channels.store(false, Ordering::SeqCst);
+        rebuild(&store, &fake, &db, now + 60).await.unwrap();
+        assert_eq!(fake.list_calls.load(Ordering::SeqCst), 3);
+        let snap = store.snapshot().unwrap();
+        assert_eq!(snap.items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["new"]);
+        assert!(snap.partial(0) && !snap.partial(now - 86_400), "all-time totals are still known to miss a payment");
+    }
+
+    #[test]
+    fn a_pending_payment_that_settled_before_the_floor_leaves_the_book() {
+        let mut book = PaymentBook { floor: 1_000, ..Default::default() };
+        assert!(book.absorb(pay("slow", false, PaymentStatus::Pending, Some(9_000), None, 10, None)), "a pending payment is kept whatever its age");
+        assert!(!book.absorb(pay("slow", false, PaymentStatus::Failed, Some(9_000), None, 20, None)));
+        assert!(book.by_id.is_empty());
+        assert_eq!(book.pruned_before, Some(1_000));
+        // A failed protocol attempt from before the floor was never part of a total, so leaving it out marks nothing.
+        let mut book = PaymentBook { floor: 1_000, ..Default::default() };
+        assert!(!book.absorb(failed_sync(5)));
+        assert_eq!((book.seen.len(), book.pruned_before), (0, None));
+    }
+
+    #[test]
+    fn the_payment_ids_the_book_remembers_are_capped_too() {
+        let mut book = PaymentBook { max_seen: 10, ..Default::default() };
+        // Failed protocol attempts are remembered and not kept; one send from long before them is kept.
+        book.absorb(pay("send", false, PaymentStatus::Succeeded, Some(5_000), Some(7), 1, None));
+        for i in 100..120 {
+            book.absorb(failed_sync(i));
+        }
+        book.cap();
+        assert_eq!((book.seen.len(), book.by_id.len(), book.floor, book.pruned_before), (10, 0, 110, Some(110)));
+        book.cap();
+        assert_eq!((book.seen.len(), book.floor), (10, 110), "a book within its size is left alone");
+        let book = PaymentBook::default();
+        assert_eq!((book.max_kept, book.max_seen), (100_000, 500_000));
+    }
+
+    #[tokio::test]
+    async fn payments_the_book_dropped_are_not_new_to_a_later_walk() {
+        let (_dir, db) = temp_db();
+        let fake = Fake { page_size: Some(50), ..Default::default() };
+        // 120 sends a second apart, newest first, one on the second page still pending.
+        let status = |i: u64| if i == 40 { PaymentStatus::Pending } else { PaymentStatus::Succeeded };
+        *fake.payments.lock().unwrap() = (0..120u64).rev().map(|i| pay(&format!("send-{i}"), false, status(i), Some(5_000), Some(7), 1_000 + i, None)).collect();
+        let store = RevenueStore::default();
+        store.cache.lock().await.payments.max_kept = 30;
+        rebuild(&store, &fake, &db, 2_000).await.unwrap();
+        assert_eq!(fake.list_calls.load(Ordering::SeqCst), 3, "a cold start walks the whole history");
+        {
+            let cache = store.cache.lock().await;
+            assert_eq!((cache.payments.by_id.len(), cache.payments.floor), (31, 1_090), "the newest 30 settled payments and the pending one");
+        }
+        fake.payments.lock().unwrap().insert(0, pay("send-new", false, PaymentStatus::Succeeded, Some(5_000), Some(7), 1_500, None));
+        rebuild(&store, &fake, &db, 2_060).await.unwrap();
+        assert_eq!(fake.list_calls.load(Ordering::SeqCst), 5, "a page of payments the book dropped, or kept only as pending, ends the walk");
+        let cache = store.cache.lock().await;
+        assert_eq!((cache.payments.by_id.len(), cache.payments.floor), (31, 1_091));
+        assert!(cache.payments.by_id.contains_key("send-new") && cache.payments.by_id.contains_key("send-40"));
+    }
+
+    #[tokio::test]
+    async fn a_payment_that_settles_below_the_walk_leaves_the_book_within_its_size() {
+        let (_dir, db) = temp_db();
+        let fake = Fake { page_size: Some(50), ..Default::default() };
+        let mut history = vec![pay("send", false, PaymentStatus::Succeeded, Some(5_000), Some(7), 1_000, None)];
+        history.extend((0..120).rev().map(failed_sync));
+        history.push(pay("slow", false, PaymentStatus::Pending, Some(9_000), Some(11), 1, None));
+        *fake.payments.lock().unwrap() = history;
+        let store = RevenueStore::default();
+        store.cache.lock().await.payments.max_kept = 1;
+        rebuild(&store, &fake, &db, 2_000).await.unwrap();
+        assert_eq!(store.cache.lock().await.payments.by_id.len(), 2, "one settled payment and the pending one");
+        {
+            let mut payments = fake.payments.lock().unwrap();
+            let slow = payments.last_mut().unwrap();
+            (slow.status, slow.latest_update_timestamp) = (PaymentStatus::Succeeded as i32, 1_500);
+            payments.insert(0, failed_sync(500));
+        }
+        // The walk stops above the payment that settled; its recheck finds it, and the older settled payment makes room.
+        rebuild(&store, &fake, &db, 2_060).await.unwrap();
+        let snap = store.snapshot().unwrap();
+        assert_eq!(snap.items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["slow"]);
+        assert_eq!((store.cache.lock().await.payments.by_id.len(), snap.pruned_before), (1, Some(1_001)));
     }
 
     fn rejected_trade(db: &stable_channels::db::Database, fake: &Fake, id: &str, amount: u64) {
