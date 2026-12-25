@@ -101,7 +101,7 @@ fn status_label(filter: ChannelStatusFilter) -> &'static str {
 }
 
 /// Single status for a channel: a close or splice under way first, else Active, Inactive or Opening.
-fn channel_state(ready: bool, usable: bool, shutdown_state: Option<i32>, splicing: bool) -> (String, &'static str) {
+pub(crate) fn channel_state(ready: bool, usable: bool, shutdown_state: Option<i32>, splicing: bool) -> (String, &'static str) {
 	if let Some(stage) = crate::dashboard::close_stage(shutdown_state) {
 		return (format!("Closing · {}", crate::dashboard::CLOSE_STAGES[stage]), "warning");
 	}
@@ -138,7 +138,7 @@ fn splicing_channels(data: &crate::state::Data) -> std::collections::HashSet<Str
 }
 
 /// Short channel id as block x tx x output.
-fn format_scid(scid: u64) -> String {
+pub(crate) fn format_scid(scid: u64) -> String {
 	format!("{}x{}x{}", scid >> 40, (scid >> 16) & 0xff_ffff, scid & 0xffff)
 }
 

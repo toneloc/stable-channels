@@ -1,4 +1,5 @@
 pub mod access;
+pub mod assistant;
 pub mod audit_log;
 pub mod balances;
 pub mod channel_ledger;
@@ -165,6 +166,7 @@ fn CurrentTab() -> Element {
 	let tab = ctx.nav.read().active_tab;
 	match tab {
 		ActiveTab::Overview => rsx! { overview::Overview {} },
+		ActiveTab::Assistant => rsx! { assistant::Assistant {} },
 		ActiveTab::NodeInfo => rsx! { node_info::NodeInfo {} },
 		ActiveTab::Balances => rsx! { balances::Balances {} },
 		ActiveTab::Revenue => rsx! { revenue::Revenue {} },
@@ -531,6 +533,14 @@ mod tests {
 		assert!(payments.contains("1 of 1 payment(s)"));
 		assert!(payments.contains("Stability"));
 		assert!(payments.contains("Succeeded"));
+	}
+
+	#[test]
+	fn the_assistant_sits_right_after_overview() {
+		assert_eq!(ActiveTab::GROUPS[0].1[..2], [ActiveTab::Overview, ActiveTab::Assistant]);
+		let html = render_sidebar(ActiveTab::Assistant, None);
+		assert!(nav_button(&html, "Assistant").is_some_and(|b| b.contains("aria-current=\"page\"")));
+		assert!(render(ActiveTab::Assistant, Seed::Disconnected).contains("Not connected to an LSP"));
 	}
 
 	#[test]

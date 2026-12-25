@@ -51,7 +51,7 @@ const TYPE_FILTERS: [&str; 15] = [
 	"Fee bump", "Claim", "Sweep", "Stability", "Trade", "Sync",
 ];
 
-fn direction_label(direction: i32) -> &'static str {
+pub(crate) fn direction_label(direction: i32) -> &'static str {
 	match direction {
 		0 => "Inbound",
 		1 => "Outbound",
@@ -325,7 +325,7 @@ fn PaymentRowView(row: PaymentRow) -> Element {
 }
 
 // Text and tone for the status pill.
-fn status_style(status: i32) -> (&'static str, &'static str) {
+pub(crate) fn status_style(status: i32) -> (&'static str, &'static str) {
 	match status {
 		0 => ("Pending", "warning"),
 		1 => ("Succeeded", "success"),
@@ -335,7 +335,7 @@ fn status_style(status: i32) -> (&'static str, &'static str) {
 }
 
 // Best-effort payment hash string for substring filtering (empty if none).
-fn payment_hash(kind: &PaymentKind) -> String {
+pub(crate) fn payment_hash(kind: &PaymentKind) -> String {
 	use sc_rest_client::ldk_server_grpc::types::payment_kind::Kind;
 
 	match &kind.kind {
@@ -348,7 +348,7 @@ fn payment_hash(kind: &PaymentKind) -> String {
 	}
 }
 
-fn format_payment_kind(kind: &PaymentKind) -> String {
+pub(crate) fn format_payment_kind(kind: &PaymentKind) -> String {
 	use sc_rest_client::ldk_server_grpc::types::payment_kind::Kind;
 
 	use sc_rest_client::ldk_server_grpc::types::transaction_type::Kind as Tx;
@@ -374,7 +374,7 @@ fn format_payment_kind(kind: &PaymentKind) -> String {
 }
 
 /// Grid display wrapper: the kind label is precomputed into `type_label`; apply only the override.
-fn payment_type_label_str(type_label: &str, settlement: Option<SettlementKind>) -> String {
+pub(crate) fn payment_type_label_str(type_label: &str, settlement: Option<SettlementKind>) -> String {
 	match settlement {
 		Some(SettlementKind::Stability) => "Stability".to_string(),
 		Some(SettlementKind::Trade) => "Trade".to_string(),

@@ -520,7 +520,7 @@ fn title_case_event(event_type: &str) -> String {
     }
 }
 
-fn event_amount_msat(event: &ChannelLedgerEvent) -> Option<u64> {
+pub(crate) fn event_amount_msat(event: &ChannelLedgerEvent) -> Option<u64> {
     event
         .after
         .as_ref()
