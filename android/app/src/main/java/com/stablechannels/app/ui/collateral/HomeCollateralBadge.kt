@@ -13,8 +13,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -33,27 +31,20 @@ fun HomeCollateralBadge(appState: AppState) {
     val status = rememberCollateralStatus(appState)
 
     if (status != null) {
-        val description =
-            stringResource(
-                R.string.a11y_home_collateral_button,
-                status.collateralPercent,
-                stringResource(status.health.labelRes),
-            )
         Box(
             modifier =
-                Modifier.fillMaxSize()
-                    .clickable(
-                        interactionSource = null,
-                        // Unbounded, so the press circle does not clip the touch area.
-                        indication = ripple(bounded = false, radius = 17.dp),
-                        onClickLabel = stringResource(R.string.a11y_home_collateral_action),
-                        role = Role.Button,
-                    ) {
-                        isOpen = true
-                    }
-                    .semantics { contentDescription = description },
+                Modifier.fillMaxSize().clickable(
+                    interactionSource = null,
+                    // Unbounded, so the press circle does not clip the touch area.
+                    indication = ripple(bounded = false, radius = 17.dp),
+                    onClickLabel = stringResource(R.string.a11y_home_collateral_action),
+                    role = Role.Button,
+                ) {
+                    isOpen = true
+                },
             contentAlignment = Alignment.Center,
         ) {
+            // The ring describes itself, so the button adds only its action.
             CollateralRing(status = status, size = 24.dp, showsPercent = false)
         }
     }

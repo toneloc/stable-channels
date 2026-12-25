@@ -97,7 +97,6 @@
     <string name="a11y_collateral_ring_label">Provider collateral</string>
     <string name="a11y_collateral_ring_value">%1$d percent, %2$s</string>
     <string name="a11y_collateral_ring_inactive">Not active</string>
-    <string name="a11y_home_collateral_button">Provider collateral %1$d percent, %2$s</string>
     <string name="a11y_home_collateral_action">Open Stable Position</string>
     <string name="title_stable_position">Stable Position</string>
     <string name="section_provider_coverage">Provider coverage</string>

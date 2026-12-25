@@ -3,7 +3,10 @@ package com.stablechannels.app.ui.collateral
 import android.app.Application
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasStateDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -30,6 +33,25 @@ class HomeCollateralBadgeTest {
 
     @Test
     fun `the badge in the margin opens Stable Position`() {
+        showLabelsWithBadge()
+
+        compose.onNodeWithContentDescription(BADGE).performTouchInput { click() }
+
+        compose.onNodeWithText("Stable Position").assertExists()
+        compose.onNodeWithText("$40.00 provider backing for $50.00 stabilized").assertExists()
+    }
+
+    @Test
+    fun `the badge is read once with its percent and health`() {
+        showLabelsWithBadge()
+
+        compose
+            .onNodeWithContentDescription(BADGE)
+            .assertContentDescriptionEquals(BADGE)
+            .assert(hasStateDescription("80 percent, Healthy"))
+    }
+
+    private fun showLabelsWithBadge() {
         val channel = StableChannel(userChannelId = "stable", expectedUSD = USD(50.0))
         val stateFlow = MutableStateFlow(channel)
         val price = MutableStateFlow(100_000.0)
@@ -61,12 +83,9 @@ class HomeCollateralBadgeTest {
                 )
             }
         }
+    }
 
-        compose
-            .onNodeWithContentDescription("Provider collateral 80 percent, Healthy")
-            .performTouchInput { click() }
-
-        compose.onNodeWithText("Stable Position").assertExists()
-        compose.onNodeWithText("$40.00 provider backing for $50.00 stabilized").assertExists()
+    private companion object {
+        const val BADGE = "Provider collateral"
     }
 }
