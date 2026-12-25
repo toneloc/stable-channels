@@ -19,9 +19,9 @@ const HELP_STABLE_USD: &str = "The USD value this channel is kept at.";
 const HELP_BACKING: &str = "Bitcoin that backs the USD target.";
 const HELP_ROLE: &str = "Whether this side is acting as the stable-value receiver or provider.";
 const HELP_NOTE: &str = "Your note for this channel. Don't put secrets here.";
-const HELP_CUTS: &str = "Balance-check cuts on this channel that no one has reviewed yet.";
+const HELP_CUTS: &str = "Cuts to this channel's stable target that no one has reviewed yet.";
 const HELP_CUT_REASON: &str = "Why you chose this, kept with the review in the channel's history. Don't put secrets here.";
-const CUTS_INTRO: &str = "The balance check lowers a channel's stable target when the user's balance stays below the backing on two checks in a row. Each such cut waits here until someone confirms it as the user's spend, or gives it back because it was not a spend.";
+const CUTS_INTRO: &str = "The balance check lowers a channel's stable target when the user's balance stays below the backing on two checks in a row. A payment or a splice that lowered it while another payment of the user's was still pending, or while the node's figures for the channel were missing or did not add up, is listed too. Each such cut waits here until someone confirms it as the user's spend, or gives it back because it was not a spend.";
 const CONFIRM_TITLE: &str = "Confirm as the user's spend";
 const CONFIRM_EFFECT: &str = "Nothing changes: the cut stands, the target and the backing stay as they are, and confirming sends nothing to the user's wallet. The cut leaves this list and cannot be given back later.";
 const GIVE_BACK_TITLE: &str = "Give back: not a spend";
@@ -562,7 +562,7 @@ fn StableRowView(row: StableRow) -> Element {
 				// Buttons act on their own; they must not also open the row's side panel.
 				div { class: "row nowrap end", style: "gap: 6px;", onclick: move |e| e.stop_propagation(),
 					if row.open_cuts > 0 {
-						button { class: "btn sm", title: "Balance-check cuts on this channel that wait for a review", onclick: move |_| {
+						button { class: "btn sm", title: "Cuts to this channel's stable target that wait for a review", onclick: move |_| {
 							let mut forms = ctx.forms;
 							forms.write().review_stable_cut = ReviewStableCutForm { user_channel_id: cuts_row.user_channel_id.clone(), user: cuts_row.counterparty.clone(), ..Default::default() };
 							// The dialog works from the daemon's list as it is now.
@@ -684,7 +684,7 @@ pub fn ReviewStableCutsDialog() -> Element {
 		return rsx! {
 			Modal {
 				title: "Cuts to review",
-				sub: "Balance-check cuts on this channel that no one has reviewed",
+				sub: "Cuts to this channel's stable target that no one has reviewed",
 				icon,
 				wide: true,
 				onclose: move |_| cancel(),

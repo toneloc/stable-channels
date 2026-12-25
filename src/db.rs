@@ -2088,7 +2088,8 @@ impl Database {
 
     /// Save a channel after a forwarded spend. A spend is not a newer allocation decision, so a
     /// pending outbound stability payment whose rollback snapshot matched the channel still
-    /// matches it afterwards, and its failure restores what that payment changed.
+    /// matches it afterwards, and its failure restores what that payment changed. `event`, if any, is
+    /// stored in the same transaction.
     pub fn save_channel_after_spend(
         &self,
         channel_id: &str,
@@ -2097,8 +2098,9 @@ impl Database {
         backing_sats: u64,
         native_sats: u64,
         note: Option<&str>,
+        event: Option<&LedgerEventDraft>,
     ) -> SqliteResult<()> {
-        self.save_channel_inner(channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, true, false, None)
+        self.save_channel_inner(channel_id, user_channel_id, expected_usd, backing_sats, native_sats, note, true, false, event)
             .map(|_| ())
     }
 
@@ -7223,7 +7225,7 @@ mod tests {
     fn failed_stability_settlement_is_still_undone_after_a_forwarded_spend() {
         let db = channel_with_pending_top_up();
         // A 10,000-sat spend at $80k leaves the stable allocation while the payment is pending.
-        db.save_channel_after_spend("channel", "user-channel", 42.0, 52_500, 0, None).unwrap();
+        db.save_channel_after_spend("channel", "user-channel", 42.0, 52_500, 0, None, None).unwrap();
 
         let rollback = db.rollback_failed_stability_settlement("payment").unwrap().unwrap();
         assert!(rollback.applied);
@@ -7236,7 +7238,7 @@ mod tests {
     fn forwarded_spend_does_not_revive_a_rollback_that_a_newer_allocation_replaced() {
         let db = channel_with_pending_top_up();
         db.save_channel("channel", "user-channel", 55.0, 70_000, 0, None).unwrap();
-        db.save_channel_after_spend("channel", "user-channel", 47.0, 60_000, 0, None).unwrap();
+        db.save_channel_after_spend("channel", "user-channel", 47.0, 60_000, 0, None, None).unwrap();
 
         let rollback = db.rollback_failed_stability_settlement("payment").unwrap().unwrap();
         assert!(!rollback.applied);
