@@ -465,7 +465,12 @@ fn describe(events: &[ChannelLedgerEvent], channel: &str, amount: Option<u64>, t
 			let text = match (only.event_type.as_str(), target.map(usd)) {
 				("CHANNEL_ACCOUNTING_STATE_COMMITTED", Some(t)) => format!("Stable target set to {t}"),
 				("STABLE_EDITED", Some(t)) => format!("Operator set the stable target to {t}"),
-				("BACKSTOP_STABLE_DEDUCTED", Some(t)) => format!("Balance fell below the stable target: target lowered to {t}"),
+				// The same row records a cut a payment or a splice made in doubt.
+				("BACKSTOP_STABLE_DEDUCTED", Some(t)) => match detail(only)["source"].as_str() {
+					Some("forward") => format!("Outgoing payment lowered the stable target to {t}, maybe by too much"),
+					Some("splice") => format!("Splice lowered the stable target to {t}, maybe by too much"),
+					_ => format!("Balance fell below the stable target: target lowered to {t}"),
+				},
 				("SPLICE_OUT_STABLE_DEDUCTED", Some(t)) => format!("Splice out lowered the stable target to {t}"),
 				(_, Some(t)) => format!("Outgoing payment lowered the stable target to {t}"),
 				(_, None) => human_summary(only),
@@ -479,21 +484,25 @@ fn describe(events: &[ChannelLedgerEvent], channel: &str, amount: Option<u64>, t
 	}
 }
 
-/// What an operator's review of a balance-check cut did, the token that made it and why; it names only figures the row holds.
+/// What a review of a cut did, who made it and why; it names only figures the row holds.
 fn cut_review_words(d: Value) -> String {
 	let who = d["reviewed_by"].as_str().filter(|id| !id.is_empty()).map(|id| format!(" (token {})", crate::format::truncate_id(id, 8, 4))).unwrap_or_default();
 	let amount = |sats: &str, dollars: &str| Some(format!("{} sats ({})", crate::format::format_sats(d[sats].as_u64()?), usd(d[dollars].as_f64()?)));
 	let cut = amount("cut_sats_deducted", "cut_usd_deducted").map(|cut| format!(" of {cut}")).unwrap_or_default();
+	if d["automatic"] == true {
+		let splice = d["splice_out_sats"].as_u64().map(|sats| format!(" of {} sats", crate::format::format_sats(sats))).unwrap_or_default();
+		return format!("Cut{cut} confirmed by the LSP: the user's splice-out{splice} took these sats. Nothing moved");
+	}
 	let what = match d["choice"].as_str() {
 		Some("not_a_spend") => {
 			let back = amount("given_back_sats", "given_back_usd").map(|back| format!(" {back} of")).unwrap_or_default();
 			let target = d["old_expected_usd"].as_f64().zip(d["new_expected_usd"].as_f64()).map(|(old, new)| format!(". Target raised from {} to {}", usd(old), usd(new)));
 			let backing = d["old_backing_sats"].as_u64().zip(d["new_backing_sats"].as_u64()).filter(|_| target.is_some());
 			let backing = backing.map(|(old, new)| format!(", backing from {} to {} sats", crate::format::format_sats(old), crate::format::format_sats(new)));
-			format!("Operator{who} gave back{back} a balance-check cut{cut}{}{}", target.unwrap_or_default(), backing.unwrap_or_default())
+			format!("Operator{who} gave back{back} a cut{cut}{}{}", target.unwrap_or_default(), backing.unwrap_or_default())
 		},
-		Some("spend") => format!("Operator{who} confirmed a balance-check cut{cut} as the user's spend. Nothing moved"),
-		_ => format!("Operator{who} reviewed a balance-check cut{cut}"),
+		Some("spend") => format!("Operator{who} confirmed a cut{cut} as the user's spend. Nothing moved"),
+		_ => format!("Operator{who} reviewed a cut{cut}"),
 	};
 	let why = d["reason"].as_str().map(str::trim).filter(|reason| !reason.is_empty()).map(|reason| format!(". Reason: {reason}")).unwrap_or_default();
 	format!("{what}{why}")
@@ -636,6 +645,13 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn a_cut_made_in_doubt_reads_what_made_it() {
+		let summary = |source: &str| build_entries(&[ev(1, "BACKSTOP_STABLE_DEDUCTED", serde_json::json!({"new_expected_usd": 47.0, "source": source, "doubt": "payment_pending"}), &[("user_channel_id", "7")])], "7").remove(0).summary;
+		assert_eq!(summary("forward"), "Outgoing payment lowered the stable target to $47.00, maybe by too much");
+		assert_eq!(summary("splice"), "Splice lowered the stable target to $47.00, maybe by too much");
+	}
+
 	/// The row a review of cut 4117 writes on a channel the cut left at $900 on 900,000 sats, as the daemon fills it.
 	fn cut_review(choice: &str, given_back: (u64, f64), after: (f64, u64), reason: &str) -> serde_json::Value {
 		serde_json::json!({
@@ -657,29 +673,33 @@ mod tests {
 		assert_eq!(given_back.len(), 2);
 		assert_eq!(
 			given_back[1].summary,
-			"Operator (token 51eec0de..beef) gave back 80,000 sats ($100.00) of a balance-check cut of 100,000 sats ($100.00). Target raised from $900.00 to $1,000.00, backing from 900,000 to 980,000 sats. Reason: the payment failed back"
+			"Operator (token 51eec0de..beef) gave back 80,000 sats ($100.00) of a cut of 100,000 sats ($100.00). Target raised from $900.00 to $1,000.00, backing from 900,000 to 980,000 sats. Reason: the payment failed back"
 		);
 		assert_eq!((given_back[1].kind, given_back[1].target_after, given_back[1].target_changed), (EntryKind::Target, Some(1_000.0), true));
 		// A confirmed cut moved nothing, and says so.
 		let confirmed = story(cut_review("spend", (0, 0.0), (900.0, 900_000), "  the user confirmed it "));
 		assert_eq!(
 			confirmed[1].summary,
-			"Operator (token 51eec0de..beef) confirmed a balance-check cut of 100,000 sats ($100.00) as the user's spend. Nothing moved. Reason: the user confirmed it"
+			"Operator (token 51eec0de..beef) confirmed a cut of 100,000 sats ($100.00) as the user's spend. Nothing moved. Reason: the user confirmed it"
 		);
 		assert_eq!((confirmed[1].kind, confirmed[1].target_after, confirmed[1].target_changed), (EntryKind::Target, Some(900.0), false));
+		// One the LSP confirmed by itself names the splice-out that explains it and no operator.
+		let mut automatic = cut_review("spend", (0, 0.0), (900.0, 900_000), "");
+		(automatic["automatic"], automatic["splice_out_sats"], automatic["reviewed_by"]) = (true.into(), 300_000.into(), serde_json::Value::Null);
+		assert_eq!(story(automatic)[1].summary, "Cut of 100,000 sats ($100.00) confirmed by the LSP: the user's splice-out of 300,000 sats took these sats. Nothing moved");
 		// No reason given, none shown.
 		let silent = story(cut_review("spend", (0, 0.0), (900.0, 900_000), ""));
-		assert_eq!(silent[1].summary, "Operator (token 51eec0de..beef) confirmed a balance-check cut of 100,000 sats ($100.00) as the user's spend. Nothing moved");
+		assert_eq!(silent[1].summary, "Operator (token 51eec0de..beef) confirmed a cut of 100,000 sats ($100.00) as the user's spend. Nothing moved");
 		assert!(!is_routine(&given_back[1]) && !is_routine(&confirmed[1]), "a review stays in the activity feed");
 	}
 
 	#[test]
 	fn a_cut_review_claims_only_the_figures_its_row_holds_and_each_review_keeps_its_own_entry() {
 		let summary = |detail: serde_json::Value| build_entries(&[ev(1, "STABLE_CUT_REVIEWED", detail, &[("user_channel_id", "7")])], "7").remove(0).summary;
-		assert_eq!(summary(serde_json::json!({ "choice": "not_a_spend" })), "Operator gave back a balance-check cut");
-		assert_eq!(summary(serde_json::json!({ "choice": "spend", "reviewed_by": "" })), "Operator confirmed a balance-check cut as the user's spend. Nothing moved");
-		assert_eq!(summary(serde_json::json!({ "choice": "later", "cut_sats_deducted": 100_000, "cut_usd_deducted": 100.0 })), "Operator reviewed a balance-check cut of 100,000 sats ($100.00)");
-		assert_eq!(summary(serde_json::json!({})), "Operator reviewed a balance-check cut");
+		assert_eq!(summary(serde_json::json!({ "choice": "not_a_spend" })), "Operator gave back a cut");
+		assert_eq!(summary(serde_json::json!({ "choice": "spend", "reviewed_by": "" })), "Operator confirmed a cut as the user's spend. Nothing moved");
+		assert_eq!(summary(serde_json::json!({ "choice": "later", "cut_sats_deducted": 100_000, "cut_usd_deducted": 100.0 })), "Operator reviewed a cut of 100,000 sats ($100.00)");
+		assert_eq!(summary(serde_json::json!({})), "Operator reviewed a cut");
 		// Two cuts confirmed one after the other stay two entries.
 		let confirm = |id: i64| ev(id, "STABLE_CUT_REVIEWED", cut_review("spend", (0, 0.0), (900.0, 900_000), ""), &[("user_channel_id", "7")]);
 		let both = build_entries(&[confirm(1), confirm(2)], "7");

@@ -10,6 +10,9 @@ pub const STABLE_CUT_EVENT: &str = "BACKSTOP_STABLE_DEDUCTED";
 /// The ledger row that closes one cut, whatever the choice.
 pub const STABLE_CUT_REVIEWED_EVENT: &str = "STABLE_CUT_REVIEWED";
 
+/// The doubt of a balance-check cut made while a splice-out waited to lock.
+pub const SPLICE_NOT_LOCKED: &str = "splice_not_locked";
+
 /// Cut rows this version wrote as reviewable, live rows only, that no review row names yet.
 const OPEN_CUTS: &str = "SELECT e.id, e.occurred_at_ms, e.detail_json FROM ledger_events e
      WHERE e.event_type = 'BACKSTOP_STABLE_DEDUCTED' AND e.completeness = 'observed'
@@ -44,6 +47,12 @@ pub struct OpenStableCut {
     /// The channel's target and backing as the cut left them.
     pub expected_usd_after: f64,
     pub backing_sats_after: u64,
+    /// What made the cut, "forward" or "splice"; None for the balance check.
+    pub source: Option<String>,
+    /// Why the cut may be more than the user spent; None for a balance-check cut with nothing else to say.
+    pub doubt: Option<String>,
+    /// The channel's value when the cut was made, stored for one made beside a splice-out: the funding that splice-out replaces.
+    pub channel_value_sats: Option<u64>,
 }
 
 /// A row whose figures cannot be read is no open cut, nor is one that took under one cent, whatever its mark.
@@ -60,6 +69,9 @@ fn cut_from_row(id: i64, occurred_at_ms: i64, json: &str) -> Option<OpenStableCu
         btc_price: detail.get("btc_price").and_then(Value::as_f64).filter(|price| price.is_finite() && *price > 0.0).unwrap_or(0.0),
         expected_usd_after: detail.get("new_expected_usd")?.as_f64()?,
         backing_sats_after: detail.get("new_backing_sats")?.as_u64()?,
+        source: detail.get("source").and_then(Value::as_str).map(str::to_owned),
+        doubt: detail.get("doubt").and_then(Value::as_str).map(str::to_owned),
+        channel_value_sats: detail.get("channel_value_sats").and_then(Value::as_u64),
     })
 }
 

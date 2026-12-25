@@ -83,6 +83,52 @@ fn unresolved_user_payments_msat(
     held
 }
 
+/// The node's balance report by channel id: the msat in payments from and to the user that have not resolved, and on the LSP's side.
+struct BalanceReport {
+    held_msat: std::collections::HashMap<String, u64>,
+    paying_msat: std::collections::HashMap<String, u64>,
+    lsp_msat: std::collections::HashMap<String, u64>,
+}
+
+impl BalanceReport {
+    fn new(balances: &[ldk_server_client::ldk_server_grpc::types::LightningBalance]) -> Self {
+        Self { held_msat: unresolved_user_payments_msat(balances), paying_msat: unresolved_payments_to_user_msat(balances), lsp_msat: lsp_side_msat(balances) }
+    }
+
+    fn paying_msat(&self, channel_id: &str) -> u64 {
+        self.paying_msat.get(channel_id).copied().unwrap_or(0)
+    }
+
+    /// Whether a splice-out waits to lock on the channel: the LSP's side is on the newest funding, so what the splice takes is then in neither side and in no payment. False for a channel the report leaves out.
+    fn splice_out_waits(&self, channel: &Channel) -> bool {
+        let id = &channel.channel_id;
+        let (Some(&held_msat), Some(&lsp_msat)) = (self.held_msat.get(id), self.lsp_msat.get(id)) else { return false };
+        crate::books::splice_out_waits(channel, lsp_msat, held_msat, self.paying_msat(id))
+    }
+
+    /// Sats the listing leaves out of the user's side while a splice-in of the LSP's waits to lock; none for a channel the report leaves out.
+    fn left_out_by_lsp_splice_in(&self, channel: &Channel) -> u64 {
+        let id = &channel.channel_id;
+        let (Some(&held_msat), Some(&lsp_msat)) = (self.held_msat.get(id), self.lsp_msat.get(id)) else { return 0 };
+        crate::books::left_out_by_lsp_splice_in(channel, lsp_msat, held_msat, self.paying_msat(id))
+    }
+}
+
+/// Msat on the LSP's side per channel id, as the node's channel monitors have it on the newest funding: a payment just claimed from the user, and the sats of a splice not locked yet, count there before the listing has them.
+fn lsp_side_msat(balances: &[ldk_server_client::ldk_server_grpc::types::LightningBalance]) -> std::collections::HashMap<String, u64> {
+    use ldk_server_client::ldk_server_grpc::types::lightning_balance::BalanceType;
+    balances
+        .iter()
+        .filter_map(|balance| match balance.balance_type.as_ref() {
+            Some(BalanceType::ClaimableOnChannelClose(open)) => {
+                let msat = open.amount_satoshis.saturating_add(open.transaction_fee_satoshis).saturating_mul(1000).saturating_add(open.inbound_claiming_htlc_rounded_msat);
+                Some((open.channel_id.clone(), msat))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// What the node says besides the listing about a channel an event is about to charge: the user's unresolved payments, and why the figures may be short, if they may. It never changes the charge, which goes by the listed balance alone: no figures tell a payment that will come back from one that is already back. It only decides whether the cut waits for an operator's review, so the user can get it back.
 #[derive(Clone, Copy, Default)]
 struct ChargeReading {
@@ -99,21 +145,12 @@ impl ChargeReading {
 }
 
 async fn read_for_charge(ldk: &dyn LdkServerCalls, channel: &Channel, context: &str) -> ChargeReading {
-    use ldk_server_client::ldk_server_grpc::types::lightning_balance::BalanceType;
     let (doubt, error) = match ldk.get_balances(GetBalancesRequest {}).await {
         Ok(r) => {
-            // The LSP's side as the monitor has it: a payment just claimed from the user counts there before the listing moves it.
-            let lsp_msat = r.lightning_balances.iter().find_map(|balance| match balance.balance_type.as_ref() {
-                Some(BalanceType::ClaimableOnChannelClose(open)) if open.channel_id == channel.channel_id => {
-                    Some(open.amount_satoshis.saturating_add(open.transaction_fee_satoshis).saturating_mul(1000).saturating_add(open.inbound_claiming_htlc_rounded_msat))
-                }
-                _ => None,
-            });
-            if let Some(lsp_msat) = lsp_msat {
-                let in_flight = |payments: std::collections::HashMap<String, u64>| payments.get(&channel.channel_id).copied().unwrap_or(0);
-                let held_msat = in_flight(unresolved_user_payments_msat(&r.lightning_balances));
-                let paying_msat = in_flight(unresolved_payments_to_user_msat(&r.lightning_balances));
-                let adds_up = crate::books::figures_add_up(channel, lsp_msat, held_msat, paying_msat);
+            let report = BalanceReport::new(&r.lightning_balances);
+            if let Some(&lsp_msat) = report.lsp_msat.get(&channel.channel_id) {
+                let held_msat = report.held_msat.get(&channel.channel_id).copied().unwrap_or(0);
+                let adds_up = crate::books::figures_add_up(channel, lsp_msat, held_msat, report.paying_msat(&channel.channel_id));
                 return ChargeReading { held_msat, doubt: (!adds_up).then_some("balances_do_not_add_up") };
             }
             ("channel_not_in_report", "channel_not_in_report".to_owned())
@@ -1062,10 +1099,10 @@ struct CutGiveBack {
     live_sats: u64,
 }
 
-/// What the node says for a give-back: its channels, None when it cannot be asked, and the msat in flight from and to each user once a listing short of its channel's value had them read, None inside for a read that failed.
+/// What the node says for a give-back: its channels, None when it cannot be asked, and its balance report once a listing short of its channel's value had it read, None inside for a read that failed.
 struct NodeReading {
     channels: Option<Vec<Channel>>,
-    in_flight: Option<Option<(std::collections::HashMap<String, u64>, std::collections::HashMap<String, u64>)>>,
+    in_flight: Option<Option<BalanceReport>>,
 }
 
 impl NodeReading {
@@ -1085,6 +1122,8 @@ pub struct OpenCutNow {
     pub give_back_refusal: Option<CutRefusal>,
     /// Why confirming would be refused as well, if it would.
     pub blocked: Option<CutRefusal>,
+    /// Whether the splice-out the cut was made beside still waits to lock.
+    pub splice_waits: bool,
 }
 
 impl StableChannelManager {
@@ -2299,7 +2338,7 @@ impl StableChannelManager {
                 Ok(channel) => channel,
                 Err(CutRefusal::ChannelClosed) => continue,
                 Err(refusal) => {
-                    open.push(OpenCutNow { cut, give_back_sats: 0, give_back_usd: 0.0, give_back_refusal: Some(refusal), blocked: Some(refusal) });
+                    open.push(OpenCutNow { cut, give_back_sats: 0, give_back_usd: 0.0, give_back_refusal: Some(refusal), blocked: Some(refusal), splice_waits: false });
                     continue;
                 }
             };
@@ -2310,7 +2349,9 @@ impl StableChannelManager {
             Self::read_in_flight_if_short(node, channel.uid, ldk).await;
             let give_back = self.give_back_now(&cut, &channel, node, btc_price);
             let (give_back_sats, give_back_usd) = give_back.as_ref().map_or((0, 0.0), |give_back| (give_back.sats, give_back.usd));
-            open.push(OpenCutNow { cut, give_back_sats, give_back_usd, give_back_refusal: give_back.err(), blocked: None });
+            let splice_waits = cut.doubt.as_deref() == Some(stable_channels::db::SPLICE_NOT_LOCKED)
+                && node.channel(channel.uid).zip(node.in_flight.as_ref().and_then(Option::as_ref)).is_some_and(|(c, report)| cut.channel_value_sats == Some(c.channel_value_sats) && report.splice_out_waits(c));
+            open.push(OpenCutNow { cut, give_back_sats, give_back_usd, give_back_refusal: give_back.err(), blocked: None, splice_waits });
         }
         Ok(open)
     }
@@ -2332,7 +2373,7 @@ impl StableChannelManager {
             return;
         }
         node.in_flight = Some(match ldk.get_balances(GetBalancesRequest {}).await {
-            Ok(r) => Some((unresolved_user_payments_msat(&r.lightning_balances), unresolved_payments_to_user_msat(&r.lightning_balances))),
+            Ok(r) => Some(BalanceReport::new(&r.lightning_balances)),
             Err(e) => {
                 error!("[stable] get_balances gRPC failed during a cut review: {}", e);
                 None
@@ -2426,9 +2467,9 @@ impl StableChannelManager {
         // While a splice is not locked the node lists the user above what the new funding leaves them, and its listing falls short of the channel's value by more than its payments in flight.
         if crate::books::splice_suspected(c, 0, 0) {
             // No reading of them, or one without this channel, explains nothing: the listing stays unmeasured.
-            let (held, paying) = node.in_flight.as_ref().and_then(Option::as_ref).ok_or(CutRefusal::NodeUnavailable)?;
-            let held_msat = held.get(&c.channel_id).copied().ok_or(CutRefusal::NodeUnavailable)?;
-            if crate::books::splice_suspected(c, held_msat, paying.get(&c.channel_id).copied().unwrap_or(0)) {
+            let report = node.in_flight.as_ref().and_then(Option::as_ref).ok_or(CutRefusal::NodeUnavailable)?;
+            let held_msat = report.held_msat.get(&c.channel_id).copied().ok_or(CutRefusal::NodeUnavailable)?;
+            if crate::books::splice_suspected(c, held_msat, report.paying_msat(&c.channel_id)) {
                 return Err(CutRefusal::SpliceSuspected);
             }
         }
@@ -4027,9 +4068,9 @@ impl StableChannelManager {
                 by_user_channel_id.insert(uid, c.clone());
             }
         }
-        // Payments from the user that the node still lists as unresolved. None when it cannot say.
-        let held_msat = match ldk.get_balances(GetBalancesRequest {}).await {
-            Ok(r) => Some(unresolved_user_payments_msat(&r.lightning_balances)),
+        // The payments the node still lists as unresolved and the LSP's side of each channel. None when it cannot say.
+        let report = match ldk.get_balances(GetBalancesRequest {}).await {
+            Ok(r) => Some(BalanceReport::new(&r.lightning_balances)),
             Err(e) => {
                 tracing::warn!("[stable] run_tick: get_balances failed: {}", e);
                 None
@@ -4093,10 +4134,17 @@ impl StableChannelManager {
             // Balance-truth backstop: live balance below backing means a spend went unreconciled (no PaymentForwarded) — deduct + SYNC. Debounced so a forward's own event can deduct first, and so a payment the node has not listed yet is not read as a spend.
             let uid = sc.user_channel_id;
             // None when the read failed or the report leaves this channel out, which a node does not do to an open channel.
-            let channel_held_msat = held_msat.as_ref().and_then(|held| held.get(&c.channel_id).copied());
+            let channel_held_msat = report.as_ref().and_then(|report| report.held_msat.get(&c.channel_id).copied());
             // Sats in a payment the user sent that has not resolved may come back, so only a balance they could not restore counts as a spend. Sats received while a check is open cannot cover it.
             let received_msat = self.spend_debounce.get(&uid).map_or(0, |check| check.received_msat);
-            let recoverable_sats = user_sats_without_received(c, channel_held_msat.unwrap_or(0), received_msat);
+            // Nor are the sats LDK leaves out of the user's side while a splice-in of the LSP's waits to lock.
+            let left_out_sats = report.as_ref().map_or(0, |report| report.left_out_by_lsp_splice_in(c));
+            let recoverable = |received_msat| user_sats_without_received(c, channel_held_msat.unwrap_or(0), received_msat).saturating_add(left_out_sats);
+            let recoverable_sats = recoverable(received_msat);
+            if left_out_sats > 0 && their_sats < sc.backing_sats {
+                // A wallet reads the same short balance and may lower its own target by it, so it is told the target again once the splice has locked.
+                self.startup_sync_pending.insert(uid);
+            }
             if matches!(scope, TickScope::WokenPeer(_)) {
                 // The debounce counts regular ticks 60s apart, so a wake pass must not advance it; nor may it top up a channel whose possible spend is still unreconciled.
                 if recoverable_sats < sc.backing_sats {
@@ -4113,7 +4161,7 @@ impl StableChannelManager {
                         serde_json::json!({
                             "op": "get_balances", "context": "run_tick",
                             "channel_id": c.channel_id, "user_channel_id": uid.to_string(),
-                            "error": if held_msat.is_none() { "read_failed" } else { "channel_not_in_report" },
+                            "error": if report.is_none() { "read_failed" } else { "channel_not_in_report" },
                             "dedup_key": format!("lsp:balance-report-missing:{uid}:{}", Self::unix_time_secs() / STABILITY_TOP_UP_ALARM_REPEAT_SECS),
                         }),
                     );
@@ -4138,7 +4186,7 @@ impl StableChannelManager {
                     proposed.native_sats = their_sats.saturating_sub(proposed.backing_sats);
                     stable_channels::stable::recompute_native(&mut proposed);
                     // Any gap left is what this tick saw beyond the first sighting: a first sighting of its own, which receives before this tick may have covered.
-                    let unseen_sats = proposed.backing_sats.saturating_sub(user_sats_without_received(c, channel_held_msat.unwrap_or(0), 0));
+                    let unseen_sats = proposed.backing_sats.saturating_sub(recoverable(0));
                     if unseen_sats > 0 {
                         self.spend_debounce.insert(uid, SpendCheck { sightings: 1, seen_sats: unseen_sats, received_msat: 0 });
                     } else {
@@ -4146,7 +4194,7 @@ impl StableChannelManager {
                     }
                     if let Some(usd_deducted) = usd_deducted {
                         // The cut's row is written in the save's own transaction; one that took a cent or more of target is marked for an operator's review.
-                        let data = serde_json::json!({
+                        let mut data = serde_json::json!({
                             "channel_id": c.channel_id, "user_channel_id": uid.to_string(),
                             "their_sats": their_sats, "received_msat": received_msat, "usd_deducted": usd_deducted,
                             "sats_deducted": sc.backing_sats.saturating_sub(proposed.backing_sats), "reviewable": stable_channels::stable::at_least_one_cent(usd_deducted),
@@ -4154,6 +4202,11 @@ impl StableChannelManager {
                             "new_expected_usd": proposed.expected_usd.0,
                             "new_backing_sats": proposed.backing_sats,
                         });
+                        if report.as_ref().is_some_and(|report| report.splice_out_waits(c)) {
+                            // The splice-out may be what took the sats: it confirms the cut once it has locked, if so. The value names the funding it is spliced from.
+                            data["doubt"] = stable_channels::db::SPLICE_NOT_LOCKED.into();
+                            data["channel_value_sats"] = c.channel_value_sats.into();
+                        }
                         let cut = stable_channels::ledger::LedgerEventDraft::from_audit_event("BACKSTOP_STABLE_DEDUCTED", data.clone());
                         if let Err(e) = self.db.save_channel_with_event(
                             &c.channel_id,
@@ -5488,6 +5541,8 @@ impl StableChannelManager {
             (_, None) => ("unattributed", 0),
         };
         let evidence = if funding.is_empty() { format!("value:{after}") } else { funding };
+        // A payment on its way may still bring sats back, so a splice-out beside one confirms no cut.
+        let spliced_out = (made_by == "user" && change_sats < 0 && counted.is_some_and(|(_, _, on_the_way_msat, ..)| on_the_way_msat == 0)).then(|| (change_sats.unsigned_abs(), evidence.clone()));
         let mut detail = serde_json::json!({ "made_by": made_by, "value_before": before, "value_after": after });
         if let Some((low_msat, high_msat, on_the_way_msat, unbooked_spent_msat, unbooked_received_msat)) = counted {
             // A fall is weighed at the user's highest side and a rise at their lowest.
@@ -5524,11 +5579,56 @@ impl StableChannelManager {
                     detail["user_channel_id"] = serde_json::json!(uid.to_string());
                     books_skipped("splice", "user_part_unattributed", &c.channel_id, detail);
                 }
+                if let (Some((sats, funding)), BookOutcome::Applied { .. }) = (spliced_out, outcome) {
+                    self.confirm_cuts_of_splice_out(uid, c, before, sats, &funding);
+                }
                 SpliceBooking::Booked(outcome)
             }
             Err(e) => {
                 books_db_failed(false, "book", uid, &c.channel_id, &e);
                 SpliceBooking::Nothing
+            }
+        }
+    }
+
+    /// Confirms the balance-check cuts that a locked splice-out of the user's took: made while it waited to lock on the channel of `value_before` sats, no more than it in all, and with under a cent of the user's sats outside the stable part, so none of them came back. An operator reviews every other cut.
+    fn confirm_cuts_of_splice_out(&self, uid: u128, c: &Channel, value_before: u64, spliced_sats: u64, funding: &str) {
+        let Some(sc) = self.stable_channels.iter().find(|sc| sc.user_channel_id == uid) else { return };
+        let outside_sats = channel_peer_balances(c).1.saturating_sub(sc.backing_sats);
+        // Without a price any balance would weigh nothing.
+        if self.sync_held(uid) || !price_is_usable(sc.latest_price) || stable_channels::stable::at_least_one_cent(outside_sats as f64 / 100_000_000.0 * sc.latest_price) {
+            return;
+        }
+        let failed = |e: rusqlite::Error| error!("[stable] cuts of the splice-out on channel {} could not be confirmed: {}", c.channel_id, e);
+        let cuts = match self.db.open_stable_cuts() {
+            Ok(cuts) => cuts,
+            Err(e) => return failed(e),
+        };
+        let mut left_sats = spliced_sats;
+        let beside_it = |cut: &&stable_channels::db::OpenStableCut| {
+            cut.doubt.as_deref() == Some(stable_channels::db::SPLICE_NOT_LOCKED) && cut.channel_value_sats == Some(value_before) && parse_user_channel_id(&cut.user_channel_id) == Some(uid)
+        };
+        for cut in cuts.iter().rev().filter(beside_it) {
+            let Some(rest) = left_sats.checked_sub(cut.sats_deducted) else { continue };
+            let row = match self.db.load_channel_any_notation(&cut.user_channel_id) {
+                Ok(Some(row)) => row,
+                Ok(None) => return,
+                Err(e) => return failed(e),
+            };
+            let detail = serde_json::json!({
+                "cut_id": cut.id, "choice": CutChoice::Spend.as_str(), "automatic": true, "splice_out_sats": spliced_sats, "funding_txo": funding,
+                "channel_id": row.channel_id, "user_channel_id": uid.to_string(),
+                "cut_sats_deducted": cut.sats_deducted, "cut_usd_deducted": cut.usd_deducted, "given_back_sats": 0, "given_back_usd": 0.0, "btc_price": sc.latest_price,
+                "old_expected_usd": row.expected_usd, "old_backing_sats": row.backing_sats, "old_native_sats": row.native_sats,
+                "new_expected_usd": row.expected_usd, "new_backing_sats": row.backing_sats, "new_native_sats": row.native_sats,
+            });
+            let review = stable_channels::db::StableCutReview {
+                cut_id: cut.id, user_channel_id: &row.user_channel_id, read: (row.expected_usd, row.backing_sats, row.native_sats), give_back: None, detail,
+            };
+            match self.db.review_stable_cut(&review) {
+                Ok(stable_channels::db::StableCutReviewOutcome::Reviewed(_)) => left_sats = rest,
+                Ok(_) => {}
+                Err(e) => return failed(e),
             }
         }
     }
@@ -6385,19 +6485,27 @@ impl StableChannelManager {
         if hidden {
             self.leave_to_balance_check(uid);
         }
+        let spliced = match self.db.booked_balance(uid) {
+            Ok(Some(books)) if books.closed_at.is_none() && books.channel_value_sats != c.channel_value_sats => {
+                Some(self.db.lsp_splice_part(uid, &splice_funding(funding_txo, &c), books.channel_value_sats, c.channel_value_sats).ok().flatten())
+            }
+            Ok(_) => None,
+            Err(e) => {
+                books_db_failed(true, "booked_balance", uid, &c.channel_id, &e);
+                None
+            }
+        };
+        if matches!(spliced, Some(Some(_))) && !nothing_stable(&self.stable_channels[idx]) {
+            // As in the tick, which a splice of the LSP's that locks at once does not wait for.
+            self.startup_sync_pending.insert(uid);
+        }
         self.retry_startup_sync(ldk).await;
         // Once the reconcile above is saved, open books take the splice from the same listing, weighed when no record names it; a figure that cannot be read, or a caller that must not wait, leaves it to the books pass.
-        match self.db.booked_balance(uid) {
-            Ok(Some(books)) if books.closed_at.is_none() && books.channel_value_sats != c.channel_value_sats => {
-                let (before, after) = (books.channel_value_sats, c.channel_value_sats);
-                // The LSP's queued splice-in is decided by its amount alone, so nothing is read to weigh it.
-                let lsp_part = self.db.lsp_splice_part(uid, &splice_funding(funding_txo, &c), before, after).ok().flatten();
-                let queued = matches!(lsp_part, Some(LspSplicePart::Queued(_)));
-                let weighing = if queued || !weigh_now { None } else { self.splice_weighing_at_lock(ldk, uid, &c).await };
-                self.book_splice(uid, funding_txo, &c, weighing);
-            }
-            Ok(_) => {}
-            Err(e) => books_db_failed(true, "booked_balance", uid, &c.channel_id, &e),
+        if let Some(lsp_part) = spliced {
+            // The LSP's queued splice-in is decided by its amount alone, so nothing is read to weigh it.
+            let queued = matches!(lsp_part, Some(LspSplicePart::Queued(_)));
+            let weighing = if queued || !weigh_now { None } else { self.splice_weighing_at_lock(ldk, uid, &c).await };
+            self.book_splice(uid, funding_txo, &c, weighing);
         }
     }
 
@@ -12508,6 +12616,87 @@ pub(crate) mod tests {
             fake as &dyn LdkServerCalls, 100_000.0,
         ).await;
         assert_eq!(mgr.pending_splices.len(), mgr.pending_book_updates.len(), "only a splice whose save failed is left waiting, as it holds back every channel's tick");
+    }
+
+    // The LSP's splice-in of `added_sats`, not locked, on the 100k channel where the user holds `user_sats`, 1,000 of them the reserve, with the user's payments `held_msat` and those to the user `to_user_msat` not resolved. LDK lists the user's side less the larger channel's 1% reserve, beside the old value and reserve, and its report already has the added sats.
+    fn lsp_splice_in_waits(fake: &FakeLdkServer, user_sats: u64, added_sats: u64, held_msat: &[u64], to_user_msat: &[u64]) {
+        channel_reports(fake, (user_sats - (100_000 + added_sats) / 100) * 1000, held_msat, to_user_msat);
+        let lsp_sats = 100_000 - user_sats - held_msat.iter().chain(to_user_msat).sum::<u64>() / 1000;
+        let mut channels = fake.channels.lock().unwrap();
+        channels[0].counterparty_unspendable_punishment_reserve = 1_000;
+        channels[0].outbound_capacity_msat = lsp_sats * 1000;
+        *fake.lightning_balances.lock().unwrap() = monitor_balances(CHANNEL_ID_HEX, lsp_sats + added_sats, held_msat, to_user_msat);
+    }
+
+    async fn lsp_splice_in_locks(mgr: &mut StableChannelManager, fake: &FakeLdkServer, user_sats: u64, added_sats: u64) {
+        let (reserve_sats, lsp_sats) = ((100_000 + added_sats) / 100, 100_000 - user_sats + added_sats);
+        {
+            let mut channels = fake.channels.lock().unwrap();
+            channels[0].channel_value_sats = 100_000 + added_sats;
+            channels[0].counterparty_unspendable_punishment_reserve = reserve_sats;
+            channels[0].inbound_capacity_msat = (user_sats - reserve_sats) * 1000;
+            channels[0].outbound_capacity_msat = lsp_sats * 1000;
+        }
+        *fake.lightning_balances.lock().unwrap() = monitor_balances(CHANNEL_ID_HEX, lsp_sats, &[], &[]);
+        lock_splice(mgr, fake).await;
+    }
+
+    #[tokio::test]
+    async fn lsp_splice_in_that_waits_to_lock_is_not_a_spend_of_the_users() {
+        for (held_msat, to_user_msat) in [(&[][..], &[][..]), (&[5_000_000][..], &[][..]), (&[][..], &[20_000_000][..])] {
+            let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
+            // The user is listed 10,000 sats low until the splice locks, whatever else is pending.
+            let user_sats = 50_000 - held_msat.iter().sum::<u64>() / 1000;
+            lsp_splice_in_waits(&fake, user_sats, 1_000_000, held_msat, to_user_msat);
+            assert_eq!(channel_peer_balances(&fake.channels.lock().unwrap()[0]).1, user_sats - 10_000);
+            regular_ticks(&mut mgr, &fake, 4).await;
+            assert_books(&mgr, 50.0, 50_000, 0);
+            assert!(mgr.db.open_stable_cuts().unwrap().is_empty());
+            assert!(mgr.spend_debounce.is_empty());
+
+            assert!(fake.sends.lock().unwrap().is_empty(), "a wallet would cap its backing at the short balance it reads, so the SYNC waits for the lock");
+
+            lsp_splice_in_locks(&mut mgr, &fake, 50_000, 1_000_000).await;
+            regular_ticks(&mut mgr, &fake, 3).await;
+            assert_books(&mgr, 50.0, 50_000, 0);
+            assert!(mgr.db.open_stable_cuts().unwrap().is_empty());
+            // The wallet read the same short balance and may have lowered its target, so it is told once.
+            assert_book_sync(&fake, 50.0, 50_000);
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_beside_an_lsp_splice_in_that_waits_is_cut_by_what_was_spent() {
+        let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
+        // 8,000 sats were spent with no forward reported.
+        lsp_splice_in_waits(&fake, 42_000, 1_000_000, &[], &[]);
+        regular_ticks(&mut mgr, &fake, 1).await;
+        assert_books(&mgr, 50.0, 50_000, 0);
+        regular_ticks(&mut mgr, &fake, 1).await;
+        assert_books(&mgr, 42.0, 42_000, 0);
+        assert_eq!(mgr.db.open_stable_cuts().unwrap()[0].sats_deducted, 8_000);
+        assert!(mgr.spend_debounce.is_empty(), "nothing is left to weigh");
+        regular_ticks(&mut mgr, &fake, 3).await;
+        assert_books(&mgr, 42.0, 42_000, 0);
+        assert!(fake.sends.lock().unwrap().is_empty(), "the wallet reads the same low balance, so the SYNC waits for the lock");
+
+        lsp_splice_in_locks(&mut mgr, &fake, 42_000, 1_000_000).await;
+        regular_ticks(&mut mgr, &fake, 2).await;
+        assert_books(&mgr, 42.0, 42_000, 0);
+        assert_book_sync(&fake, 42.0, 42_000);
+    }
+
+    // LDK lists nothing beside the old reserve for a user under the reserve to come, so the check reads what the listing will show once the splice locks.
+    #[tokio::test]
+    async fn balance_under_the_reserve_an_lsp_splice_in_brings_is_read_as_after_the_lock() {
+        let (mut mgr, fake) = settled_forwards_fixture(0, 50_000);
+        lsp_splice_in_waits(&fake, 11_000, 1_000_000, &[], &[]);
+        assert_eq!(channel_peer_balances(&fake.channels.lock().unwrap()[0]).1, 1_000);
+        regular_ticks(&mut mgr, &fake, 3).await;
+        assert_books(&mgr, 11.0, 11_000, 0);
+        lsp_splice_in_locks(&mut mgr, &fake, 11_000, 1_000_000).await;
+        regular_ticks(&mut mgr, &fake, 2).await;
+        assert_books(&mgr, 11.0, 11_000, 0);
     }
 
     #[tokio::test]
@@ -20417,13 +20606,34 @@ pub(crate) mod tests {
                     assert_eq!(skipped, [(serde_json::json!("splice"), serde_json::json!("user_part_unattributed"))], "{value_sats} {by_tick}");
                     let parts = [serde_json::json!("unattributed"), serde_json::json!(0), serde_json::json!(50_000), serde_json::json!(beyond_sats)];
                     assert_eq!(splice_parts(&mgr), parts, "{value_sats} {by_tick}");
-                    // Nor is it booked later: the check reads what the user's side holds as a gap, and once it lasts the books start again from that side, booking nothing.
+                    // Nor is it booked later: the check reads what the user's side holds as a gap, and once it lasts the books start again from that side, booking nothing. The wallet has its SYNC by then.
+                    syncs_delivered(&mut mgr, &fake).await;
                     ticks(&mut mgr, &fake, 3).await;
                     let books = booked(&mgr).unwrap();
-                    assert_eq!((books.booked_user_msat, books.channel_value_sats), (i64::try_from(user_msat).unwrap(), value_sats), "{value_sats} {by_tick}");
-                    assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").len(), 1, "{value_sats} {by_tick}");
+                    assert!(books.booked_user_msat.abs_diff(i64::try_from(user_msat).unwrap()) <= 1, "{value_sats} {by_tick}: no more than the SYNC's 1 msat");
+                    assert_eq!(books.channel_value_sats, value_sats, "{value_sats} {by_tick}");
+                    assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_CHANGED").iter().filter(|change| change["reason"] == "splice").count(), 1, "{value_sats} {by_tick}");
                     assert_eq!(ledger_rows(&mgr, "BOOKED_BALANCE_RESTARTED").len(), usize::from(user_msat != 50_000_000), "{value_sats} {by_tick}");
                 }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_splice_in_of_the_lsps_that_locks_at_once_still_tells_the_wallet_its_target() {
+            let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (target_usd, by_the_lsp, told) in [(10.0, true, 1), (10.0, false, 0), (0.0, true, 0)] {
+                let (mut mgr, fake, _inbox) = fixture(target_usd).await;
+                anchor(&mut mgr, &fake).await;
+                syncs_delivered(&mut mgr, &fake).await;
+                let funding = format!("{SPLICE_IN_TXID}:1");
+                if by_the_lsp {
+                    queued_splice_in_negotiated(&mgr, &funding);
+                }
+                let sent = || fake.sends.lock().unwrap().len();
+                let before = sent();
+                spliced(&fake, 150_000, if by_the_lsp { 50_000_000 } else { 100_000_000 }, SPLICE_IN_TXID);
+                splice_locked_or_ticked(&mut mgr, &fake, &funding, false).await;
+                assert_eq!(sent() - before, told, "target {target_usd}, by the LSP: {by_the_lsp}");
             }
         }
 
@@ -24135,7 +24345,9 @@ pub(crate) mod tests {
                 .iter()
                 .flat_map(|chan| {
                     let listed: Vec<u64> = chan.held.iter().filter(|held| held.1).map(|held| held.0).collect();
-                    monitor_balances(chan.id, chan.lsp_msat() / 1000, &listed, &chan.paying)
+                    // The monitor reports the LSP's side on the newest funding, so a splice that waits to lock is in it already.
+                    let lsp_msat = chan.lsp_msat().saturating_add_signed(chan.splice.map_or(0, |splice| splice.lsp_sats * 1000));
+                    monitor_balances(chan.id, lsp_msat / 1000, &listed, &chan.paying)
                 })
                 .collect();
         }
@@ -25575,6 +25787,222 @@ pub(crate) mod tests {
             rig.fail_back(UID_A);
             assert_given_back(&rig.review(first, CutChoice::NotASpend).await, 100_000, 100.0);
             assert_eq!(rig.balance_reads(), reads + 1, "nor does a review ask for them when the listing makes up the channel's value");
+        }
+
+        /// A 2,000,000-sat channel with $800 on 800,000 of the user's 900,000 sats, whose books are on; the node keeps 20,000 back from the user.
+        async fn rig_with_books() -> Rig {
+            let mut chan = Chan::new(CHAN_A, UID_A, 2_000_000, 900_000);
+            chan.reserve_sats = 20_000;
+            let mut rig = Rig::new(vec![chan], 100_000.0);
+            rig.mgr.attach_event_inbox(std::sync::Arc::new(crate::event_inbox::Inbox::in_memory()));
+            rig.make_stable(CHAN_A, 800.0).await;
+            rig.ticks(2).await;
+            assert_eq!(rig.mgr.db.booked_balance(UID_A).unwrap().expect("the books are on").booked_user_msat, 900_000_000);
+            rig
+        }
+
+        #[tokio::test]
+        async fn a_cut_a_splice_out_explains_waits_for_it_to_lock_and_is_then_confirmed() {
+            let _guard = guard();
+            let mut rig = rig_with_books().await;
+            // 300,000 sats go out, 100,000 of them spare. The reserve falls by 3,000 with the channel, so until the splice locks the node lists that much too many.
+            rig.negotiate_splice(UID_A, -300_000, 0);
+            rig.ticks(2).await;
+            assert_saved(&rig, UID_A, 603.0, 603_000, 0);
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.cut.sats_deducted, entry.cut.source.as_deref(), entry.cut.doubt.as_deref()), (197_000, None, Some("splice_not_locked")));
+            assert!(entry.splice_waits, "nothing to do until the splice locks");
+
+            rig.splice_locks(UID_A, "splice-out:0".to_owned()).await;
+            assert_saved(&rig, UID_A, 600.0, 600_000, 0);
+            assert!(rig.cuts().is_empty(), "the splice-out took the sats, so no one has to review the cut");
+            let review = rig.details("STABLE_CUT_REVIEWED").remove(0);
+            assert_eq!((&review["cut_id"], &review["choice"], &review["automatic"]), (&entry.cut.id.into(), &"spend".into(), &true.into()));
+            assert_eq!((&review["splice_out_sats"], &review["funding_txo"], &review["cut_sats_deducted"]), (&300_000.into(), &"splice-out:0".into(), &197_000.into()));
+            assert_eq!((&review["given_back_sats"], &review["old_backing_sats"], &review["new_backing_sats"]), (&0.into(), &600_000.into(), &600_000.into()));
+            rig.ticks(3).await;
+            assert_saved(&rig, UID_A, 600.0, 600_000, 0);
+            assert_eq!(rig.details("STABLE_CUT_REVIEWED").len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_splice_out_that_locked_while_the_daemon_was_away_confirms_its_cut_at_the_next_check() {
+            let _guard = guard();
+            let mut rig = rig_with_books().await;
+            rig.negotiate_splice(UID_A, -300_000, 0);
+            rig.ticks(2).await;
+            assert_eq!(rig.cuts().len(), 1);
+            rig.chan(UID_A).lock();
+            rig.show();
+            rig.ticks(3).await;
+            assert!(rig.cuts().iter().all(|cut| cut.doubt.is_none()), "only what the balance check cut after the lock is left to review");
+            assert_eq!(rig.details("STABLE_CUT_REVIEWED").iter().map(|review| review["automatic"] == true).collect::<Vec<_>>(), [true]);
+        }
+
+        #[tokio::test]
+        async fn a_cut_a_locked_splice_out_does_not_explain_is_left_to_the_operator() {
+            let _guard = guard();
+            // Whose splice-out the books took it for, so each case is left for its own reason.
+            for (case, made_by) in [("sats came in since", "user"), ("a payment is pending", "user"), ("more was cut than spliced out", "user"), ("the books are off", ""), ("a part went to the LSP's side", "unattributed"), ("it cannot be saved", "user")] {
+                let mut rig = rig_with_books().await;
+                match case {
+                    "the books are off" => {
+                        rig.conn.execute_batch("DELETE FROM booked_balances").unwrap();
+                    }
+                    // A payment out that had no price to be charged at, so the balance check takes it with the splice-out.
+                    "more was cut than spliced out" => {
+                        *rig.fake.forwarding_stats.lock().unwrap() = vec![books_pass::totals(CHAN_A, 250_000_000, 1, 0, 0)];
+                        rig.price = 0.0;
+                        rig.spend(UID_A, 250_000, true).await;
+                        rig.price = 100_000.0;
+                    }
+                    _ => {}
+                }
+                rig.negotiate_splice(UID_A, -200_000, if case == "a part went to the LSP's side" { -50_000 } else { 0 });
+                rig.ticks(2).await;
+                assert_eq!(rig.cuts().len(), 1, "{case}");
+                match case {
+                    "sats came in since" => {
+                        *rig.fake.forwarding_stats.lock().unwrap() = vec![books_pass::totals(CHAN_A, 0, 0, 40_000_000, 1)];
+                        rig.receive(UID_A, 40_000).await;
+                    }
+                    "a payment is pending" => rig.hold(UID_A, 5_000, true),
+                    "it cannot be saved" => rig.conn.execute_batch("CREATE TRIGGER refuse_reviews BEFORE INSERT ON ledger_events WHEN NEW.event_type = 'STABLE_CUT_REVIEWED' BEGIN SELECT RAISE(ABORT, 'forced failure'); END;").unwrap(),
+                    _ => {}
+                }
+                rig.splice_locks(UID_A, "splice-out:0".to_owned()).await;
+                assert_eq!(rig.cuts().iter().filter(|cut| cut.doubt.as_deref() == Some("splice_not_locked")).count(), 1, "{case}");
+                assert!(rig.details("STABLE_CUT_REVIEWED").is_empty(), "{case}");
+                let booked = rig.details("BOOKED_BALANCE_CHANGED").into_iter().find(|change| change["reason"] == "splice");
+                assert_eq!(booked.map_or(String::new(), |change| change["made_by"].as_str().unwrap().to_owned()), made_by, "{case}");
+                assert!(rig.listed_cuts().await.iter().all(|entry| !entry.splice_waits), "{case}: no splice waits any more");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_splice_out_confirms_only_its_own_channels_cut_and_none_an_operator_should_see() {
+            let _guard = guard();
+            let mut chans = vec![Chan::new(CHAN_A, UID_A, 2_000_000, 900_000), Chan::new(CHAN_B, UID_B, 2_000_000, 900_000)];
+            chans.iter_mut().for_each(|chan| chan.reserve_sats = 20_000);
+            let mut rig = Rig::new(chans, 100_000.0);
+            rig.mgr.attach_event_inbox(std::sync::Arc::new(crate::event_inbox::Inbox::in_memory()));
+            rig.make_stable(CHAN_A, 800.0).await;
+            rig.make_stable(CHAN_B, 800.0).await;
+            rig.ticks(2).await;
+            // Channel A has an older cut that no splice-out was beside.
+            rig.mgr.db.append_ledger_event(&stable_channels::ledger::LedgerEventDraft::from_audit_event(stable_channels::db::STABLE_CUT_EVENT, serde_json::json!({
+                "channel_id": CHAN_A, "user_channel_id": UID_A.to_string(), "usd_deducted": 50.0, "sats_deducted": 50_000, "reviewable": true,
+                "btc_price": 100_000.0, "new_expected_usd": 800.0, "new_backing_sats": 800_000,
+            }))).unwrap();
+            rig.negotiate_splice(UID_A, -300_000, 0);
+            rig.negotiate_splice(UID_B, -300_000, 0);
+            rig.ticks(2).await;
+            let doubts = |rig: &Rig| rig.cuts().iter().map(|cut| (cut.user_channel_id.clone(), cut.doubt.is_some())).collect::<Vec<_>>();
+            assert_eq!(doubts(&rig), [(UID_A.to_string(), false), (UID_A.to_string(), true), (UID_B.to_string(), true)]);
+            rig.splice_locks(UID_A, "splice-out:0".to_owned()).await;
+            assert_eq!(doubts(&rig), [(UID_A.to_string(), false), (UID_B.to_string(), true)]);
+        }
+
+        #[tokio::test]
+        async fn a_cut_left_to_the_operator_is_not_confirmed_by_a_later_splice_out() {
+            let _guard = guard();
+            let mut rig = rig_with_books().await;
+            rig.negotiate_splice(UID_A, -200_000, 0);
+            rig.ticks(2).await;
+            // Sats came in before the lock, so an operator has to look at the cut.
+            *rig.fake.forwarding_stats.lock().unwrap() = vec![books_pass::totals(CHAN_A, 0, 0, 140_000_000, 1)];
+            rig.receive(UID_A, 140_000).await;
+            rig.splice_locks(UID_A, "splice-out:0".to_owned()).await;
+            let cuts = rig.cuts();
+            assert_eq!(cuts.iter().map(|cut| (cut.sats_deducted, cut.channel_value_sats)).collect::<Vec<_>>(), [(98_000, Some(2_000_000))]);
+            // The user then takes all the spare sats out by a splice larger than that cut.
+            let spare = rig.chan(UID_A).user_sats() - rig.saved(UID_A).1;
+            assert!(spare > 98_000);
+            rig.negotiate_splice(UID_A, -(spare as i64), 0);
+            rig.ticks(2).await;
+            assert_eq!(rig.listed_cuts().await.iter().map(|entry| entry.splice_waits).collect::<Vec<_>>(), [false], "it does not wait for this splice-out");
+            rig.splice_locks(UID_A, "splice-out:1".to_owned()).await;
+            assert_eq!(rig.chan(UID_A).user_sats(), rig.saved(UID_A).1, "nothing is left outside the stable part");
+            assert_eq!(rig.cuts(), cuts);
+            assert!(rig.details("STABLE_CUT_REVIEWED").is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_splice_out_confirms_no_more_cuts_than_it_took_newest_first() {
+            let _guard = guard();
+            let mut rig = rig_with_books().await;
+            // An older cut beside the same splice-out: 150,000 sats that the 98,000 it is about to make leave no room for in its 200,000.
+            rig.mgr.db.append_ledger_event(&stable_channels::ledger::LedgerEventDraft::from_audit_event(stable_channels::db::STABLE_CUT_EVENT, serde_json::json!({
+                "channel_id": CHAN_A, "user_channel_id": UID_A.to_string(), "usd_deducted": 150.0, "sats_deducted": 150_000, "reviewable": true,
+                "btc_price": 100_000.0, "new_expected_usd": 800.0, "new_backing_sats": 800_000, "doubt": "splice_not_locked", "channel_value_sats": 2_000_000,
+            }))).unwrap();
+            rig.negotiate_splice(UID_A, -200_000, 0);
+            rig.ticks(2).await;
+            assert_eq!(rig.cuts().iter().map(|cut| cut.sats_deducted).collect::<Vec<_>>(), [150_000, 98_000]);
+            rig.splice_locks(UID_A, "splice-out:0".to_owned()).await;
+            assert_eq!(rig.cuts().iter().map(|cut| cut.sats_deducted).collect::<Vec<_>>(), [150_000]);
+            assert_eq!(rig.details("STABLE_CUT_REVIEWED").len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_splice_in_of_the_users_confirms_no_cut() {
+            let _guard = guard();
+            let mut rig = rig_with_books().await;
+            rig.mgr.db.append_ledger_event(&stable_channels::ledger::LedgerEventDraft::from_audit_event(stable_channels::db::STABLE_CUT_EVENT, serde_json::json!({
+                "channel_id": CHAN_A, "user_channel_id": UID_A.to_string(), "usd_deducted": 50.0, "sats_deducted": 50_000, "reviewable": true,
+                "btc_price": 100_000.0, "new_expected_usd": 800.0, "new_backing_sats": 800_000, "doubt": "splice_not_locked", "channel_value_sats": 2_000_000,
+            }))).unwrap();
+            rig.negotiate_splice(UID_A, 60_000, 0);
+            // All the user holds is stable, so nothing outside it keeps the cut open.
+            rig.make_stable(CHAN_A, 960.0).await;
+            rig.splice_locks(UID_A, "splice-in:0".to_owned()).await;
+            let booked = rig.details("BOOKED_BALANCE_CHANGED").pop().unwrap();
+            assert_eq!((&booked["reason"], &booked["made_by"], &booked["delta_msat"]), (&"splice".into(), &"user".into(), &60_000_000.into()));
+            assert!(rig.chan(UID_A).user_sats() - rig.saved(UID_A).1 <= 1);
+            assert_eq!(rig.cuts().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_payment_to_the_user_that_is_pending_is_not_read_as_a_splice_out() {
+            let _guard = guard();
+            let mut rig = rig_with_books().await;
+            // The spend is real, and 300,000 sats are on their way in: the listing leaves them out of both sides.
+            rig.spend(UID_A, 250_000, false).await;
+            rig.pay_unresolved(UID_A, 300_000);
+            rig.ticks(2).await;
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.cut.sats_deducted, entry.cut.doubt.as_deref(), entry.splice_waits), (150_000, None, false));
+            // The same payment beside an unmarked cut does not make it wait either.
+            rig.negotiate_splice(UID_A, -100_000, 0);
+            assert!(!rig.listed_cuts().await[0].splice_waits, "that cut was not made beside a splice-out");
+        }
+
+        #[tokio::test]
+        async fn a_splice_out_confirms_no_cut_while_there_is_no_price_to_weigh_the_users_sats_at() {
+            let _guard = guard();
+            for price in [0.0, f64::NAN] {
+                let mut rig = rig_with_books().await;
+                rig.negotiate_splice(UID_A, -200_000, 0);
+                rig.ticks(2).await;
+                rig.receive(UID_A, 40_000).await;
+                let channel = rig.fake.channels.lock().unwrap()[0].clone();
+                rig.mgr.stable_channels[0].latest_price = price;
+                rig.mgr.confirm_cuts_of_splice_out(UID_A, &channel, 2_000_000, 200_000, "splice-out:0");
+                assert_eq!(rig.cuts().len(), 1, "{price}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_cut_without_a_splice_is_not_said_to_wait_for_one() {
+            let _guard = guard();
+            let mut rig = rig_with_books().await;
+            // The LSP claimed 300,000 sats from a user who went offline: the listing leaves them out of both sides, and the report has them on the LSP's.
+            rig.chan(UID_A).user_msat -= 300_000_000;
+            rig.show();
+            rig.fake.channels.lock().unwrap()[0].outbound_capacity_msat -= 300_000_000;
+            rig.ticks(2).await;
+            let entry = rig.listed_cuts().await.remove(0);
+            assert_eq!((entry.cut.sats_deducted, entry.cut.doubt.as_deref(), entry.splice_waits), (200_000, None, false));
         }
 
         #[tokio::test]

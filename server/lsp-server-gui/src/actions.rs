@@ -719,6 +719,19 @@ pub fn fetch_revenue_week(ctx: AppCtx) {
 	);
 }
 
+/// Reads the history again after an action that may have added to it. With no channel's history open there is none to read, and the daemon refuses a request that names no channel.
+fn reload_channel_ledger(ctx: AppCtx) {
+	invalidate_channel_ledger(ctx);
+	if names_a_history(&ctx.forms.peek().channel_ledger) {
+		fetch_channel_ledger(ctx, false);
+	}
+}
+
+/// Whether the history form names something to look up.
+fn names_a_history(form: &ChannelLedgerForm) -> bool {
+	!form.identifier.trim().is_empty()
+}
+
 pub fn fetch_channel_ledger(ctx: AppCtx, appending: bool) {
 	let Some(client) = client_for(ctx, LIST_CHANNEL_LEDGER_EVENTS_PATH) else { return };
 	let form = ctx.forms.peek().channel_ledger.clone();
@@ -1747,8 +1760,7 @@ fn release_answered(ctx: AppCtx, v: ReleaseStabilityPaymentResponse, requested_p
 			close_dialog(ctx);
 		}
 		// Reload the history so the released payment shows its outcome.
-		invalidate_channel_ledger(ctx);
-		fetch_channel_ledger(ctx, false);
+		reload_channel_ledger(ctx);
 		fetch_stable_channels(ctx);
 		fetch_open_stable_cuts(ctx);
 	} else {
@@ -1877,8 +1889,7 @@ fn cut_review_answered(ctx: AppCtx, v: ReviewStableCutResponse, cut_id: u64, cho
 		// Reload the cuts, the table and the history so the review shows.
 		fetch_open_stable_cuts(ctx);
 		fetch_stable_channels(ctx);
-		invalidate_channel_ledger(ctx);
-		fetch_channel_ledger(ctx, false);
+		reload_channel_ledger(ctx);
 	} else {
 		let text = cut_refusal_text(&v.status);
 		// A refusal reads in the dialog it answers, or as a toast once the dialog or the session has moved on.
@@ -2256,6 +2267,13 @@ fn report_copy(ctx: AppCtx, ok: bool) {
 mod tests {
 	use super::*;
 	use sc_rest_client::ldk_server_grpc::types::Payment;
+
+	#[test]
+	fn the_history_is_read_again_only_when_one_is_open() {
+		assert!(!names_a_history(&ChannelLedgerForm::default()));
+		assert!(!names_a_history(&ChannelLedgerForm { identifier: "  ".into(), ..Default::default() }));
+		assert!(names_a_history(&ChannelLedgerForm { identifier: "144065389532269007958775158914555237187".into(), ..Default::default() }));
+	}
 
 	#[test]
 	fn an_alias_is_stored_in_the_form_it_is_shown() {

@@ -1418,7 +1418,7 @@ mod tests {
 	}
 
 	use crate::state::{CutChoice, CutReviewResult, ReviewStableCutForm};
-	use crate::ui::stable_channels::cut_fixtures::{blocked_cut, confirm_only_cut, open_cut, CUT_AT_MS, CUT_CHANNEL, CUT_UID, OTHER_CUT_UID};
+	use crate::ui::stable_channels::cut_fixtures::{blocked_cut, confirm_only_cut, open_cut, waiting_cut, CUT_AT_MS, CUT_CHANNEL, CUT_UID, OTHER_CUT_UID};
 	use crate::ui::stable_channels::{CutRefusal, LIST_FAILED_GIVE_BACK, LIST_FAILED_REVIEW};
 	use sc_rest_client::sc_protos::stable::{ListOpenStableCutsResponse, ListStableChannelsResponse, OpenStableCut, StableChannelInfo};
 
@@ -1588,6 +1588,18 @@ mod tests {
 		assert!(render_cut_dialog(None, None, Some(Vec::new()), &CUT_MANAGER).contains("No cuts wait for a review on this channel."));
 		let unloaded = render_cut_dialog(None, None, None, &CUT_MANAGER);
 		assert!(unloaded.contains("The list of cuts is not loaded.") && !unloaded.contains("No cuts wait"), "{unloaded}");
+	}
+
+	#[test]
+	fn a_cut_whose_splice_out_has_not_locked_says_there_is_nothing_to_do_yet() {
+		let list = render_cut_dialog(None, None, Some(vec![waiting_cut(4_117)]), &CUT_MANAGER);
+		assert!(list.contains(">Waiting for the splice-out<") && list.contains("There is nothing to do until then.") && !list.contains(">Can only be confirmed<"), "{list}");
+		let review = render_cut_dialog(Some(4_117), None, Some(vec![waiting_cut(4_117)]), &CUT_MANAGER);
+		assert!(review.contains("waited to lock") && review.contains("There is nothing to do until then."), "{review}");
+		assert_eq!(control_disabled(&review, "input", CONFIRM_RADIO), Some(false), "an operator who knows better can still confirm it");
+		// Any other cut says nothing about a splice.
+		let other = render_cut_dialog(Some(4_117), None, Some(vec![open_cut(4_117)]), &CUT_MANAGER);
+		assert!(!other.contains("splice-out") && other.contains("on two checks in a row"), "{other}");
 	}
 
 	#[test]
