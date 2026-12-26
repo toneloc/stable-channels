@@ -33,6 +33,14 @@ pub async fn sleep_ms(ms: u64) {
 	}
 }
 
+/// Runs something that may block on a thread of its own. None when it could not finish.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+	let (reply, answer) = tokio::sync::oneshot::channel();
+	std::thread::Builder::new().name("app-work".into()).spawn(move || drop(reply.send(work()))).ok()?;
+	answer.await.ok()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
 	// Kept alive so X11 clipboard ownership survives after the copy call returns.
@@ -51,6 +59,107 @@ pub fn copy_text(text: &str) -> bool {
 			Some(clipboard) => clipboard.set_text(text.to_string()).is_ok(),
 			None => false,
 		}
+	})
+}
+
+/// Recognises a copied secret without keeping it.
+#[cfg(not(target_arch = "wasm32"))]
+struct Secret {
+	number: u64,
+	keys: std::hash::RandomState,
+	hash: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Secret {
+	fn new(number: u64, text: &str) -> Self {
+		use std::hash::BuildHasher;
+		let keys = std::hash::RandomState::new();
+		Self { number, hash: keys.hash_one(text), keys }
+	}
+
+	/// `number` belongs to the copy that asks, a newer one is left alone.
+	fn is_in(&self, clipboard: &str, number: Option<u64>) -> bool {
+		use std::hash::BuildHasher;
+		number.is_none_or(|number| number == self.number) && self.keys.hash_one(clipboard) == self.hash
+	}
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static SECRET: std::sync::Mutex<Option<Secret>> = std::sync::Mutex::new(None);
+
+/// Copies something that clipboard histories should not keep, and takes it out again after a while.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn copy_secret(text: &str, stays: std::time::Duration) -> bool {
+	#[cfg(target_os = "macos")]
+	use arboard::SetExtApple;
+	#[cfg(all(unix, not(target_os = "macos")))]
+	use arboard::SetExtLinux;
+	#[cfg(windows)]
+	use arboard::SetExtWindows;
+
+	let copied = CLIPBOARD.with(|slot| {
+		let mut slot = slot.borrow_mut();
+		if slot.is_none() {
+			*slot = arboard::Clipboard::new().ok();
+		}
+		let Some(clipboard) = slot.as_mut() else { return false };
+		#[cfg(windows)]
+		let set = clipboard.set().exclude_from_monitoring();
+		#[cfg(not(windows))]
+		let set = clipboard.set().exclude_from_history();
+		set.text(text.to_string()).is_ok()
+	});
+	if copied {
+		let mut secret = SECRET.lock().unwrap_or_else(|error| error.into_inner());
+		let number = secret.as_ref().map_or(0, |last| last.number + 1);
+		*secret = Some(Secret::new(number, text));
+		// A thread, because the page may be paused while the window is hidden.
+		std::thread::spawn(move || {
+			std::thread::sleep(stays);
+			clear_secret(Some(number));
+		});
+	}
+	copied
+}
+
+/// Empties the clipboard when a copied secret is still in it. Without a number, whichever it is.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn clear_secret(number: Option<u64>) {
+	let secret = SECRET.lock().unwrap_or_else(|error| error.into_inner());
+	// The clipboard is only touched when something was copied.
+	let Some(secret) = secret.as_ref() else { return };
+	let Ok(mut clipboard) = arboard::Clipboard::new() else { return };
+	if clipboard.get_text().is_ok_and(|text| secret.is_in(&text, number)) {
+		let _ = clipboard.clear();
+	}
+}
+
+/// What was copied last.
+#[cfg(not(target_arch = "wasm32"))]
+pub enum Copied {
+	File(std::path::PathBuf),
+	Text(String),
+	/// Red, green, blue and alpha for each pixel.
+	Picture { width: u32, height: u32, rgba: Vec<u8> },
+}
+
+/// Blocks, another program may have to hand it over.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn copied() -> Option<Copied> {
+	let mut clipboard = arboard::Clipboard::new().ok()?;
+	// A copied file also counts as text, its name.
+	if let Some(path) = clipboard.get().file_list().ok().and_then(|files| files.into_iter().next()) {
+		return Some(Copied::File(path));
+	}
+	if let Some(text) = clipboard.get_text().ok().filter(|text| !text.trim().is_empty()) {
+		return Some(Copied::Text(text));
+	}
+	let picture = clipboard.get_image().ok()?;
+	Some(Copied::Picture {
+		width: picture.width.try_into().ok()?,
+		height: picture.height.try_into().ok()?,
+		rgba: picture.bytes.into_owned(),
 	})
 }
 
@@ -88,7 +197,22 @@ pub async fn copy_text(text: &str) -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn prefs_path() -> Option<std::path::PathBuf> {
+	crate::files::app_dir().map(|dir| dir.join("prefs.json"))
+}
+
+/// Where the dashboard kept its preferences before the wallet moved in.
+#[cfg(not(target_arch = "wasm32"))]
+fn old_prefs_path() -> Option<std::path::PathBuf> {
 	dirs::config_dir().map(|dir| dir.join("lsp-server-gui").join("prefs.json"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_prefs(path: Option<std::path::PathBuf>, old: Option<std::path::PathBuf>) -> Option<String> {
+	let path = path?;
+	if path.exists() {
+		return std::fs::read_to_string(path).ok();
+	}
+	std::fs::read_to_string(old?).ok()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -97,7 +221,7 @@ const PREFS_KEY: &str = "lsp-server-gui.prefs";
 /// Load persisted preferences, falling back to defaults.
 pub fn load_prefs() -> Prefs {
 	#[cfg(not(target_arch = "wasm32"))]
-	let raw = prefs_path().and_then(|path| std::fs::read_to_string(path).ok());
+	let raw = read_prefs(prefs_path(), old_prefs_path());
 
 	#[cfg(target_arch = "wasm32")]
 	let raw = web_sys::window()
@@ -113,10 +237,7 @@ pub fn save_prefs(prefs: &Prefs) {
 
 	#[cfg(not(target_arch = "wasm32"))]
 	if let Some(path) = prefs_path() {
-		if let Some(parent) = path.parent() {
-			let _ = std::fs::create_dir_all(parent);
-		}
-		let _ = std::fs::write(path, raw);
+		let _ = crate::files::write_private(&path, &raw);
 	}
 
 	#[cfg(target_arch = "wasm32")]
@@ -148,6 +269,40 @@ pub async fn save_file(
 		dialog = dialog.set_directory(directory);
 	}
 	dialog.save_file().await.map(|handle| handle.path().to_path_buf())
+}
+
+/// Opens the folder of a file, with the file marked where the system can do that.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn show_in_folder(path: &std::path::Path) {
+	use std::process::Command;
+	let mut command = if cfg!(target_os = "macos") {
+		let mut open = Command::new("open");
+		open.arg("-R").arg(path);
+		open
+	} else if cfg!(target_os = "windows") {
+		let mut select = std::ffi::OsString::from("/select,");
+		select.push(path);
+		let mut explorer = Command::new("explorer");
+		explorer.arg(select);
+		explorer
+	} else {
+		let mut open = Command::new("xdg-open");
+		open.arg(path.parent().unwrap_or(path));
+		open
+	};
+	// Waited for on a thread of its own, so nothing is left behind when it ends.
+	if let Ok(mut child) = command.spawn() {
+		std::thread::spawn(move || child.wait());
+	}
+}
+
+/// The page where the Mac lets its user allow notifications again.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_notification_settings() {
+	let page = "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
+	if let Ok(mut child) = std::process::Command::new("open").arg(page).spawn() {
+		std::thread::spawn(move || child.wait());
+	}
 }
 
 /// Offer `content` to the browser as a file download.
@@ -245,6 +400,36 @@ pub fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn only_the_secret_itself_is_taken_out_of_the_clipboard() {
+		let secret = Secret::new(3, "legal winner");
+		assert!(secret.is_in("legal winner", Some(3)) && secret.is_in("legal winner", None));
+		assert!(!secret.is_in("something else", None), "copied by the user since then");
+		assert!(!secret.is_in("legal winner", Some(2)), "a newer copy has its own 60 seconds");
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn old_settings_are_taken_over_once() {
+		let dir = tempfile::tempdir().unwrap();
+		let (new, old) = (dir.path().join("new.json"), dir.path().join("old.json"));
+		let read = || read_prefs(Some(new.clone()), Some(old.clone()));
+		assert_eq!(read(), None);
+		std::fs::write(&old, "old").unwrap();
+		assert_eq!(read().as_deref(), Some("old"));
+		std::fs::write(&new, "new").unwrap();
+		assert_eq!(read().as_deref(), Some("new"));
+	}
+
+	#[test]
+	fn unknown_and_missing_settings_keep_the_defaults() {
+		let old: Prefs = serde_json::from_str(r#"{"theme":"Dark","auto_refresh":false,"later":1}"#).unwrap();
+		assert_eq!(old, Prefs { theme: crate::state::Theme::Dark, auto_refresh: false, ..Prefs::default() });
+		let prefs = Prefs { side: crate::shell::Side::Lsp, close_explained: true, ..Prefs::default() };
+		assert_eq!(serde_json::from_str::<Prefs>(&serde_json::to_string(&prefs).unwrap()).unwrap(), prefs);
+	}
 
 	#[test]
 	fn the_setup_page_hands_over_any_hex_token_up_to_8192_characters() {

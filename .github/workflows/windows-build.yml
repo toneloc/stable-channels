@@ -15,10 +15,10 @@ concurrency:
 
 jobs:
   build:
-    name: Windows Executable
-    if: startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, 'build')
-    runs-on: windows-latest
-    timeout-minutes: 45
+    name: Windows Installer
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'build')
+    runs-on: windows-2022   # has Inno Setup 6
+    timeout-minutes: 120
     env:
       CARGO_NET_RETRY: 10
       CARGO_TERM_COLOR: always
@@ -26,68 +26,47 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      # ---- Rust toolchain ---------------------------------------------------
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
-      # ---- Rust cache -------------------------------------------------------
       - uses: Swatinem/rust-cache@v2
 
-      # ---- Build ------------------------------------------------------------
-      - name: Cargo build (release)
-        run: cargo build --release --bin stable-channels --target x86_64-pc-windows-msvc
-
-      # ---- Optional stripping to shrink binary ------------------------------
-      - name: Strip symbols
-        shell: bash
-        run: |
-          cargo install cargo-binutils --force
-          rustup component add llvm-tools-preview
-          objcopy target/x86_64-pc-windows-msvc/release/stable-channels.exe \
-            --strip-all target/x86_64-pc-windows-msvc/release/stable-channels.exe
-
-      # ---- Convert PNG → ICO (one‑liner; ImageMagick via Chocolatey) --------
-      - name: Install ImageMagick & make .ico
+      - name: Build the app
         shell: pwsh
-        run: |
-          choco install imagemagick.app -y                                   # installs `magick`
-          magick photos/sc-icon-egui.png -define icon:auto-resize=256,128,64,32,16 `
-                 sc-icon-egui.ico
-
-      # ---- Embed icon with rcedit -------------------------------------------
-      - name: Set EXE icon
-        shell: pwsh
-        run: |
-          Invoke-WebRequest https://github.com/electron/rcedit/releases/download/v1.1.1/rcedit-x64.exe -OutFile rcedit.exe
-          ./rcedit.exe target\x86_64-pc-windows-msvc\release\stable-channels.exe `
-            --set-icon sc-icon-egui.ico
-
-        # ---- Code-sign (requires secrets) -------------------------------------
-      - name: Sign executable
-        if: env.WINDOWS_CERTIFICATE != ''
         env:
+          STEP: build
+        run: ./server/lsp-server-gui/windows/package.ps1
+
+      # Without the certificate the script warns and goes on.
+      - name: Sign and pack the app
+        shell: pwsh
+        env:
+          STEP: pack
           PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE }}     # base64-encoded .pfx
           PFX_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }} # cert password
-        run: |
-            echo "$Env:PFX_BASE64" | base64 -d > code.pfx
-            certutil -f -p "$Env:PFX_PASSWORD" -importpfx code.pfx
-            "C:\Program Files (x86)\Windows Kits\10\App Certification Kit\signtool.exe" ^
-              sign /fd sha256 /f code.pfx /p "$Env:PFX_PASSWORD" ^
-              /tr http://timestamp.digicert.com /td sha256 ^
-              target\x86_64-pc-windows-msvc\release\stable-channels.exe
+        run: ./server/lsp-server-gui/windows/package.ps1
 
-        # ---- Upload artifact --------------------------------------------------
+      - name: Install the app and start it without a window
+        shell: pwsh
+        run: |
+          foreach ($round in 1, 2) {
+            $setup = Start-Process dist\Stable-Channels-setup.exe '/VERYSILENT /SUPPRESSMSGBOXES' -Wait -PassThru
+            if ($setup.ExitCode -ne 0) { throw "The set-up ended with $($setup.ExitCode)" }
+          }
+          $app = Start-Process "$Env:LOCALAPPDATA\Programs\Stable Channels\Stable Channels.exe" '--quit' -Wait -PassThru
+          if ($app.ExitCode -ne 0) { throw "The app ended with $($app.ExitCode)" }
+
       - uses: actions/upload-artifact@v7
         with:
-           name: stable-channels-windows
-           path: target/x86_64-pc-windows-msvc/release/stable-channels.exe
+          name: stable-channels-windows
+          path: dist/Stable-Channels-setup.exe
+          if-no-files-found: error
 
-        # ---- Publish to Release (on tag push) --------------------------------
       - name: Publish to Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v3
         with:
           draft: true
-          files: target/x86_64-pc-windows-msvc/release/stable-channels.exe
+          files: dist/Stable-Channels-setup.exe
           fail_on_unmatched_files: true

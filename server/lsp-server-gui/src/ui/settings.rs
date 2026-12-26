@@ -62,9 +62,21 @@ pub fn Settings() -> Element {
 						button { class: if prefs.theme == Theme::Dark { "chip on" } else { "chip" }, onclick: move |_| set_theme(Theme::Dark), Icon { name: "moon", size: 16 } "Dark" }
 					}
 				}
+				{app_access()}
 			}
 		}
 	}
+}
+
+/// The app password guards both sides. A browser has its own.
+#[cfg(not(target_arch = "wasm32"))]
+fn app_access() -> Element {
+	rsx! { crate::ui::lock::Access {} }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn app_access() -> Element {
+	rsx! {}
 }
 
 /// Fill connection settings from a parsed daemon config (native also takes cert, path and chain source).
@@ -100,6 +112,11 @@ fn ConnectionCard() -> Element {
 	let cert = rsx! {};
 	let config_path = c.config_file_path.clone();
 	let status = c.status.clone();
+	let token_hint = if c.is_kept() && c.config_file_path.is_none() { "Saved in your keychain" } else { "hex token" };
+	#[cfg(not(target_arch = "wasm32"))]
+	let (keep, forget) = keep_fields(ctx, c.remember, c.saved);
+	#[cfg(target_arch = "wasm32")]
+	let (keep, forget) = (rsx! {}, rsx! {});
 	drop(c);
 	let connected = status == ConnectionStatus::Connected;
 	let (tone, label) = match &status {
@@ -126,9 +143,10 @@ fn ConnectionCard() -> Element {
 					TextInput { value: server_url, mono: true, placeholder: "localhost:3002", oninput: move |v| conn.write().server_url = v }
 				}
 				Field { label: "Token", hint: HINT_TOKEN,
-					TextInput { value: token, mono: true, password: true, placeholder: "hex token", oninput: move |v| conn.write().token = v }
+					TextInput { value: token, mono: true, password: true, placeholder: token_hint, oninput: move |v| conn.write().token = v }
 				}
 				{cert}
+				{keep}
 				div { class: "row",
 					if connected {
 						button { class: "btn danger", onclick: move |_| actions::disconnect(ctx), Icon { name: "power", size: 16 } "Disconnect" }
@@ -138,10 +156,31 @@ fn ConnectionCard() -> Element {
 						}
 					}
 					button { class: "btn", disabled: file_busy, onclick: move |_| load_config(ctx), Icon { name: "upload", size: 16 } "Load config" }
+					{forget}
 				}
 			}
 		}
 	}
+}
+
+/// "Remember this login" and the way to undo it; a browser remembers nothing.
+#[cfg(not(target_arch = "wasm32"))]
+fn keep_fields(ctx: AppCtx, remember: bool, saved: bool) -> (Element, Element) {
+	let mut conn = ctx.conn;
+	let keep = rsx! {
+		Check {
+			checked: remember,
+			label: "Remember this login",
+			help: "The app signs in by itself next time. The token is kept in your system keychain.",
+			onchange: move |v| conn.write().remember = v,
+		}
+	};
+	let forget = if saved {
+		rsx! { button { class: "btn ghost", onclick: move |_| actions::forget_lsp(ctx), "Forget this LSP" } }
+	} else {
+		rsx! {}
+	};
+	(keep, forget)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

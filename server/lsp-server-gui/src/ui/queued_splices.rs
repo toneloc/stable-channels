@@ -573,7 +573,7 @@ mod tests {
 				None => actions::disconnect(ctx),
 			}
 		});
-		let status = ctx.status.read().clone().map(|m| m.text).unwrap_or_default();
+		let status = ctx.toasts.read().last().map(|m| m.text.clone()).unwrap_or_default();
 		let rows = ctx.data.read().queued_splices.as_ref().map_or(0, |q| q.splices.len());
 		let armed = ctx.view.read().queued_release.is_some();
 		rsx! { "status=[{status}] rows={rows} armed={armed}" }

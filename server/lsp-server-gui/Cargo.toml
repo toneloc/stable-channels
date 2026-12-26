@@ -1,11 +1,13 @@
 [package]
 name = "lsp-server-gui"
-version = "0.1.0"
+# The version of the app people install.
+version = "0.12.0"
 edition = "2021"
 
 [features]
 default = ["native"]
-native = ["dioxus/desktop", "tokio", "rfd", "arboard", "dirs", "tracing-subscriber", "rustls"]
+# The desktop app: the LSP dashboard and the wallet. The web build has no wallet.
+native = ["dioxus/desktop", "tokio", "rfd", "arboard", "dirs", "tracing", "tracing-subscriber", "rustls", "wallet-engine", "qrcode", "rqrr", "image", "crc32fast", "bitcoin_hashes"]
 web = ["dioxus/web", "dioxus/logger", "wasm-bindgen", "wasm-bindgen-futures", "web-sys", "js-sys"]
 
 [dependencies]
@@ -24,10 +26,20 @@ bytes = "1.4.0"
 tokio = { version = "1.38.0", features = ["rt-multi-thread", "sync", "time"], optional = true }
 # xdg-portal instead of gtk3: wry already drives GTK on the main thread.
 rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "tokio"] }
-arboard = { version = "3", optional = true, default-features = false }
+arboard = { version = "3", optional = true, default-features = false, features = ["image-data"] }
 dirs = { version = "5", optional = true }
+tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
+wallet-engine = { path = "../../wallet-engine", optional = true }
+qrcode = { version = "0.14", optional = true, default-features = false }
+# Reads a payment code from a picture.
+rqrr = { version = "0.11", optional = true, default-features = false }
+# The checksums in the zip file of the logs.
+crc32fast = { version = "1.5", optional = true }
+# The fingerprint that ties a saved token to its LSP.
+bitcoin_hashes = { version = "0.14", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
 
 # Web-only dependencies
 wasm-bindgen = { version = "0.2", optional = true }
@@ -39,5 +51,27 @@ js-sys = { version = "0.3", optional = true }
 # wasm32-unknown-unknown has no default entropy source; route through the browser.
 getrandom = { version = "0.2", features = ["js"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Already in the tree through the web view; used to keep the page of a hidden window awake.
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "bitflags", "NSBundle", "NSError", "NSObject", "NSProcessInfo", "NSString"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKPreferences", "WKWebView", "WKWebViewConfiguration"] }
+
+[target.'cfg(windows)'.dependencies]
+# Already in the tree; the list of programs Windows opens at login.
+windows-registry = "0.6"
+windows = { version = "0.61", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Already in the tree through the file dialogs; the desktop's notifications.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
+
+[target.'cfg(windows)'.build-dependencies]
+# Already in the tree; the program's icon and version.
+winres = "0.1"
+
 [dev-dependencies]
 dioxus-ssr = "0.7.10"
+tempfile = "3"

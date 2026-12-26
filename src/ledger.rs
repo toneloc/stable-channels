@@ -1098,7 +1098,7 @@ pub const CHANNEL_STATE_EVENTS: &[&str] = &[
     "TRADE_FEE_INVALID", "TRADE_INVALID_AMOUNT", "TRADE_INVALID_QUOTE", "TRADE_QUOTE_DEVIATION_EXCEEDED",
     "TRADE_STABLE_ENTRY_NOT_FOUND", "TRADE_STALE", "TRADE_UNHANDLED_TYPE", "TRADE_REJECTION_SIGN_FAILED",
     "TRADE_RESPONSE_SENT", "TRADE_RESPONSE_SEND_FAILED", "LDK_CALL_FAILED",
-    // Client-side reconciliation of received money (src/user.rs)
+    // Client-side reconciliation of received money (the former egui wallet)
     "ONCHAIN_DEPOSIT_DEFERRED", "ONCHAIN_OUTBOUND_CONFIRMATION_FAILED", "OUTGOING_RECONCILE_DEFERRED_NO_PRICE",
     "SPLICE_OUT_RECONCILE_DEFERRED", "SPLICE_OUT_RECONCILE_DEFERRED_NO_PRICE", "SPLICE_OUT_LOOKUP_STATE_INVALID",
     "SPLICE_RECONCILE_SKIPPED_ALREADY_DEDUCTED", "SPLICE_PENDING_LOOKUP_FAILED", "PAYMENT_RECEIVED_IGNORED",
@@ -1876,7 +1876,7 @@ mod tests {
         unclassified.sort();
         unclassified.dedup();
         // Keep the floor just under the real count, so a scan that stops reaching part of the tree fails here.
-        assert!(seen >= 285, "the scan found only {seen} emitted events; it no longer reaches every production call site");
+        assert!(seen >= 225, "the scan found only {seen} emitted events; it no longer reaches every production call site");
         assert!(unclassified.is_empty(), "events no list (or two lists) classify: {unclassified:?}");
         for name in OPERATIONAL_EVENTS {
             assert!(!records_channel_state(name), "{name} is operational and must not reach the ledger");

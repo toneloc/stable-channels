@@ -30,3 +30,5 @@ web-sys = { version = "0.3", features = ["Window", "Location"] }
 
 [dev-dependencies]
 futures-executor = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["rt", "time"] }

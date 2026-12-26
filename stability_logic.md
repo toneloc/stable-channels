@@ -72,8 +72,7 @@ If the counterparty is offline, the LSP sends a push notification to wake the wa
 
 `backing_sats` is debited or credited only once the payment has actually settled, never just because the send was accepted:
 
-- **Mobile wallet (user → LSP):** a pending-send marker is saved before the keysend; backing is reduced by the paid sats only on `PaymentSuccessful`. A failed payment leaves the books unchanged.
-- **Desktop wallet (user → LSP):** backing is reset to equilibrium when LDK accepts the send, with the previous value saved in a pending record; a `PaymentFailed` rolls it back.
+- **Wallet (user → LSP):** a pending-send marker is saved before the keysend; backing is reduced by the paid sats only on `PaymentSuccessful`. A failed payment leaves the books unchanged.
 - **LSP (LSP → user top-up):** the top-up is recorded as in flight *before* it is sent; its sats are added to backing only when the node reports the payment claimed. While one is in flight, no second top-up is sent to that channel.
 - **Receiving side:** a verified incoming payment moves backing only toward equilibrium at the receiver's own price. Any overpayment stays native, and an incoming payment never pushes backing above equilibrium or above the live balance. This lets the two peers use independent price feeds without having to agree on exact values.
 
@@ -131,7 +130,7 @@ When the user receives a Lightning payment from an external sender:
 - **Threshold** (0.1% **and** $0.25 to pay) — filters out noise
 - **Chain-freshness gate** — no stability payment on a Lightning wallet whose last chain sync is more than 120 seconds old
 - **Signed settlements** — only a valid, fresh, counterparty-signed, non-replayed record moves backing; anything else stays native
-- **Book on settlement** — backing reflects a stability payment only once it has settled (or, on desktop, is rolled back if it fails), and the LSP never has two top-ups in flight on one channel
+- **Book on settlement** — backing reflects a stability payment only once it has settled, and the LSP never has two top-ups in flight on one channel
 - **Equilibrium floor** — a stability payment can settle drift but never move backing past equilibrium at the receiver's price, or above the live balance
 
 ## Future: Multiple Positions

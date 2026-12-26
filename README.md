@@ -18,9 +18,10 @@ The Stable Channels Wallet lets users maintain a portion of their bitcoin as a s
 - iOS — in App Store review; link coming soon. The App Store build configuration currently does not include the stability feature.
 - [Android (Google Play)](https://play.google.com/store/apps/details?id=com.stablechannels.app) — recommended on Android
 - [Android APK](https://github.com/toneloc/stable-channels/releases/latest/download/stable-channels-android.apk) — debug build without push notifications; see the note below
-- [macOS](https://github.com/toneloc/stable-channels/releases/latest/download/Stable-Channels-mac.zip)
-- [Windows](https://github.com/toneloc/stable-channels/releases/latest/download/stable-channels.exe)
-- [Linux (AppImage)](https://github.com/toneloc/stable-channels/releases/latest) — download the `.AppImage` for your architecture (x86_64 or aarch64)
+- Mac, Windows and Linux: the [latest release](https://github.com/toneloc/stable-channels/releases/latest)
+  - macOS 11 or newer: `Stable-Channels-mac.dmg`. Open it and drag the app to Applications.
+  - Windows 10 or 11: `Stable-Channels-setup.exe`. It needs no administrator.
+  - Linux: `Stable-Channels-linux-x86_64.deb` or `Stable-Channels-linux-arm64.deb` for Ubuntu 22.04, Debian 12 and newer, and a `.tar.gz` for other distributions that have `libxdo.so.3` (Arch and Alpine have only a newer one)
 
 The GitHub links point to the latest GitHub release, which can lag behind the store versions. All releases: [Releases](https://github.com/toneloc/stable-channels/releases)
 
@@ -28,7 +29,7 @@ The GitHub links point to the latest GitHub release, which can lag behind the st
 
 ### Overview
 
-Stable Channels ships as an Android app and a desktop wallet (macOS, Windows, Linux). An iOS app is in App Store review. Every app runs a full Lightning node on the device.
+Stable Channels ships as an Android app and a desktop app (macOS, Windows, Linux). An iOS app is in App Store review. Every app runs a full Lightning node on the device.
 
 Users fund the wallet by paying a Lightning invoice during onboarding, which opens a channel with the LSP. A new channel starts with no stable balance. The user then chooses how much of their bitcoin to stabilize by making a trade in the app, and can change that amount later with another trade. Each trade pays a 1% fee to the LSP, and up to 99% of the balance can be stabilized; a small bitcoin reserve stays in the channel.
 
@@ -53,44 +54,64 @@ Links with examples:
 - **Settlement details:** [stability_logic.md](./stability_logic.md)
 - **Project website:** [StableChannels.com](https://www.stablechannels.com)
 
-### Run the User Desktop Wallet 
+### The desktop app
 
-You can check out the latest builds for macOS, Windows, or Linux here - https://github.com/toneloc/stable-channels/releases
+One app for macOS, Windows and Linux with two sides:
 
-### Run from Source
+- **Wallet**: hold bitcoin, keep part of it at a fixed dollar value, send and receive.
+- **Server**: the dashboard for people who run a Stable Channels LSP. It connects to the LSP's own services, which run elsewhere. Whoever only uses the wallet never sees this side.
 
-#### Quick Setup
+Closing the window keeps the wallet running, so the dollar value stays steady. Quit ends it.
+
+#### Run from source
+
 ```bash
-cargo run --locked --bin stable-channels user
+cargo run --release --locked -p lsp-server-gui
 ```
 
-This will start the app on mainnet. Pay the invoice to open your channel, then make a trade to choose how much to stabilize.
+This starts the app on mainnet, with real bitcoin.
+
+- Linux needs the web view and its tools first: `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev pkg-config`. To use the tray and the keychain it also needs `libayatana-appindicator3-1` and a keyring such as GNOME Keyring or KWallet.
+- Windows needs Perl for OpenSSL: `winget install StrawberryPerl.StrawberryPerl`.
 
 Always build with `--locked` so cargo uses the exact dependency versions pinned in the committed `Cargo.lock` instead of re-resolving them. Treat any `Cargo.lock` change as a reviewed change — never update dependencies to versions published the same day (see the 2026-08-20 arrayref supply-chain attack, RUSTSEC-2026-0260).
 
-#### Backups and logs
-
-Logs and backup/key files can be found in these directories:
-- Linux   - `~/.local/share/StableChannels/user`
-- Mac     - `~/Library/Application\ Support/StableChannels/user`
-- Windows - `%APPDATA%\StableChannels\user`
-
-<sub><sup>*actual directory might differ depending on user's system</sup></sub>
-
-### Configuration
-
-The application works out of the box with sensible defaults defined in `src/constants.rs`. To customize values like the LSP public key, address, or network settings, edit the constants directly in that file.
-
-#### Running Different Components
+A debug build (without `--release`) can keep everything in a folder of its own, away from your wallet and your system's keychain:
 
 ```bash
-# User interface
-cargo run --locked --bin stable-channels user
-
+STABLE_CHANNELS_HOME=~/stable-channels-trial cargo run --locked -p lsp-server-gui
 ```
 
+#### Build the packages
+
+Each script runs on its own system and writes to `dist/`:
+
+| System | Script |
+|---|---|
+| macOS | `server/lsp-server-gui/macos/package.sh` |
+| Windows, with Inno Setup 6 | `server\lsp-server-gui\windows\package.ps1` |
+| Linux | `server/lsp-server-gui/linux/package.sh` |
+
+Their first lines name what they need to sign the result. Without that the package works, but macOS and Windows warn about it.
+
+#### Where the wallet is
+
+- Linux: `~/.local/share/StableChannels/wallet`
+- macOS: `~/Library/Application Support/StableChannels/wallet`
+- Windows: `%LOCALAPPDATA%\StableChannels\wallet`
+
+The recovery phrase in it is encrypted with a key that only your system's keychain has, so a copy of this folder is not a backup. Write the words down with **Settings → Backup**.
+
+Version 0.11 and older kept their wallet in `StableChannels/user`. The app leaves that folder alone and does not open it.
+
+#### Another network or LSP
+
+A wallet without an open account can move to another LSP in its settings. The defaults, the network among them, are constants in `src/constants.rs`. A build for a test network keeps its wallet in a folder of its own, such as `wallet-signet`.
+
+### Everything else
+
 The LSP backend lives in its own workspace and is under active development:
-- [server/README.md](./server/README.md) — architecture, auth model, and how to run the LSP daemon and operator GUI
+- [server/README.md](./server/README.md) — architecture, auth model, and how to run the LSP daemon and connect the app to it
 - [umbrel/README.md](./umbrel/README.md) — running the LSP as an Umbrel app
 
 The mobile apps have their own guides: [android/README.md](./android/README.md) and [ios/StableChannels/README.md](./ios/StableChannels/README.md).
@@ -123,14 +144,6 @@ When the accepted price of bitcoin changes by more than the threshold:
   - **No action required.**
 
 *Note: Stable Channels are currently non-routing channels. The wallet can send and receive Lightning and on-chain payments, but it does not forward payments for other nodes.*
-
-## Technical tips
-
-Using a fresh Ubuntu or on Windows? You may need to install OpenSSL libraries or Perl. 
-
-Linux - `sudo apt-get install -y pkg-config libssl-dev` and `curl`.
-
-Windows - `winget install StrawberryPerl.StrawberryPerl`. Windows also requires a few other things as well.
 
 ## Payout Examples (entry = $100,000/BTC)
 

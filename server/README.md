@@ -82,15 +82,18 @@ The daemon's own token is separate from GUI logins: the Access page refuses to r
 
 ### Operator GUI builds
 
+The operator GUI is the Server side of the Stable Channels desktop app. The web build has the Server side only.
+
 The GUI is a Dioxus app with two targets that share one codebase and stylesheet (`lsp-server-gui/assets/app.css`, light and dark themes).
 
-- **Desktop:** `cargo run --release --locked -p lsp-server-gui`. On Linux, install the webview toolkit first: `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev`. Native file dialogs go through the XDG desktop portal (`xdg-desktop-portal`). macOS and Windows 10/11 need nothing extra.
+- **Desktop:** `cargo run --release --locked -p lsp-server-gui`. On Linux, install the webview toolkit first: `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev pkg-config`. Native file dialogs go through the XDG desktop portal (`xdg-desktop-portal`). macOS needs nothing extra. Windows needs Perl to build (`winget install StrawberryPerl.StrawberryPerl`).
 - **Web (WASM):** `server/lsp-server-gui/web/build.sh` writes a static bundle to `server/lsp-server-gui/dist/`. It needs `rustup target add wasm32-unknown-unknown` and a `wasm-bindgen-cli` matching the `wasm-bindgen` version in `Cargo.lock` (the script prints the exact `cargo install` command). Serve `dist/` behind a reverse proxy that forwards `/api/` to the SC daemon, as `umbrel/docker/Dockerfile.lsp-gui` does.
+- **Packages:** `macos/package.sh`, `windows/package.ps1` and `linux/package.sh` in `lsp-server-gui/`.
 - **Tests:** `cargo test -p lsp-server-gui --locked`.
 
 ## Run the stack on Mutinynet (signet)
 
-[Mutinynet](https://mutinynet.com/) is a public signet variant with ~30s blocks and a faucet at <https://faucet.mutinynet.com/>. It's the recommended way to bring up the full stack (LDK Server + SC daemon + operator GUI + desktop wallet) end to end without spending real bitcoin. The setup is **four terminals**. All commands assume `bash`/`zsh`.
+[Mutinynet](https://mutinynet.com/) is a public signet variant with ~30s blocks and a faucet at <https://faucet.mutinynet.com/>. It's the recommended way to bring up the full stack (LDK Server + SC daemon + the app with its Wallet and Server sides) end to end without spending real bitcoin. The setup is **three terminals**. All commands assume `bash`/`zsh`.
 
 ### 1. Clone both repos
 
@@ -168,7 +171,7 @@ config_path = "/absolute/path/to/ldk-server/contrib/ldk-server-config.toml"
 
 For push notifications, add an optional `[push]` section with `apns_*` and `fcm_service_account_path` fields. Each is optional. Missing credentials disable that sender and log a warning at startup, but `RegisterPush` keeps working. See `server/stable-channels-lsp/example-config.toml` for the full schema.
 
-### 4. Configure the desktop wallet
+### 4. Configure the wallet
 
 In `stable-channels/src/constants.rs`:
 
@@ -180,9 +183,9 @@ pub const DEFAULT_LSP_PUBKEY: &str = "<LSP_NODE_ID>";   // fill in after step 5
 pub const DEFAULT_LSP_ADDRESS: &str = "127.0.0.1:9735";
 ```
 
-`<LSP_NODE_ID>` comes from LDK Server's startup log line `Starting up LDK Node with node ID ...`. Launch the LSP first (step 5, terminal 1), copy the ID, paste it here, then build the wallet (terminal 4).
+`<LSP_NODE_ID>` comes from LDK Server's startup log line `Starting up LDK Node with node ID ...`. Launch the LSP first (step 5, terminal 1), copy the ID, paste it here, then build the app (terminal 3).
 
-### 5. Launch the four services
+### 5. Launch the two services and the app
 
 ```bash
 # Terminal 1: LDK Server (LSPS2 service feature is required for JIT channels)
@@ -193,18 +196,15 @@ cargo run --release -p ldk-server --features experimental-lsps2-support -- contr
 cd /path/to/stable-channels
 cargo run --release -p stable-channels-lsp -- sc-config.toml
 
-# Terminal 3: Operator GUI (Linux: see "Operator GUI builds" for the webview packages)
+# Terminal 3: the app, after pasting the LSP node ID into src/constants.rs (Linux: see "Operator GUI builds" for the packages it needs)
 cargo run --release --locked -p lsp-server-gui
-
-# Terminal 4: Desktop wallet (after pasting the LSP node ID into src/constants.rs)
-cargo run --release --bin stable-channels
 ```
 
 First builds take a few minutes. Subsequent runs are seconds.
 
 ### 6. Run the full Lightning flow
 
-In the operator GUI, then the wallet:
+On the app's Server side, then its Wallet side. The switch between them is at the top. Before there is a wallet, "Add a wallet" is at the bottom of the Server side:
 
 1. **Load Config** → **Connect** (status turns green).
 2. **Onchain** tab → **Get Address** → copy the `tb1q...` address.
@@ -217,8 +217,8 @@ In the operator GUI, then the wallet:
 5. **Channels** tab → Connect Peer → paste the Node ID and Address from step 4 → **Connect**.
 6. **Channels** tab → Open Channel → same Node ID and Address, channel amount `50000` sats → **Open Channel** → wait ~90s for `is_channel_ready = true`.
 7. **Lightning** tab → **Spontaneous Payment (Keysend)** → Recipient = faucet Node ID, Amount = `30000000` **msat** (= 30,000 sats, multiply sats by 1,000 since the field is in msat) → **Send**. This pushes sats to the faucet's side of the channel so the LSP has inbound capacity.
-8. In the **wallet** onboarding screen: **Add Bitcoin** → **Fixed amount** (use Fixed on Mutinynet, enter ≥ 1000 sats) → **Receive**.
-9. Copy the `lntbs1...` invoice from the wallet's QR screen.
+8. On the **wallet** side: **Create wallet**, then **Receive** → enter an amount of at most $100 → **Create invoice**.
+9. Copy the `lntbs1...` invoice below the QR code.
 10. Faucet site → Lightning section → paste invoice → **Pay**.
 11. The LSP opens a JIT channel to the wallet on the fly and forwards the HTLC. Verify in the operator GUI: **Channels** now shows two channels (faucet + wallet), and **Forwarded Payments** shows the routed HTLC. The wallet balance updates.
 
