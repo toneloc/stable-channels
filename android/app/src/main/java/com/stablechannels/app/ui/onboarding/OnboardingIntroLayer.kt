@@ -23,6 +23,7 @@ import com.stablechannels.app.domain.onboarding.OnboardingIntroExit
 import com.stablechannels.app.domain.seed.SeedAccessPolicy
 import com.stablechannels.app.services.OnboardingIntroStore
 import com.stablechannels.app.services.WalletFiles
+import com.stablechannels.app.ui.components.rememberReduceMotion
 import com.stablechannels.app.ui.settings.RestoreFlow
 import com.stablechannels.app.ui.settings.seed.ObserveSeedLifecyclePhase
 import com.stablechannels.app.ui.settings.seed.RestoreSeedSheet

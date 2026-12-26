@@ -19,7 +19,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -36,6 +35,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.stablechannels.app.R
+import com.stablechannels.app.ui.components.SectionCard
 import com.stablechannels.app.ui.email.EmailField
 import com.stablechannels.app.ui.email.EmailSaveError
 import com.stablechannels.app.ui.email.EmailSettingsModel
@@ -149,17 +149,6 @@ private fun SavedSections(model: EmailSettingsModel, onRemove: () -> Unit) {
     }
     EmailSaveError(model.failure, modifier = Modifier.padding(horizontal = 16.dp))
     SectionFooter(stringResource(R.string.email_settings_footer))
-}
-
-@Composable
-private fun SectionCard(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
-    Surface(
-        shape = MaterialTheme.shapes.medium,
-        tonalElevation = 1.dp,
-        modifier = modifier.fillMaxWidth(),
-    ) {
-        Column { content() }
-    }
 }
 
 @Composable

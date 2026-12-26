@@ -21,14 +21,17 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.stablechannels.app.AppState
+import com.stablechannels.app.domain.ChannelSides
+import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.services.AuditService
 import com.stablechannels.app.services.ChannelOpenMessages
 import com.stablechannels.app.services.EmergencyClose
+import com.stablechannels.app.services.toSnapshot
 import com.stablechannels.app.ui.components.NeutralOutlinedButton
 import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.components.OfflineBadge
 import com.stablechannels.app.util.OfflineMessages
-import com.stablechannels.app.util.btcSpacedFormatted
+import com.stablechannels.app.util.abbreviatedID
 import com.stablechannels.app.util.openInAppBrowser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -61,26 +64,27 @@ fun ChannelView(appState: AppState) {
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
         if (channels.isNotEmpty() && !isClosing) {
             val ch = channels.first()
+            val sides = ChannelSides.of(ch.toSnapshot())
 
             ChannelStatusRow(isReady = ch.isChannelReady, isOnline = isOnline)
 
             Spacer(Modifier.height(20.dp))
 
             // Capacity
-            ChannelDetailRow("Capacity", "${ch.channelValueSats.toLong().btcSpacedFormatted()} BTC")
+            ChannelDetailRow("Capacity", Bitcoin(ch.channelValueSats.toLong()).formatted)
             Spacer(Modifier.height(16.dp))
 
             // Outbound
             ChannelDetailRow(
                 "Outbound",
-                "${(ch.outboundCapacityMsat.toLong() / 1000).btcSpacedFormatted()} BTC",
+                Bitcoin(sides.userSats).formatted,
             )
             Spacer(Modifier.height(16.dp))
 
             // Inbound
             ChannelDetailRow(
                 "Inbound",
-                "${(ch.inboundCapacityMsat.toLong() / 1000).btcSpacedFormatted()} BTC",
+                Bitcoin(sides.providerSats).formatted,
             )
 
             val reserveSats = ch.unspendablePunishmentReserve?.toLong() ?: 0L
@@ -133,7 +137,7 @@ fun ChannelView(appState: AppState) {
         } else if (hasCachedChannel) {
             ChannelStatusRow(isReady = hasReadyChannel, isOnline = isOnline)
             Spacer(Modifier.height(20.dp))
-            ChannelDetailRow("Capacity", "${lightningSats.btcSpacedFormatted()} BTC")
+            ChannelDetailRow("Capacity", Bitcoin(lightningSats).formatted)
             FundingTxCard(appState.fundingTxid)
             if (!isOnline) {
                 Spacer(Modifier.height(32.dp))
@@ -345,7 +349,7 @@ private fun FundingTxCard(fundingTxid: String?) {
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "${txid.take(8)}...${txid.takeLast(8)}",
+                        text = txid.abbreviatedID(),
                         style = MaterialTheme.typography.bodyMedium,
                         fontFamily = FontFamily.Monospace,
                     )
@@ -425,7 +429,7 @@ private fun ForceCloseButton(enabled: Boolean, movePending: Boolean, onClick: ()
 internal fun ChannelReserveSection(reserveSats: Long) {
     if (reserveSats > 0L) {
         Spacer(Modifier.height(16.dp))
-        ChannelDetailRow("Channel Reserve", "${reserveSats.btcSpacedFormatted()} BTC")
+        ChannelDetailRow("Channel Reserve", Bitcoin(reserveSats).formatted)
     }
 
     Spacer(Modifier.height(12.dp))

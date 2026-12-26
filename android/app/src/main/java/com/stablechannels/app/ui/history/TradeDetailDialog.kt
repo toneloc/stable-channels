@@ -12,17 +12,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.TradeRecord
 import com.stablechannels.app.services.TradeOutcome
 import com.stablechannels.app.ui.components.DoneButton
 import com.stablechannels.app.ui.components.NeutralTextButton
+import com.stablechannels.app.ui.components.rememberCopyFeedback
 import com.stablechannels.app.ui.theme.LocalDarkTheme
-import com.stablechannels.app.util.Constants
-import com.stablechannels.app.util.btcSpacedFormatted
+import com.stablechannels.app.util.abbreviatedID
 import com.stablechannels.app.util.shortString
 import com.stablechannels.app.util.usdFormatted
 
@@ -101,8 +100,7 @@ fun OrderDetailBottomSheet(trade: TradeRecord, onDismiss: () -> Unit) {
                     )
                     DetailRow(
                         "BTC Amount",
-                        Math.round(trade.amountBTC * Constants.SATS_IN_BTC).btcSpacedFormatted() +
-                            " BTC",
+                        Bitcoin.fromBTC(trade.amountBTC).formatted,
                     )
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 8.dp),
@@ -150,8 +148,7 @@ fun OrderDetailBottomSheet(trade: TradeRecord, onDismiss: () -> Unit) {
                             modifier = Modifier.padding(vertical = 8.dp),
                             color = MaterialTheme.colorScheme.outlineVariant,
                         )
-                        val displayPid =
-                            if (pid.length > 16) pid.take(8) + "..." + pid.takeLast(8) else pid
+                        val displayPid = pid.abbreviatedID()
                         CopyableDetailRow("Payment ID", displayPid, pid)
                     }
                 }
@@ -183,15 +180,7 @@ fun DetailRow(label: String, value: String) {
 
 @Composable
 fun CopyableDetailRow(label: String, value: String, fullValue: String) {
-    val clipboardManager = LocalClipboardManager.current
-    var copied by remember { mutableStateOf(false) }
-
-    LaunchedEffect(copied) {
-        if (copied) {
-            kotlinx.coroutines.delay(2000)
-            copied = false
-        }
-    }
+    val feedback = rememberCopyFeedback(fullValue)
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -215,17 +204,17 @@ fun CopyableDetailRow(label: String, value: String, fullValue: String) {
             )
             Spacer(Modifier.width(6.dp))
             IconButton(
-                onClick = {
-                    clipboardManager.setText(AnnotatedString(fullValue))
-                    copied = true
-                },
+                onClick = feedback.copy,
                 modifier = Modifier.size(24.dp),
             ) {
                 Icon(
-                    imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                    imageVector =
+                        if (feedback.copied) Icons.Default.Check else Icons.Default.ContentCopy,
                     contentDescription = "Copy",
                     modifier = Modifier.size(14.dp),
-                    tint = if (copied) Color(0xFF10B981) else MaterialTheme.colorScheme.primary,
+                    tint =
+                        if (feedback.copied) Color(0xFF10B981)
+                        else MaterialTheme.colorScheme.primary,
                 )
             }
         }

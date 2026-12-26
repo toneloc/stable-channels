@@ -5,6 +5,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import com.stablechannels.app.ui.theme.AppColors
 import com.stablechannels.app.ui.theme.LocalDarkTheme
+import com.stablechannels.app.ui.theme.SystemColors
 
 /** Recovery phrase reveal tones; they invert with the system appearance, as on iOS. */
 internal object RevealColors {
@@ -34,13 +35,13 @@ internal object RevealColors {
 
     // iOS systemGreen, systemRed, systemOrange and systemBlue.
     val green: Color
-        @Composable get() = if (LocalDarkTheme.current) Color(0xFF30D158) else Color(0xFF34C759)
+        @Composable get() = SystemColors.green
 
     val red: Color
-        @Composable get() = if (LocalDarkTheme.current) Color(0xFFFF453A) else Color(0xFFFF3B30)
+        @Composable get() = SystemColors.red
 
     val orange: Color
-        @Composable get() = if (LocalDarkTheme.current) Color(0xFFFF9F0A) else Color(0xFFFF9500)
+        @Composable get() = SystemColors.orange
 
     val blue: Color
         @Composable get() = if (LocalDarkTheme.current) Color(0xFF0A84FF) else Color(0xFF007AFF)
