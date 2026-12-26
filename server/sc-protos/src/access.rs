@@ -148,9 +148,9 @@ pub fn required(route: &str) -> Option<Requirement> {
 		"GetPaymentDetails" | "ListPayments" | "ListForwardedPayments"
 		| "ListSettlementPayments" | "AuditLog" | "GetRevenue" => Permission("payments:read"),
 		"ListChannels" | "ListStableChannels" | "ListChannelLedgerEvents"
-		| "ListQueuedSplices" => Permission("channels:read"),
+		| "ListQueuedSplices" | "ListOpenStableCuts" => Permission("channels:read"),
 		"OpenChannel" | "UpdateChannelConfig" | "CloseChannel" | "SpliceIn"
-		| "EditStableChannel" | "QueueSpliceIn" | "CancelQueuedSplice" => {
+		| "EditStableChannel" | "QueueSpliceIn" | "CancelQueuedSplice" | "ReviewStableCut" => {
 			Permission("channels:manage")
 		},
 		"ForceCloseChannel" => Permission("channels:force_close"),
@@ -268,6 +268,7 @@ mod tests {
 			("ListStableChannels", "channels:read"),
 			("ListChannelLedgerEvents", "channels:read"),
 			("ListQueuedSplices", "channels:read"),
+			("ListOpenStableCuts", "channels:read"),
 			("OpenChannel", "channels:manage"),
 			("UpdateChannelConfig", "channels:manage"),
 			("CloseChannel", "channels:manage"),
@@ -275,6 +276,7 @@ mod tests {
 			("EditStableChannel", "channels:manage"),
 			("QueueSpliceIn", "channels:manage"),
 			("CancelQueuedSplice", "channels:manage"),
+			("ReviewStableCut", "channels:manage"),
 			("ForceCloseChannel", "channels:force_close"),
 			("ListPeers", "peers:read"),
 			("ConnectPeer", "peers:manage"),

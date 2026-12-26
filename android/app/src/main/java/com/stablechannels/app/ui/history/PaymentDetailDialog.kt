@@ -12,13 +12,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.PaymentRecord
+import com.stablechannels.app.models.USD
 import com.stablechannels.app.ui.ConfirmationLabels
 import com.stablechannels.app.ui.components.DoneButton
 import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.theme.LocalDarkTheme
-import com.stablechannels.app.util.Constants
-import com.stablechannels.app.util.btcSpacedFormatted
+import com.stablechannels.app.util.abbreviatedID
 import com.stablechannels.app.util.openInAppBrowser
 import com.stablechannels.app.util.shortString
 import com.stablechannels.app.util.usdFormatted
@@ -120,11 +121,10 @@ fun PaymentDetailBottomSheet(
                                     payment.btcPrice?.takeIf { it > 0.0 }
                                         ?: currentPrice.takeIf { it > 0.0 }
                                 price?.let {
-                                    (payment.amountSats.toDouble() / Constants.SATS_IN_BTC) * it
+                                    USD.fromBitcoin(Bitcoin(payment.amountSats), it).amount
                                 }
                             }
-                    val amountStr =
-                        usdVal?.usdFormatted() ?: "${payment.amountSats.btcSpacedFormatted()} BTC"
+                    val amountStr = usdVal?.usdFormatted() ?: Bitcoin(payment.amountSats).formatted
                     DetailRow("Amount", amountStr)
 
                     payment.btcPrice?.let {
@@ -140,7 +140,7 @@ fun PaymentDetailBottomSheet(
                             modifier = Modifier.padding(vertical = 8.dp),
                             color = MaterialTheme.colorScheme.outlineVariant,
                         )
-                        DetailRow("Fee", "${(payment.feeMsat / 1000).btcSpacedFormatted()} BTC")
+                        DetailRow("Fee", Bitcoin(payment.feeMsat / 1000).formatted)
                     }
 
                     HorizontalDivider(
@@ -160,8 +160,7 @@ fun PaymentDetailBottomSheet(
                             modifier = Modifier.padding(vertical = 8.dp),
                             color = MaterialTheme.colorScheme.outlineVariant,
                         )
-                        val displayPid =
-                            if (pid.length > 16) pid.take(8) + "..." + pid.takeLast(8) else pid
+                        val displayPid = pid.abbreviatedID()
                         CopyableDetailRow("Payment ID", displayPid, pid)
                     }
 
@@ -170,8 +169,7 @@ fun PaymentDetailBottomSheet(
                             modifier = Modifier.padding(vertical = 8.dp),
                             color = MaterialTheme.colorScheme.outlineVariant,
                         )
-                        val displayTxid =
-                            if (txid.length > 16) txid.take(8) + "..." + txid.takeLast(8) else txid
+                        val displayTxid = txid.abbreviatedID()
                         CopyableDetailRow("TXID", displayTxid, txid)
                         val context = LocalContext.current
                         val onchainTypes =
@@ -198,8 +196,7 @@ fun PaymentDetailBottomSheet(
                             modifier = Modifier.padding(vertical = 8.dp),
                             color = MaterialTheme.colorScheme.outlineVariant,
                         )
-                        val displayAddr =
-                            if (addr.length > 16) addr.take(8) + "..." + addr.takeLast(8) else addr
+                        val displayAddr = addr.abbreviatedID()
                         CopyableDetailRow("Address", displayAddr, addr)
                     }
 

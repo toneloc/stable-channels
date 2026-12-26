@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.messaging.FirebaseMessaging
+import com.stablechannels.app.domain.ChannelSnapshot
 import com.stablechannels.app.domain.balance.BalanceLaunchCache
 import com.stablechannels.app.models.*
 import com.stablechannels.app.push.CpuHold
@@ -17,6 +18,7 @@ import com.stablechannels.app.push.lspSpliceLocked
 import com.stablechannels.app.services.*
 import com.stablechannels.app.services.CloseTxidResolver
 import com.stablechannels.app.services.fees.FeeRateService
+import com.stablechannels.app.services.toSnapshot
 import com.stablechannels.app.services.websocket.MempoolWebSocketClient
 import com.stablechannels.app.services.websocket.MempoolWebSocketService
 import com.stablechannels.app.services.websocket.WebSocketEvent
@@ -780,6 +782,10 @@ class AppState(private val context: Context) : ViewModel() {
     private val _lightningBalanceSats: MutableStateFlow<Long>
     val lightningBalanceSats: StateFlow<Long>
         get() = _lightningBalanceSats
+
+    private val _channelSnapshots = MutableStateFlow<List<ChannelSnapshot>>(emptyList())
+    val channelSnapshots: StateFlow<List<ChannelSnapshot>>
+        get() = _channelSnapshots
 
     private val _onchainBalanceSats: MutableStateFlow<Long>
     val onchainBalanceSats: StateFlow<Long>
@@ -3586,7 +3592,7 @@ class AppState(private val context: Context) : ViewModel() {
             val paymentRowId = pendingSplice?.paymentRowId
             isSweeping = false
             pendingSplice = null
-            databaseService?.failPendingSplice(paymentRowId)
+            databaseService?.discardPendingSpliceStart(paymentRowId)
             _statusMessage.value = ""
         }
     }
@@ -5695,9 +5701,7 @@ class AppState(private val context: Context) : ViewModel() {
                 ),
             )
         } catch (e: Exception) {
-            isSweeping = false
-            pendingSplice = null
-            db.failPendingSplice(paymentRowId)
+            cancelPendingSpliceStart()
             _statusMessage.value = "Sweep failed: ${e.message}"
             AuditService.log("SWEEP_FAILED", mapOf("error" to (e.message ?: "")))
             return
@@ -6019,6 +6023,7 @@ class AppState(private val context: Context) : ViewModel() {
 
     fun refreshBalances() {
         nodeService.refreshChannels()
+        _channelSnapshots.value = nodeService.channels.map { it.toSnapshot() }
         val balances = nodeService.balances() ?: return
         val rawOnchain = balances.totalOnchainBalanceSats.toLong()
         val rawSpendable = balances.spendableOnchainBalanceSats.toLong()

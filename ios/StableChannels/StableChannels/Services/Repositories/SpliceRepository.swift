@@ -400,6 +400,40 @@ final class SpliceRepository {
         }
     }
 
+    /// Removes an un-started pre-negotiation row saved before a native splice call that threw
+    /// synchronously. Rows that already carry a txid, were claimed by a splice event, or are held
+    /// by a negotiated LSP splice are left untouched.
+    @discardableResult
+    func discardPendingSpliceStart(rowId: Int64?, now: Date = Date()) -> Bool {
+        guard let rowId else { return false }
+        let holdSince = Self.lspSpliceHoldSince(Int64(now.timeIntervalSince1970))
+        do {
+            return try rawSQL.inTransaction {
+                let deleted = try rawSQL.executeReturningChanges(
+                    """
+                    DELETE FROM payments
+                    WHERE id = ?1
+                      AND payment_type IN \(SpliceEventRecorder.spliceTypesSQL)
+                      AND status IN ('pending', 'expired')
+                      AND txid IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM splice_events e WHERE e.payment_row_id = payments.id)
+                      AND NOT \(SpliceEventRecorder.heldByLspSpliceSQL("payments.id", since: "?2"))
+                    """,
+                    params: [.integer(rowId), .integer(holdSince)]
+                ) == 1
+                if deleted {
+                    try rawSQL.execute(
+                        "DELETE FROM splice_operations WHERE payment_row_id = ?",
+                        params: [.integer(rowId)]
+                    )
+                }
+                return deleted
+            }
+        } catch {
+            return false
+        }
+    }
+
     /// Whether the Move `failPendingSplice(rowId:)` would fail is held by an LSP splice that named
     /// it. The failure is then not the Move's, so the Move stays pending and `failPendingSplice`
     /// leaves it alone.

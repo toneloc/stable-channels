@@ -353,6 +353,34 @@ pub(crate) fn transition_row(
     }
 }
 
+/// Whether a pause may start the books again from the live balance: one on a gap of the balance either way that nothing pending could explain; a gap of the backing never may, as books started from the balance would leave it standing.
+pub(crate) fn restartable(check: &BooksCheck, explained: Explained) -> bool {
+    check.state == CheckState::Paused && matches!(check.gap_kind, Some(GapKind::Balance | GapKind::Surplus)) && !explained.below && !explained.above
+}
+
+/// Whether a restartable pause was logged on an earlier check, so the books may start again on this one.
+pub(crate) fn restart_due(check: &BooksCheck, transition: Option<Transition>, explained: Explained) -> bool {
+    transition.is_none() && restartable(check, explained)
+}
+
+/// A fresh check of books started again at `booked_msat` from the live balance at `now_ms`.
+pub(crate) fn restarted_check(booked_msat: i64, now_ms: i64) -> BooksCheck {
+    BooksCheck { checked_at_ms: Some(now_ms), booked_msat: Some(booked_msat), ..BooksCheck::default() }
+}
+
+/// The detail of the row counting books started again over the lasting gap `check` names, with the pass's figures; logged only.
+pub(crate) fn restart_detail(check: &BooksCheck, figures: &serde_json::Value) -> serde_json::Value {
+    let detail = serde_json::json!({
+        "direction": check.direction.map(GapDirection::as_str),
+        "gap_kind": check.gap_kind.map(GapKind::as_str),
+        "gap_msat": check.gap_msat,
+        "gap_first_seen_ms": check.first_seen_ms,
+        "sightings": check.sightings,
+        "effect": "log_only",
+    });
+    with_figures(detail, figures)
+}
+
 /// Native from the books and its distance from the stored native, when that is beyond the tolerance; books below the backing hold no native.
 pub(crate) fn native_difference(booked_msat: i64, backing_sats: u64, native_sats: u64) -> Option<(u64, u64)> {
     let booked_native_sats = msat_above(booked_msat.into(), i128::from(backing_sats) * 1000) / 1000;
@@ -369,16 +397,20 @@ const SPLICE_ALLOWANCE_MSAT: u64 = (2 * ANCHOR_SATS + SPLICE_SUSPECT_MARGIN_SATS
 
 /// Whether the listing leaves out more of the channel than its anchors and the payments in flight from the user (`held_msat`) and to them (`paying_msat`), beyond an allowance: LDK holds a side to a negotiated splice-out while the value stays on the old funding.
 pub(crate) fn splice_suspected(channel: &Channel, held_msat: u64, paying_msat: u64) -> bool {
-    let listed_msat = channel
-        .outbound_capacity_msat
-        .saturating_add(channel.unspendable_punishment_reserve.unwrap_or(0).saturating_mul(1000))
-        .saturating_add(channel.inbound_capacity_msat)
-        .saturating_add(channel.counterparty_unspendable_punishment_reserve.saturating_mul(1000))
-        .saturating_add(held_msat)
-        .saturating_add(paying_msat);
-    let shortfall_msat = channel.channel_value_sats.saturating_mul(1000).saturating_sub(listed_msat);
+    let lsp_msat = channel.outbound_capacity_msat.saturating_add(channel.unspendable_punishment_reserve.unwrap_or(0).saturating_mul(1000));
     // LDK lists both sides before the commitment fee, so a healthy channel falls short only by its anchors.
-    shortfall_msat > SPLICE_ALLOWANCE_MSAT
+    left_out_msat(channel, lsp_msat, held_msat, paying_msat) > i128::from(SPLICE_ALLOWANCE_MSAT)
+}
+
+/// Msat of the channel's value that the user's side as listed, `lsp_msat` on the LSP's side and the payments in flight from the user (`held_msat`) and to them (`paying_msat`) leave out; below zero when together they are more than the channel holds.
+fn left_out_msat(channel: &Channel, lsp_msat: u64, held_msat: u64, paying_msat: u64) -> i128 {
+    let user_msat = i128::from(channel.inbound_capacity_msat) + i128::from(channel.counterparty_unspendable_punishment_reserve) * 1000;
+    i128::from(channel.channel_value_sats) * 1000 - user_msat - i128::from(lsp_msat) - i128::from(held_msat) - i128::from(paying_msat)
+}
+
+/// Whether both sides and the payments in flight come to the channel's value, within the allowance either way. They don't while a splice is not locked, or when a payment moved between the two reads or failed and is not acknowledged.
+pub(crate) fn figures_add_up(channel: &Channel, lsp_msat: u64, held_msat: u64, paying_msat: u64) -> bool {
+    left_out_msat(channel, lsp_msat, held_msat, paying_msat).unsigned_abs() <= u128::from(SPLICE_ALLOWANCE_MSAT)
 }
 
 /// Whether a side that moved by `moved_msat` moved by a splice part of `delta_msat`: no less than the part less the splice allowance, and no more than the part plus the allowance and the money on its way (`on_the_way_msat`); a part the allowance covers is no evidence either way.
@@ -862,6 +894,23 @@ mod tests {
     }
 
     #[test]
+    fn figures_add_up_only_near_the_channels_value() {
+        // A 100,000-sat channel with 40,000 on the user's side, 1,000 of them their reserve.
+        let ch = Channel { channel_value_sats: 100_000, inbound_capacity_msat: 39_000_000, counterparty_unspendable_punishment_reserve: 1_000, ..Default::default() };
+        for (lsp_msat, held_msat, paying_msat, adds_up, case) in [
+            (52_000_000, 8_000_000, 0, true, "a payment pending from the user"),
+            (50_000_000, 8_000_000, 2_000_000, true, "and one to them"),
+            (51_340_000, 8_000_000, 0, true, "with the two anchors left out"),
+            (58_340_000, 0, 0, true, "short by the whole allowance"),
+            (58_339_999, 0, 0, false, "short by more"),
+            (61_660_000, 0, 0, true, "over by the whole allowance"),
+            (61_660_001, 0, 0, false, "over by more, as beside an LSP splice-in that is not locked"),
+        ] {
+            assert_eq!(figures_add_up(&ch, lsp_msat, held_msat, paying_msat), adds_up, "{case}");
+        }
+    }
+
+    #[test]
     fn a_splice_out_is_the_users_only_when_their_side_fell_by_about_as_much() {
         // A 20,000-sat splice-out from books of 50,000 sats.
         assert!(user_side_fell_by(50_000_000, 30_000_000, 20_000_000, 0));
@@ -1030,5 +1079,103 @@ mod tests {
         assert_eq!(splice_weighed_msat(-10_000_000, &above), 5_000_000);
         assert_eq!(splice_weighed_msat(-4_000_000, &above), -4_000_000, "a booking since the check weighs the books as they stand");
         assert_eq!(splice_weighed_msat(-10_000_000, &BooksCheck { direction: Some(GapDirection::Below), ..above.clone() }), -10_000_000);
+    }
+
+    #[test]
+    fn a_pause_is_due_a_restart_only_once_logged_on_an_earlier_check() {
+        let (l, quiet) = (live(40_000_000, 40_000_000), Explained::default());
+        let (c1, t1) = check_books(50_000_000, l, 0, quiet, &BooksCheck::default(), 1);
+        assert!(!restartable(&c1, quiet) && !restart_due(&c1, t1, quiet), "a gap only watched");
+        let (c2, t2) = check_books(50_000_000, l, 0, quiet, &c1, 2);
+        assert_eq!((c2.state, t2), (CheckState::Paused, Some(Transition::Paused)));
+        assert!(restartable(&c2, quiet), "the check that logs the pause takes the first reading");
+        assert!(!restart_due(&c2, t2, quiet), "but starts nothing again");
+        let (c3, t3) = check_books(50_000_000, l, 0, quiet, &c2, 3);
+        assert!(restart_due(&c3, t3, quiet), "the pause carried on to a later check");
+        // Books that agree again, or a pause cleared by a gap the other way, are not due.
+        let (agree, t) = check_books(40_000_000, l, 0, quiet, &c3, 4);
+        assert!(!restartable(&agree, quiet) && !restart_due(&agree, t, quiet));
+        let (cleared, t) = check_books(50_000_000, live(70_000_000, 70_000_000), 0, quiet, &c3, 4);
+        assert_eq!(t, Some(Transition::Cleared));
+        assert!(!restartable(&cleared, quiet) && !restart_due(&cleared, t, quiet));
+    }
+
+    #[test]
+    fn a_pause_of_the_backing_is_never_restarted() {
+        let quiet = Explained::default();
+        // Books and balance at 30,000 sats under 40,000 of backing: books started from the balance would leave the same gap.
+        let l = live(30_000_000, 30_000_000);
+        let mut check = BooksCheck::default();
+        for now_ms in 1..=4 {
+            let (next, transition) = check_books(30_000_000, l, 40_000_000, quiet, &check, now_ms);
+            assert!(!restartable(&next, quiet) && !restart_due(&next, transition, quiet), "{now_ms}");
+            check = next;
+        }
+        assert_eq!((check.state, check.gap_kind), (CheckState::Paused, Some(GapKind::Backing)));
+        // Gaps of the balance either way are restarted; a pause saved before its side was recorded is not.
+        let paused = |direction, gap_kind| BooksCheck { state: CheckState::Paused, direction: Some(direction), gap_kind, ..BooksCheck::default() };
+        assert!(restart_due(&paused(GapDirection::Below, Some(GapKind::Balance)), None, quiet));
+        assert!(restart_due(&paused(GapDirection::Above, Some(GapKind::Surplus)), None, quiet));
+        assert!(!restart_due(&paused(GapDirection::Below, None), None, quiet));
+    }
+
+    #[test]
+    fn a_pause_anything_pending_could_explain_waits() {
+        for (booked_msat, l) in [(50_000_000, live(40_000_000, 40_000_000)), (50_000_000, live(70_000_000, 70_000_000))] {
+            let (c1, _) = check_books(booked_msat, l, 0, Explained::default(), &BooksCheck::default(), 1);
+            let (c2, _) = check_books(booked_msat, l, 0, Explained::default(), &c1, 2);
+            // A payment pending either way may still move the balance or the books, so the pause waits while it lasts.
+            for pending in [Explained { below: true, above: false }, Explained { below: false, above: true }, Explained { below: true, above: true }] {
+                let (c3, t3) = check_books(booked_msat, l, 0, pending, &c2, 3);
+                assert_eq!((c3.state, t3), (CheckState::Paused, None), "{pending:?}");
+                assert!(!restartable(&c3, pending) && !restart_due(&c3, t3, pending), "{pending:?} {:?}", c3.direction);
+            }
+            let (c3, t3) = check_books(booked_msat, l, 0, Explained::default(), &c2, 3);
+            assert!(restart_due(&c3, t3, Explained::default()), "{:?}", c3.direction);
+        }
+    }
+
+    #[test]
+    fn books_started_again_from_the_live_balance_agree_with_it() {
+        // The user's 50,000 sats as LDK lists them: their spendable side and the reserve it holds for them, the figure the books start from.
+        let ch = healthy_channel(2_500);
+        let user_msat = ch.inbound_capacity_msat + ch.counterparty_unspendable_punishment_reserve * 1000;
+        let l = live_user_balance(&ch, 0);
+        assert_eq!((l.low_msat, l.high_msat), (user_msat, user_msat));
+        let booked = i64::try_from(user_msat).unwrap();
+        let fresh = restarted_check(booked, 7);
+        assert_eq!(fresh, BooksCheck { checked_at_ms: Some(7), booked_msat: Some(booked), ..BooksCheck::default() });
+        // Checked on a later pass, they agree with the balance, with any backing it covers.
+        for backing_msat in [0, 30_000_000, user_msat] {
+            let (c, t) = check_books(booked, l, backing_msat, Explained::default(), &fresh, 8);
+            assert_eq!((c.state, c.direction, c.gap_msat, c.sightings, t), (CheckState::Ok, None, 0, 0, None), "{backing_msat}");
+        }
+        // Backing above the balance is a gap of the backing once they start again, paused on and never restarted.
+        let (c1, _) = check_books(booked, l, user_msat + 10_000_000, Explained::default(), &fresh, 8);
+        let (c2, t2) = check_books(booked, l, user_msat + 10_000_000, Explained::default(), &c1, 9);
+        assert_eq!((c2.state, c2.gap_kind, c2.gap_msat, t2), (CheckState::Paused, Some(GapKind::Backing), 10_000_000, Some(Transition::Paused)));
+        let (c3, t3) = check_books(booked, l, user_msat + 10_000_000, Explained::default(), &c2, 10);
+        assert!(!restart_due(&c3, t3, Explained::default()));
+    }
+
+    #[test]
+    fn a_restart_row_names_the_gap_and_both_figures() {
+        // Books at 50,000 sats over a balance of 30,000, first seen at 1,000 and paused since.
+        let l = live(30_000_000, 30_000_000);
+        let (c1, _) = check_books(50_000_000, l, 0, Explained::default(), &BooksCheck::default(), 1_000);
+        let (c2, _) = check_books(50_000_000, l, 0, Explained::default(), &c1, 2_000);
+        let (c3, _) = check_books(50_000_000, l, 0, Explained::default(), &c2, 3_000);
+        let figures = serde_json::json!({ "booked_msat": 50_000_000, "live_low_msat": 30_000_000, "live_high_msat": 30_000_000, "categories": ["books_above_live"] });
+        let detail = restart_detail(&c3, &figures);
+        assert_eq!((&detail["direction"], &detail["gap_kind"], &detail["gap_msat"]), (&"below".into(), &"balance".into(), &20_000_000.into()));
+        assert_eq!((&detail["gap_first_seen_ms"], &detail["sightings"], &detail["effect"]), (&1_000.into(), &3.into(), &"log_only".into()));
+        assert_eq!((&detail["booked_msat"], &detail["live_low_msat"], &detail["live_high_msat"]), (&50_000_000.into(), &30_000_000.into(), &30_000_000.into()));
+        assert_eq!(detail["categories"], serde_json::json!(["books_above_live"]));
+        // A surplus names its own side.
+        let l = live(70_000_000, 70_000_000);
+        let (c1, _) = check_books(50_000_000, l, 0, Explained::default(), &BooksCheck::default(), 1_000);
+        let (c2, _) = check_books(50_000_000, l, 0, Explained::default(), &c1, 2_000);
+        let detail = restart_detail(&c2, &serde_json::json!({}));
+        assert_eq!((&detail["direction"], &detail["gap_kind"], &detail["gap_msat"], &detail["effect"]), (&"above".into(), &"surplus".into(), &20_000_000.into(), &"log_only".into()));
     }
 }

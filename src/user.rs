@@ -12691,6 +12691,51 @@ mod tests {
     }
 
     #[test]
+    fn a_give_back_sync_brings_the_wallet_to_the_lsps_target_and_moves_its_backing_by_the_sats_given_back() {
+        use stable_channels::types::{Bitcoin, StableChannel, USD};
+        // The LSP's price at the review; the wallet's target, backing and live sats after the cut's SYNC; the sats given back.
+        let cases: &[(f64, f64, u64, u64, u64)] = &[
+            (100_000.0, 900.0, 900_000, 1_000_000, 100_000),
+            // After a rise the cut's dollars buy fewer sats, so less than the cut comes back.
+            (102_000.0, 900.0, 900_000, 1_000_000, 98_039),
+            (98_000.0, 900.0, 900_000, 1_000_000, 100_000),
+            (64_250.5, 412.37, 641_817, 700_000, 31_415),
+            (100_000.0, 5.0, 5_000, 50_000, 1),
+            (87_431.25, 0.0, 0, 250_000, 114_375),
+        ];
+        for &(price, target, backing, live, given_sats) in cases {
+            let lsp_target = target + given_sats as f64 / 100_000_000.0 * price;
+            let lsp_backing = backing + given_sats;
+            let sync = IncomingSync {
+                channel_id: "f9634c603646c60b0df9f07c3011708652125915c80300a9bb8fb37c9c0de05b".to_owned(),
+                expected_usd: lsp_target,
+                backing_sats: lsp_backing,
+                sync_version: 12,
+                trade_id: None,
+                trade_payment_id: None,
+                request_hash: None,
+            };
+            let mut wallet = StableChannel {
+                expected_usd: USD::from_f64(target),
+                backing_sats: backing,
+                native_sats: live - backing,
+                stable_receiver_btc: Bitcoin::from_sats(live),
+                latest_price: price,
+                ..Default::default()
+            };
+            // The two steps the wallet's SYNC handler takes with an uncorrelated SYNC.
+            let wallet_backing = local_sync_backing_sats(&sync, live, price, target, backing, None).unwrap();
+            stable_channels::stable::apply_trade_allocation(&mut wallet, sync.expected_usd, wallet_backing);
+
+            assert_eq!(wallet.expected_usd.0, lsp_target, "the wallet's target is the LSP's at {price}");
+            // The wallet floors both targets at its own price, so its move can differ from the LSP's by one sat.
+            assert!(wallet.backing_sats.abs_diff(lsp_backing) <= 1, "backing {} for the LSP's {lsp_backing} at {price}", wallet.backing_sats);
+            assert!(wallet.backing_sats > backing && wallet.backing_sats <= live);
+            assert_eq!(wallet.native_sats, live - wallet.backing_sats);
+        }
+    }
+
+    #[test]
     fn splice_in_overlap_is_counted_exactly_once_after_channel_promotion() {
         let pending = PendingSplice {
             direction: "in".to_string(),

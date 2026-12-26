@@ -1008,6 +1008,7 @@ pub const CHANNEL_STATE_EVENTS: &[&str] = &[
     "STABILITY_TOP_UP_DEFERRED_STILL_PENDING",
     "STABILITY_TOP_UP_BOOKING_FAILED",
     "STABILITY_TOP_UP_LOOKUP_FAILED",
+    "STABILITY_TOP_UP_READ_FAILED",
     "STABILITY_TOP_UP_RELEASED",
     "STABILITY_TOP_UP_RELEASE_CONFLICT",
     "STABILITY_TOP_UP_FAILED_AFTER_BOOKING",
@@ -1135,6 +1136,10 @@ const DIRECT_STATE_EVENTS: &[&str] = &[
     "BOOKED_BALANCE_CLOSED",
     "BOOKED_BALANCE_MISMATCH",
     "BOOKED_BALANCE_MISMATCH_CLEARED",
+    // Books started again in place from the live balance once a logged gap lasted, booking nothing and moving no money.
+    "BOOKED_BALANCE_RESTARTED",
+    // An operator's one review of a balance-check cut: confirmed, or given back from the user's own balance.
+    "STABLE_CUT_REVIEWED",
 ];
 
 /// Events that are deliberately JSONL-only: high-volume or transport noise whose durable signal
@@ -1156,6 +1161,8 @@ pub const OPERATIONAL_EVENTS: &[&str] = &[
     // Event-stream transport; EVENT_STREAM_GAP_STARTED, EVENT_STREAM_GAP_CLOSED and RECONCILIATION_RESULT are the durable records.
     "EVENT_STREAM_CONNECTED", "EVENT_STREAM_CONNECT_FAILED", "EVENT_STREAM_DISCONNECTED", "RECONCILIATION_STARTED",
     "EVENT_BUFFER_FULL",
+    // One row per pending settlement per pass while LDK Server cannot answer; RECONCILIATION_SCOPE_FAILED names the first and is the durable record.
+    "RECONCILIATION_SETTLEMENT_LOOKUP_FAILED",
     // Price-feed transport.
     "WEBSOCKET_DISCONNECTED",
     // The books' shadow log, one line each time what disagrees changes; BOOKED_BALANCE_MISMATCH is the durable record.

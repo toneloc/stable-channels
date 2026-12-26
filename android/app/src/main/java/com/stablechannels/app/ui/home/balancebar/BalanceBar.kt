@@ -1,10 +1,5 @@
 package com.stablechannels.app.ui.home.balancebar
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.EaseInOut
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -15,15 +10,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.stablechannels.app.models.Bitcoin
+import com.stablechannels.app.models.USD
 import com.stablechannels.app.services.StabilizationPolicy
-import com.stablechannels.app.util.Constants
+import com.stablechannels.app.ui.components.rememberReduceMotion
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -46,14 +39,14 @@ fun BalanceBar(
     isOnline: Boolean = true,
     showBtcFormat: Boolean = false,
     modifier: Modifier = Modifier,
-    stableSats: Long =
-        if (btcPrice > 0) (stableUSD / btcPrice * Constants.SATS_IN_BTC).toLong() else 0L,
+    stableSats: Long,
     hasBackingSats: Boolean = true,
+    labelsBadge: @Composable () -> Unit = {},
     onDragStarted: (() -> Unit)? = null,
     onTradeRequest: ((TradeRequest) -> Unit)? = null,
     onEmptyInteraction: (() -> Unit)? = null,
 ) {
-    val nativeUSD = (nativeSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice
+    val nativeUSD = USD.fromBitcoin(Bitcoin(nativeSats), btcPrice).amount
     val totalUSD = stableUSD + nativeUSD
     val isEmpty = BalanceBarDefaults.isChannelEmpty(totalSats = totalSats, stableUSD = stableUSD)
 
@@ -96,41 +89,7 @@ fun BalanceBar(
 
     val animator = rememberBalanceBarAnimationCoordinator()
 
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var reduceMotion by remember {
-        mutableStateOf(
-            try {
-                android.provider.Settings.Global.getFloat(
-                    context.contentResolver,
-                    android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
-                    1f,
-                ) == 0f
-            } catch (_: Exception) {
-                false
-            }
-        )
-    }
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                reduceMotion =
-                    try {
-                        android.provider.Settings.Global.getFloat(
-                            context.contentResolver,
-                            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
-                            1f,
-                        ) == 0f
-                    } catch (_: Exception) {
-                        false
-                    }
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
-    }
+    val reduceMotion = rememberReduceMotion()
 
     var wasEmpty by remember { mutableStateOf(isEmpty) }
     LaunchedEffect(isEmpty) {
@@ -198,139 +157,128 @@ fun BalanceBar(
     val stableColor = Color(0xFF10B981)
     val nativeColor = Color(0xFFF59E0B)
 
-    val pulseScale = remember { Animatable(1f) }
-    LaunchedEffect(interactive, isEmpty, isOnline, reduceMotion) {
-        if (interactive && !isEmpty && isOnline && !reduceMotion) {
-            pulseScale.animateTo(
-                targetValue = 1.08f,
-                animationSpec =
-                    infiniteRepeatable(
-                        animation = tween(1500, easing = EaseInOut),
-                        repeatMode = RepeatMode.Reverse,
-                    ),
-            )
-        } else {
-            pulseScale.snapTo(1f)
-        }
-    }
+    val pulseScale =
+        rememberThumbPulse(isActive = interactive && !isEmpty && isOnline && !reduceMotion)
 
     val currentIsOnline by rememberUpdatedState(isOnline)
     val currentInteractive by rememberUpdatedState(interactive)
     var hasHaptickedOfflineDrag by remember { mutableStateOf(false) }
 
-    Column(
-        modifier = modifier.fillMaxWidth().graphicsLayer { alpha = if (isOnline) 1f else 0.85f }
-    ) {
-        if (interactive || !isOnline) {
-            val showConversion =
-                state.isDragging ||
-                    abs(state.currentOffsetPx) > 0.5f ||
-                    animator.isAwakening ||
-                    state.showDepositPrompt
-            BalanceBarHeader(
-                usdPct = usdPct,
-                btcPct = btcPct,
-                atSellLimit = state.atSellLimit,
-                maxSellUSD = maxSellUSD,
-                sellLimitNote = sellLimitNote,
-                showConversion = showConversion,
-                showDepositPrompt = state.showDepositPrompt,
-                stableColor = stableColor,
-                nativeColor = nativeColor,
-                isOnline = isOnline,
-                onEmptyInteraction = onEmptyInteraction,
-            )
-            Spacer(Modifier.height(4.dp))
-        }
-
-        Box(
-            modifier =
-                Modifier.fillMaxWidth()
-                    .height(if (interactive || !isOnline) thumbDiameter else barHeight)
-                    .onSizeChanged {
-                        barWidthPx = it.width.toFloat()
-                        state.updateLayout(it.width.toFloat(), thumbDiameterPx)
-                    }
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onTap = { offset ->
-                                if (!currentIsOnline) {
-                                    haptics.impact()
-                                } else if (currentInteractive && !animator.isAwakening) {
-                                    state.onTap(offset)
-                                }
-                            }
-                        )
-                    }
-                    .pointerInput(Unit) {
-                        detectDragGestures(
-                            onDragStart = { offset ->
-                                if (!currentIsOnline) {
-                                    if (!hasHaptickedOfflineDrag) {
-                                        haptics.impact()
-                                        hasHaptickedOfflineDrag = true
-                                    }
-                                } else if (currentInteractive && !animator.isAwakening) {
-                                    state.onDragStart(offset)
-                                }
-                            },
-                            onDrag = { change, dragAmount ->
-                                if (!currentIsOnline) {
-                                    change.consume()
-                                } else if (currentInteractive && !animator.isAwakening) {
-                                    change.consume()
-                                    state.onDrag(dragAmount.x)
-                                }
-                            },
-                            onDragEnd = {
-                                hasHaptickedOfflineDrag = false
-                                if (currentIsOnline && currentInteractive) {
-                                    state.onDragEnd()
-                                } else {
-                                    state.onDragCancel(rebase = reduceMotion)
-                                }
-                            },
-                            onDragCancel = {
-                                hasHaptickedOfflineDrag = false
-                                state.onDragCancel(rebase = reduceMotion)
-                            },
-                        )
-                    },
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            BalanceBarAwakeningBloom(
-                barWidthPx = barWidthPx,
-                floodScale = animator.radialFloodScale,
-                floodAlpha = animator.radialFloodAlpha,
-                nativeColor = nativeColor,
-                modifier = Modifier.align(Alignment.Center),
-            )
-
-            BalanceBarTrack(
-                fraction = activeFraction.takeUnless { splitUnknown },
-                thumbXPx = thumbXPx,
-                barWidthPx = barWidthPx,
-                barHeight = barHeight,
-                isEmpty = isEmpty,
-                isAwakening = animator.isAwakening,
-                stableColor = stableColor,
-                nativeColor = nativeColor,
-            )
-
-            if (!splitUnknown && (interactive || !isOnline) && barWidthPx > 0) {
-                val thumbOffsetDp = with(density) { thumbXPx.toDp() } - thumbDiameter / 2
-                val currentScale =
-                    when {
-                        animator.isAwakening -> animator.thumbAwakenScale
-                        state.isDragging -> 1.15f
-                        isEmpty || !isOnline -> 1.0f
-                        else -> pulseScale.value
-                    }
-                BalanceBarThumb(
-                    thumbOffsetDp = thumbOffsetDp,
-                    thumbDiameter = thumbDiameter,
-                    scale = currentScale,
+    Column(modifier = modifier.fillMaxWidth()) {
+        // Only the bar dims offline: a dimmed layer clips to its bounds, and the labels' badge sits
+        // outside them.
+        Column(modifier = Modifier.graphicsLayer { alpha = if (isOnline) 1f else 0.85f }) {
+            if (interactive || !isOnline) {
+                val showConversion =
+                    state.isDragging ||
+                        abs(state.currentOffsetPx) > 0.5f ||
+                        animator.isAwakening ||
+                        state.showDepositPrompt
+                BalanceBarHeader(
+                    usdPct = usdPct,
+                    btcPct = btcPct,
+                    atSellLimit = state.atSellLimit,
+                    maxSellUSD = maxSellUSD,
+                    sellLimitNote = sellLimitNote,
+                    showConversion = showConversion,
+                    showDepositPrompt = state.showDepositPrompt,
+                    stableColor = stableColor,
+                    nativeColor = nativeColor,
+                    isOnline = isOnline,
+                    onEmptyInteraction = onEmptyInteraction,
                 )
+                Spacer(Modifier.height(4.dp))
+            }
+
+            Box(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .height(if (interactive || !isOnline) thumbDiameter else barHeight)
+                        .onSizeChanged {
+                            barWidthPx = it.width.toFloat()
+                            state.updateLayout(it.width.toFloat(), thumbDiameterPx)
+                        }
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onTap = { offset ->
+                                    if (!currentIsOnline) {
+                                        haptics.impact()
+                                    } else if (currentInteractive && !animator.isAwakening) {
+                                        state.onTap(offset)
+                                    }
+                                }
+                            )
+                        }
+                        .pointerInput(Unit) {
+                            detectDragGestures(
+                                onDragStart = { offset ->
+                                    if (!currentIsOnline) {
+                                        if (!hasHaptickedOfflineDrag) {
+                                            haptics.impact()
+                                            hasHaptickedOfflineDrag = true
+                                        }
+                                    } else if (currentInteractive && !animator.isAwakening) {
+                                        state.onDragStart(offset)
+                                    }
+                                },
+                                onDrag = { change, dragAmount ->
+                                    if (!currentIsOnline) {
+                                        change.consume()
+                                    } else if (currentInteractive && !animator.isAwakening) {
+                                        change.consume()
+                                        state.onDrag(dragAmount.x)
+                                    }
+                                },
+                                onDragEnd = {
+                                    hasHaptickedOfflineDrag = false
+                                    if (currentIsOnline && currentInteractive) {
+                                        state.onDragEnd()
+                                    } else {
+                                        state.onDragCancel(rebase = reduceMotion)
+                                    }
+                                },
+                                onDragCancel = {
+                                    hasHaptickedOfflineDrag = false
+                                    state.onDragCancel(rebase = reduceMotion)
+                                },
+                            )
+                        },
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                BalanceBarAwakeningBloom(
+                    barWidthPx = barWidthPx,
+                    floodScale = animator.radialFloodScale,
+                    floodAlpha = animator.radialFloodAlpha,
+                    nativeColor = nativeColor,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+
+                BalanceBarTrack(
+                    fraction = activeFraction.takeUnless { splitUnknown },
+                    thumbXPx = thumbXPx,
+                    barWidthPx = barWidthPx,
+                    barHeight = barHeight,
+                    isEmpty = isEmpty,
+                    isAwakening = animator.isAwakening,
+                    stableColor = stableColor,
+                    nativeColor = nativeColor,
+                )
+
+                if (!splitUnknown && (interactive || !isOnline) && barWidthPx > 0) {
+                    val thumbOffsetDp = with(density) { thumbXPx.toDp() } - thumbDiameter / 2
+                    val currentScale =
+                        when {
+                            animator.isAwakening -> animator.thumbAwakenScale
+                            state.isDragging -> 1.15f
+                            isEmpty || !isOnline -> 1.0f
+                            else -> pulseScale
+                        }
+                    BalanceBarThumb(
+                        thumbOffsetDp = thumbOffsetDp,
+                        thumbDiameter = thumbDiameter,
+                        scale = currentScale,
+                    )
+                }
             }
         }
 
@@ -345,6 +293,7 @@ fun BalanceBar(
             stableColor = stableColor,
             nativeColor = nativeColor,
             stableSats = stableSats.takeUnless { splitUnknown },
+            leadingBadge = labelsBadge,
         )
     }
 }

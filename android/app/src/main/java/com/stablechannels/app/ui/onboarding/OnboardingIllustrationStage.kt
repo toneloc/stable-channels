@@ -1,9 +1,5 @@
 package com.stablechannels.app.ui.onboarding
 
-import android.database.ContentObserver
-import android.os.Handler
-import android.os.Looper
-import android.provider.Settings
 import androidx.compose.animation.core.EaseInOut
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -24,10 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,7 +29,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.TextStyle
@@ -54,39 +46,6 @@ import com.stablechannels.app.util.usdFormatted
 internal object OnboardingMotion {
     const val QUICK_MS = 300
     const val CALM_MS = 800
-}
-
-/** Reads and observes the system "Remove animations" setting (`ANIMATOR_DURATION_SCALE == 0`). */
-@Composable
-internal fun rememberReduceMotion(): Boolean {
-    val context = LocalContext.current
-    fun readScale(): Boolean = runCatching {
-        Settings.Global.getFloat(
-            context.contentResolver,
-            Settings.Global.ANIMATOR_DURATION_SCALE,
-            1f,
-        ) == 0f
-    }
-        .getOrDefault(false)
-
-    var reduceMotion by remember(context) { mutableStateOf(readScale()) }
-    DisposableEffect(context) {
-        val observer =
-            object : ContentObserver(Handler(Looper.getMainLooper())) {
-                override fun onChange(selfChange: Boolean) {
-                    reduceMotion = readScale()
-                }
-            }
-        runCatching {
-            context.contentResolver.registerContentObserver(
-                Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE),
-                false,
-                observer,
-            )
-        }
-        onDispose { runCatching { context.contentResolver.unregisterContentObserver(observer) } }
-    }
-    return reduceMotion
 }
 
 /** Decorative illustration stage: fills its slot and stays invisible to touch and TalkBack. */

@@ -40,6 +40,7 @@ import com.stablechannels.app.domain.onboarding.OnboardingIntroExit
 import com.stablechannels.app.domain.onboarding.OnboardingIntroPage
 import com.stablechannels.app.domain.onboarding.OnboardingIntroStoring
 import com.stablechannels.app.services.OnboardingIntroStore
+import com.stablechannels.app.ui.components.rememberReduceMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 

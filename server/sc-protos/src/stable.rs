@@ -427,6 +427,85 @@ pub struct CancelQueuedSpliceResponse {
 	pub status: ::prost::alloc::string::String,
 }
 
+// Balance-check cuts an operator can confirm or give back.
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListOpenStableCutsRequest {}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OpenStableCut {
+	/// The ledger id of the cut's row, which a review names.
+	#[prost(uint64, tag = "1")]
+	pub cut_id: u64,
+	#[prost(string, tag = "2")]
+	pub channel_id: ::prost::alloc::string::String,
+	#[prost(string, tag = "3")]
+	pub user_channel_id: ::prost::alloc::string::String,
+	#[prost(int64, tag = "4")]
+	pub cut_at_ms: i64,
+	#[prost(uint64, tag = "5")]
+	pub sats_deducted: u64,
+	#[prost(double, tag = "6")]
+	pub usd_deducted: f64,
+	#[prost(double, tag = "7")]
+	pub price_at_cut: f64,
+	/// The channel's target and backing as the cut left them.
+	#[prost(double, tag = "8")]
+	pub expected_usd_after: f64,
+	#[prost(uint64, tag = "9")]
+	pub backing_sats_after: u64,
+	/// What "not_a_spend" would give back now; 0 when it would be refused.
+	#[prost(uint64, tag = "10")]
+	pub give_back_sats: u64,
+	#[prost(double, tag = "11")]
+	pub give_back_usd: f64,
+	/// True when only "spend" would be accepted now, with the reason: for good after a trade or an edit, for now while nothing can be given back.
+	#[prost(bool, tag = "12")]
+	pub confirm_only: bool,
+	#[prost(string, tag = "13")]
+	pub confirm_only_reason: ::prost::alloc::string::String,
+	/// Why no review of this cut is accepted right now; empty when one is.
+	#[prost(string, tag = "14")]
+	pub blocked_reason: ::prost::alloc::string::String,
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListOpenStableCutsResponse {
+	#[prost(message, repeated, tag = "1")]
+	pub cuts: ::prost::alloc::vec::Vec<OpenStableCut>,
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReviewStableCutRequest {
+	#[prost(uint64, tag = "1")]
+	pub cut_id: u64,
+	/// "spend" (the cut stands) or "not_a_spend" (give it back from the user's own balance).
+	#[prost(string, tag = "2")]
+	pub choice: ::prost::alloc::string::String,
+	#[prost(string, tag = "3")]
+	pub reason: ::prost::alloc::string::String,
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReviewStableCutResponse {
+	#[prost(bool, tag = "1")]
+	pub ok: bool,
+	#[prost(string, tag = "2")]
+	pub status: ::prost::alloc::string::String,
+	#[prost(uint64, tag = "3")]
+	pub given_back_sats: u64,
+	#[prost(double, tag = "4")]
+	pub given_back_usd: f64,
+	#[prost(double, tag = "5")]
+	pub new_expected_usd: f64,
+	#[prost(uint64, tag = "6")]
+	pub new_backing_sats: u64,
+}
+
 // SC-specific REST route paths.
 pub const GET_PRICE_PATH: &str = "GetPrice";
 pub const LIST_STABLE_CHANNELS_PATH: &str = "ListStableChannels";
@@ -440,6 +519,8 @@ pub const LIST_CHANNEL_LEDGER_EVENTS_PATH: &str = "ListChannelLedgerEvents";
 pub const QUEUE_SPLICE_IN_PATH: &str = "QueueSpliceIn";
 pub const LIST_QUEUED_SPLICES_PATH: &str = "ListQueuedSplices";
 pub const CANCEL_QUEUED_SPLICE_PATH: &str = "CancelQueuedSplice";
+pub const LIST_OPEN_STABLE_CUTS_PATH: &str = "ListOpenStableCuts";
+pub const REVIEW_STABLE_CUT_PATH: &str = "ReviewStableCut";
 
 #[cfg(test)]
 mod tests {
@@ -470,6 +551,35 @@ mod tests {
 		// A reader built before the books fields still reads the rest of the row.
 		let old = StableChannelInfo { channel_id: "7c3e9a".into(), ..Default::default() };
 		assert_eq!(StableChannelInfo::decode(old.encode_to_vec().as_slice()).unwrap().booked_sats, None);
+	}
+
+	#[test]
+	fn stable_cut_messages_roundtrip() {
+		assert_eq!(ListOpenStableCutsRequest::decode(ListOpenStableCutsRequest {}.encode_to_vec().as_slice()).unwrap(), ListOpenStableCutsRequest {});
+		let list = ListOpenStableCutsResponse {
+			cuts: vec![OpenStableCut {
+				cut_id: 4_127,
+				channel_id: "f9634c60".into(),
+				user_channel_id: "189476124653200987495269098788434301048".into(),
+				cut_at_ms: 1_766_400_000_000,
+				sats_deducted: 100_000,
+				usd_deducted: 100.0,
+				price_at_cut: 100_000.0,
+				expected_usd_after: 900.0,
+				backing_sats_after: 900_000,
+				give_back_sats: 98_039,
+				give_back_usd: 99.99978,
+				confirm_only: true,
+				confirm_only_reason: "trade_after_cut".into(),
+				blocked_reason: "check_open".into(),
+			}],
+		};
+		assert_eq!(ListOpenStableCutsResponse::decode(list.encode_to_vec().as_slice()).unwrap(), list);
+		let request = ReviewStableCutRequest { cut_id: 4_127, choice: "not_a_spend".into(), reason: "the payment failed back".into() };
+		assert_eq!(ReviewStableCutRequest::decode(request.encode_to_vec().as_slice()).unwrap(), request);
+		let response = ReviewStableCutResponse { ok: true, status: "given_back".into(), given_back_sats: 98_039, given_back_usd: 99.99978, new_expected_usd: 999.99978, new_backing_sats: 998_039 };
+		assert_eq!(ReviewStableCutResponse::decode(response.encode_to_vec().as_slice()).unwrap(), response);
+		assert_eq!((LIST_OPEN_STABLE_CUTS_PATH, REVIEW_STABLE_CUT_PATH), ("ListOpenStableCuts", "ReviewStableCut"));
 	}
 
 	#[test]
