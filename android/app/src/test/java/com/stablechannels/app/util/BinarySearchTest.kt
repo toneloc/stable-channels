@@ -166,6 +166,21 @@ class BinarySearchTest {
     }
 
     @Test
+    fun `nearest search does not overflow across the full integer range`() {
+        val longs = listOf(Long.MIN_VALUE, Long.MAX_VALUE)
+        assertEquals(Long.MAX_VALUE, longs.binarySearchNearest(0L) { it })
+        assertEquals(Long.MIN_VALUE, longs.binarySearchNearest(-1L) { it })
+        val ints = listOf(Int.MIN_VALUE, Int.MAX_VALUE)
+        val zero: Int = 0
+        val minusOne: Int = -1
+        assertEquals(Int.MAX_VALUE, ints.binarySearchNearest(zero) { x: Int -> x })
+        assertEquals(Int.MIN_VALUE, ints.binarySearchNearest(minusOne) { x: Int -> x })
+        val dates = longs.map { java.util.Date(it) }
+        assertEquals(Long.MAX_VALUE, dates.binarySearchNearest(java.util.Date(0)) { it }?.time)
+        assertEquals(Long.MIN_VALUE, dates.binarySearchNearest(java.util.Date(-1)) { it }?.time)
+    }
+
+    @Test
     fun `large monotonic collection binary search accuracy`() {
         val large = (0 until 1000).map { it * 2L } // 0L, 2L, 4L, ..., 1998L
         assertEquals(200, large.lowerBound(400L))
