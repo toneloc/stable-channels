@@ -305,15 +305,19 @@ final class TradeResponseRecoveryTests: XCTestCase {
         )
     }
 
-    private func prepareAcceptance() throws -> (PreparedMobileTrade, Data) {
+    private func prepareTrade() throws -> PreparedMobileTrade {
         try saveChannel()
-        let trade = try XCTUnwrap(TradeProtocol.prepare(
+        return try XCTUnwrap(TradeProtocol.prepare(
             channelId: channelId, userChannelId: "7", currentExpectedUSD: 50,
             currentBackingSats: 55_000, receiverSats: 100_000, spendableSats: 100_000,
             action: "sell", amountUSD: 10, amountBTC: 0.000099, feeUSD: 0.1,
             newExpectedUSD: 59.9, quotePrice: 100_000, now: 1_786_310_000,
             tradeId: String(repeating: "cd", count: 32)
         ))
+    }
+
+    private func prepareAcceptance() throws -> (PreparedMobileTrade, Data) {
+        let trade = try prepareTrade()
         _ = try db.channelRepo.recordPreparedTrade(trade)
         let payload = try JSONSerialization.data(withJSONObject: [
             "type": "SYNC_V1", "channel_id": channelId, "user_channel_id": "7",
@@ -336,6 +340,68 @@ final class TradeResponseRecoveryTests: XCTestCase {
             ackToken: token
         )
         return token
+    }
+
+    private func sendTrade() throws -> PreparedMobileTrade {
+        let trade = try prepareTrade()
+        let id = try db.channelRepo.recordPreparedTrade(trade)
+        XCTAssertTrue(try db.channelRepo.attachTradePaymentId(tradeDbId: id, paymentId: paymentId))
+        app.pendingTradePayments = try db.channelRepo.unresolvedTradePayments()
+        XCTAssertEqual(app.pendingTradePayments[paymentId]?.status, "sent")
+        return trade
+    }
+
+    private func receiveFeeSuccess() {
+        app.handlePaymentSuccessful(
+            paymentId: paymentId, paymentHash: String(repeating: "34", count: 32), feePaidMsat: 0
+        )
+    }
+
+    func testLateFeeSuccessPreservesConfirmedOrder() throws {
+        let (trade, envelope) = try prepareAcceptance()
+        XCTAssertTrue(receive(envelope).shouldAck)
+        XCTAssertEqual(app.statusMessage, "Order confirmed")
+
+        receiveFeeSuccess()
+
+        XCTAssertEqual(app.statusMessage, "Order confirmed")
+        XCTAssertNil(app.pendingTradePayments[paymentId])
+        XCTAssertEqual(try db.channelRepo.terminalTradeOutcome(paymentId: paymentId)?.accepted, true)
+        XCTAssertEqual(try db.channelRepo.loadChannel(userChannelId: "7")?.expectedUSD, trade.newExpectedUSD)
+    }
+
+    func testLateFeeSuccessRefreshesBackgroundRejectionWithoutReplacingHomeStatus() throws {
+        let trade = try sendTrade()
+        let rejection = TradeControlMessage.Rejected(
+            channelId: channelId,
+            correlation: TradeCorrelation(
+                tradeId: trade.tradeId, tradePaymentId: paymentId, requestHash: trade.requestHash
+            ),
+            reasonCode: "quote_deviation", decidedAt: 1_786_310_002
+        )
+        XCTAssertEqual(db.channelRepo.applyTradeRejection(rejection).status, .applied)
+        app.statusMessage = "Syncing wallet..."
+
+        receiveFeeSuccess()
+
+        XCTAssertEqual(app.statusMessage, "Syncing wallet...")
+        XCTAssertNil(app.pendingTradePayments[paymentId])
+        XCTAssertEqual(app.tradeOutcomes[paymentId]?.accepted, false)
+        XCTAssertEqual(app.tradeOutcomes[paymentId]?.message, TradeProtocol.rejectionMessage("quote_deviation"))
+    }
+
+    func testOnlyFirstFeeSuccessAnnouncesPendingTrade() throws {
+        _ = try sendTrade()
+        receiveFeeSuccess()
+        XCTAssertEqual(app.statusMessage, "Trade fee paid; awaiting signed result")
+        XCTAssertEqual(app.pendingTradePayments[paymentId]?.status, "fee_paid")
+
+        app.statusMessage = "Syncing wallet..."
+        receiveFeeSuccess()
+
+        XCTAssertEqual(app.statusMessage, "Syncing wallet...")
+        XCTAssertEqual(try db.channelRepo.unresolvedTradePayments()[paymentId]?.status, "fee_paid")
+        XCTAssertNil(app.tradeOutcomes[paymentId])
     }
 
     func testDeferredAcceptanceSurvivesRestartAndUnblocksNextTrade() throws {
