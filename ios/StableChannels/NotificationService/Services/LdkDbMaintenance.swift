@@ -17,11 +17,12 @@ struct LdkDbMaintenance {
     static let minimumGraphBytes = 1024
     /// How long a statement waits for another connection (app or extension) to release its lock.
     static let busyTimeoutMilliseconds: Int32 = 2000
+    static let databaseFilename = "ldk_node_data.sqlite"
 
     let dataDir: URL
     var log: (String) -> Void = { print($0) }
 
-    var databaseURL: URL { dataDir.appendingPathComponent("ldk_node_data.sqlite") }
+    var databaseURL: URL { dataDir.appendingPathComponent(Self.databaseFilename) }
     var graphFileURL: URL { dataDir.appendingPathComponent("network_graph.bin") }
     var metricsFileURL: URL { dataDir.appendingPathComponent("node_metrics.bin") }
 
@@ -105,13 +106,16 @@ struct LdkDbMaintenance {
     // MARK: - SQLite
 
     /// LDK creates its database on the first node start; before that there is no gossip to touch.
-    private var hasDatabase: Bool { FileManager.default.fileExists(atPath: databaseURL.path) }
+    var hasDatabase: Bool { FileManager.default.fileExists(atPath: databaseURL.path) }
 
-    private func withDatabase<T>(_ body: (OpaquePointer?) throws -> T) throws -> T {
+    func withDatabase<T>(
+        flags: Int32 = SQLITE_OPEN_READWRITE,
+        _ body: (OpaquePointer?) throws -> T
+    ) throws -> T {
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
-        // READWRITE without CREATE: a missing DB is an error, never an empty new file.
-        guard sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else { throw error(db) }
+        // Without CREATE: a missing DB is an error, never an empty new file.
+        guard sqlite3_open_v2(databaseURL.path, &db, flags, nil) == SQLITE_OK else { throw error(db) }
         sqlite3_busy_timeout(db, Self.busyTimeoutMilliseconds)
         return try body(db)
     }
@@ -153,7 +157,7 @@ struct LdkDbMaintenance {
     }
 
     /// The first row mapped by `row`, or nil when there is none.
-    private func query<T>(_ db: OpaquePointer?, _ sql: String, row: (OpaquePointer?) -> T) throws -> T? {
+    func query<T>(_ db: OpaquePointer?, _ sql: String, row: (OpaquePointer?) -> T) throws -> T? {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw error(db) }
         defer { sqlite3_finalize(stmt) }
@@ -177,7 +181,7 @@ struct LdkDbMaintenance {
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw error(db) }
     }
 
-    private func exec(_ db: OpaquePointer?, _ sql: String) throws {
+    func exec(_ db: OpaquePointer?, _ sql: String) throws {
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw error(db) }
     }
 

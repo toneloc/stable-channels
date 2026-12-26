@@ -10,20 +10,7 @@ private final class MockLspURLProtocol: URLProtocol {
     override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        var body = request.httpBody
-        if body == nil, let stream = request.httpBodyStream {
-            stream.open()
-            var data = Data()
-            var buffer = [UInt8](repeating: 0, count: 1024)
-            while stream.hasBytesAvailable {
-                let count = stream.read(&buffer, maxLength: buffer.count)
-                if count <= 0 { break }
-                data.append(buffer, count: count)
-            }
-            stream.close()
-            body = data
-        }
-        Self.lastRequestBody = body
+        Self.lastRequestBody = request.sentBody
 
         guard let handler = Self.handler else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))

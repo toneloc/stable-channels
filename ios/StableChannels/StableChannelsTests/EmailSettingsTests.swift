@@ -134,21 +134,6 @@ final class EmailSubmissionServiceTests: XCTestCase {
         )
     }
 
-    private static func body(of request: URLRequest) -> Data? {
-        if let body = request.httpBody { return body }
-        guard let stream = request.httpBodyStream else { return nil }
-        stream.open()
-        defer { stream.close() }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 1024)
-        while stream.hasBytesAvailable {
-            let read = stream.read(&buffer, maxLength: buffer.count)
-            guard read > 0 else { break }
-            data.append(buffer, count: read)
-        }
-        return data
-    }
-
     private static func response(
         _ request: URLRequest,
         status: Int,
@@ -163,7 +148,7 @@ final class EmailSubmissionServiceTests: XCTestCase {
         var capturedBody: Data?
         MockURLProtocol.requestHandler = { request in
             captured = request
-            capturedBody = Self.body(of: request)
+            capturedBody = request.sentBody
             return Self.response(request, status: 200)
         }
 
