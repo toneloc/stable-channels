@@ -2453,47 +2453,43 @@ class AppState {
         if let pid = paymentId {
             let paymentIdString = "\(pid)"
             var trade = pendingTradePayments[paymentIdString]
-            var recognizedTrade = trade != nil
-            if let databaseService {
-                let marked: Bool
+            var didMarkFeePaid = false
+            if let repo = databaseService?.channelRepo {
                 if let trade {
-                    marked = (try? databaseService.channelRepo.markKnownTradeFeePaid(
+                    didMarkFeePaid = (try? repo.markKnownTradeFeePaid(
                         tradeDbId: trade.tradeDbId,
                         paymentId: paymentIdString
                     )) == true
                 } else {
-                    marked = (try? databaseService.channelRepo.markTradeFeePaid(
-                        paymentId: paymentIdString
-                    )) == true
+                    didMarkFeePaid = (try? repo.markTradeFeePaid(paymentId: paymentIdString)) == true
                 }
-                recognizedTrade = recognizedTrade || marked
 
-                let paymentDetails = recognizedTrade ? nil : nodeService.node?.payment(paymentId: pid)
-                let eventAmountMsat = paymentDetails?.direction == .outbound
-                    ? paymentDetails?.amountMsat
-                    : nil
-                if !recognizedTrade, let eventAmountMsat {
-                    trade = try? databaseService.channelRepo.adoptUnattachedPreparedTrade(
-                        paymentId: paymentIdString,
-                        amountMsat: eventAmountMsat
-                    )
-                    recognizedTrade = trade != nil
+                if !didMarkFeePaid {
+                    // A known fee was already paid or resolved, possibly by the notification
+                    // extension. Don't match it to another trade or replace the current status.
+                    if trade != nil || (try? repo.tradePaymentExists(paymentId: paymentIdString)) == true {
+                        refreshTradeOutcome(paymentId: paymentIdString)
+                        return
+                    }
+                    if let payment = nodeService.node?.payment(paymentId: pid),
+                       payment.direction == .outbound, let amountMsat = payment.amountMsat {
+                        trade = try? repo.adoptUnattachedPreparedTrade(
+                            paymentId: paymentIdString,
+                            amountMsat: amountMsat
+                        )
+                        didMarkFeePaid = trade != nil
+                    } else if (try? repo.hasUnattachedPreparedTrade()) == true {
+                        statusMessage = "Payment confirmed; awaiting signed trade result"
+                        AuditService.log("TRADE_FEE_ID_UNRESOLVED", data: [
+                            "payment_id": paymentIdString
+                        ])
+                        return
+                    }
                 }
-                if !recognizedTrade {
-                    recognizedTrade = (try? databaseService.channelRepo.tradePaymentExists(
-                        paymentId: paymentIdString
-                    )) == true
-                }
-                if !recognizedTrade, eventAmountMsat == nil,
-                   (try? databaseService.channelRepo.hasUnattachedPreparedTrade()) == true {
-                    statusMessage = "Payment confirmed; awaiting signed trade result"
-                    AuditService.log("TRADE_FEE_ID_UNRESOLVED", data: [
-                        "payment_id": paymentIdString
-                    ])
-                    return
-                }
+            } else if trade != nil || tradeOutcomes[paymentIdString] != nil {
+                return
             }
-            if recognizedTrade {
+            if didMarkFeePaid {
                 if let trade {
                     pendingTradePayments[paymentIdString] = PendingTradePayment(
                         newExpectedUSD: trade.newExpectedUSD,
