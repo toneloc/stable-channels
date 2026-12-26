@@ -1012,4 +1012,23 @@ class SpliceEventRecoveryTest {
             notificationText(null),
         )
     }
+
+    @Test
+    fun cancelPendingSpliceStartRemovesUnstartedRowFromHistory() {
+        val state = appState()
+        setChannel(state, "7")
+
+        state.beginSpliceOut(1_000, "bc1qtest", 100_000.0)
+        assertEquals(1, db.getRecentPayments(100).size)
+
+        state.cancelPendingSpliceStart()
+
+        assertFalse(state.isSpliceInFlight)
+        assertNull(read(state, "pendingSplice"))
+        assertTrue(db.getRecentPayments(100).isEmpty())
+        db.readableDatabase.rawQuery("SELECT COUNT(*) FROM splice_operations", null).use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals(0, c.getInt(0))
+        }
+    }
 }

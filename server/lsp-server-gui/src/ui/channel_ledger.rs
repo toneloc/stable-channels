@@ -407,14 +407,20 @@ fn Overview(overview: ChannelLedgerOverview) -> Element {
 	}
 }
 
+/// An event's detail as indented JSON, with nothing in a line of it that could break the line or turn its text around.
+fn raw_json(detail_json: &str) -> String {
+	let pretty = serde_json::from_str::<serde_json::Value>(detail_json)
+		.and_then(|value| serde_json::to_string_pretty(&value))
+		.unwrap_or_else(|_| detail_json.to_owned());
+	pretty.lines().map(crate::format::one_line).collect::<Vec<_>>().join("\n")
+}
+
 #[component]
 fn EventCard(event: ChannelLedgerEvent) -> Element {
 	let ctx = use_context::<AppCtx>();
 	// Re-render every second so the relative time stays current.
 	let _ = ctx.now.read();
-	let pretty = serde_json::from_str::<serde_json::Value>(&event.detail_json)
-		.and_then(|value| serde_json::to_string_pretty(&value))
-		.unwrap_or_else(|_| event.detail_json.clone());
+	let pretty = raw_json(&event.detail_json);
 	let path = forwarding_path(&event);
 	rsx! {
 		article { class: "card event",
@@ -564,5 +570,23 @@ mod tests {
 		assert!(!html.contains("$+"), "no '$+' deltas");
 		assert!(html.contains("unchanged"));
 		assert!(html.contains("\u{2212}328 sats"));
+	}
+
+	#[test]
+	fn the_raw_json_of_an_event_keeps_each_value_on_its_own_line() {
+		#[component]
+		fn Harness() -> Element {
+			use crate::state::{Connection, Forms, Nav, Prefs};
+			use_context_provider(|| AppCtx::new(Connection::signed_in("admin", &["admin"]), Forms::default(), Nav::default(), Prefs::default(), false));
+			// A note that would read as a line break and a second key.
+			let detail_json = serde_json::json!({ "note": "x\u{2028}  \"amount_msat\": 999,\u{202e}" }).to_string();
+			rsx! { EventCard { event: ChannelLedgerEvent { detail_json, ..Default::default() } } }
+		}
+		let mut dom = VirtualDom::new(Harness);
+		dom.rebuild_in_place();
+		let html = dioxus_ssr::render(&dom);
+		let raw = html.split_once("class=\"raw\">").unwrap().1.split_once("</pre>").unwrap().0.replace("&quot;", "\"").replace("&#34;", "\"");
+		assert_eq!(raw, "{\n  \"note\": \"x\\u{2028}  \\\"amount_msat\\\": 999,\\u{202e}\"\n}");
+		assert_eq!(raw_json("not json\r\nat all\u{85}"), "not json\nat all\\u{85}", "what is not JSON keeps its own lines");
 	}
 }

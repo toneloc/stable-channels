@@ -3312,6 +3312,34 @@ class DatabaseService(context: Context) :
     }
 
     /**
+     * Removes an un-started pre-negotiation row saved before a native splice call that threw
+     * synchronously. Rows already bound to a txid, claimed by a splice event, or held by a
+     * negotiated LSP splice are kept intact.
+     */
+    fun discardPendingSpliceStart(
+        paymentRowId: Long?,
+        nowEpochSecs: Long = System.currentTimeMillis() / 1000L,
+    ): Boolean {
+        paymentRowId ?: return false
+        val lspSpliceCutoff = nowEpochSecs - SpliceEventRecorder.LSP_SPLICE_PENDING_MAX_AGE_SECS
+        return writableDatabase.transaction {
+            val deleted =
+                delete(
+                    "payments",
+                    "id = ? AND payment_type IN ('splice_in','splice_out') " +
+                        "AND status = 'pending' AND txid IS NULL " +
+                        "AND NOT EXISTS (SELECT 1 FROM splice_events e WHERE e.payment_row_id = payments.id) " +
+                        "AND NOT ${heldByLspSpliceSql("payments.id")}",
+                    arrayOf(paymentRowId.toString(), lspSpliceCutoff.toString()),
+                ) == 1
+            if (deleted) {
+                delete("splice_operations", "payment_row_id = ?", arrayOf(paymentRowId.toString()))
+            }
+            deleted
+        }
+    }
+
+    /**
      * Marks the negotiated splice carrying this exact txid failed once esplora proved it was never
      * broadcast.
      */

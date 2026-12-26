@@ -11,7 +11,7 @@ use sc_rest_client::ldk_server_grpc::api::{
 	Bolt11ReceiveRequest, Bolt11SendRequest, Bolt12ReceiveRequest, Bolt12SendRequest,
 	CloseChannelRequest, ConnectPeerRequest, DisconnectPeerRequest, ExportPathfindingScoresRequest,
 	ForceCloseChannelRequest, GetBalancesRequest, GetNodeInfoRequest, GetPaymentDetailsRequest,
-	GraphGetChannelRequest, GraphGetNodeRequest, GraphListChannelsRequest, GraphListNodesRequest,
+	GraphGetChannelRequest, GraphGetNodeRequest, GraphGetNodeResponse, GraphListChannelsRequest, GraphListNodesRequest,
 	ListChannelsRequest, ListForwardedPaymentsRequest, ListPaymentsRequest, ListPaymentsResponse,
 	ListPeersRequest, OnchainReceiveRequest, OnchainSendRequest, OnchainSendResponse, OpenChannelRequest,
 	SignMessageRequest, SpliceOutRequest, SpliceOutResponse, SpontaneousSendRequest,
@@ -34,18 +34,21 @@ use sc_rest_client::sc_protos::access::{
 use sc_rest_client::sc_protos::revenue::{GetRevenueRequest, RefundTradeFeeRequest, GET_REVENUE_PATH};
 use sc_rest_client::sc_protos::stable::{
 	CancelQueuedSpliceRequest, CancelQueuedSpliceResponse, EditStableChannelRequest, GetPriceRequest,
-	ListChannelLedgerEventsRequest, ListChannelLedgerEventsResponse, ListQueuedSplicesRequest,
-	ListQueuedSplicesResponse, ListSettlementPaymentsRequest, ListStableChannelsRequest, LogRequest,
-	QueueSpliceInRequest, ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse, AUDIT_LOG_PATH,
-	GET_PRICE_PATH, LDK_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH, LIST_QUEUED_SPLICES_PATH,
-	LIST_SETTLEMENT_PAYMENTS_PATH, LIST_STABLE_CHANNELS_PATH,
+	ListChannelLedgerEventsRequest, ListChannelLedgerEventsResponse, ListOpenStableCutsRequest, ListOpenStableCutsResponse,
+	ListQueuedSplicesRequest, ListQueuedSplicesResponse, ListSettlementPaymentsRequest, ListStableChannelsRequest, LogRequest,
+	OpenStableCut, QueueSpliceInRequest, ReleaseStabilityPaymentRequest, ReleaseStabilityPaymentResponse, ReviewStableCutRequest,
+	ReviewStableCutResponse, AUDIT_LOG_PATH, GET_PRICE_PATH, LDK_LOG_PATH, LIST_CHANNEL_LEDGER_EVENTS_PATH,
+	LIST_OPEN_STABLE_CUTS_PATH, LIST_QUEUED_SPLICES_PATH, LIST_SETTLEMENT_PAYMENTS_PATH, LIST_STABLE_CHANNELS_PATH,
+	REVIEW_STABLE_CUT_PATH,
 };
 
 use crate::ledger::{checked_next_cursor, merge_ledger_events};
 use crate::state::{
-	AccessForm, ActiveTab, AppCtx, ChannelLedgerForm, ChannelLedgerRequestKey, ConnectionStatus, CreatedToken, Data, Dialog,
-	Drawer, LogsTab, Op, QueuedRelease, RevokeTokenForm, SendKind, SettlementKind,
+	AccessForm, ActiveTab, AppCtx, ChannelLedgerForm, ChannelLedgerRequestKey, ConnectionStatus, CreatedToken, CutChoice,
+	CutReviewResult, Data, Dialog, Drawer, LogsTab, Op, QueuedRelease, ReviewStableCutForm, RevokeTokenForm, SendKind,
+	SettlementKind,
 };
+use crate::ui::stable_channels::{confirm_allowed, cut_refusal_text, cut_result_text, give_back_allowed};
 
 /// A failed request as the operator sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,6 +320,7 @@ pub async fn connect_now(ctx: AppCtx) -> bool {
 	fetch_channels(ctx);
 	fetch_price(ctx);
 	fetch_stable_channels(ctx);
+	fetch_open_stable_cuts(ctx);
 	fetch_queued_splices(ctx);
 	fetch_payments(ctx, false);
 	fetch_forwarded_payments(ctx);
@@ -545,8 +549,11 @@ pub fn fetch_forwarded_payments(ctx: AppCtx) {
 	);
 }
 
+/// The most lines the daemon returns from a log (its own `MAX_LOG_LINES`); the Lines box says so and asks for no more.
+pub const MAX_LOG_LINES: u32 = 10_000;
+
 fn log_lines(input: &str) -> u32 {
-	input.parse::<u32>().unwrap_or(200)
+	input.parse::<u32>().unwrap_or(200).min(MAX_LOG_LINES)
 }
 
 pub fn fetch_ldk_log(ctx: AppCtx) {
@@ -1665,8 +1672,9 @@ pub fn edit_stable_channel(ctx: AppCtx) {
 				ctx.success(v.status);
 				let mut forms = ctx.forms;
 				forms.write().edit_stable_channel = Default::default();
-				// Refresh the table so the new target shows immediately.
+				// Refresh the table so the new target shows immediately, and the cuts an edit leaves confirm-only.
 				fetch_stable_channels(ctx);
+				fetch_open_stable_cuts(ctx);
 			} else {
 				ctx.error(v.status);
 			}
@@ -1742,9 +1750,150 @@ fn release_answered(ctx: AppCtx, v: ReleaseStabilityPaymentResponse, requested_p
 		invalidate_channel_ledger(ctx);
 		fetch_channel_ledger(ctx, false);
 		fetch_stable_channels(ctx);
+		fetch_open_stable_cuts(ctx);
 	} else {
 		ctx.error(v.status);
 	}
+}
+
+/// Balance-check cuts no operator has reviewed, each with what a review would do now; this is the only call of the list, so every reload shares its error path.
+pub fn fetch_open_stable_cuts(ctx: AppCtx) {
+	let Some(client) = client_for(ctx, LIST_OPEN_STABLE_CUTS_PATH) else { return };
+	run_with(
+		ctx,
+		Op::ListOpenStableCuts,
+		async move { client.list_open_stable_cuts(ListOpenStableCutsRequest {}).await },
+		open_stable_cuts_listed,
+		open_stable_cuts_failed,
+	);
+}
+
+/// Keeps the daemon's list of cuts to review.
+pub(crate) fn open_stable_cuts_listed(ctx: AppCtx, list: ListOpenStableCutsResponse, _current: bool) {
+	let mut data = ctx.data;
+	data.write().open_stable_cuts = Some(list);
+}
+
+/// A failed cut list is reported, except from an older daemon: it has no such route and says so at its session check, or with a 404.
+pub(crate) fn open_stable_cuts_failed(ctx: AppCtx, error: String) {
+	if !crate::dashboard::needs_newer_daemon(&error) {
+		ctx.error(error);
+	}
+}
+
+/// The longest reason the daemon takes with a review, counted after trimming.
+pub(crate) const MAX_CUT_REVIEW_REASON_CHARS: usize = 500;
+
+/// The review the dialog may send: its cut is still listed for its channel, the list allows the choice now, and the reason fits; None otherwise.
+pub(crate) fn cut_review_request(form: &ReviewStableCutForm, cuts: &[OpenStableCut]) -> Option<ReviewStableCutRequest> {
+	// A cut whose review was stored is never sent again, even while an older list still holds it.
+	if form.result.is_some() {
+		return None;
+	}
+	let cut_id = form.cut_id?;
+	let cut = cuts.iter().find(|cut| cut.cut_id == cut_id && cut.user_channel_id == form.user_channel_id)?;
+	let choice = form.choice?;
+	let allowed = match choice {
+		CutChoice::Spend => confirm_allowed(cut),
+		CutChoice::NotASpend => give_back_allowed(cut),
+	};
+	let reason = form.reason.trim();
+	if !allowed || reason.chars().count() > MAX_CUT_REVIEW_REASON_CHARS {
+		return None;
+	}
+	Some(ReviewStableCutRequest { cut_id, choice: choice.as_str().to_owned(), reason: reason.to_owned() })
+}
+
+/// Puts a stored review's figures into the dialog, unless it has moved on to another cut since.
+pub(crate) fn show_cut_result(form: &mut ReviewStableCutForm, cut_id: u64, result: CutReviewResult) -> bool {
+	if form.cut_id != Some(cut_id) {
+		return false;
+	}
+	form.result = Some(result);
+	form.notice = None;
+	true
+}
+
+/// Puts why a review changed nothing into the dialog, unless it has moved on to another cut since.
+pub(crate) fn show_cut_refusal(form: &mut ReviewStableCutForm, cut_id: u64, text: String) -> bool {
+	if form.cut_id != Some(cut_id) {
+		return false;
+	}
+	form.notice = Some(text);
+	true
+}
+
+/// Resets the dialog of a cut whose review was stored, unless it has moved on to another cut since; returns whether it should close.
+pub(crate) fn finish_cut_review(form: &mut ReviewStableCutForm, cut_id: u64) -> bool {
+	if form.cut_id != Some(cut_id) {
+		return false;
+	}
+	*form = Default::default();
+	true
+}
+
+/// Sends the dialog's review of its cut: confirm it, or give it back where the daemon's list allows that now. A cut is reviewed once.
+pub fn review_stable_cut(ctx: AppCtx) {
+	if busy(ctx, Op::ReviewStableCut) {
+		return;
+	}
+	let Some(client) = client_for(ctx, REVIEW_STABLE_CUT_PATH) else { return };
+	let form = ctx.forms.peek().review_stable_cut.clone();
+	let request = {
+		let data = ctx.data.peek();
+		let cuts = data.open_stable_cuts.as_ref().map(|list| list.cuts.as_slice()).unwrap_or_default();
+		cut_review_request(&form, cuts)
+	};
+	let (Some(request), Some(choice)) = (request, form.choice) else { return };
+	let cut_id = request.cut_id;
+	run_with(
+		ctx,
+		Op::ReviewStableCut,
+		async move { client.review_stable_cut(request).await },
+		move |ctx, v, current| cut_review_answered(ctx, v, cut_id, choice, current),
+		cut_review_failed,
+	);
+}
+
+/// Applies the daemon's answer to a review of `cut_id`: what it stored, with the figures it returned, or why it changed nothing.
+fn cut_review_answered(ctx: AppCtx, v: ReviewStableCutResponse, cut_id: u64, choice: CutChoice, current: bool) {
+	let mut forms = ctx.forms;
+	if v.ok {
+		let result = CutReviewResult {
+			choice,
+			given_back_sats: v.given_back_sats,
+			given_back_usd: v.given_back_usd,
+			new_expected_usd: v.new_expected_usd,
+			new_backing_sats: v.new_backing_sats,
+		};
+		ctx.success(cut_result_text(&result));
+		if current {
+			// The figures stay in the dialog that sent the review.
+			show_cut_result(&mut forms.write().review_stable_cut, cut_id, result);
+		} else if finish_cut_review(&mut forms.write().review_stable_cut, cut_id) {
+			// An ended session's answer stays in no dialog.
+			close_dialog(ctx);
+		}
+		// Reload the cuts, the table and the history so the review shows.
+		fetch_open_stable_cuts(ctx);
+		fetch_stable_channels(ctx);
+		invalidate_channel_ledger(ctx);
+		fetch_channel_ledger(ctx, false);
+	} else {
+		let text = cut_refusal_text(&v.status);
+		// A refusal reads in the dialog it answers, or as a toast once the dialog or the session has moved on.
+		if !(current && show_cut_refusal(&mut forms.write().review_stable_cut, cut_id, text.clone())) {
+			ctx.error(text);
+		}
+		// What refused it may have changed the list, as when someone else reviewed the cut first.
+		fetch_open_stable_cuts(ctx);
+	}
+}
+
+/// A review whose request failed: reported, and the list is read again, since the daemon may have stored the review before the answer was lost.
+fn cut_review_failed(ctx: AppCtx, error: String) {
+	ctx.error(error);
+	fetch_open_stable_cuts(ctx);
 }
 
 pub fn fetch_settlement_payments(ctx: AppCtx) {
@@ -1867,11 +2016,7 @@ pub fn resolve_aliases(ctx: AppCtx, node_ids: impl IntoIterator<Item = String>) 
 			let Some(node_id) = next else { break };
 			// Private or unknown nodes simply have no alias; a failed lookup is retried on the next fetch.
 			let alias = match client.graph_get_node(GraphGetNodeRequest { node_id: node_id.clone() }).await {
-				Ok(r) => r
-					.node
-					.and_then(|n| n.announcement_info)
-					.map(|a| a.alias.trim().to_string())
-					.filter(|a| !a.is_empty()),
+				Ok(r) => alias_of(r),
 				Err(_) => {
 					data.write().alias_queue.clear();
 					break;
@@ -1882,6 +2027,11 @@ pub fn resolve_aliases(ctx: AppCtx, node_ids: impl IntoIterator<Item = String>) 
 		let mut pending = ctx.pending;
 		pending.write().remove(Op::Aliases);
 	});
+}
+
+/// The alias a node lookup answered with, in the form it is shown; none for a node with no announcement or an empty alias.
+fn alias_of(response: GraphGetNodeResponse) -> Option<String> {
+	response.node.and_then(|n| n.announcement_info).and_then(|a| crate::format::shown_alias(&a.alias))
 }
 
 /// Background refresh of whatever the visible page shows.
@@ -1915,6 +2065,7 @@ pub fn refresh_visible(ctx: AppCtx) {
 		},
 		ActiveTab::StableChannels => {
 			fetch_stable_channels(ctx);
+			fetch_open_stable_cuts(ctx);
 			fetch_channels(ctx);
 			fetch_peers(ctx);
 		},
@@ -2106,10 +2257,35 @@ mod tests {
 	use super::*;
 	use sc_rest_client::ldk_server_grpc::types::Payment;
 
+	#[test]
+	fn an_alias_is_stored_in_the_form_it_is_shown() {
+		use sc_rest_client::ldk_server_grpc::types::{GraphNode, GraphNodeAnnouncement};
+		let answer = |alias: &str| GraphGetNodeResponse {
+			node: Some(GraphNode { announcement_info: Some(GraphNodeAnnouncement { alias: alias.into(), ..Default::default() }), ..Default::default() }),
+		};
+		assert_eq!(alias_of(answer("  \u{26a1} Bob's node  ")), Some("\u{26a1} Bob's node".into()));
+		assert_eq!(alias_of(answer("x\u{202e}y\nz")), Some("x\\u{202e}y\\nz".into()));
+		assert_eq!(alias_of(answer("   ")), None);
+		assert_eq!(alias_of(GraphGetNodeResponse { node: Some(GraphNode::default()) }), None);
+		assert_eq!(alias_of(GraphGetNodeResponse { node: None }), None);
+	}
+
 	fn page(ids: &[&str], next: Option<i64>) -> ListPaymentsResponse {
 		ListPaymentsResponse {
 			payments: ids.iter().map(|id| Payment { payment_id: id.to_string(), ..Default::default() }).collect(),
 			next_page_token: next.map(|index| format!("t{index}")),
+		}
+	}
+
+	#[test]
+	fn the_lines_box_asks_for_no_more_lines_than_the_daemon_returns() {
+		assert_eq!(MAX_LOG_LINES, 10_000);
+		for (typed, asked) in [("200", 200), ("7", 7), ("10000", 10_000), ("10001", 10_000), ("250000", 10_000), ("4294967295", 10_000)] {
+			assert_eq!(log_lines(typed), asked, "{typed}");
+		}
+		// Not a number, or more than the request can carry: 200, as before; 0 still asks for the daemon's default.
+		for (typed, asked) in [("", 200), ("many", 200), ("-5", 200), ("4294967296", 200), ("0", 0)] {
+			assert_eq!(log_lines(typed), asked, "{typed}");
 		}
 	}
 
@@ -2496,7 +2672,7 @@ NHhGIw==
 		let actions = [
 			Op::OnchainSend, Op::Bolt11Send, Op::Bolt12Send, Op::SpontaneousSend, Op::OpenChannel, Op::CloseChannel,
 			Op::ForceCloseChannel, Op::SpliceIn, Op::SpliceOut, Op::UpdateChannelConfig, Op::EditStableChannel,
-			Op::ReleaseStabilityPayment, Op::RefundTradeFee, Op::CreateToken, Op::RevokeToken,
+			Op::ReleaseStabilityPayment, Op::ReviewStableCut, Op::RefundTradeFee, Op::CreateToken, Op::RevokeToken,
 		];
 		for op in actions {
 			assert!(op.must_report(), "{op:?} moves money or changes a channel or a token");
@@ -2504,6 +2680,7 @@ NHhGIw==
 		let dropped = [
 			Op::NodeInfo, Op::Balances, Op::Channels, Op::Payments, Op::ListStableChannels, Op::ListTokens, Op::GetPrice,
 			Op::ActivityFeed, Op::RevenueWeek, Op::PaymentDetails, Op::Bolt11Receive, Op::ConnectPeer, Op::SignMessage,
+			Op::ListOpenStableCuts,
 		];
 		for op in dropped {
 			assert!(!op.must_report(), "{op:?} is dropped with its session");
@@ -2575,5 +2752,244 @@ NHhGIw==
 			assert!(ctx.forms.peek().release_stability_payment.payment_id.is_empty(), "{how:?}");
 			new_session_kept(ctx, how);
 		}
+	}
+
+	use crate::state::{CutChoice, CutReviewResult, ReviewStableCutForm};
+	use crate::ui::stable_channels::cut_fixtures::{blocked_cut, confirm_only_cut, open_cut, CUT_UID, OTHER_CUT_UID};
+	use crate::ui::stable_channels::CutRefusal;
+
+	/// The review dialog on cut 4117 of the fixture channel, with `choice` picked.
+	fn cut_form(choice: Option<CutChoice>) -> ReviewStableCutForm {
+		ReviewStableCutForm { user_channel_id: CUT_UID.into(), user: "02ab".into(), cut_id: Some(4_117), choice, ..Default::default() }
+	}
+
+	/// The daemon's answer to a give-back of cut 4117 that returned a little less than the list previewed.
+	fn given_back() -> (ReviewStableCutResponse, CutReviewResult) {
+		let response = ReviewStableCutResponse {
+			ok: true,
+			status: "Cut 4117: 79950 sats ($99.94) went back to stable out of the user's own balance".into(),
+			given_back_sats: 79_950,
+			given_back_usd: 99.94,
+			new_expected_usd: 999.94,
+			new_backing_sats: 979_950,
+		};
+		let result = CutReviewResult { choice: CutChoice::NotASpend, given_back_sats: 79_950, given_back_usd: 99.94, new_expected_usd: 999.94, new_backing_sats: 979_950 };
+		(response, result)
+	}
+
+	const GIVEN_BACK_TEXT: &str = "Cut given back: 79,950 sats ($99.94). The target is now $999.94 and the backing 979,950 sats.";
+
+	#[test]
+	fn a_review_is_sent_only_for_a_choice_the_list_allows_for_that_cut() {
+		let sent = |form: &ReviewStableCutForm, cuts: &[OpenStableCut]| cut_review_request(form, cuts).map(|request| (request.cut_id, request.choice, request.reason));
+		let free = [open_cut(4_130), open_cut(4_117)];
+		assert_eq!(sent(&cut_form(None), &free), None, "no choice, no review");
+		assert_eq!(sent(&ReviewStableCutForm { cut_id: None, ..cut_form(Some(CutChoice::Spend)) }, &free), None, "no cut, no review");
+		let mut form = cut_form(Some(CutChoice::Spend));
+		form.reason = "  the user confirmed it ".into();
+		assert_eq!(sent(&form, &free), Some((4_117, "spend".into(), "the user confirmed it".into())));
+		assert_eq!(sent(&cut_form(Some(CutChoice::NotASpend)), &free), Some((4_117, "not_a_spend".into(), String::new())), "the reason is optional");
+		// A cut the list marks confirm-only is never sent as a give-back, whatever the dialog holds.
+		for reason in [CutRefusal::TradeAfterCut, CutRefusal::EditAfterCut, CutRefusal::TopUpPending, CutRefusal::NodeUnavailable, CutRefusal::ReserveHidden, CutRefusal::SpliceSuspected, CutRefusal::NotCovered, CutRefusal::Failed] {
+			let listed = [confirm_only_cut(4_117, reason)];
+			assert_eq!(sent(&cut_form(Some(CutChoice::NotASpend)), &listed), None, "{reason:?}");
+			assert_eq!(sent(&cut_form(Some(CutChoice::Spend)), &listed), Some((4_117, "spend".into(), String::new())), "{reason:?}");
+		}
+		// Figures on a cut the list refuses open no give-back.
+		let refused_with_figures = OpenStableCut { give_back_sats: 100_000, give_back_usd: 100.0, ..confirm_only_cut(4_117, CutRefusal::TradeAfterCut) };
+		assert_eq!(sent(&cut_form(Some(CutChoice::NotASpend)), &[refused_with_figures]), None);
+		// One the list takes no review of is not sent at all.
+		for choice in [CutChoice::Spend, CutChoice::NotASpend] {
+			assert_eq!(sent(&cut_form(Some(choice)), &[blocked_cut(4_117, CutRefusal::CheckOpen)]), None, "{choice:?}");
+		}
+		// Nor is a give-back of nothing, a cut the list no longer holds, or one it holds for another channel.
+		let nothing = OpenStableCut { give_back_sats: 0, give_back_usd: 0.0, ..open_cut(4_117) };
+		assert_eq!(sent(&cut_form(Some(CutChoice::NotASpend)), &[nothing]), None);
+		for choice in [CutChoice::Spend, CutChoice::NotASpend] {
+			assert_eq!(sent(&cut_form(Some(choice)), &[open_cut(4_130)]), None, "{choice:?}");
+			assert_eq!(sent(&cut_form(Some(choice)), &[]), None, "{choice:?}");
+			let elsewhere = OpenStableCut { user_channel_id: OTHER_CUT_UID.into(), ..open_cut(4_117) };
+			assert_eq!(sent(&cut_form(Some(choice)), &[elsewhere]), None, "{choice:?}");
+		}
+		// The daemon refuses a reason over 500 characters, counted after trimming, so none is sent.
+		let mut wordy = cut_form(Some(CutChoice::Spend));
+		wordy.reason = format!("  {}  ", "é".repeat(MAX_CUT_REVIEW_REASON_CHARS));
+		assert_eq!(sent(&wordy, &free).map(|(_, _, reason)| reason.chars().count()), Some(500));
+		wordy.reason = "é".repeat(MAX_CUT_REVIEW_REASON_CHARS + 1);
+		assert_eq!(sent(&wordy, &free), None);
+		// A cut whose review was stored is not sent again while the list still holds it.
+		let reviewed = ReviewStableCutForm { result: Some(given_back().1), ..cut_form(Some(CutChoice::NotASpend)) };
+		assert_eq!(sent(&reviewed, &free), None);
+	}
+
+	#[test]
+	fn an_answer_reaches_only_the_dialog_of_the_cut_it_is_about() {
+		let result = given_back().1;
+		let mut form = cut_form(Some(CutChoice::NotASpend));
+		assert!(!show_cut_result(&mut form, 4_130, result.clone()) && form.result.is_none());
+		assert!(!show_cut_refusal(&mut form, 4_130, "refused".into()) && form.notice.is_none());
+		assert!(!finish_cut_review(&mut form, 4_130) && form.cut_id == Some(4_117));
+		assert!(show_cut_refusal(&mut form, 4_117, "refused".into()));
+		assert_eq!(form.notice.as_deref(), Some("refused"));
+		assert!(show_cut_result(&mut form, 4_117, result.clone()));
+		assert_eq!((form.result.as_ref(), form.notice.as_deref()), (Some(&result), None), "a stored review replaces the refusal before it");
+		assert!(finish_cut_review(&mut form, 4_117));
+		assert!(form == ReviewStableCutForm::default());
+	}
+
+	/// Runs `act` in a logged-in admin session; the fetches it starts are queued and never sent, as nothing drives them.
+	fn in_session(act: impl FnOnce(AppCtx)) -> (VirtualDom, AppCtx) {
+		let mut dom = VirtualDom::new(SessionProbe);
+		dom.rebuild_in_place();
+		let ctx = SESSION.with(|s| s.get()).unwrap();
+		dom.in_scope(ScopeId::ROOT, || act(ctx));
+		(dom, ctx)
+	}
+
+	/// Applies the daemon's answer to a review of cut 4117 while its session is still the logged-in one and the dialog is on cut `open_on`.
+	fn answered_in_session(answer: ReviewStableCutResponse, open_on: u64) -> (VirtualDom, AppCtx) {
+		in_session(|ctx| {
+			let mut forms = ctx.forms;
+			forms.write().review_stable_cut = ReviewStableCutForm { cut_id: Some(open_on), ..cut_form(Some(CutChoice::NotASpend)) };
+			let mut dialog = ctx.dialog;
+			dialog.set(Some(Dialog::ReviewStableCuts));
+			cut_review_answered(ctx, answer, 4_117, CutChoice::NotASpend, true);
+		})
+	}
+
+	#[test]
+	fn every_answer_to_a_review_reads_the_list_of_cuts_again() {
+		let reloads = |ctx: AppCtx| [Op::ListOpenStableCuts, Op::ListStableChannels].map(|op| ctx.pending.peek().has(op));
+		// A stored review changed the list and the channel's target.
+		let (_dom, ctx) = answered_in_session(given_back().0, 4_117);
+		assert_eq!(reloads(ctx), [true, true]);
+		// A refusal changed nothing here, but what refused it may be news to the list.
+		let refused = ReviewStableCutResponse { ok: false, status: CutRefusal::NotOpen.daemon_words().into(), ..Default::default() };
+		let (_dom, ctx) = answered_in_session(refused, 4_117);
+		assert_eq!(reloads(ctx), [true, false]);
+		// A lost answer leaves open whether the review was stored, so the failure is shown and the list read again.
+		for lost in ["Error: [InternalError]: HTTP request failed: connection reset", "Error: [AuthError]: this route is not open to GUI sessions"] {
+			let (_dom, ctx) = in_session(|ctx| cut_review_failed(ctx, lost.into()));
+			assert_eq!(shown(ctx), Some((lost.into(), true)), "a review the LSP did not take is always reported, whatever refused it");
+			assert_eq!(reloads(ctx), [true, false], "{lost}");
+		}
+	}
+
+	#[test]
+	fn a_stored_review_shows_what_the_daemon_answered_and_a_refusal_its_reason() {
+		let (stored, result) = given_back();
+		let (_dom, ctx) = answered_in_session(stored.clone(), 4_117);
+		assert_eq!(shown(ctx), Some((GIVEN_BACK_TEXT.into(), false)));
+		assert_eq!(ctx.forms.peek().review_stable_cut.result, Some(result));
+		assert_eq!(*ctx.dialog.peek(), Some(Dialog::ReviewStableCuts), "the dialog stays to show the result");
+		// Once the dialog is on another cut the result is still reported, and that cut's dialog is left alone.
+		let (_dom, ctx) = answered_in_session(stored, 4_130);
+		assert_eq!(shown(ctx), Some((GIVEN_BACK_TEXT.into(), false)));
+		assert!(ctx.forms.peek().review_stable_cut.result.is_none());
+		// A refusal reads in the dialog that sent the review, in this app's words.
+		let refused = ReviewStableCutResponse { ok: false, status: CutRefusal::NotCovered.daemon_words().into(), ..Default::default() };
+		let (_dom, ctx) = answered_in_session(refused.clone(), 4_117);
+		assert_eq!(ctx.forms.peek().review_stable_cut.notice.as_deref(), Some(CutRefusal::NotCovered.sentence()));
+		assert!(ctx.forms.peek().review_stable_cut.result.is_none());
+		assert_eq!(shown(ctx), None, "it is in the dialog, so no toast repeats it");
+		// Once the dialog is on another cut the refusal is a toast.
+		let (_dom, ctx) = answered_in_session(refused, 4_130);
+		assert_eq!(shown(ctx), Some((CutRefusal::NotCovered.sentence().into(), true)));
+		assert!(ctx.forms.peek().review_stable_cut.notice.is_none());
+		// A balance the node hides under the reserve, and a listing short of the channel's value, each read as their own reason.
+		for kind in [CutRefusal::ReserveHidden, CutRefusal::SpliceSuspected] {
+			let refused = ReviewStableCutResponse { ok: false, status: kind.daemon_words().into(), ..Default::default() };
+			let (_dom, ctx) = answered_in_session(refused, 4_117);
+			assert_eq!(ctx.forms.peek().review_stable_cut.notice.as_deref(), Some(kind.sentence()), "{kind:?}");
+			assert!(ctx.forms.peek().review_stable_cut.result.is_none(), "{kind:?}");
+		}
+	}
+
+	#[test]
+	fn a_review_answer_after_the_session_changed_is_still_reported_and_stays_in_no_dialog() {
+		let start = |ctx: AppCtx| {
+			let mut forms = ctx.forms;
+			forms.write().review_stable_cut = cut_form(Some(CutChoice::NotASpend));
+			let mut dialog = ctx.dialog;
+			dialog.set(Some(Dialog::ReviewStableCuts));
+		};
+		for how in [Moved::Ended, Moved::Replaced] {
+			let (_dom, ctx) = finish_after(how, Ok(given_back().0), |ctx, reply| {
+				start(ctx);
+				run_with(ctx, Op::ReviewStableCut, async move { reply.await.unwrap() }, |ctx, v, current| cut_review_answered(ctx, v, 4_117, CutChoice::NotASpend, current), cut_review_failed);
+			});
+			assert!(!ctx.pending.peek().has(Op::ReviewStableCut), "{how:?}: the reply was handled");
+			assert_eq!(shown(ctx), Some((GIVEN_BACK_TEXT.into(), false)), "{how:?}: the operator learns the review was stored");
+			assert_eq!(*ctx.dialog.peek(), None, "{how:?}");
+			assert!(ctx.forms.peek().review_stable_cut == ReviewStableCutForm::default(), "{how:?}: an old session's answer stays in no dialog");
+			new_session_kept(ctx, how);
+
+			let refused = ReviewStableCutResponse { ok: false, status: CutRefusal::NotOpen.daemon_words().into(), ..Default::default() };
+			let (_dom, ctx) = finish_after(how, Ok(refused), |ctx, reply| {
+				start(ctx);
+				run_with(ctx, Op::ReviewStableCut, async move { reply.await.unwrap() }, |ctx, v, current| cut_review_answered(ctx, v, 4_117, CutChoice::NotASpend, current), cut_review_failed);
+			});
+			assert_eq!(shown(ctx), Some((CutRefusal::NotOpen.sentence().into(), true)), "{how:?}: a refusal is reported too");
+			assert!(ctx.forms.peek().review_stable_cut.notice.is_none(), "{how:?}");
+			new_session_kept(ctx, how);
+
+			// A request that failed outright reaches the operator as well.
+			let failed = LspRestError::new(InternalServerError, "LDK Server did not answer in time");
+			let (_dom, ctx) = finish_after(how, Err(failed.clone()), |ctx, reply| {
+				start(ctx);
+				run_with(ctx, Op::ReviewStableCut, async move { reply.await.unwrap() }, |_, _: ReviewStableCutResponse, _| panic!("it failed"), cut_review_failed);
+			});
+			assert_eq!(shown(ctx), Some((failed.to_string(), true)), "{how:?}");
+			new_session_kept(ctx, how);
+		}
+	}
+
+	const EDIT_DONE: &str = "Set expected_usd=900.00 for channel 5d0c3e7a91b2f46c";
+
+	/// Delivers `reply` to a cut list request of the logged-in session, sent right after a stable edit reported its success.
+	fn cut_list_answered(reply: Result<ListOpenStableCutsResponse, LspRestError>) -> (VirtualDom, AppCtx) {
+		let mut dom = VirtualDom::new(SessionProbe);
+		dom.rebuild_in_place();
+		let ctx = SESSION.with(|s| s.get()).unwrap();
+		let (send, receive) = tokio::sync::oneshot::channel();
+		dom.in_scope(ScopeId::ROOT, || {
+			let mut data = ctx.data;
+			data.write().open_stable_cuts = Some(ListOpenStableCutsResponse { cuts: vec![open_cut(4_117)] });
+			ctx.success(EDIT_DONE);
+			let reply: Reply<ListOpenStableCutsResponse> = receive;
+			run_with(ctx, Op::ListOpenStableCuts, async move { reply.await.unwrap() }, open_stable_cuts_listed, open_stable_cuts_failed);
+		});
+		dom.process_events();
+		assert!(send.send(reply).is_ok(), "the request is still waiting for its reply");
+		dom.process_events();
+		assert!(!ctx.pending.peek().has(Op::ListOpenStableCuts), "the reply was handled");
+		(dom, ctx)
+	}
+
+	#[test]
+	fn a_cut_list_an_older_daemon_refuses_stays_quiet_and_a_real_failure_is_reported() {
+		let listed = |ctx: AppCtx| ctx.data.peek().open_stable_cuts.as_ref().map(|list| list.cuts.len());
+		let signed_in = |ctx: AppCtx| ctx.conn.peek().client.is_some() && ctx.conn.peek().status == ConnectionStatus::Connected;
+		// A daemon with token logins and no such route refuses it at its session check; a proxy or a daemon before those answers 404.
+		for older in [LspRestError::new(AuthError, "this route is not open to GUI sessions"), LspRestError::new(InternalError, "HTTP 404 Not Found")] {
+			let (_dom, ctx) = cut_list_answered(Err(older.clone()));
+			assert_eq!(shown(ctx), Some((EDIT_DONE.into(), false)), "{older}: what the edit reported still shows");
+			assert_eq!(listed(ctx), Some(1), "{older}: the list stays as it was");
+			assert!(signed_in(ctx), "{older}: the session goes on");
+		}
+		// What this daemon could not do is reported: a permission the token lacks is its own sentence, as are a failed read and a lost connection.
+		for failure in [
+			LspRestError::new(AuthError, "this token lacks channels:read"),
+			LspRestError::new(InternalServerError, "DB read failed: disk I/O error"),
+			LspRestError::new(InternalError, "HTTP request failed: connection reset"),
+		] {
+			let (_dom, ctx) = cut_list_answered(Err(failure.clone()));
+			assert_eq!(shown(ctx), Some((failure.to_string(), true)), "{failure}");
+			assert_eq!(listed(ctx), Some(1), "{failure}: the list stays as it was");
+			assert!(signed_in(ctx), "{failure}: the session goes on");
+		}
+		// A list that arrives replaces the old one and says nothing.
+		let (_dom, ctx) = cut_list_answered(Ok(ListOpenStableCutsResponse::default()));
+		assert_eq!((shown(ctx), listed(ctx)), (Some((EDIT_DONE.into(), false)), Some(0)));
 	}
 }

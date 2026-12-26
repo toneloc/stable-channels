@@ -266,4 +266,11 @@ final class ExtensionsFormattingTests: XCTestCase {
         XCTAssertEqual(try JSONCoding.decode(Sample.self, from: JSONEncoder().encode(value)), value)
         XCTAssertEqual(try JSONCoding.decode(Sample.self, from: data), value)
     }
+
+    func testAbbreviatedIDKeepsFirstAndLastEightOfLongIDs() {
+        XCTAssertEqual("0123456789abcdef0123".abbreviatedID, "01234567\u{2026}cdef0123")
+        // 16 characters or fewer already fit, so they stay whole.
+        XCTAssertEqual("0123456789abcdef".abbreviatedID, "0123456789abcdef")
+        XCTAssertEqual("".abbreviatedID, "")
+    }
 }

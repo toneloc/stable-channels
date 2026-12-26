@@ -33,14 +33,15 @@ class StablePositionViewTest {
         `when`(state.stableChannel).thenReturn(MutableStateFlow(channel))
         `when`(state.hasAuthoritativeBacking).thenReturn(MutableStateFlow(true))
         `when`(state.lightningBalanceSats).thenReturn(lightning)
+        `when`(state.channelSnapshots).thenReturn(MutableStateFlow(emptyList()))
 
         compose.setContent { MaterialTheme { StablePositionView(state) } }
-        compose.onNodeWithText("${40_000L.btcSpacedFormatted()} BTC").assertExists()
+        compose.onNodeWithText("\u00B7 ${40_000L.btcSpacedFormatted()} BTC").assertExists()
         compose.onNodeWithText("${0L.btcSpacedFormatted()} BTC").assertExists()
-        compose.onNodeWithText("${50_000L.btcSpacedFormatted()} BTC").assertDoesNotExist()
+        compose.onNodeWithText("\u00B7 ${50_000L.btcSpacedFormatted()} BTC").assertDoesNotExist()
 
         compose.runOnIdle { lightning.value = 65_000L }
-        compose.onNodeWithText("${50_000L.btcSpacedFormatted()} BTC").assertExists()
+        compose.onNodeWithText("\u00B7 ${50_000L.btcSpacedFormatted()} BTC").assertExists()
         compose.onNodeWithText("${15_000L.btcSpacedFormatted()} BTC").assertExists()
     }
 }

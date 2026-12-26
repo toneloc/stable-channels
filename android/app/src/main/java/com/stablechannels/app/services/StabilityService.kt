@@ -164,6 +164,10 @@ object StabilityService {
         )
     }
 
+    /** The peg reading Stable Position shows, null without a price or a stable position. */
+    fun pegStatus(sc: StableChannel, price: Double): StabilityCheckResult? =
+        if (price > 0 && sc.expectedUSD.amount > 0) checkStabilityAction(sc, price) else null
+
     /** Our balance in the channel, as stored in `receiver_sats`. */
     fun receiverBalanceSats(channel: ChannelDetails): Long =
         (channel.outboundCapacityMsat / 1000u).toLong() +

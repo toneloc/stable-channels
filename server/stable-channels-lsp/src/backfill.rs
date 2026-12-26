@@ -268,44 +268,121 @@ pub(crate) async fn reconcile_pending_settlement_outcomes(
     let pending = db
         .list_pending_settlements()
         .map_err(|error| format!("failed to list pending settlements: {error}"))?;
+    // One row LDK cannot answer for must not leave the rows after it waiting; the pass still reports the first error.
+    let mut first_error = None;
     for (payment_id, kind) in pending {
-        let response = ldk
-            .get_payment_details(GetPaymentDetailsRequest {
-                payment_id: payment_id.clone(),
-            })
-            .await
-            .map_err(|error| {
-                format!("failed to query pending settlement {payment_id}: {error}")
-            })?;
-        let Some(payment) = response.payment else {
-            continue;
-        };
-        if kind == "sync" && payment.status == PaymentStatus::Failed as i32 {
-            db.mark_sync_payment_failed(&payment_id)
-                .map_err(|error| format!("failed to persist failed SYNC {payment_id}: {error}"))?;
-            continue;
+        if let Err(error) = reconcile_settlement_outcome(ldk, db, &payment_id, &kind).await {
+            first_error.get_or_insert(error);
         }
-        if payment.status != PaymentStatus::Succeeded as i32 {
-            continue;
-        }
-        let direction = if payment.direction == 1 {
-            "outbound"
-        } else {
-            "inbound"
-        };
-        // A payment to a user whose event was missed is kept for the books with no LDK call, before its row is marked, so books anchored meanwhile still wait on it; the next books pass books it before checking any channel.
-        crate::stable_manager::StableChannelManager::keep_lsp_payment(db, &payment_id, payment.amount_msat);
-        db.mark_settlement_succeeded(
-            &payment_id,
-            payment.amount_msat,
-            payment.fee_paid_msat,
-            Some(direction),
-        )
-        .map_err(|error| {
-            format!("failed to persist successful settlement {payment_id}: {error}")
-        })?;
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Ask LDK again about refunds marked failed whose claim still holds their id, booking any that landed after all; off the reconnect gate, as nothing waits on them.
+pub(crate) async fn recheck_failed_refunds(ldk: &dyn LdkServerCalls, db: &Database) -> Result<(), String> {
+    let failed = db.list_failed_refunds_to_recheck().map_err(|error| format!("failed to list failed refunds: {error}"))?;
+    let mut first_error = None;
+    for payment_id in failed {
+        if let Err(error) = reconcile_settlement_outcome(ldk, db, &payment_id, "refund").await {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Re-checks failed refunds until LDK has answered for all of them, waiting up to `max_wait` between passes; a stop starts no new pass.
+pub(crate) async fn recheck_failed_refunds_until_answered(
+    ldk: &dyn LdkServerCalls,
+    db: &Database,
+    max_wait: std::time::Duration,
+    stop: &crate::shutdown::Shutdown,
+) {
+    let mut wait = std::time::Duration::from_secs(1);
+    while !stop.is_stopping() {
+        let Err(error) = recheck_failed_refunds(ldk, db).await else { return };
+        tracing::warn!("[backfill] failed refunds not all re-checked: {}; again in {:?}", error, wait);
+        if !stop.sleep(wait).await {
+            return;
+        }
+        wait = (wait * 2).min(max_wait);
+    }
+}
+
+/// Persist one protocol payment's terminal outcome from LDK, recording any error with its payment id.
+async fn reconcile_settlement_outcome(
+    ldk: &dyn LdkServerCalls,
+    db: &Database,
+    payment_id: &str,
+    kind: &str,
+) -> Result<(), String> {
+    // A refund's attempts share one id, so its outcome is read and marked only while none is being sent under it; one being sent is settled by that send's events.
+    let lock = (kind == "refund").then(|| db.refund_outcome(payment_id));
+    let _refunds = match lock.as_ref().map(|lock| lock.try_lock()) {
+        Some(Err(_)) => {
+            tracing::info!("[backfill] refund {} is being sent, so that send's events settle it", payment_id);
+            return Ok(());
+        },
+        held => held,
+    };
+    let response = match ldk
+        .get_payment_details(GetPaymentDetailsRequest {
+            payment_id: payment_id.to_owned(),
+        })
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            stable_channels::audit::audit_event(
+                "RECONCILIATION_SETTLEMENT_LOOKUP_FAILED",
+                serde_json::json!({ "payment_id": payment_id, "kind": kind, "error": error.to_string() }),
+            );
+            return Err(format!("failed to query pending settlement {payment_id}: {error}"));
+        },
+    };
+    // A payment received under a refund's id is not the refund.
+    let payment = if kind == "refund" { crate::revenue::sent_refund(response.payment) } else { response.payment };
+    let Some(payment) = payment else {
+        // LDK holds no refund under the id while none is being sent, so nothing of it is in flight.
+        if kind == "refund" {
+            return db.mark_refund_payment_failed(payment_id).map(|_| ()).map_err(|error| write_failed("mark_refund_payment_failed", payment_id, error));
+        }
+        return Ok(());
+    };
+    if payment.status == PaymentStatus::Failed as i32 {
+        // Legacy stability rows are left to their rollback, which needs them pending.
+        let (op, marked) = match kind {
+            "sync" => ("mark_sync_payment_failed", db.mark_sync_payment_failed(payment_id)),
+            "refund" => ("mark_refund_payment_failed", db.mark_refund_payment_failed(payment_id)),
+            _ => return Ok(()),
+        };
+        return marked.map(|_| ()).map_err(|error| write_failed(op, payment_id, error));
+    }
+    if payment.status != PaymentStatus::Succeeded as i32 {
+        return Ok(());
+    }
+    let direction = if payment.direction == 1 {
+        "outbound"
+    } else {
+        "inbound"
+    };
+    // A payment to a user whose event was missed is kept for the books with no LDK call, before its row is marked, so books anchored meanwhile still wait on it; the next books pass books it before checking any channel.
+    crate::stable_manager::StableChannelManager::keep_lsp_payment(db, payment_id, payment.amount_msat);
+    db.mark_settlement_succeeded(
+        payment_id,
+        payment.amount_msat,
+        payment.fee_paid_msat,
+        Some(direction),
+    )
+    .map(|_| ())
+    .map_err(|error| write_failed("mark_settlement_succeeded", payment_id, error))
+}
+
+fn write_failed(op: &str, payment_id: &str, error: rusqlite::Error) -> String {
+    stable_channels::audit::audit_event(
+        "DB_WRITE_FAILED",
+        serde_json::json!({ "op": op, "payment_id": payment_id, "error": error.to_string() }),
+    );
+    format!("failed to persist the outcome of settlement {payment_id}: {error}")
 }
 
 // No address: a wallet's IP is location data and stays out of the append-only ledger.
@@ -577,5 +654,142 @@ mod tests {
         assert!(detail.get("address").is_none());
         assert_eq!(detail["node_id"], "node");
         assert_eq!(detail["is_connected"], true);
+    }
+
+    #[tokio::test]
+    async fn a_settlement_ldk_cannot_answer_for_does_not_stop_the_rows_after_it() {
+        use ldk_server_client::ldk_server_grpc::types::Payment;
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        for (payment_id, kind) in [("1-unanswered-sync", "sync"), ("2-failed-sync", "sync"), ("3-settled-refund", "refund")] {
+            db.record_settlement(payment_id, kind).unwrap();
+        }
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        ldk.payments.lock().unwrap().extend([
+            Payment { payment_id: "2-failed-sync".into(), status: PaymentStatus::Failed as i32, direction: 1, ..Default::default() },
+            Payment { payment_id: "3-settled-refund".into(), status: PaymentStatus::Succeeded as i32, direction: 1, amount_msat: Some(5_000), ..Default::default() },
+        ]);
+        ldk.payment_lookup_failures.store(1, std::sync::atomic::Ordering::SeqCst);
+        stable_channels::audit::enable_test_capture();
+        let result = reconcile_pending_settlement_outcomes(&ldk, &db).await;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        let error = result.expect_err("the pass is still incomplete");
+        assert!(error.contains("1-unanswered-sync"), "{error}");
+        assert!(rows.iter().any(|(name, data)| name == "RECONCILIATION_SETTLEMENT_LOOKUP_FAILED" && data["payment_id"] == "1-unanswered-sync"));
+        assert_eq!(db.list_pending_settlements().unwrap(), vec![("1-unanswered-sync".to_owned(), "sync".to_owned())]);
+        let conn = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
+        let outcome = |id: &str| conn.query_row("SELECT outcome FROM settlement_payments WHERE payment_id = ?1", [id], |row| row.get::<_, String>(0)).unwrap();
+        assert_eq!((outcome("2-failed-sync"), outcome("3-settled-refund")), ("failed".to_owned(), "succeeded".to_owned()), "the rows after it are settled");
+    }
+
+    #[tokio::test]
+    async fn a_failed_refund_ldk_cannot_answer_for_does_not_hold_live_events() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-unanswered");
+        db.claim_trade_fee_refund("trade-unanswered", 5_000, "02aa", 100, Some(&refund)).unwrap();
+        db.record_trade_fee_refund_payment("trade-unanswered", &refund).unwrap();
+        assert!(db.mark_refund_payment_failed(&refund).unwrap());
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        ldk.payment_lookup_failures.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        stable_channels::audit::enable_test_capture();
+        reconcile_pending_settlement_outcomes(&ldk, &db).await.expect("a failed refund is not in the reconnect pass");
+        assert_eq!(ldk.payment_lookups.load(std::sync::atomic::Ordering::SeqCst), 0, "nor asked about there");
+        let error = recheck_failed_refunds(&ldk, &db).await.expect_err("its own re-check asks again later");
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(error.contains(&refund), "{error}");
+        assert!(rows.iter().any(|(name, data)| name == "RECONCILIATION_SETTLEMENT_LOOKUP_FAILED" && data["payment_id"] == refund.as_str()));
+        assert_eq!(db.list_failed_refunds_to_recheck().unwrap(), vec![refund.clone()], "it is read again next re-check");
+        assert!(db.retake_failed_trade_fee_refund("trade-unanswered", &refund, &refund, 100, 200).unwrap());
+        let error = reconcile_pending_settlement_outcomes(&ldk, &db).await.expect_err("a refund being resent still holds them");
+        assert!(error.contains(&refund), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_refunds_are_asked_about_again_until_ldk_answers_and_one_that_landed_is_booked() {
+        use ldk_server_client::ldk_server_grpc::types::Payment;
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-late-success");
+        db.claim_trade_fee_refund("trade-late-success", 5_000, "02aa", 100, Some(&refund)).unwrap();
+        db.record_trade_fee_refund_payment("trade-late-success", &refund).unwrap();
+        assert!(db.mark_refund_payment_failed(&refund).unwrap());
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        ldk.payments.lock().unwrap().push(Payment { payment_id: refund.clone(), status: PaymentStatus::Succeeded as i32, direction: 1, amount_msat: Some(5_000), ..Default::default() });
+        ldk.payment_lookup_failures.store(3, std::sync::atomic::Ordering::SeqCst);
+        let stop = crate::shutdown::Shutdown::default();
+        let started = tokio::time::Instant::now();
+        recheck_failed_refunds_until_answered(&ldk, &db, std::time::Duration::from_secs(2), &stop).await;
+        assert_eq!(tokio::time::Instant::now() - started, std::time::Duration::from_secs(1 + 2 + 2), "1 s, then doubling up to the most it waits");
+        let conn = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
+        let outcome: String = conn.query_row("SELECT outcome FROM settlement_payments WHERE payment_id = ?1", [&refund], |row| row.get(0)).unwrap();
+        assert_eq!(outcome, "succeeded", "a resend that landed after its failure was marked is booked");
+        assert!(db.list_failed_refunds_to_recheck().unwrap().is_empty());
+
+        // A stop ends its wait and starts no new pass.
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-stopping");
+        db.claim_trade_fee_refund("trade-stopping", 5_000, "02aa", 100, Some(&refund)).unwrap();
+        db.record_trade_fee_refund_payment("trade-stopping", &refund).unwrap();
+        assert!(db.mark_refund_payment_failed(&refund).unwrap());
+        ldk.payment_lookup_failures.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        let asked = ldk.payment_lookups.load(std::sync::atomic::Ordering::SeqCst);
+        let stopping = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            stopping.begin();
+        });
+        let started = tokio::time::Instant::now();
+        recheck_failed_refunds_until_answered(&ldk, &db, std::time::Duration::from_secs(60), &stop).await;
+        assert_eq!(tokio::time::Instant::now() - started, std::time::Duration::from_millis(1_500), "the stop ends the wait at once");
+        assert_eq!(ldk.payment_lookups.load(std::sync::atomic::Ordering::SeqCst) - asked, 2, "no pass starts after the stop");
+    }
+
+    #[tokio::test]
+    async fn a_payment_received_under_a_refunds_id_marks_the_refund_failed() {
+        use ldk_server_client::ldk_server_grpc::types::{Payment, PaymentDirection};
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-taken");
+        db.claim_trade_fee_refund("trade-taken", 5_000, "02aa", 100, Some(&refund)).unwrap();
+        db.record_trade_fee_refund_payment("trade-taken", &refund).unwrap();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        ldk.payments.lock().unwrap().push(Payment { payment_id: refund.clone(), status: PaymentStatus::Succeeded as i32, direction: PaymentDirection::Inbound as i32, amount_msat: Some(1), ..Default::default() });
+        reconcile_pending_settlement_outcomes(&ldk, &db).await.unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
+        let outcome: String = conn.query_row("SELECT outcome FROM settlement_payments WHERE payment_id = ?1", [&refund], |row| row.get(0)).unwrap();
+        assert_eq!(outcome, "failed", "the refund never left");
+    }
+
+    #[tokio::test]
+    async fn a_refund_being_sent_is_left_to_that_send_and_never_waited_for() {
+        use ldk_server_client::ldk_server_grpc::types::Payment;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let (_, refund) = stable_channels::trade::trade_fee_refund_preimage("trade-sending");
+        db.claim_trade_fee_refund("trade-sending", 5_000, "02aa", 100, Some(&refund)).unwrap();
+        let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
+        // LDK still holds the failed first attempt while the retake's resend is on its way.
+        ldk.payments.lock().unwrap().push(Payment { payment_id: refund.clone(), status: PaymentStatus::Failed as i32, direction: 1, ..Default::default() });
+        let conn = rusqlite::Connection::open(dir.path().join(stable_channels::db::DB_FILENAME)).unwrap();
+        let outcome = || conn.query_row("SELECT outcome FROM settlement_payments WHERE payment_id = ?1", [&refund], |row| row.get::<_, String>(0)).unwrap();
+        let refund_lock = db.refund_outcome(&refund);
+        let sending = refund_lock.lock().await;
+        let other_lock = db.refund_outcome("another-trades-refund");
+        let _other_sending = other_lock.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), reconcile_pending_settlement_outcomes(&ldk, &db))
+            .await
+            .expect("the pass never waits for a refund being sent")
+            .unwrap();
+        assert_eq!(outcome(), "pending", "LDK may still hold the failed first attempt, so nothing is marked");
+        assert_eq!(ldk.payment_lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(sending);
+        reconcile_pending_settlement_outcomes(&ldk, &db).await.unwrap();
+        assert_eq!(outcome(), "failed", "once its send is done, LDK is asked, whatever another refund's send is doing");
     }
 }

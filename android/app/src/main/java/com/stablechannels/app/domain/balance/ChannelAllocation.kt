@@ -1,5 +1,7 @@
 package com.stablechannels.app.domain.balance
 
+import com.stablechannels.app.models.Bitcoin
+import com.stablechannels.app.models.USD
 import com.stablechannels.app.util.Constants
 
 /**
@@ -40,7 +42,7 @@ data class ChannelAllocation(
     val nativeUSD: Double
         get() =
             if (!btcPrice.isFinite() || btcPrice <= 0.0 || nativeSats <= 0L) 0.0
-            else (nativeSats.toDouble() / Constants.SATS_IN_BTC) * btcPrice
+            else USD.fromBitcoin(Bitcoin(nativeSats), btcPrice).amount
 
     companion object {
         /**

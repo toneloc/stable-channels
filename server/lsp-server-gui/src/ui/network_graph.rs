@@ -230,17 +230,20 @@ fn NodeLookup() -> Element {
 					div { class: "kv",
 						Kv { label: "Channels", help: HELP_CHANNELS, span { class: "num", "{node.channels.len()}" } }
 						if let Some(ann) = node.announcement_info {
-							Kv { label: "Alias", span { class: "strong", "{ann.alias}" } }
+							Kv { label: "Alias", span { class: "strong", "{crate::format::one_line(&ann.alias)}" } }
 							Kv { label: "Color",
-								span { style: "width: 14px; height: 14px; border-radius: 4px; background: #{ann.rgb}; box-shadow: inset 0 0 0 1px var(--border-strong);" }
-								span { class: "mono", "#{ann.rgb}" }
+								// The colour goes into a style only when it is one; anything else is shown as text.
+								if crate::format::is_hex_colour(&ann.rgb) {
+									span { style: "width: 14px; height: 14px; border-radius: 4px; background: #{ann.rgb}; box-shadow: inset 0 0 0 1px var(--border-strong);" }
+								}
+								span { class: "mono", "#{crate::format::one_line(&ann.rgb)}" }
 							}
 							Kv { label: "Last update", Hover { tip: format!("unix: {}", ann.last_update), span { class: "num", "{ann.last_update}" } } }
 							if !ann.addresses.is_empty() {
 								Kv { label: "Addresses", help: HELP_ADDRESSES,
 									div { class: "stack tight",
 										for addr in ann.addresses.iter() {
-											span { key: "{addr}", class: "mono", "{addr}" }
+											span { key: "{addr}", class: "mono", "{crate::format::one_line(addr)}" }
 										}
 									}
 								}
@@ -250,5 +253,54 @@ fn NodeLookup() -> Element {
 				}
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::state::{Connection, Forms, Nav, Prefs};
+	use sc_rest_client::ldk_server_grpc::api::GraphGetNodeResponse;
+	use sc_rest_client::ldk_server_grpc::types::{GraphNode, GraphNodeAnnouncement};
+
+	#[component]
+	fn Harness(alias: String, rgb: String, address: String) -> Element {
+		let ctx = use_context_provider(|| AppCtx::new(Connection::signed_in("admin", &["admin"]), Forms::default(), Nav::default(), Prefs::default(), false));
+		use_hook(move || {
+			let mut data = ctx.data;
+			let announcement_info = Some(GraphNodeAnnouncement { alias: alias.clone(), rgb: rgb.clone(), addresses: vec![address.clone()], ..Default::default() });
+			data.write().graph_node_detail = Some(GraphGetNodeResponse { node: Some(GraphNode { announcement_info, ..Default::default() }) });
+		});
+		rsx! { NodeLookup {} }
+	}
+
+	fn node_card(alias: &str, rgb: &str) -> String {
+		node_card_at(alias, rgb, "203.0.113.7:9735")
+	}
+
+	fn node_card_at(alias: &str, rgb: &str, address: &str) -> String {
+		let mut dom = VirtualDom::new_with_props(Harness, HarnessProps { alias: alias.into(), rgb: rgb.into(), address: address.into() });
+		dom.rebuild_in_place();
+		dioxus_ssr::render(&dom)
+	}
+
+	#[test]
+	fn a_node_colour_goes_into_a_style_only_when_it_is_a_colour() {
+		let html = node_card("ACINQ", "ff9900");
+		assert!(html.contains("background: #ff9900;") && html.contains(">#ff9900<"), "{html}");
+		let html = node_card("ACINQ", "fff; position: fixed; inset: 0; background: url(//x.invalid/a)");
+		assert!(!html.contains("background: #fff") && !html.contains("position: fixed; inset: 0; background: url(//x.invalid/a);"), "nothing of it is in a style: {html}");
+		assert!(html.contains(">#fff; position: fixed; inset: 0; background: url(//x.invalid/a)<"), "it is shown as text: {html}");
+	}
+
+	#[test]
+	fn a_node_alias_colour_and_address_are_shown_with_their_direction_characters_escaped() {
+		let html = node_card_at("\u{26a1} node\u{202e}txet", "ff99\u{202e}00", "node.example\u{202e}moc:9735");
+		assert!(html.contains(">\u{26a1} node\\u{202e}txet<") && html.contains(">#ff99\\u{202e}00<"), "{html}");
+		assert!(html.contains(">node.example\\u{202e}moc:9735<"), "{html}");
+		assert!(!html.contains('\u{202e}'), "{html}");
+		// An honest card is shown as it is.
+		let html = node_card("\u{26a1} ACINQ \u{e9}", "ff9900");
+		assert!(html.contains(">\u{26a1} ACINQ \u{e9}<") && html.contains(">203.0.113.7:9735<"), "{html}");
 	}
 }

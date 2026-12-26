@@ -1,23 +1,45 @@
 package com.stablechannels.app.ui.settings
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.stablechannels.app.AppState
+import com.stablechannels.app.R
+import com.stablechannels.app.domain.ChannelSides
 import com.stablechannels.app.domain.balance.ChannelAllocation
+import com.stablechannels.app.domain.collateral.CollateralCoverage
+import com.stablechannels.app.domain.collateral.LspCollateralPolicy
+import com.stablechannels.app.domain.collateral.LspCollateralStatus
+import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.services.StabilityService
-import com.stablechannels.app.util.btcSpacedFormatted
+import com.stablechannels.app.services.StabilityService.StabilityAction
+import com.stablechannels.app.ui.collateral.*
+import com.stablechannels.app.ui.components.SectionCard
+import com.stablechannels.app.ui.components.rememberCopyFeedback
+import com.stablechannels.app.ui.theme.SystemColors
+import com.stablechannels.app.util.abbreviatedID
+
+private val PositionCardPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)
 
 @Composable
 fun StablePositionView(appState: AppState) {
@@ -31,6 +53,8 @@ fun StablePositionView(appState: AppState) {
         lightningSats = lightningSats,
         btcPrice = btcPrice,
         hasBackingSats = hasAuthoritativeBacking,
+        collateralStatus = rememberCollateralStatus(appState),
+        channelSides = rememberStableSides(appState),
     )
 }
 
@@ -40,160 +64,190 @@ internal fun StablePositionContent(
     lightningSats: Long,
     btcPrice: Double,
     hasBackingSats: Boolean = true,
+    collateralStatus: LspCollateralStatus? = null,
+    channelSides: ChannelSides? = null,
 ) {
-    val clipboardManager = LocalClipboardManager.current
-    var copiedCounterparty by remember { mutableStateOf(false) }
-
     val allocation =
-        remember(sc.expectedUSD.amount, lightningSats, btcPrice, sc.backingSats, hasBackingSats) {
-            ChannelAllocation.forChannel(
-                stableUSD = sc.expectedUSD.amount,
-                lightningBalanceSats = lightningSats,
-                btcPrice = btcPrice,
-                backingSats = sc.backingSats,
-                hasBackingSats = hasBackingSats,
-            )
-        }
-    val stabilityResult =
-        remember(sc, btcPrice) {
-            StabilityService.checkStabilityAction(sc, btcPrice)
-        }
+        ChannelAllocation.forChannel(
+            stableUSD = sc.expectedUSD.amount,
+            lightningBalanceSats = lightningSats,
+            btcPrice = btcPrice,
+            backingSats = sc.backingSats,
+            hasBackingSats = hasBackingSats,
+        )
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-        if (sc.expectedUSD.amount > 0) {
-            // Expected USD — prominent
-            SettingsDetailRow(
-                label = "Expected USD",
-                value = sc.expectedUSD.formatted,
-                valueColor = Color(0xFF10B981),
-                valueBold = true,
-            )
-            Spacer(Modifier.height(16.dp))
+        CoverageSection(
+            coverage = CollateralCoverage.of(collateralStatus, sc.expectedUSD.amount),
+            channelSides = channelSides,
+            price = LspCollateralPolicy.spotOrBookedPrice(btcPrice, sc.latestPrice),
+        )
+        Spacer(Modifier.height(24.dp))
+        PositionSection(sc, allocation, StabilityService.pegStatus(sc, btcPrice))
+    }
+}
 
-            // Backing Sats
-            SettingsDetailRow(
-                label = "Backing BTC",
-                value = "${allocation.stableSats.btcSpacedFormatted()} BTC",
-            )
-            Spacer(Modifier.height(16.dp))
-
-            // Native BTC
-            SettingsDetailRow(
-                label = "Native BTC",
-                value = "${allocation.nativeSats.btcSpacedFormatted()} BTC",
-                valueColor = Color(0xFFF59E0B),
-            )
-            Spacer(Modifier.height(16.dp))
-
-            // Stability Status — colored
-            val statusColor =
-                when (stabilityResult.action.value) {
-                    "STABLE" -> Color(0xFF10B981)
-                    "PAY" -> Color(0xFFF59E0B)
-                    "CHECK_ONLY" -> Color(0xFF3B82F6)
-                    "HIGH_RISK_NO_ACTION" -> Color(0xFFEF4444)
-                    else -> MaterialTheme.colorScheme.onSurface
-                }
-            SettingsDetailRow(
-                label = "Status",
-                value = stabilityResult.action.value,
-                valueColor = statusColor,
-                valueBold = true,
-            )
-            Spacer(Modifier.height(16.dp))
-
-            // Distance from Par — colored
-            if (stabilityResult.percentFromPar > 0) {
-                val parColor =
-                    if (stabilityResult.percentFromPar < 0.1) Color(0xFF10B981)
-                    else Color(0xFFF59E0B)
-                SettingsDetailRow(
-                    label = "Distance from Par",
-                    value = String.format("%.2f%%", stabilityResult.percentFromPar),
-                    valueColor = parColor,
+@Composable
+private fun CoverageSection(
+    coverage: CollateralCoverage,
+    channelSides: ChannelSides?,
+    price: Double,
+) {
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+    SectionTitle(stringResource(R.string.section_provider_coverage))
+    SectionCard(contentPadding = PositionCardPadding) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            CollateralRing(status = coverage.status, size = 96.dp, animatesIn = true)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    stringResource(coverage.headlineRes),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (coverage.status == null) null else FontWeight.Medium,
+                    color =
+                        if (coverage.status == null) secondary
+                        else MaterialTheme.colorScheme.onSurface,
                 )
-                Spacer(Modifier.height(16.dp))
-            }
-
-            // Counterparty — tap to copy
-            val cpk = sc.counterparty
-            if (cpk.isNotEmpty()) {
-                Surface(
-                    onClick = {
-                        clipboardManager.setText(AnnotatedString(cpk))
-                        copiedCounterparty = true
-                    },
-                    shape = MaterialTheme.shapes.medium,
-                    tonalElevation = 1.dp,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Counterparty",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = "${cpk.take(8)}...${cpk.takeLast(8)}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                        Text(
-                            text = if (copiedCounterparty) "Copied ✓" else "Tap to copy",
-                            style = MaterialTheme.typography.labelSmall,
-                            color =
-                                if (copiedCounterparty) Color(0xFF10B981)
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                coverage.status?.let {
+                    Text(
+                        it.coverageText(LocalContext.current),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = secondary,
+                        textAlign = TextAlign.Center,
+                    )
                 }
             }
-        } else {
-            Text(
-                text = "No stable position active",
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = "Trade BTC to USD to create a stable position.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            channelSides?.userShare?.let {
+                ChannelLiquidityBar(channelSides, it, price, Modifier.padding(top = 4.dp))
+            }
+        }
+    }
+    Text(
+        stringResource(coverage.footerRes),
+        style = MaterialTheme.typography.bodySmall,
+        color = secondary,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+    )
+}
+
+@Composable
+private fun PositionSection(
+    sc: StableChannel,
+    allocation: ChannelAllocation,
+    peg: StabilityService.StabilityCheckResult?,
+) {
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+    SectionTitle(stringResource(R.string.section_position))
+    SectionCard(contentPadding = PositionCardPadding) {
+        PositionRow(stringResource(R.string.label_stabilized)) {
+            Text(sc.expectedUSD.formatted, fontWeight = FontWeight.Medium)
+            if (allocation.stableSats > 0) {
+                Text(
+                    "\u00B7 ${Bitcoin(allocation.stableSats).formatted}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = secondary,
+                )
+            }
+        }
+        PositionRow(stringResource(R.string.label_native_btc)) {
+            Text(Bitcoin(allocation.nativeSats).formatted, color = secondary)
+        }
+        if (peg != null) {
+            PositionRow(stringResource(R.string.label_peg_status)) {
+                Box(Modifier.size(8.dp).background(pegColor(peg.action), CircleShape))
+                Text(
+                    peg.pegText(stringResource(peg.action.pegLabelRes)),
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+        if (sc.counterparty.isNotEmpty()) {
+            CopyableIdRow(stringResource(R.string.label_counterparty), sc.counterparty)
         }
     }
 }
 
 @Composable
-private fun SettingsDetailRow(
-    label: String,
-    value: String,
-    valueColor: Color = Color.Unspecified,
-    valueBold: Boolean = false,
-) {
+private fun pegColor(action: StabilityAction): Color =
+    when (action) {
+        StabilityAction.STABLE -> SystemColors.green
+        StabilityAction.PAY -> SystemColors.orange
+        StabilityAction.CHECK_ONLY -> MaterialTheme.colorScheme.onSurfaceVariant
+        StabilityAction.HIGH_RISK_NO_ACTION -> SystemColors.red
+    }
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 16.dp, bottom = 8.dp),
+    )
+}
+
+@Composable
+private fun PositionRow(label: String, value: @Composable RowScope.() -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurface,
+        Text(label)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            content = value,
         )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodyLarge,
-            color =
-                if (valueColor != Color.Unspecified) valueColor
-                else MaterialTheme.colorScheme.onSurface,
-            fontWeight = if (valueBold) FontWeight.SemiBold else FontWeight.Normal,
-        )
+    }
+}
+
+/** A label with a shortened id. Only the id and its copy icon copy it. */
+@Composable
+private fun CopyableIdRow(label: String, value: String) {
+    val haptics = LocalHapticFeedback.current
+    val feedback = rememberCopyFeedback(value)
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+
+    PositionRow(label) {
+        Row(
+            modifier =
+                Modifier.heightIn(min = 48.dp).clickable(
+                    onClickLabel = stringResource(R.string.button_copy)
+                ) {
+                    feedback.copy()
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (!feedback.copied) {
+                Text(
+                    value.abbreviatedID(),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = secondary,
+                )
+            }
+            Icon(
+                if (feedback.copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                contentDescription = null,
+                tint = secondary,
+                modifier = Modifier.size(14.dp),
+            )
+            if (feedback.copied) {
+                Text(
+                    stringResource(R.string.button_copied),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = secondary,
+                )
+            }
+        }
     }
 }

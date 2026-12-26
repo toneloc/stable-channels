@@ -147,13 +147,21 @@ fun SettingsSubViewScaffold(
     title: String,
     navController: NavHostController,
     content: @Composable () -> Unit,
+) = SettingsSubViewScaffold(title, onBack = { navController.popBackStack() }, content = content)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsSubViewScaffold(
+    title: String,
+    onBack: () -> Unit,
+    content: @Composable () -> Unit,
 ) {
     Scaffold(
         topBar = {
             CenterAlignedTopAppBar(
                 title = { Text(title) },
                 navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
+                    IconButton(onClick = onBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back",

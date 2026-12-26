@@ -629,7 +629,7 @@ pub(crate) enum DispatchOutcome {
     NotMarked,
     /// A write for this event failed: reconcile from LDK Server's records before the next event, keeping the stream.
     Reconcile,
-    /// LDK Server didn't answer a read this event needs: handle it again after a pause, keeping the stream.
+    /// LDK Server didn't answer a read this event needs, or a trade's decision couldn't be saved: handle it again after a pause, keeping the stream.
     Retry,
     /// The daemon is stopping: the handler did not start and the row is not marked, so the restart handles it.
     Stopping,
@@ -930,6 +930,7 @@ where
     // compatibility AppState timestamp is never used as a substitute for a failed database read.
     let Some(mut health) = health_from_a_new_gap(state).await else { return };
     let mut first = true;
+    let mut refund_recheck: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         // Nothing writes the inbox between subscriptions, so counting it first lets the reader start the moment the stream opens.
         let saved = count_saved(&inbox);
@@ -962,6 +963,13 @@ where
         let subscribed_at = tokio::time::Instant::now();
         let (mut reader, mut events, active) = start_reader(UntilStopped { source: stream, stop: stop.clone() }, Arc::clone(&inbox), saved, LIMITS);
         info!("[event_loop] subscribed");
+        // Failed refunds are asked about again after each reconnect, off the reconnect gate, one pass at a time; a stop ends its waits.
+        if refund_recheck.as_ref().is_none_or(|recheck| recheck.is_finished()) {
+            let (ldk_server, db, stop) = (Arc::clone(&state.ldk_server), Arc::clone(&state.db), state.shutdown.clone());
+            refund_recheck = Some(tokio::spawn(async move {
+                crate::backfill::recheck_failed_refunds_until_answered(ldk_server.as_ref(), db.as_ref(), MAX_RETRY_WAIT, &stop).await;
+            }));
+        }
         let node_info = ldk.get_node_info(ldk_server_client::ldk_server_grpc::api::GetNodeInfoRequest {}).await;
         if let Ok(info) = &node_info {
             state.funding_outpoints.remember_lsp_node_id(&info.node_id);
@@ -1131,7 +1139,7 @@ async fn serve(
 /// Longest an event waits for LDK Server: as long as a wallet waits for a trade's result.
 const MAX_EVENT_RETRY: Duration = Duration::from_secs(stable_channels::constants::TRADE_RESULT_TIMEOUT_SECS);
 
-/// Handle one saved event, received at `received_ms`, trying again while LDK Server doesn't answer for it; its row is marked started only while its handler can change something. False when a stop left it unhandled and unmarked; a handler that started always runs to its end.
+/// Handle one saved event, received at `received_ms`, trying again while LDK Server doesn't answer for it or a trade's decision can't be saved; its row is marked started only while its handler can change something. False when a stop left it unhandled and unmarked; a handler that started always runs to its end.
 #[allow(clippy::too_many_arguments)]
 async fn handle(
     id: i64,
@@ -1374,6 +1382,36 @@ fn allow_channel_record(mgr: &mut StableChannelManager, peer: Option<&str>) -> b
     mgr.record_limits.allow(peer.unwrap_or_default(), crate::record_limits::RecordKind::NeverUsable, crate::revenue::now_secs())
 }
 
+/// A refund's attempts share one id, so its failure event may describe an attempt a resend replaced: the row is marked only when LDK, asked while no refund is being sent under that id, holds it failed or not at all. Never waits for a refund, since the caller holds the manager lock.
+async fn mark_refund_failed_if_ldk_agrees(
+    db: &stable_channels::db::Database,
+    ldk: &dyn LdkServerCalls,
+    payment_id: &str,
+) -> Result<(), (&'static str, rusqlite::Error)> {
+    if !db.refund_settlement_pending(payment_id).map_err(|error| ("refund_settlement_pending", error))? {
+        return Ok(());
+    }
+    let lock = db.refund_outcome(payment_id);
+    let Ok(_refunds) = lock.try_lock() else {
+        warn!("[event_loop] a refund is being sent under {}, so its failure is left pending for the backfill to settle", payment_id);
+        return Ok(());
+    };
+    let request = ldk_server_client::ldk_server_grpc::api::GetPaymentDetailsRequest { payment_id: payment_id.to_owned() };
+    let status = match ldk.get_payment_details(request).await {
+        Ok(response) => crate::revenue::sent_refund(response.payment).map(|payment| payment.status),
+        Err(error) => {
+            // Left pending: the next reconnect's backfill asks again.
+            warn!("[event_loop] couldn't ask LDK Server whether failed refund {} has a resend in flight: {}", payment_id, error);
+            return Ok(());
+        },
+    };
+    let failed = ldk_server_client::ldk_server_grpc::types::PaymentStatus::Failed as i32;
+    if status.is_none_or(|status| status == failed) {
+        db.mark_refund_payment_failed(payment_id).map_err(|error| ("mark_refund_payment_failed", error))?;
+    }
+    Ok(())
+}
+
 /// Run one event's handler; `received_ms`, when known, is when the inbox received it, and dates a forward so it pairs with LDK Server's record of it.
 pub(crate) async fn dispatch_event(
     event: Option<EventVariant>,
@@ -1576,6 +1614,16 @@ pub(crate) async fn dispatch_event(
                             "error": error.to_string(),
                         }),
                     );
+                    return DispatchOutcome::Reconcile;
+                }
+                // Only a refund row: a top-up an older daemon booked when it sent it is consumed by its rollback below.
+                if let Err((op, error)) = mark_refund_failed_if_ldk_agrees(db, ldk, payment_id).await {
+                    let detail = serde_json::json!({ "op": op, "payment_id": payment_id, "error": error.to_string() });
+                    if op == "refund_settlement_pending" {
+                        stable_channels::audit::audit_event("DB_READ_FAILED", detail);
+                    } else {
+                        stable_channels::audit::audit_event("DB_WRITE_FAILED", detail);
+                    }
                     return DispatchOutcome::Reconcile;
                 }
                 if let Err(error) = db.mark_trade_response_failed(
@@ -3651,6 +3699,77 @@ mod tests {
         assert!(db.trade_decision_by_payment(&payment_id).unwrap().is_none());
     }
 
+    /// The failed saves of a trade's rejection among the captured records.
+    fn failed_rejection_saves(rows: &[(String, serde_json::Value)]) -> usize {
+        rows.iter().filter(|(name, data)| name == "DB_WRITE_FAILED" && data["op"] == "persist_trade_rejection").count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trade_request_whose_decision_cannot_be_saved_keeps_its_row_until_it_is_saved() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let (ldk, request, fee) = crate::stable_manager::tests::trade_request(&mut *manager.lock().await);
+        let refusing = crate::stable_manager::tests::refuse_trade_decisions(&*manager.lock().await);
+        let payment_id = "851f49b012ed7525a05760752e6fcb4dc4cdfcfdb18026f481237e475fe61a66";
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        let inbox = Arc::new(Inbox::in_memory());
+        let id = save_only(&inbox, &paid_request(payment_id, &request, fee));
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let asks = Arc::new(AtomicUsize::new(0));
+        let (_reader, mut events, active) = buffer_events_with_health(CountingSource(receiver, Arc::clone(&asks)), Arc::clone(&inbox), LIMITS);
+        stable_channels::audit::enable_test_capture();
+        let started = tokio::time::Instant::now();
+        // The database takes writes again after 10 s; tries run at 0, 1, 3, 7 and 15 s.
+        let recover = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let row = inbox.oldest().unwrap().expect("the row is kept while the save fails");
+            assert_eq!((row.id, row.started), (id, false), "and unmarked between tries, so a crash replays it");
+            assert!(db.trade_decision_by_payment(payment_id).unwrap().is_none());
+            assert!(manager.try_lock().is_ok(), "the lock is free between tries, so the stability tick still runs");
+            crate::stable_manager::tests::accept_trade_decisions(&refusing);
+        };
+        let (handled, ()) = tokio::join!(serve_until_handled(&mut events, &active, &asks, 0, sender, &manager, &db, &ldk, &mut health), recover);
+        let waited = handled - started;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(waited >= Duration::from_secs(15) && waited < Duration::from_secs(16), "{waited:?}");
+        assert_eq!(failed_rejection_saves(&rows), 4, "each failed save is recorded");
+        assert!(!rows.iter().any(|(name, _)| name == "EVENT_RETRY_ABANDONED"), "{rows:?}");
+        assert_eq!(inbox.oldest().unwrap(), None, "the row is deleted once the decision is saved");
+        let saved: i64 = refusing.query_row("SELECT COUNT(*) FROM trade_decisions WHERE inbound_payment_id = ?1", [payment_id], |row| row.get(0)).unwrap();
+        assert_eq!(saved, 1, "decided once");
+        StableChannelManager::retry_pending_trade_responses(&db, &ldk).await;
+        assert_eq!(trade_responses(&ldk), 1, "and answered once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trade_request_whose_decision_can_never_be_saved_is_given_up_after_fifteen_minutes() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (manager, db) = serving_fixture();
+        let (ldk, request, fee) = crate::stable_manager::tests::trade_request(&mut *manager.lock().await);
+        let _refusing = crate::stable_manager::tests::refuse_trade_decisions(&*manager.lock().await);
+        let payment_id = "a110d9cce38cfe3411f2c9c51d2c36e15f47c298def47dda794252304dfa6edc";
+        let mut health = StreamHealth::new(db.begin_event_stream_gap(1_000).unwrap());
+        stable_channels::audit::enable_test_capture();
+        let envelope = paid_request(payment_id, &request, fee);
+        let inbox = Arc::new(Inbox::in_memory());
+        let id = save_only(&inbox, &envelope);
+        let started = tokio::time::Instant::now();
+        let moved_on = tokio::time::timeout(Duration::from_secs(3_600), handle(id, None, envelope, &inbox, &manager, &db, &ldk, &mut health, never_stops()))
+            .await
+            .expect("handling gives up");
+        let waited = tokio::time::Instant::now() - started;
+        let rows = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+        assert!(moved_on, "the loop moves on to the next row");
+        assert!(waited >= MAX_EVENT_RETRY && waited < MAX_EVENT_RETRY + MAX_RETRY_WAIT, "{waited:?}");
+        let abandoned: Vec<_> = rows.iter().filter(|(name, _)| name == "EVENT_RETRY_ABANDONED").collect();
+        assert_eq!(abandoned.len(), 1);
+        assert_eq!(abandoned[0].1["payment_id"], payment_id);
+        assert!(failed_rejection_saves(&rows) > 1, "each failed save before it is recorded");
+        assert!(db.trade_decision_by_payment(payment_id).unwrap().is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn unsafe_settlement_outcomes_are_retried_in_place_backing_off_to_a_minute() {
         let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -4810,6 +4929,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_event_dispatched_after_the_stop_does_not_wait_for_the_lock() {
+        let _guard = crate::stable_manager::tests::AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (manager, db) = serving_fixture();
         let ldk = crate::stable_manager::tests::FakeLdkServer::new(vec![]);
         let stop = Shutdown::default();

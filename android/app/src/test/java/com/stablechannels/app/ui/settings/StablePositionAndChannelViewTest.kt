@@ -58,8 +58,9 @@ class StablePositionAndChannelViewTest {
 
         // Clamped backing is shown in both StablePositionContent and BalanceBar instead of raw
         // 150,000 sats.
-        compose.onNodeWithText("Backing BTC").assertIsDisplayed()
-        compose.onAllNodesWithText("${149_056L.btcSpacedFormatted()} BTC").assertCountEquals(2)
+        compose.onNodeWithText("Stabilized").assertIsDisplayed()
+        compose.onNodeWithText("\u00B7 ${149_056L.btcSpacedFormatted()} BTC").assertExists()
+        compose.onNodeWithText("${149_056L.btcSpacedFormatted()} BTC").assertExists()
         compose.onAllNodesWithText("${0L.btcSpacedFormatted()} BTC").assertCountEquals(2)
         compose.onAllNodesWithText("${150_000L.btcSpacedFormatted()} BTC").assertCountEquals(0)
     }
@@ -82,7 +83,8 @@ class StablePositionAndChannelViewTest {
             )
         }
 
-        compose.onNodeWithText("${0L.btcSpacedFormatted()} BTC").assertIsDisplayed()
+        // Zero backing shows no BTC beside the stabilized dollars; all of it is native.
+        compose.onNodeWithText("\u00B7 ${0L.btcSpacedFormatted()} BTC").assertDoesNotExist()
         compose.onNodeWithText("${149_056L.btcSpacedFormatted()} BTC").assertIsDisplayed()
     }
 

@@ -350,6 +350,103 @@ class SpliceDatabaseServiceTest {
         service.close()
     }
 
+    @Test
+    fun discardPendingSpliceStartRemovesUnstartedSpliceAndOperation() {
+        val service = DatabaseService(context)
+        val outId =
+            service.recordPendingSplice(
+                paymentType = "splice_out",
+                amountMsat = 50_000_000,
+                amountUSD = 50.0,
+                btcPrice = 100_000.0,
+                userChannelId = "7",
+                channelId = "channel-1",
+                address = "bc1qtest",
+            )
+        val inId =
+            service.recordPendingSplice(
+                paymentType = "splice_in",
+                amountMsat = 25_000_000,
+                amountUSD = 25.0,
+                btcPrice = 100_000.0,
+                userChannelId = "7",
+                channelId = "channel-1",
+            )
+
+        assertTrue(service.discardPendingSpliceStart(outId))
+        assertEquals(listOf(inId), service.getRecentPayments(100).map { it.id })
+        assertTrue(service.discardPendingSpliceStart(inId))
+        assertTrue(service.getRecentPayments(100).isEmpty())
+        service.readableDatabase.rawQuery("SELECT COUNT(*) FROM splice_operations", null).use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals(0, c.getInt(0))
+        }
+        assertFalse(service.discardPendingSpliceStart(outId))
+        assertFalse(service.discardPendingSpliceStart(null))
+        service.close()
+    }
+
+    @Test
+    fun discardPendingSpliceStartKeepsNegotiatedEventClaimedOrLspHeldRows() {
+        val service = DatabaseService(context)
+        val now = 2_000_000L
+
+        val negotiatedId =
+            service.recordPendingSplice(
+                paymentType = "splice_out",
+                amountMsat = 10_000,
+                amountUSD = null,
+                btcPrice = null,
+                userChannelId = "7",
+                channelId = "channel-1",
+                address = "bc1qnegotiated",
+            )
+        assertEquals(negotiatedId, service.assignPendingSpliceTxid("tx-negotiated", negotiatedId))
+        assertFalse(service.discardPendingSpliceStart(negotiatedId, now))
+        assertEquals("pending", payment(service, negotiatedId).status)
+
+        val eventClaimedId =
+            service.recordPendingSplice(
+                paymentType = "splice_out",
+                amountMsat = 10_000,
+                amountUSD = null,
+                btcPrice = null,
+                userChannelId = "7",
+                channelId = "channel-1",
+                address = "bc1qclaimed",
+            )
+        service.writableDatabase.execSQL(
+            "INSERT INTO splice_events (event_key, event_type, user_channel_id, channel_id, payment_row_id) VALUES (?, ?, ?, ?, ?)",
+            arrayOf<Any>(
+                "negotiated:7:channel-1:tx",
+                "negotiated",
+                "7",
+                "channel-1",
+                eventClaimedId,
+            ),
+        )
+        assertFalse(service.discardPendingSpliceStart(eventClaimedId, now))
+        assertEquals("pending", payment(service, eventClaimedId).status)
+
+        val lspHeldId =
+            service.recordPendingSplice(
+                paymentType = "splice_out",
+                amountMsat = 10_000,
+                amountUSD = null,
+                btcPrice = null,
+                userChannelId = "7",
+                channelId = "channel-1",
+                address = "bc1qlspheld",
+            )
+        service.writableDatabase.execSQL(
+            "INSERT INTO lsp_splices (txid, user_channel_id, channel_id, status, created_at, move_row_id) VALUES (?, ?, ?, 'negotiated', ?, ?)",
+            arrayOf<Any>("tx-lsp", "7", "channel-1", now - 60, lspHeldId),
+        )
+        assertFalse(service.discardPendingSpliceStart(lspHeldId, now))
+        assertEquals("pending", payment(service, lspHeldId).status)
+        service.close()
+    }
+
     // These model the exact race both reviewers flagged for the AppState generation guard: an
     // old splice's stale failure/confirmation handler captures its row id before an async check,
     // a genuinely new splice starts and creates its own row in the meantime, and only then does

@@ -101,6 +101,7 @@ When the user sends a Lightning payment to an external destination:
 - If covered by `native_sats` → native decreases, stable position unchanged
 - If it overflows into backing → `expected_usd` is reduced proportionally, `backing_sats` recalculated, cooldown set
 - The LSP's forwarded-payment handler detects the overflow and sends a `SYNC_V1` message to update the user's `expected_usd`
+- When a payment settles or a splice locks, the charge goes by the live balance at that moment, which leaves out any other payment of the user's still pending. If a pending payment could have made the cut smaller, or the node's figures are missing or do not add up, the cut still stands at once and waits for an operator's review, who can give it back
 - **Balance backstop:** if the LSP sees the user's live balance below backing without a matching forward event (e.g. a missed `PaymentForwarded`), it waits a tick to rule out unresolved payments, then deducts the shortfall and sends a SYNC
 
 When the user receives a Lightning payment from an external sender:
