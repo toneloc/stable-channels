@@ -44,6 +44,16 @@ class PriceDatabaseServiceTest {
     }
 
     @Test
+    fun testBackfillDropsTimestampsThatWouldOverflowTheWindow() {
+        val valid = 1_700_000_000L
+        assertEquals(
+            1,
+            service.backfillHourlyPrices(listOf(Long.MAX_VALUE to 50000.0, valid to 51000.0)),
+        )
+        assertEquals(valid, service.getLatestPriceHistoryTimestamp())
+    }
+
+    @Test
     fun testGetLatestPriceHistoryTimestamp() {
         assertNull(service.getLatestPriceHistoryTimestamp())
 
