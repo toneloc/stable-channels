@@ -27,7 +27,7 @@ fun BalanceBarLabels(
     stableColor: Color,
     nativeColor: Color,
     modifier: Modifier = Modifier,
-    stableSats: Long,
+    stableSats: Long?,
     leadingBadge: @Composable () -> Unit = {},
 ) =
     Box(modifier = modifier.fillMaxWidth()) {
@@ -55,7 +55,11 @@ fun BalanceBarLabels(
                     )
                 }
                 Text(
-                    if (showBtcFormat) Bitcoin(stableSats).formatted else stableUSD.usdFormatted(),
+                    when {
+                        !showBtcFormat -> stableUSD.usdFormatted()
+                        stableSats != null -> Bitcoin(stableSats).formatted
+                        else -> "..."
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color =
                         if (btcPrice > 0 && !isEmpty) MaterialTheme.colorScheme.onSurface
@@ -83,8 +87,11 @@ fun BalanceBarLabels(
                     )
                 }
                 Text(
-                    if (showBtcFormat) Bitcoin(nativeSats).formatted
-                    else if (btcPrice > 0) nativeUSD.usdFormatted() else "...",
+                    when {
+                        showBtcFormat && stableSats != null -> Bitcoin(nativeSats).formatted
+                        btcPrice > 0 -> nativeUSD.usdFormatted()
+                        else -> "..."
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color =
                         if (btcPrice > 0 && !isEmpty) MaterialTheme.colorScheme.onSurface

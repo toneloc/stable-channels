@@ -3135,36 +3135,32 @@ class AppState(private val context: Context) : ViewModel() {
         paymentHash: String,
         feePaidMsat: Long?,
     ) {
-        val currentPending = _pendingTradePayments.value
         if (paymentId != null) {
             val db = databaseService
-            var pending = currentPending[paymentId]
-            var recognizedTrade = pending != null
+            var pending = _pendingTradePayments.value[paymentId]
             if (db != null) {
                 val marked =
-                    try {
-                        if (pending != null) {
-                            db.markKnownTradeFeePaid(pending.tradeDbId, paymentId)
-                        } else {
-                            db.markTradeFeePaid(paymentId)
-                        }
-                    } catch (_: Exception) {
-                        false
+                    if (pending != null) {
+                        db.markKnownTradeFeePaid(pending.tradeDbId, paymentId)
+                    } else {
+                        db.markTradeFeePaid(paymentId)
                     }
-                recognizedTrade = recognizedTrade || marked
+                if (!marked && (pending != null || db.tradePaymentExists(paymentId))) {
+                    // An already paid fee or a resolved order. A background result may have
+                    // reached SQLite while the sheet still has the trade pending.
+                    db.terminalTradeOutcome(paymentId)?.let { outcome ->
+                        _pendingTradePayments.update { it - paymentId }
+                        _tradeOutcomes.update { it + (paymentId to outcome) }
+                    }
+                    return
+                }
                 if (marked && pending == null) {
-                    // The row was saved with this fee id but the send never returned (the app
-                    // stopped), so it is not in the in-memory map yet.
-                    pending =
-                        try {
-                            db.unresolvedTradePayments()[paymentId]
-                        } catch (_: Exception) {
-                            null
-                        }
+                    // The fee event can beat the send's return to the UI.
+                    pending = db.unresolvedTradePayments()[paymentId] ?: return
                 }
 
                 var eventAmountMsat: Long? = null
-                if (!recognizedTrade) {
+                if (pending == null) {
                     val details =
                         try {
                             nodeService.node?.payment(paymentId)
@@ -3185,19 +3181,10 @@ class AppState(private val context: Context) : ViewModel() {
                             } catch (_: Exception) {
                                 null
                             }
-                        recognizedTrade = pending != null
                     }
                 }
-                if (!recognizedTrade) {
-                    recognizedTrade =
-                        try {
-                            db.tradePaymentExists(paymentId)
-                        } catch (_: Exception) {
-                            false
-                        }
-                }
                 if (
-                    !recognizedTrade &&
+                    pending == null &&
                         eventAmountMsat == null &&
                         try {
                             db.hasUnattachedPreparedTrade()
@@ -3210,18 +3197,21 @@ class AppState(private val context: Context) : ViewModel() {
                     return
                 }
             }
-            if (recognizedTrade) {
-                if (pending != null) {
-                    _pendingTradePayments.value =
-                        currentPending + (paymentId to pending.copy(status = "fee_paid"))
-                }
-                val verb = if (pending?.action == "buy") "Buy" else "Sell"
-                _statusMessage.value = "$verb fee paid; awaiting signed result"
+            if (pending != null) {
+                val paid = pending.copy(status = "fee_paid")
+                _pendingTradePayments.update { it + (paymentId to paid) }
+                val verb =
+                    when (paid.action) {
+                        "buy" -> "Buy"
+                        "sell" -> "Sell"
+                        else -> return
+                    }
+                setStatus("$verb fee paid; awaiting signed result")
                 AuditService.log(
                     "TRADE_FEE_PAID",
                     mapOf(
                         "payment_id" to paymentId,
-                        "action" to (pending?.action ?: "unknown"),
+                        "action" to paid.action,
                         "fee_paid_msat" to (feePaidMsat ?: 0L),
                     ),
                 )

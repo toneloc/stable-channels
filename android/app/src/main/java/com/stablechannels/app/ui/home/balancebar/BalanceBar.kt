@@ -40,6 +40,7 @@ fun BalanceBar(
     showBtcFormat: Boolean = false,
     modifier: Modifier = Modifier,
     stableSats: Long,
+    hasBackingSats: Boolean = true,
     labelsBadge: @Composable () -> Unit = {},
     onDragStarted: (() -> Unit)? = null,
     onTradeRequest: ((TradeRequest) -> Unit)? = null,
@@ -49,10 +50,18 @@ fun BalanceBar(
     val totalUSD = stableUSD + nativeUSD
     val isEmpty = BalanceBarDefaults.isChannelEmpty(totalSats = totalSats, stableUSD = stableUSD)
 
-    val canonicalFraction =
-        if (totalUSD > 0.0) (stableUSD / totalUSD).coerceIn(0.0, 1.0).toFloat() else 0.5f
-
     val isPriceReady = btcPrice > 0.0
+    // Without a quote the USD value of native BTC is unknown. Use the recorded sat split
+    // for display only. Older launch caches can lack the backing amount altogether.
+    val splitUnknown = !isPriceReady && !isEmpty && (!hasBackingSats || totalSats <= 0L)
+    val canonicalFraction =
+        when {
+            isEmpty || splitUnknown -> 0.5f
+            !isPriceReady -> stableSats.coerceIn(0L, totalSats).toFloat() / totalSats
+            totalUSD > 0.0 -> (stableUSD / totalUSD).coerceIn(0.0, 1.0).toFloat()
+            else -> 0.5f
+        }
+
     val interactive =
         isOnline &&
             ((isEmpty && onEmptyInteraction != null) ||
@@ -109,8 +118,8 @@ fun BalanceBar(
         }
     }
 
-    LaunchedEffect(isOnline) {
-        if (!isOnline && state.isDragging) {
+    LaunchedEffect(interactive) {
+        if (!interactive && state.isDragging) {
             state.onDragCancel(rebase = reduceMotion)
         }
     }
@@ -245,7 +254,7 @@ fun BalanceBar(
                 )
 
                 BalanceBarTrack(
-                    fraction = activeFraction,
+                    fraction = activeFraction.takeUnless { splitUnknown },
                     thumbXPx = thumbXPx,
                     barWidthPx = barWidthPx,
                     barHeight = barHeight,
@@ -255,7 +264,7 @@ fun BalanceBar(
                     nativeColor = nativeColor,
                 )
 
-                if ((interactive || !isOnline) && barWidthPx > 0) {
+                if (!splitUnknown && (interactive || !isOnline) && barWidthPx > 0) {
                     val thumbOffsetDp = with(density) { thumbXPx.toDp() } - thumbDiameter / 2
                     val currentScale =
                         when {
@@ -283,7 +292,7 @@ fun BalanceBar(
             isEmpty = isEmpty,
             stableColor = stableColor,
             nativeColor = nativeColor,
-            stableSats = stableSats,
+            stableSats = stableSats.takeUnless { splitUnknown },
             leadingBadge = labelsBadge,
         )
     }

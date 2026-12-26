@@ -291,6 +291,7 @@ fun HomeScreen(
                 showBtcFormat = showBTC,
                 modifier = Modifier.padding(horizontal = 18.dp),
                 stableSats = allocation.stableSats,
+                hasBackingSats = hasAuthoritativeBacking,
                 labelsBadge = { HomeCollateralBadge(appState) },
                 onDragStarted = { appState.ensureLSPConnected() },
                 onTradeRequest =
