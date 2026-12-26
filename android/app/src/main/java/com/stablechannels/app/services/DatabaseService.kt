@@ -13,9 +13,12 @@ import com.stablechannels.app.util.HistoricalPrices
 import java.io.File
 
 data class PaymentPersistenceResult(
-    val isNewPayment: Boolean,
+    val insertedRowId: Long?,
     val backingSats: Long?,
-)
+) {
+    val isNewPayment: Boolean
+        get() = insertedRowId != null
+}
 
 enum class TradeControlApplyStatus {
     APPLIED,
@@ -2014,7 +2017,7 @@ class DatabaseService(context: Context) :
 
     /**
      * Insert a payment and atomically update channel backing sats in one SQLite transaction.
-     * Returns whether the payment was new and the authoritative backing value, when applicable.
+     * Returns the inserted row ID (null for replays) and the authoritative backing when applicable.
      */
     fun recordPaymentAndMaybeUpdateBacking(
         paymentId: String?,
@@ -2052,7 +2055,7 @@ class DatabaseService(context: Context) :
                             null
                         }
                     db.execSQL("ROLLBACK")
-                    return PaymentPersistenceResult(false, backing)
+                    return PaymentPersistenceResult(null, backing)
                 }
             }
             // Replay guard: an already-applied settlement id never credits backing again.
@@ -2076,7 +2079,7 @@ class DatabaseService(context: Context) :
                             null
                         }
                     db.execSQL("ROLLBACK")
-                    return PaymentPersistenceResult(false, backing)
+                    return PaymentPersistenceResult(null, backing)
                 }
             }
             val cv =
@@ -2164,7 +2167,7 @@ class DatabaseService(context: Context) :
                 resultingBacking = newBacking
             }
             db.execSQL("COMMIT")
-            return PaymentPersistenceResult(true, resultingBacking)
+            return PaymentPersistenceResult(rowId, resultingBacking)
         } catch (e: Exception) {
             try {
                 db.execSQL("ROLLBACK")
@@ -3365,7 +3368,7 @@ class DatabaseService(context: Context) :
         return getPaymentByRowId(rowId)
     }
 
-    private fun getPaymentByRowId(rowId: Long): PaymentRecord? =
+    fun getPaymentByRowId(rowId: Long): PaymentRecord? =
         readableDatabase
             .rawQuery(
                 "SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, counterparty, status, created_at, fee_msat, txid, address, confirmations FROM payments WHERE id = ?",
