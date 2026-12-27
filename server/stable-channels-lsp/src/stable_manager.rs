@@ -2350,7 +2350,9 @@ impl StableChannelManager {
             let give_back = self.give_back_now(&cut, &channel, node, btc_price);
             let (give_back_sats, give_back_usd) = give_back.as_ref().map_or((0, 0.0), |give_back| (give_back.sats, give_back.usd));
             let splice_waits = cut.doubt.as_deref() == Some(stable_channels::db::SPLICE_NOT_LOCKED)
-                && node.channel(channel.uid).zip(node.in_flight.as_ref().and_then(Option::as_ref)).is_some_and(|(c, report)| cut.channel_value_sats == Some(c.channel_value_sats) && report.splice_out_waits(c));
+                && node.channel(channel.uid).zip(node.in_flight.as_ref().and_then(Option::as_ref)).is_some_and(|(c, report)| cut.channel_value_sats == Some(c.channel_value_sats) && report.splice_out_waits(c))
+                // A splice booked since is the one the cut was made beside, so what waits now is another.
+                && !self.db.spliced_since_cut(channel.uid, &cut, None).map_err(|e| format!("DB read failed: {}", e))?;
             open.push(OpenCutNow { cut, give_back_sats, give_back_usd, give_back_refusal: give_back.err(), blocked: None, splice_waits });
         }
         Ok(open)
@@ -5591,7 +5593,7 @@ impl StableChannelManager {
         }
     }
 
-    /// Confirms the balance-check cuts that a locked splice-out of the user's took: made while it waited to lock on the channel of `value_before` sats, no more than it in all, and with under a cent of the user's sats outside the stable part, so none of them came back. An operator reviews every other cut.
+    /// Confirms the balance-check cuts that a locked splice-out of the user's took: made while it waited to lock on the channel of `value_before` sats, with no other splice booked since, no more than it in all, and with under a cent of the user's sats outside the stable part, so none of them came back. An operator reviews every other cut.
     fn confirm_cuts_of_splice_out(&self, uid: u128, c: &Channel, value_before: u64, spliced_sats: u64, funding: &str) {
         let Some(sc) = self.stable_channels.iter().find(|sc| sc.user_channel_id == uid) else { return };
         let outside_sats = channel_peer_balances(c).1.saturating_sub(sc.backing_sats);
@@ -5610,6 +5612,12 @@ impl StableChannelManager {
         };
         for cut in cuts.iter().rev().filter(beside_it) {
             let Some(rest) = left_sats.checked_sub(cut.sats_deducted) else { continue };
+            match self.db.spliced_since_cut(uid, cut, Some(funding)) {
+                Ok(false) => {}
+                // Its own splice-out locked before this one and did not confirm it, so it is the operator's.
+                Ok(true) => continue,
+                Err(e) => return failed(e),
+            }
             let row = match self.db.load_channel_any_notation(&cut.user_channel_id) {
                 Ok(Some(row)) => row,
                 Ok(None) => return,
@@ -25925,6 +25933,48 @@ pub(crate) mod tests {
             assert_eq!(rig.chan(UID_A).user_sats(), rig.saved(UID_A).1, "nothing is left outside the stable part");
             assert_eq!(rig.cuts(), cuts);
             assert!(rig.details("STABLE_CUT_REVIEWED").is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_cut_left_to_the_operator_stays_open_once_the_channel_is_back_at_the_value_it_was_made_at() {
+            let _guard = guard();
+            for (case, user_sats, lsp_sats) in [("the user's splice-in", 200_000, 0), ("the LSP's splice-in", 0, 200_000), ("splices before the books started", 200_000, 0)] {
+                let mut rig = rig_with_books().await;
+                rig.negotiate_splice(UID_A, -200_000, 0);
+                rig.ticks(2).await;
+                // Sats came in before the lock, so an operator has to look at the cut.
+                *rig.fake.forwarding_stats.lock().unwrap() = vec![books_pass::totals(CHAN_A, 0, 0, 140_000_000, 1)];
+                rig.receive(UID_A, 140_000).await;
+                if case == "splices before the books started" {
+                    rig.conn.execute_batch("DELETE FROM booked_balances").unwrap();
+                }
+                rig.splice_locks(UID_A, "splice-out:0".to_owned()).await;
+                let stale = rig.cuts();
+                assert_eq!(stale.iter().map(|cut| (cut.sats_deducted, cut.channel_value_sats)).collect::<Vec<_>>(), [(98_000, Some(2_000_000))], "{case}");
+                rig.negotiate_splice(UID_A, user_sats, lsp_sats);
+                rig.splice_locks(UID_A, "splice-in:0".to_owned()).await;
+                if case == "splices before the books started" {
+                    // Later than the cut by the clock too, which counts in milliseconds.
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    let user_msat = rig.chan(UID_A).user_sats() * 1000;
+                    let cursor = stable_channels::db::ForwardCursor { received_msat: 140_000_000, received_count: 1, ..Default::default() };
+                    assert!(rig.mgr.db.anchor_booked_balance(UID_A, CHAN_A, user_msat, 2_000_000, cursor, serde_json::json!({})).unwrap());
+                }
+                rig.ticks(2).await;
+                assert_eq!(rig.mgr.db.booked_balance(UID_A).unwrap().expect("the books are on").channel_value_sats, 2_000_000, "{case}");
+                assert_eq!(rig.cuts(), stale, "{case}");
+                // The next splice-out has room for both that cut and its own.
+                let spare = rig.chan(UID_A).user_sats() - rig.saved(UID_A).1;
+                assert!(spare > 98_000, "{case}");
+                rig.negotiate_splice(UID_A, -(spare as i64) - 300_000, 0);
+                rig.ticks(2).await;
+                assert_eq!(rig.listed_cuts().await.iter().map(|entry| entry.splice_waits).collect::<Vec<_>>(), [false, true], "{case}: only its own cut waits for it");
+                rig.splice_locks(UID_A, "splice-out:1".to_owned()).await;
+                let booked = rig.details("BOOKED_BALANCE_CHANGED").pop().unwrap();
+                assert_eq!((&booked["made_by"], &booked["value_before"]), (&"user".into(), &2_000_000.into()), "{case}");
+                assert_eq!(rig.cuts(), stale, "{case}: its own cut is confirmed, and the older one is still the operator's");
+                assert_eq!(rig.details("STABLE_CUT_REVIEWED").len(), 1, "{case}");
+            }
         }
 
         #[tokio::test]

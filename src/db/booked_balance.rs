@@ -515,6 +515,13 @@ const PAY_BACKS_UNBOOKED_SQL: &str = "SELECT s.amount_msat,
     WHERE s.state = 'pending' AND lower(s.channel_id) = lower(?1)
     LIMIT ?5";
 
+/// The range of a channel's splice keys, its end excluded: ';' sorts right after ':', so it holds exactly them and is read off the key's index.
+fn splice_keys(uid: &str) -> (String, String) {
+    let from = key_prefix(uid, BookReason::Splice);
+    let to = format!("{};", from.trim_end_matches(':'));
+    (from, to)
+}
+
 /// Whether a note made at `made_at` (unix seconds) is no older than the channel's open books and every splice booked on them.
 pub(crate) fn noted_since_books(conn: &Connection, uid: &str, made_at: i64) -> SqliteResult<bool> {
     if !table_exists(conn)? {
@@ -530,9 +537,7 @@ pub(crate) fn noted_since_books(conn: &Connection, uid: &str, made_at: i64) -> S
     let Some(anchored_at_ms) = anchored_at_ms else {
         return Ok(false);
     };
-    // ';' sorts right after ':', so the range holds exactly the splice keys and is read off the key's index.
-    let from = key_prefix(uid, BookReason::Splice);
-    let to = format!("{};", from.trim_end_matches(':'));
+    let (from, to) = splice_keys(uid);
     let last_splice_ms: Option<i64> = conn.query_row(
         "SELECT MAX(occurred_at_ms) FROM ledger_events WHERE dedup_key >= ?1 AND dedup_key < ?2 AND event_type = ?3",
         params![from, to, BOOKED_EVENT],
@@ -874,6 +879,22 @@ impl Database {
             msat = msat.saturating_add(u64::try_from(amount_msat).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, amount_msat))?);
         }
         Ok(Some((count, msat)))
+    }
+
+    /// Whether the books of `uid` took a splice other than the one booked under `but`, or started, after this cut was made: the channel is then on another funding than the one the cut was made on, even at the same value.
+    pub fn spliced_since_cut(&self, uid: u128, cut: &super::OpenStableCut, but: Option<&str>) -> SqliteResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        if !table_exists(&conn)? {
+            return Ok(false);
+        }
+        let (from, to) = splice_keys(&uid.to_string());
+        let but = but.map(|evidence| format!("{from}{evidence}"));
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ledger_events WHERE dedup_key >= ?1 AND dedup_key < ?2 AND dedup_key IS NOT ?3 AND event_type = ?4 AND id > ?5)
+                 OR EXISTS(SELECT 1 FROM booked_balances WHERE user_channel_id = ?6 AND anchored_at_ms > ?7)",
+            params![from, to, but, BOOKED_EVENT, cut.id, uid.to_string(), cut.occurred_at_ms],
+            |row| row.get(0),
+        )
     }
 
     /// Books every change in one transaction, so either all of them land or none does; their outcomes in order.
@@ -1766,6 +1787,43 @@ mod tests {
         assert!(db.restart_booked_balance(UID, 50_000_000, 30_000_000, &fresh(30_000_000), serde_json::json!({})).unwrap());
         assert!(noted(&db, now_secs - 30), "a note made since the anchor is still weighed against the books started again");
         assert!(!noted(&db, now_secs - 61));
+    }
+
+    #[test]
+    fn a_cut_is_followed_by_a_splice_only_when_one_of_its_channels_was_booked_after_it() {
+        const OTHER_UID: u128 = 1_234_567_890_123_456_789_012_345_678_901;
+        let (_dir, db) = open();
+        let cut_row = || {
+            let cut = serde_json::json!({ "channel_id": "abcd", "user_channel_id": UID.to_string(), "usd_deducted": 5.0, "sats_deducted": 5_000, "reviewable": true, "new_expected_usd": 45.0, "new_backing_sats": 45_000 });
+            db.append_ledger_event(&LedgerEventDraft::from_audit_event("BACKSTOP_STABLE_DEDUCTED", cut)).unwrap();
+            db.open_stable_cuts().unwrap().pop().unwrap()
+        };
+        let splice = |uid: u128, funding: &str| {
+            let change = BookChange { user_channel_id: uid, reason: BookReason::Splice, channel_value_sats: Some(100_000), peer_channels: None, ..change(0, funding) };
+            assert!(matches!(db.book(&change).unwrap(), BookOutcome::Applied { .. }));
+        };
+        let early = cut_row();
+        assert!(!db.spliced_since_cut(UID, &early, None).unwrap(), "without books there is no splice to find");
+        for uid in [UID, OTHER_UID] {
+            db.anchor_booked_balance(uid, "abcd", 50_000_000, 100_000, cursor(), serde_json::json!({})).unwrap();
+        }
+        splice(UID, "before:0");
+        let cut = cut_row();
+        let since = |cut: &super::super::OpenStableCut, but| db.spliced_since_cut(UID, cut, but).unwrap();
+        // A splice booked before the cut, another channel's, and a payment under any key are none of its own.
+        splice(OTHER_UID, "other:0");
+        db.book(&change(-10_000, "p1")).unwrap();
+        assert!(!since(&cut, None));
+        // The splice just booked is left out by its funding, even one that moved nothing of the user's; any other counts.
+        splice(UID, "after:0");
+        assert!(since(&cut, None) && !since(&cut, Some("after:0")) && since(&cut, Some("before:0")));
+        splice(UID, "after:1");
+        assert!(since(&cut, Some("after:1")));
+        // Books started after a cut begin on a funding of their own.
+        let fresh = cut_row();
+        assert!(!since(&fresh, None));
+        db.conn.lock().unwrap().execute("UPDATE booked_balances SET anchored_at_ms = ?1", params![fresh.occurred_at_ms + 1]).unwrap();
+        assert!(since(&fresh, None));
     }
 
     #[test]
