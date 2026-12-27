@@ -101,6 +101,22 @@ enum StabilityAllocation {
         return currentBackingSats + min(amountSats, targetSats - currentBackingSats)
     }
 
+    /// The most backing a target change may leave without adding to what the wallet owes the LSP:
+    /// the new target's own sats plus the surplus already owed before it. Backing above that would
+    /// be paid out by the next stability check. Nil when a target has no sats value at this price.
+    static func backingLimitWithoutNewDebt(
+        currentBackingSats: UInt64,
+        currentExpectedUSD: Double,
+        newExpectedUSD: Double,
+        price: Double
+    ) -> UInt64? {
+        guard let currentTarget = BitcoinUnits.floorTargetSats(usd: currentExpectedUSD, price: price),
+              let newTarget = BitcoinUnits.floorTargetSats(usd: newExpectedUSD, price: price) else { return nil }
+        let alreadyOwed = currentBackingSats > currentTarget ? currentBackingSats - currentTarget : 0
+        let (limit, overflow) = newTarget.addingReportingOverflow(alreadyOwed)
+        return overflow ? nil : limit
+    }
+
     /// The backing a payment row writes: incoming stability credits only the local shortfall;
     /// every other delta already moved sats, so it keeps the existing floor-at-zero debit clamp.
     /// Nil when an incoming-stability credit cannot be computed (row must be retried).
@@ -556,6 +572,8 @@ enum TradeProtocol {
     /// what the LSP still books: its signed residue settles via the stability machinery (#322),
     /// while a signed backing of 0 means the LSP already booked the close, so the wallet's stale
     /// pre-exit allocation is released rather than paid away as phantom surplus.
+    /// The LSP's figure is never taken past `backingLimitWithoutNewDebt`: a signature proves who
+    /// sent the SYNC, not that the wallet agreed to owe more.
     /// Nil means the SYNC cannot be applied yet and must be retried.
     static func uncorrelatedSyncBacking(
         receiverSats: UInt64,
@@ -565,18 +583,22 @@ enum TradeProtocol {
         price: Double,
         answersWaitingSend: Bool = false
     ) -> UInt64? {
-        if normalizeExpectedUSD(sync.expectedUSD) == 0 {
-            return min(currentBackingSats, sync.backingSats, receiverSats)
-        }
+        let newExpectedUSD = normalizeExpectedUSD(sync.expectedUSD)
         // A sync that answers a send still waiting for the LSP's books carries the backing the LSP
         // booked for that send, at its own price. Worked out from the target change at today's
         // price instead, the backing ends off the LSP's whenever the price moved, and the next
         // stability payment pays or claims the gap. The LSP's figure may lower the backing to what
         // it booked, never raise it past what the wallet held or the channel holds. Other
         // corrections keep the wallet's own backing, as before.
-        if answersWaitingSend, sync.backingSats > 0 {
-            let backing = min(currentBackingSats, sync.backingSats, receiverSats)
-            return backing > 0 ? backing : nil
+        if newExpectedUSD == 0 || (answersWaitingSend && sync.backingSats > 0) {
+            guard let limit = StabilityAllocation.backingLimitWithoutNewDebt(
+                currentBackingSats: currentBackingSats,
+                currentExpectedUSD: currentExpectedUSD,
+                newExpectedUSD: newExpectedUSD,
+                price: price
+            ) else { return nil }
+            let backing = min(currentBackingSats, sync.backingSats, receiverSats, limit)
+            return newExpectedUSD == 0 || backing > 0 ? backing : nil
         }
         if currentBackingSats > 0, sync.expectedUSD == currentExpectedUSD {
             return min(currentBackingSats, receiverSats)

@@ -2355,6 +2355,35 @@ extension StabilityServiceTests {
         ))
     }
 
+    func testBackingLimitWithoutNewDebtAllowsTheNewTargetPlusWhatWasOwed() {
+        let limit: (UInt64, Double, Double, Double) -> UInt64? = { backing, current, new, price in
+            StabilityAllocation.backingLimitWithoutNewDebt(
+                currentBackingSats: backing,
+                currentExpectedUSD: current,
+                newExpectedUSD: new,
+                price: price
+            )
+        }
+        // Nothing owed before: only the new target's own sats.
+        XCTAssertEqual(limit(10_000, 10.0, 0.0, 100_000.0), 0)
+        XCTAssertEqual(limit(10_000, 10.0, 5.0, 100_000.0), 5_000)
+        XCTAssertEqual(limit(10_000, 10.0, 20.0, 100_000.0), 20_000)
+        // 500 sats owed before stay owed.
+        XCTAssertEqual(limit(10_500, 10.0, 0.0, 100_000.0), 500)
+        XCTAssertEqual(limit(10_500, 10.0, 5.0, 100_000.0), 5_500)
+        // Backing below the target is a shortfall, not a debt.
+        XCTAssertEqual(limit(9_000, 10.0, 5.0, 100_000.0), 5_000)
+
+        for invalid in [-1.0, Double.nan, Double.infinity] {
+            XCTAssertNil(limit(10_000, invalid, 5.0, 100_000.0))
+            XCTAssertNil(limit(10_000, 10.0, invalid, 100_000.0))
+        }
+        for price in [0.0, -1.0, Double.nan] {
+            XCTAssertNil(limit(10_000, 10.0, 5.0, price))
+        }
+        XCTAssertNil(limit(UInt64.max, 0.0, 10.0, 100_000.0))
+    }
+
     // MARK: - Outgoing overflow repair (#318)
 
     func testOverflowRepairDeductsOnlyTheOverflowAndIsIdempotent() throws {

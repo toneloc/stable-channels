@@ -596,4 +596,51 @@ extension SQLitePaymentDatabaseTests {
         XCTAssertEqual(scalar("SELECT stable_sats FROM channels WHERE user_channel_id = 'ucid-320'"), 9_000)
         XCTAssertEqual(scalar("SELECT COUNT(*) FROM payments WHERE payment_id = 'nse-320-2'"), 0)
     }
+
+    // MARK: - Unrequested SYNC
+
+    private func seedStablePosition(backing: Int64) throws {
+        try executeRawSQL(path: tempDBPath, sql: """
+        CREATE TABLE channels (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel_id TEXT NOT NULL,
+            user_channel_id TEXT NOT NULL UNIQUE,
+            expected_usd REAL NOT NULL,
+            stable_sats INTEGER NOT NULL,
+            native_sats INTEGER NOT NULL,
+            receiver_sats INTEGER NOT NULL,
+            sync_version INTEGER NOT NULL DEFAULT 0,
+            latest_price REAL,
+            updated_at INTEGER
+        );
+        INSERT INTO channels (channel_id, user_channel_id, expected_usd, stable_sats, native_sats, receiver_sats)
+        VALUES ('chan', '7', 100.0, \(backing), \(200_000 - backing), 200000);
+        """)
+    }
+
+    private func applyZeroTargetSync(backing: UInt64) -> StableControlDatabaseResult {
+        let sync = TradeControlMessage.Sync(
+            channelId: "chan",
+            userChannelId: "7",
+            expectedUSD: 0,
+            backingSats: backing,
+            syncVersion: 1,
+            correlation: nil
+        )
+        return SQLitePaymentDatabase(dbPath: tempDBPath).applyTradeControl(.sync(sync), trustedPrice: 100_000)
+    }
+
+    func testUnrequestedZeroTargetSyncCannotCreateAnOutgoingSettlement() throws {
+        try seedStablePosition(backing: 100_000)
+        guard case .applied = applyZeroTargetSync(backing: 100_000) else { return XCTFail("sync not applied") }
+        XCTAssertEqual(scalar("SELECT stable_sats FROM channels"), 0)
+        XCTAssertEqual(scalar("SELECT native_sats FROM channels"), 200_000)
+    }
+
+    func testZeroTargetSyncKeepsWhatWasAlreadyOwed() throws {
+        try seedStablePosition(backing: 105_000)
+        guard case .applied = applyZeroTargetSync(backing: 105_000) else { return XCTFail("sync not applied") }
+        XCTAssertEqual(scalar("SELECT stable_sats FROM channels"), 5_000)
+        XCTAssertEqual(scalar("SELECT native_sats FROM channels"), 195_000)
+    }
 }
