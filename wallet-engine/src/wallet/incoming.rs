@@ -816,6 +816,23 @@ mod tests {
         rig.wallet.place_trade(Side::Buy, 2_000, 100_000.0).unwrap();
     }
 
+    #[test]
+    fn a_lower_target_applies_even_when_the_wallet_held_fewer_sats_than_the_lsp() {
+        let mut rig = Rig::with_channel();
+        // The LSP had 24,000 sats behind the same dollars. A payment leaves 2,500, and both cut their targets.
+        rig.set_books(24.0, 21_000);
+        rig.node.set_balance(2_500);
+        rig.wallet.tick();
+        sync(&mut rig, 2.5, 2_500, 5);
+        rig.node.set_balance(150_000);
+        rig.wallet.tick();
+        assert_eq!(rig.sides(), (2.5, 2_500));
+        assert_eq!(rig.db.saved_work().unwrap(), 0);
+        rig.wallet
+            .place_trade(Side::Sell, 2_000, 100_000.0)
+            .unwrap();
+    }
+
     /// Payments that overlap, land or fail in any order, with messages that arrive whenever they like.
     #[test]
     fn whatever_payments_do_the_books_end_as_the_lsps() {

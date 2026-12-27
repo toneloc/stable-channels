@@ -212,7 +212,7 @@ fn Question(what: Guard) -> Element {
 	let text = use_signal(String::new);
 	let busy = *lock.busy.read();
 	let why = match what {
-		Guard::Payment => "Enter your app password to confirm.",
+		Guard::Payment | Guard::Trade => "Enter your app password to confirm.",
 		Guard::Secret => "Enter your app password to continue.",
 	};
 	rsx! {
@@ -310,7 +310,7 @@ mod tests {
 		let html = draw(LockState::Off, true, "off");
 		assert!(html.contains("Set a password") && !html.contains("Lock now"));
 		let html = draw(LockState::Open, true, "access");
-		for text in ["App lock", "Payment confirmation", "15 min", "1 hour", "Lock now", "Change password", "Remove password"] {
+		for text in ["App lock", "Payment confirmation", "Trade confirmation", "15 min", "1 hour", "Lock now", "Change password", "Remove password"] {
 			assert!(html.contains(text), "{text}");
 		}
 		assert!(draw(LockState::Open, true, "ask").contains("Enter your app password to confirm."));

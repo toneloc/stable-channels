@@ -37,7 +37,7 @@ pub fn Access() -> Element {
 			lock.guard(Guard::Secret, move || lock.change(Some(settings)));
 		}
 	};
-	let (on_lock, on_payments, on_idle) = (change.clone(), change.clone(), change);
+	let (on_lock, on_payments, on_trades, on_idle) = (change.clone(), change.clone(), change.clone(), change);
 	// Drawn again after each click, because the box shows the click before it is allowed.
 	let clicks = use_signal(|| 0u32);
 	let count = move || *clicks.clone().write() += 1;
@@ -78,7 +78,16 @@ pub fn Access() -> Element {
 					on_payments(|settings, on| settings.payments = on == 1, u32::from(on));
 				},
 			}
-			p { "Ask for the password before your wallet pays or trades and before bitcoin moves between your accounts." }
+			p { "Ask for the password before your wallet pays and before bitcoin moves between your accounts." }
+			Check {
+				checked: settings.trades,
+				label: "Trade confirmation",
+				onchange: move |on| {
+					count();
+					on_trades(|settings, on| settings.trades = on == 1, u32::from(on));
+				},
+			}
+			p { "Ask for the password before each trade between bitcoin and dollars." }
 			p { "The recovery phrase, another wallet, another provider and closing the account always need the password." }
 			if !*lock.choosing.read() && lock.asking.read().is_none() {
 				FormError { text: lock.error.read().clone() }

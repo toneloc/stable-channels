@@ -406,7 +406,11 @@ pub fn sync_backing(sync: &SyncInput) -> SyncOutcome {
     let backing = sats(sync.target_usd)
         .saturating_add(sync.backing_sats)
         .saturating_sub(sats(sync.expected_usd));
-    or_retry(within(backing))
+    // A target that falls by more than the wallet holds for it leaves what both sides still hold.
+    or_retry(match within(backing) {
+        0 => lowest,
+        backing => backing,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -862,6 +866,32 @@ mod tests {
                 sync_backing(&answer),
                 SyncOutcome::Backing(backing),
                 "${target} beside {live_sats} sats"
+            );
+        }
+    }
+
+    #[test]
+    fn a_target_that_falls_by_more_than_the_backing_keeps_what_both_still_hold() {
+        // The wallet held fewer sats behind its dollars than the LSP before the LSP lowered the target.
+        for (expected, target, own, peer, live, backing) in [
+            (5.5, 2.5, 2_500, 2_500, 2_500, 2_500),
+            (5.5, 2.5, 2_500, 2_500, 150_000, 2_500),
+            (10.0, 1.0, 5_000, 1_000, 150_000, 1_000),
+            (10.0, 4.0, 3_000, 4_000, 150_000, 3_000),
+        ] {
+            let outcome = sync_backing(&SyncInput {
+                target_usd: target,
+                peer_backing: peer,
+                live_sats: live,
+                price: Some(100_000.0),
+                expected_usd: expected,
+                backing_sats: own,
+                answers_waiting_send: false,
+            });
+            assert_eq!(
+                outcome,
+                SyncOutcome::Backing(backing),
+                "${expected} to ${target} beside {live} sats"
             );
         }
     }

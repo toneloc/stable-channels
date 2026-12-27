@@ -188,9 +188,9 @@ pub fn result(outcome: &TradeOutcome) -> Shown {
 	Shown { icon, tone, title, text, done: icon.is_some() }
 }
 
-/// Sends the order on the check step, after the app password when payments need it: its fee is a payment.
+/// Sends the order on the check step, after the app password when trades need it.
 pub fn place(wallet: WalletCtx) {
-	wallet.lock.guard(Guard::Payment, move || place_now(wallet));
+	wallet.lock.guard(Guard::Trade, move || place_now(wallet));
 }
 
 /// Follows the order for as long as its result is on screen.

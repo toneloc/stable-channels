@@ -29,8 +29,11 @@ pub struct LockSettings {
 	pub password: Password,
 	/// Asks when the app starts and after a while without use.
 	pub app_lock: bool,
-	/// Asks before the wallet pays, trades or moves bitcoin.
+	/// Asks before the wallet pays or moves bitcoin.
 	pub payments: bool,
+	/// Asks before a trade. Off at first, as on Android.
+	#[serde(default)]
+	pub trades: bool,
 	pub idle_minutes: u32,
 }
 
@@ -151,6 +154,8 @@ pub enum Guard {
 	Secret,
 	/// When it is switched on for payments.
 	Payment,
+	/// When it is switched on for trades.
+	Trade,
 }
 
 type Act = Box<dyn FnOnce()>;
@@ -223,7 +228,11 @@ impl LockCtx {
 	/// Runs `act` once: at once when nothing has to be asked, otherwise after the right password.
 	pub fn guard(mut self, what: Guard, act: impl FnOnce() + 'static) {
 		let state = self.state.peek().clone();
-		let asks = self.settings.peek().as_ref().is_some_and(|settings| what == Guard::Secret || settings.payments);
+		let asks = self.settings.peek().as_ref().is_some_and(|settings| match what {
+			Guard::Secret => true,
+			Guard::Payment => settings.payments,
+			Guard::Trade => settings.trades,
+		});
 		match state {
 			LockState::Off => act(),
 			LockState::Open if !asks => act(),
@@ -323,7 +332,7 @@ impl LockCtx {
 		});
 	}
 
-	/// The first password switches both locks on, a later one leaves them as they are.
+	/// The first password switches the app lock and the question before payments on, a later one leaves all switches as they are.
 	pub fn choose(mut self, first: String, second: String) {
 		if *self.busy.peek() {
 			return;
@@ -343,7 +352,7 @@ impl LockCtx {
 			}
 			let new = match self.settings.peek().clone() {
 				Some(settings) => LockSettings { password, ..settings },
-				None => LockSettings { password, app_lock: true, payments: true, idle_minutes: 5 },
+				None => LockSettings { password, app_lock: true, payments: true, trades: false, idle_minutes: 5 },
 			};
 			self.change(Some(new));
 		});
@@ -457,7 +466,7 @@ pub mod fixtures {
 	/// A lock with the password [`PASSWORD`], in a keychain of its own.
 	pub fn locked_with(mut lock: LockCtx, state: LockState, payments: bool) -> Arc<MemoryKeyStore> {
 		let keys = Arc::new(MemoryKeyStore::default());
-		let settings = LockSettings { password: Password::with_rounds(PASSWORD, 10), app_lock: true, payments, idle_minutes: 5 };
+		let settings = LockSettings { password: Password::with_rounds(PASSWORD, 10), app_lock: true, payments, trades: false, idle_minutes: 5 };
 		save(&*keys, &settings).unwrap();
 		lock.keys.set(keys.clone());
 		lock.settings.set(Some(settings));
@@ -472,7 +481,7 @@ mod tests {
 	use wallet_engine::seed::{KeyStoreError, MemoryKeyStore};
 
 	fn settings() -> LockSettings {
-		LockSettings { password: Password::with_rounds("hunter22", 10), app_lock: true, payments: false, idle_minutes: 5 }
+		LockSettings { password: Password::with_rounds("hunter22", 10), app_lock: true, payments: false, trades: true, idle_minutes: 5 }
 	}
 
 	struct Shut;
@@ -496,13 +505,23 @@ mod tests {
 		save(&keys, &settings()).unwrap();
 		let read = load(&keys).unwrap().unwrap();
 		assert!(read.password.matches("hunter22"));
-		assert_eq!((read.app_lock, read.payments, read.idle_minutes), (true, false, 5));
+		assert_eq!((read.app_lock, read.payments, read.trades, read.idle_minutes), (true, false, true, 5));
 		remove(&keys).unwrap();
 		assert_eq!(load(&keys), Ok(None));
 		assert!(save(&Shut, &settings()).is_err() && remove(&Shut).is_err());
 		// Something else in its place is not the same as no lock.
 		keys.save(ACCOUNT, b"hello").unwrap();
 		assert!(load(&keys).is_err());
+	}
+
+	#[test]
+	fn a_lock_saved_before_trades_had_a_switch_still_opens() {
+		let keys = MemoryKeyStore::default();
+		let mut old = serde_json::to_value(settings()).unwrap();
+		old.as_object_mut().unwrap().remove("trades").unwrap();
+		keys.save(ACCOUNT, old.to_string().as_bytes()).unwrap();
+		let read = load(&keys).unwrap().unwrap();
+		assert!(read.password.matches("hunter22") && !read.trades);
 	}
 
 	#[test]
@@ -653,19 +672,25 @@ mod tests {
 	#[test]
 	fn what_is_asked_depends_on_the_switches() {
 		let table = [
-			(LockState::Off, false, Guard::Secret, 1),
-			(LockState::Open, false, Guard::Payment, 1),
-			(LockState::Open, false, Guard::Secret, 0),
-			(LockState::Open, true, Guard::Payment, 0),
-			(LockState::Reading, true, Guard::Payment, 0),
-			(LockState::Locked, false, Guard::Payment, 0),
-			(LockState::Unreadable(String::new()), false, Guard::Secret, 0),
+			(LockState::Off, false, false, Guard::Secret, 1),
+			(LockState::Open, false, true, Guard::Payment, 1),
+			(LockState::Open, false, false, Guard::Secret, 0),
+			(LockState::Open, true, false, Guard::Payment, 0),
+			(LockState::Open, true, false, Guard::Trade, 1),
+			(LockState::Open, false, true, Guard::Trade, 0),
+			(LockState::Reading, true, false, Guard::Payment, 0),
+			(LockState::Locked, false, false, Guard::Payment, 0),
+			(LockState::Locked, false, false, Guard::Trade, 0),
+			(LockState::Unreadable(String::new()), false, false, Guard::Secret, 0),
 		];
-		for (state, payments, what, runs) in table {
-			let (dom, wallet, _) = started(state.clone(), payments);
+		for (state, payments, trades, what, runs) in table {
+			let (dom, mut wallet, _) = started(state.clone(), payments);
 			let (count, act) = counter();
-			dom.in_scope(ScopeId::ROOT, || wallet.lock.guard(what, act()));
-			assert_eq!(*count.borrow(), runs, "{state:?} {payments} {what:?}");
+			dom.in_scope(ScopeId::ROOT, || {
+				wallet.lock.settings.write().as_mut().unwrap().trades = trades;
+				wallet.lock.guard(what, act());
+			});
+			assert_eq!(*count.borrow(), runs, "{state:?} {payments} {trades} {what:?}");
 		}
 	}
 
@@ -675,6 +700,7 @@ mod tests {
 		let ctx = |dom: &VirtualDom| dom.in_scope(ScopeId::ROOT, wallets::app);
 		let (dom, mut wallet, _) = started(LockState::Open, true);
 		let app = ctx(&dom);
+		let mut lock = wallet.lock;
 		dom.in_scope(ScopeId::ROOT, || {
 			let asked = |what: Guard| {
 				assert_eq!(*wallet.lock.asking.peek(), Some(what));
@@ -688,8 +714,14 @@ mod tests {
 				let checked = trade::TradeStep::Check { cents: 1_000, price: 100_000.0 };
 				wallet.trade.set(trade::TradeForm { step: checked.clone(), ..trade::TradeForm::new(side, None) });
 				trade::place(wallet);
-				assert_eq!(wallet.trade.peek().step, checked, "a trade pays a fee");
-				asked(Guard::Payment);
+				assert_ne!(wallet.trade.peek().step, checked, "it asks only when its own switch is on");
+				assert_eq!(*wallet.lock.asking.peek(), None);
+				wallet.trade.write().step = checked.clone();
+				lock.settings.write().as_mut().unwrap().trades = true;
+				trade::place(wallet);
+				assert_eq!(wallet.trade.peek().step, checked, "still on the check step");
+				asked(Guard::Trade);
+				lock.settings.write().as_mut().unwrap().trades = false;
 			}
 			for dialog in [WalletDialog::Move { sats: 5_000 }, WalletDialog::OpenAccount { sats: 5_000, fee_sats: 1, high_fee: false }] {
 				wallet.ask_for(dialog);
@@ -799,10 +831,10 @@ mod tests {
 		});
 		until(&mut dom, || *lock.state.peek() == LockState::Open);
 		let saved = load(&*keys).unwrap().unwrap();
-		assert!(saved.password.matches("first one") && saved.app_lock && saved.payments);
+		assert!(saved.password.matches("first one") && saved.app_lock && saved.payments && !saved.trades);
 		dom.in_scope(ScopeId::ROOT, || {
 			assert!(!*lock.choosing.peek());
-			lock.change(Some(LockSettings { payments: false, ..saved }));
+			lock.change(Some(LockSettings { payments: false, trades: true, ..saved }));
 		});
 		until(&mut dom, || !*lock.busy.peek());
 		dom.in_scope(ScopeId::ROOT, || {
@@ -811,7 +843,7 @@ mod tests {
 		});
 		until(&mut dom, || !*lock.choosing.peek());
 		let saved = load(&*keys).unwrap().unwrap();
-		assert!(saved.password.matches("second one") && !saved.payments, "the switches stay");
+		assert!(saved.password.matches("second one") && !saved.payments && saved.trades, "the switches stay");
 		dom.in_scope(ScopeId::ROOT, || lock.change(None));
 		until(&mut dom, || *lock.state.peek() == LockState::Off);
 		assert_eq!(load(&*keys), Ok(None));
