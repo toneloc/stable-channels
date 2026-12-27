@@ -259,7 +259,7 @@ enum SendAmountCalculator {
         unit: SendAmountUnit,
         btcPrice: Double
     ) -> String {
-        guard totalBalanceSats > 0, btcPrice > 0, percent >= 0 else { return "" }
+        guard totalBalanceSats > 0, percent >= 0 else { return "" }
         let targetSats = (totalBalanceSats * UInt64(percent)) / 100
         return formatSatsForUnit(targetSats, unit: unit, btcPrice: btcPrice)
     }
