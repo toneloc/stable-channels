@@ -19,6 +19,18 @@ enum StabilizationPolicy {
         abs(dollarsFromPar / max(targetUSD, minimumStableUSD)) * 100.0
     }
 
+    /// Whether drift from par is large enough to settle: past the dollar and the percent threshold.
+    static func driftNeedsSettlement(dollarsFromPar: Double, targetUSD: Double) -> Bool {
+        abs(dollarsFromPar) >= thresholdUSD
+            && percentFromPar(dollarsFromPar: dollarsFromPar, targetUSD: targetUSD) >= thresholdPercent
+    }
+
+    /// What a settlement of this drift pays. Whole sats only: the signed amount_msat must equal the
+    /// amount sent exactly.
+    static func settlementAmountMsat(dollarsFromPar: Double, price: Double) -> UInt64 {
+        BitcoinUnits.msats(usd: abs(dollarsFromPar), price: price) / 1000 * 1000
+    }
+
     /// Receiver sats not backing the stable position.
     static func unbackedSats(receiverSats: UInt64, backingSats: UInt64) -> UInt64 {
         receiverSats >= backingSats ? receiverSats - backingSats : 0

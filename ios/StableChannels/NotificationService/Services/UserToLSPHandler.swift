@@ -97,11 +97,9 @@ final class UserToLSPHandler: PaymentHandler {
         let stableUSDValue = BitcoinUnits.usd(sats: backingSats, price: price)
         let targetUSD = channelState.expectedUSD
         let dollarsFromPar = stableUSDValue - targetUSD
-        let percentFromPar = StabilizationPolicy.percentFromPar(dollarsFromPar: dollarsFromPar, targetUSD: targetUSD)
 
         // Within threshold - no payment needed
-        guard percentFromPar >= StabilizationPolicy.thresholdPercent
-            && abs(dollarsFromPar) >= StabilizationPolicy.thresholdUSD else {
+        guard StabilizationPolicy.driftNeedsSettlement(dollarsFromPar: dollarsFromPar, targetUSD: targetUSD) else {
             completion(mutator.buildStablePosition(base: baseContent), nil)
             return
         }
@@ -127,11 +125,8 @@ final class UserToLSPHandler: PaymentHandler {
             return
         }
 
-        // Calculate amount. The signed settlement requires whole sats: floor to a
-        // sat boundary so the signed amount_msat equals the keysend amount exactly.
         let dollarsAbs = abs(dollarsFromPar)
-        let btcAmount = dollarsAbs / price
-        let amountMsat = UInt64(btcAmount * BitcoinUnits.satsPerBTC * 1000) / 1000 * 1000
+        let amountMsat = StabilizationPolicy.settlementAmountMsat(dollarsFromPar: dollarsFromPar, price: price)
         let amountSats = amountMsat / 1000
         guard amountSats > 0 else {
             completion(mutator.buildStablePosition(base: baseContent), nil)

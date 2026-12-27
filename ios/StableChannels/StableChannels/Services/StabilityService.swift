@@ -188,8 +188,7 @@ enum StabilityService {
         let isReceiverBelowExpected = stableUSDValue < targetUSD
 
         let action: StabilityAction
-        if percentFromPar < StabilizationPolicy.thresholdPercent
-            || abs(dollarsFromPar) < StabilizationPolicy.thresholdUSD {
+        if !StabilizationPolicy.driftNeedsSettlement(dollarsFromPar: dollarsFromPar, targetUSD: targetUSD) {
             action = .stable
         } else if sc.riskLevel > Constants.maxRiskLevel {
             action = .highRiskNoAction
@@ -285,7 +284,7 @@ enum StabilityService {
         nextOutboundHtlcLimitMsat: UInt64? = nil
     ) -> UInt64 {
         guard price > 0, dollarsFromPar != 0 else { return 0 }
-        let uncappedMsat = USD(amount: abs(dollarsFromPar)).toMsats(price: price) / 1000 * 1000
+        let uncappedMsat = StabilizationPolicy.settlementAmountMsat(dollarsFromPar: dollarsFromPar, price: price)
         guard let outboundCapacityMsat else { return uncappedMsat }
 
         let effectiveCapacity: UInt64

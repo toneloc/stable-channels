@@ -19,6 +19,16 @@ enum BitcoinUnits {
         usd / price * satsPerBTC
     }
 
+    /// Whole msats, rounded down: 0 for an unusable price or amount, `UInt64.max` when it does not fit.
+    static func msats(usd: Double, price: Double) -> UInt64 {
+        guard price > 0 else { return 0 }
+        let msats = sats(usd: usd, price: price) * 1000
+        guard msats.isFinite, msats >= 0 else { return 0 }
+        let rounded = msats.rounded(.down)
+        guard rounded < Double(UInt64.max) else { return UInt64.max }
+        return UInt64(rounded)
+    }
+
     /// The cumulative floor every stable target uses, or nil when it is not a representable
     /// non-negative sats amount (invalid price, overflow).
     static func floorTargetSats(usd: Double, price: Double) -> UInt64? {

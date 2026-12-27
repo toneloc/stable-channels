@@ -18,10 +18,10 @@ extension TradeProtocol {
         let receiverUSD = BitcoinUnits.usd(sats: receiverSats, price: price)
         guard normalizedExpected <= receiverUSD else { return nil }
         if normalizedExpected == 0 {
-            return allocationDriftIsActionable(
-                backingSats: currentBackingSats,
-                expectedUSD: currentExpectedUSD,
-                price: price
+            let dollarsFromPar = BitcoinUnits.usd(sats: currentBackingSats, price: price) - currentExpectedUSD
+            return StabilizationPolicy.driftNeedsSettlement(
+                dollarsFromPar: dollarsFromPar,
+                targetUSD: currentExpectedUSD
             ) ? nil : 0
         }
 
@@ -40,7 +40,7 @@ extension TradeProtocol {
             backing = currentBackingSats - delta
         }
         var normalizedBacking = backing
-        if currentExpectedUSD < 0.01, currentBackingSats == 0, backing <= receiverSats {
+        if currentExpectedUSD < StabilizationPolicy.minimumStableUSD, currentBackingSats == 0, backing <= receiverSats {
             let nativeUSD = BitcoinUnits.usd(sats: receiverSats - backing, price: price)
             if nativeUSD < 0.01 { normalizedBacking = receiverSats }
         }
@@ -133,17 +133,5 @@ extension TradeProtocol {
             newExpectedUSD: sync.expectedUSD,
             price: price
         )
-    }
-
-    private static func allocationDriftIsActionable(
-        backingSats: UInt64,
-        expectedUSD: Double,
-        price: Double
-    ) -> Bool {
-        let currentValue = BitcoinUnits.usd(sats: backingSats, price: price)
-        let driftUSD = abs(currentValue - expectedUSD)
-        if expectedUSD < StabilizationPolicy.minimumStableUSD { return driftUSD >= StabilizationPolicy.thresholdUSD }
-        let driftPercent = driftUSD / expectedUSD * 100
-        return driftUSD >= StabilizationPolicy.thresholdUSD && driftPercent >= StabilizationPolicy.thresholdPercent
     }
 }

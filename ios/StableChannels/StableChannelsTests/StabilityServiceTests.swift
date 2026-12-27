@@ -336,7 +336,7 @@ final class StabilityServiceTests: XCTestCase {
 
     func testUSDToMsats() {
         let usd = USD(amount: 100.0)
-        let msats = usd.toMsats(price: 100_000.0)
+        let msats = BitcoinUnits.msats(usd: usd.amount, price: 100_000.0)
         XCTAssertEqual(msats, 100_000_000)
     }
 
@@ -1558,14 +1558,14 @@ final class StabilityServiceTests: XCTestCase {
         // Double(UInt64.max) is 2^64 (18446744073709551616.0).
         // A huge USD amount that evaluates to >= 2^64 millisats must clamp to UInt64.max rather than trapping.
         let hugeUSD = USD(amount: 1.0e18)
-        let msats = hugeUSD.toMsats(price: 1.0)
+        let msats = BitcoinUnits.msats(usd: hugeUSD.amount, price: 1.0)
         XCTAssertEqual(msats, UInt64.max)
 
         // Exact boundary check: amount / price * 1e11 = 2^64
         let twoToThe64 = 18_446_744_073_709_551_616.0
         let boundaryAmount = twoToThe64 / 100_000_000.0 / 1000.0 * 100_000.0
         let boundaryUSD = USD(amount: boundaryAmount)
-        XCTAssertEqual(boundaryUSD.toMsats(price: 100_000.0), UInt64.max)
+        XCTAssertEqual(BitcoinUnits.msats(usd: boundaryUSD.amount, price: 100_000.0), UInt64.max)
     }
 
     // MARK: - Ordinary send priced at a trusted price
@@ -2382,6 +2382,25 @@ extension StabilityServiceTests {
             XCTAssertNil(limit(10_000, 10.0, 5.0, price))
         }
         XCTAssertNil(limit(UInt64.max, 0.0, 10.0, 100_000.0))
+    }
+
+    func testDriftNeedsSettlementOnlyPastBothThresholds() {
+        let settles = StabilizationPolicy.driftNeedsSettlement
+        XCTAssertTrue(settles(0.25, 100.0))
+        XCTAssertTrue(settles(-0.25, 100.0))
+        XCTAssertFalse(settles(0.24, 100.0), "Under the dollar threshold")
+        XCTAssertFalse(settles(0.90, 1_000.0), "Under the percent threshold")
+        XCTAssertTrue(settles(1.10, 1_000.0))
+        XCTAssertTrue(settles(0.25, 0.0), "A closed position still settles what is left")
+        XCTAssertFalse(settles(.nan, 100.0))
+    }
+
+    func testSettlementAmountIsWholeSatsForEitherDirectionOfDrift() {
+        XCTAssertEqual(StabilizationPolicy.settlementAmountMsat(dollarsFromPar: 1.0, price: 100_000.0), 1_000_000)
+        XCTAssertEqual(StabilizationPolicy.settlementAmountMsat(dollarsFromPar: -1.0, price: 100_000.0), 1_000_000)
+        XCTAssertEqual(StabilizationPolicy.settlementAmountMsat(dollarsFromPar: 1.0, price: 90_000.0), 1_111_000)
+        XCTAssertEqual(StabilizationPolicy.settlementAmountMsat(dollarsFromPar: 1.0, price: 0.0), 0)
+        XCTAssertEqual(StabilizationPolicy.settlementAmountMsat(dollarsFromPar: .nan, price: 100_000.0), 0)
     }
 
     func testSignedJSONKeepsTheExactBytesAndReadsNumbersStrictly() throws {

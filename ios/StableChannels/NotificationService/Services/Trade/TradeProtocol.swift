@@ -39,7 +39,7 @@ enum TradeProtocol {
 
     static let feeRate = 0.01
     static func normalizeExpectedUSD(_ value: Double) -> Double {
-        value.isFinite && value >= 0 && value < 0.01 ? 0 : value
+        value.isFinite && value >= 0 && value < StabilizationPolicy.minimumStableUSD ? 0 : value
     }
 
     static func requestHash(_ bytes: Data) -> String {

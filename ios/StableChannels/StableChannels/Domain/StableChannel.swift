@@ -47,17 +47,6 @@ struct USD: Codable, Equatable {
         USD(amount: btc.toBTC() * price)
     }
 
-    func toMsats(price: Double) -> UInt64 {
-        guard price > 0 else { return 0 }
-        let btcValue = amount / price
-        let sats = btcValue * BitcoinUnits.satsPerBTC
-        let millisats = sats * 1000.0
-        guard !millisats.isNaN, !millisats.isInfinite, millisats >= 0 else { return 0 }
-        let rounded = abs(millisats).rounded(.down)
-        guard rounded < Double(UInt64.max) else { return UInt64.max }
-        return UInt64(rounded)
-    }
-
     var formatted: String {
         String(format: "$%.2f", amount)
     }
