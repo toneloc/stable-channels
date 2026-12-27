@@ -57,19 +57,11 @@ enum EmailRegistrationEnvelope {
             "ts": timestamp,
             "type": Constants.emailRegisterMessageType
         ]
-        return json(object)
+        return SignedJSON.text(object)
     }
 
     static func body(payload: String, signature: String) -> Data? {
-        json(["payload": payload, "signature": signature]).map { Data($0.utf8) }
-    }
-
-    private static func json(_ object: [String: Any]) -> String? {
-        guard let data = try? JSONSerialization.data(
-            withJSONObject: object,
-            options: [.sortedKeys, .withoutEscapingSlashes]
-        ) else { return nil }
-        return String(data: data, encoding: .utf8)
+        try? SignedJSON.envelope(payload: payload, signature: signature)
     }
 }
 

@@ -2384,6 +2384,18 @@ extension StabilityServiceTests {
         XCTAssertNil(limit(UInt64.max, 0.0, 10.0, 100_000.0))
     }
 
+    func testSignedJSONKeepsTheExactBytesAndReadsNumbersStrictly() throws {
+        XCTAssertEqual(SignedJSON.text(["b": "x/y", "a": 1]), #"{"a":1,"b":"x/y"}"#)
+        let envelope = try SignedJSON.envelope(payload: "p", signature: "s")
+        XCTAssertEqual(String(data: envelope, encoding: .utf8), #"{"payload":"p","signature":"s"}"#)
+        XCTAssertNil(SignedJSON.text(["a": Double.nan]))
+        XCTAssertEqual(SignedJSON.double(1.5), 1.5)
+        XCTAssertNil(SignedJSON.double(true))
+        XCTAssertEqual(SignedJSON.integer(7), 7)
+        XCTAssertNil(SignedJSON.integer(1.5))
+        XCTAssertNil(SignedJSON.integer(true))
+    }
+
     // MARK: - Outgoing overflow repair (#318)
 
     func testOverflowRepairDeductsOnlyTheOverflowAndIsIdempotent() throws {

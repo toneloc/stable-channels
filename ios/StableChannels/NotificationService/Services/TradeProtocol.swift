@@ -1,5 +1,4 @@
 import CryptoKit
-import CoreFoundation
 import Foundation
 import Security
 
@@ -427,19 +426,12 @@ enum TradeProtocol {
         ]
         // Unreachable once the identifiers and amounts above are validated; keep the amount
         // reason rather than inventing an internal one the user could never act on.
-        guard JSONSerialization.isValidJSONObject(object),
-              let payloadData = try? JSONSerialization.data(
-                  withJSONObject: object,
-                  options: [.sortedKeys, .withoutEscapingSlashes]
-              ),
-              let payload = String(data: payloadData, encoding: .utf8) else {
-            return .failure(.invalidAmount)
-        }
+        guard let payload = SignedJSON.text(object) else { return .failure(.invalidAmount) }
         return .success(PreparedMobileTrade(
             channelId: channelId,
             userChannelId: userChannelId,
             tradeId: tradeId,
-            requestHash: requestHash(payloadData),
+            requestHash: requestHash(Data(payload.utf8)),
             requestPayload: payload,
             action: action,
             amountUSD: amountUSD,
@@ -613,9 +605,9 @@ enum TradeProtocol {
     private static func parseSync(_ object: [String: Any]) -> TradeControlMessage.Sync? {
         guard let channelId = object["channel_id"] as? String,
               let userChannelId = object["user_channel_id"] as? String,
-              let expectedValue = jsonDouble(object["expected_usd"]),
-              let backingSigned = jsonInteger(object["backing_sats"]),
-              let versionSigned = jsonInteger(object["sync_version"]) else { return nil }
+              let expectedValue = SignedJSON.double(object["expected_usd"]),
+              let backingSigned = SignedJSON.integer(object["backing_sats"]),
+              let versionSigned = SignedJSON.integer(object["sync_version"]) else { return nil }
         let expected = normalizeExpectedUSD(expectedValue)
         guard isCanonicalIdentifier(channelId), !userChannelId.isEmpty,
               expected.isFinite, expected >= 0, backingSigned >= 0, versionSigned > 0 else { return nil }
@@ -658,7 +650,7 @@ enum TradeProtocol {
               let paymentId = object["trade_payment_id"] as? String,
               let hash = object["request_hash"] as? String,
               let reason = object["reason_code"] as? String,
-              let decidedAt = jsonInteger(object["decided_at"]),
+              let decidedAt = SignedJSON.integer(object["decided_at"]),
               decidedAt >= 0,
               isCanonicalIdentifier(channelId), isCanonicalIdentifier(tradeId),
               isCanonicalIdentifier(paymentId), isCanonicalIdentifier(hash),
@@ -693,20 +685,6 @@ enum TradeProtocol {
         value.count == 64 && value.utf8.allSatisfy {
             ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102)
         }
-    }
-
-    private static func jsonDouble(_ value: Any?) -> Double? {
-        guard let number = value as? NSNumber,
-              CFGetTypeID(number) != CFBooleanGetTypeID(),
-              number.doubleValue.isFinite else { return nil }
-        return number.doubleValue
-    }
-
-    private static func jsonInteger(_ value: Any?) -> Int64? {
-        guard let number = value as? NSNumber,
-              CFGetTypeID(number) != CFBooleanGetTypeID(),
-              !CFNumberIsFloatType(number) else { return nil }
-        return number.int64Value
     }
 
     private static func allocationDriftIsActionable(
@@ -798,21 +776,10 @@ extension TradeProtocol {
             "created_at": now,
             "expires_at": now + stabilitySettlementTTLSecs
         ]
-        guard JSONSerialization.isValidJSONObject(object),
-              let payloadData = try? JSONSerialization.data(
-                  withJSONObject: object,
-                  options: [.sortedKeys, .withoutEscapingSlashes]
-              ),
-              let payload = String(data: payloadData, encoding: .utf8),
-              let signature = try? sign(Array(payload.utf8)) else { return nil }
-        let envelope: [String: Any] = [
-            "payload": payload,
-            "signature": signature
-        ]
-        guard let envelopeData = try? JSONSerialization.data(
-            withJSONObject: envelope,
-            options: [.sortedKeys, .withoutEscapingSlashes]
-        ), envelopeData.count <= stabilitySettlementMaxEnvelopeBytes else { return nil }
+        guard let payload = SignedJSON.text(object),
+              let signature = try? sign(Array(payload.utf8)),
+              let envelopeData = try? SignedJSON.envelope(payload: payload, signature: signature),
+              envelopeData.count <= stabilitySettlementMaxEnvelopeBytes else { return nil }
         return envelopeData
     }
 
@@ -843,10 +810,10 @@ extension TradeProtocol {
         guard let settlementId = object["settlement_id"] as? String,
               let channelId = object["channel_id"] as? String,
               let direction = object["direction"] as? String,
-              let amountSigned = jsonInteger(object["amount_msat"]),
-              let expectedValue = jsonDouble(object["expected_usd"]),
-              let createdSigned = jsonInteger(object["created_at"]),
-              let expiresSigned = jsonInteger(object["expires_at"]),
+              let amountSigned = SignedJSON.integer(object["amount_msat"]),
+              let expectedValue = SignedJSON.double(object["expected_usd"]),
+              let createdSigned = SignedJSON.integer(object["created_at"]),
+              let expiresSigned = SignedJSON.integer(object["expires_at"]),
               isCanonicalIdentifier(settlementId), isCanonicalIdentifier(channelId),
               amountSigned > 0, amountSigned % 1000 == 0,
               expectedValue.isFinite, expectedValue >= 0,
