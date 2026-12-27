@@ -127,7 +127,7 @@ struct ClosedChannelFunds: Equatable {
 
     func message(btcPrice: Double) -> String {
         let amount = btcPrice > 0
-            ? (Double(amountSats) / Double(Constants.satsInBTC) * btcPrice).usdFormatted
+            ? BitcoinUnits.usd(sats: amountSats, price: btcPrice).usdFormatted
             : "\(amountSats.btcSpacedFormatted) BTC"
         let safe = String(
             localized: "info_closed_channel_safe",

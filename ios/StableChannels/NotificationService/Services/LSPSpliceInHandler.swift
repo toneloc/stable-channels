@@ -120,7 +120,7 @@ final class LSPSpliceInHandler: PaymentHandler {
             return (content, true)
         }
         if receipts.received {
-            let usd = LSPWakeReceipts.usd(receipts.receivedAmountSats, price: receipts.price)
+            let usd = BitcoinUnits.usd(sats: receipts.receivedAmountSats, price: receipts.price)
             return (mutator.buildForStabilityReceived(
                 base: base, amountSats: receipts.receivedAmountSats, usd: usd, btcPrice: receipts.price
             ), nil)
