@@ -23,7 +23,7 @@ It does not change on-chain Send Max or Lightning payment amounts.
   not as permanent text beneath the amount or on a normal Max selection.
 
 Rust: `src/stabilization.rs`. Android: `StabilizationPolicy.kt`. Swift: the shared
-`NotificationService/Services/TradeProtocol.swift`, already compiled into both targets.
+`NotificationService/Services/Stability/StabilizationPolicy.swift`, compiled into both targets.
 The canonical regression vectors are `tests/fixtures/stabilization-limits.json`; Kotlin and
 Swift mirror them with explicit source comments.
 
