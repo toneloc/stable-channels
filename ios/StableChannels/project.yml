@@ -34,7 +34,7 @@ targets:
     platform: iOS
     sources:
       - path: StableChannels
-      - path: NotificationService/Services/TradeProtocol.swift
+      - path: NotificationService/Services/Trade
       - path: NotificationService/Services/Stability
       - path: NotificationService/Services/Shared
       - path: NotificationService/Services/StabilityNotificationCopy.swift
