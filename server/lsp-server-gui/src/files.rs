@@ -24,6 +24,11 @@ pub fn wallet_dir() -> Option<PathBuf> {
 	}
 }
 
+/// Whether the old desktop wallet is still on this computer. A trial run does not look for it.
+pub fn has_old_wallet() -> bool {
+	trial_home().is_none() && wallet_engine::config::has_old_wallet()
+}
+
 /// Where secrets are kept: the system keychain, or a plain file in a developer's trial run.
 pub fn key_store() -> Arc<dyn KeyStore> {
 	match trial_home() {

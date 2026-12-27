@@ -54,6 +54,20 @@ impl Wallet {
         to: &Destination,
         sats: Option<u64>,
     ) -> Result<SendReview, SendRefusal> {
+        self.review(to, sats, false)
+    }
+
+    /// The same for the number that [`max_send_sats`](Self::max_send_sats) gave. Only this may empty the on-chain wallet and take the fee out of the amount.
+    pub fn review_most(&self, to: &Destination, sats: u64) -> Result<SendReview, SendRefusal> {
+        self.review(to, Some(sats), true)
+    }
+
+    fn review(
+        &self,
+        to: &Destination,
+        sats: Option<u64>,
+        may_empty: bool,
+    ) -> Result<SendReview, SendRefusal> {
         let (asked, expires_at) = match to {
             Destination::Invoice {
                 msat, expires_at, ..
@@ -90,7 +104,7 @@ impl Wallet {
             return Err(SendRefusal::NoAmount);
         }
         if let Destination::Onchain { .. } = to {
-            return self.review_address(to, msat / 1000);
+            return self.review_address(to, msat / 1000, may_empty);
         }
         let (books, live) = self.open_channel()?.ok_or(SendRefusal::NoChannel)?;
         if !live.usable {
@@ -115,7 +129,12 @@ impl Wallet {
     }
 
     /// An address is paid out of the channel, or from the on-chain wallet while there is no channel to pay from.
-    fn review_address(&self, to: &Destination, sats: u64) -> Result<SendReview, SendRefusal> {
+    fn review_address(
+        &self,
+        to: &Destination,
+        sats: u64,
+        may_empty: bool,
+    ) -> Result<SendReview, SendRefusal> {
         if sats < SMALLEST_OUTPUT_SATS {
             return Err(SendRefusal::TooSmall {
                 min_sats: SMALLEST_OUTPUT_SATS,
@@ -149,7 +168,7 @@ impl Wallet {
             return Err(SendRefusal::Recording);
         }
         let max_sats = self.onchain_now()?.spendable_sats;
-        let everything = sats == max_sats;
+        let everything = may_empty && sats == max_sats;
         let fee = self.fee_for(if everything {
             SEND_ALL_VBYTES
         } else {
@@ -224,7 +243,8 @@ impl Wallet {
     pub fn send(&mut self, review: &SendReview) -> Result<String, SendRefusal> {
         // Minutes may have passed since the review.
         let sats = review.msat.div_ceil(1000);
-        let checked = self.review_send(&review.to, Some(sats))?;
+        let emptied = review.from == PaidFrom::Onchain { everything: true };
+        let checked = self.review(&review.to, Some(sats), emptied)?;
         if checked.msat != review.msat {
             return Err(SendRefusal::NoAmount);
         }
@@ -244,10 +264,7 @@ impl Wallet {
                 self.move_out(address, sats)
             }
             Destination::Onchain { address, .. } => {
-                let everything = review.from == PaidFrom::Onchain { everything: true };
-                let sent = self
-                    .node
-                    .send_onchain(address, (!everything).then_some(sats));
+                let sent = self.node.send_onchain(address, (!emptied).then_some(sats));
                 self.look_at_the_chain();
                 self.save_sent("onchain", sent, review.msat, Some(address))
             }
@@ -1095,7 +1112,11 @@ mod tests {
         succeed(&mut rig, &id(1));
         sync(&mut rig, 198.0, 198_000, 5);
         rig.wallet.tick();
-        assert_eq!(rig.sides(), (199.0, 199_000));
+        assert_eq!(
+            rig.sides(),
+            (198.0, 198_000),
+            "not cut to a balance that the splice shows too low"
+        );
         rig.splice_final("1f", 198_500);
         assert_eq!(rig.sides(), (198.0, 198_000));
     }
@@ -1298,7 +1319,7 @@ mod tests {
             send(&mut rig, &address(), 39_721),
             Err(SendRefusal::TooMuch { max_sats: 39_720 })
         );
-        let review = rig.wallet.review_send(&address(), Some(40_000)).unwrap();
+        let review = rig.wallet.review_most(&address(), 40_000).unwrap();
         assert_eq!(review.from, PaidFrom::Onchain { everything: true });
         assert_eq!(review.fee_msat, 500_000);
         assert_eq!(rig.wallet.send(&review), Ok("tx-2".to_string()));
@@ -1323,6 +1344,46 @@ mod tests {
             send(&mut Rig::empty(), &address(), 1_000),
             Err(SendRefusal::TooMuch { max_sats: 0 })
         );
+    }
+
+    #[test]
+    fn a_payment_that_cannot_be_saved_is_not_made() {
+        let mut rig = Rig::with_channel();
+        let review = rig.wallet.review_send(&invoice(1), Some(10_000)).unwrap();
+        rig.db
+            .read(|conn| Ok(conn.execute_batch("PRAGMA query_only = ON")?))
+            .unwrap();
+        assert_eq!(rig.wallet.send(&review), Err(SendRefusal::NotSaved));
+        assert_eq!(rig.node.state.lock().unwrap().invoices_paid, []);
+    }
+
+    #[test]
+    fn whoever_asks_for_an_amount_gets_all_of_it() {
+        let mut rig = Rig::empty();
+        rig.node.with(|node| {
+            node.onchain = OnchainView {
+                total_sats: 40_000,
+                spendable_sats: 40_000,
+            }
+        });
+        let link = Destination::Onchain {
+            address: "bc1q".to_string(),
+            sats: Some(40_000),
+        };
+        // The same number as the balance is still an amount, and the fee has to fit beside it.
+        for (to, sats) in [(link, None), (address(), Some(40_000))] {
+            assert_eq!(
+                rig.wallet.review_send(&to, sats),
+                Err(SendRefusal::TooMuch { max_sats: 39_720 })
+            );
+        }
+        assert_eq!(rig.node.state.lock().unwrap().onchain_sends, []);
+        // Less than everything is paid in full, also after [Send max].
+        let review = rig.wallet.review_most(&address(), 39_720).unwrap();
+        assert_eq!(review.from, PaidFrom::Onchain { everything: false });
+        rig.wallet.send(&review).unwrap();
+        let sends = rig.node.state.lock().unwrap().onchain_sends.clone();
+        assert_eq!(sends, [("bc1q".to_string(), Some(39_720))]);
     }
 
     #[test]

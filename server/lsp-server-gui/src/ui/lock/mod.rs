@@ -108,43 +108,90 @@ pub fn LockScreen() -> Element {
 	}
 }
 
-/// The ways in for the owner: the recovery phrase, or without a wallet giving up the LSP login.
+/// The ways in for the owner: the recovery phrase, or without a wallet a token of the LSP.
 #[component]
 fn Forgotten(onback: EventHandler<()>) -> Element {
-	let ctx = use_context::<AppCtx>();
+	let has_wallet = use_context::<AppCtx>().parts.read().wallet;
+	rsx! {
+		if has_wallet {
+			WithPhrase {}
+		} else {
+			WithoutWallet {}
+		}
+		button { class: "btn ghost", onclick: move |_| onback.call(()), "Back" }
+	}
+}
+
+#[component]
+fn WithPhrase() -> Element {
 	let lock = use_context::<WalletCtx>().lock;
 	let mut phrase = use_signal(String::new);
 	let busy = *lock.busy.read();
-	let has_wallet = ctx.parts.read().wallet;
 	let remove = move |_| {
 		if let Some(folder) = crate::files::wallet_dir() {
 			lock.forgotten(folder, phrase.peek().clone());
 		}
 	};
 	rsx! {
-		if has_wallet {
-			p { "Enter the recovery phrase of the wallet on this computer. It removes the password, and your wallet stays as it is." }
+		p { "Enter the recovery phrase of the wallet on this computer. It removes the password, and your wallet stays as it is." }
+		div { class: "stack lock-form",
+			Field { label: "Recovery phrase",
+				TextArea { value: phrase(), rows: 3, placeholder: "12 or 24 words", oninput: move |text| phrase.set(text) }
+			}
+			FormError { text: lock.error.read().clone() }
+			button { class: "btn primary block", disabled: busy || phrase.read().trim().is_empty(), onclick: remove, "Remove the password" }
+		}
+	}
+}
+
+/// What the app would sign in with decides what the owner has to show.
+#[component]
+fn WithoutWallet() -> Element {
+	let mut has_login = use_signal(|| None);
+	use_future(move || async move {
+		let login = crate::platform::aside(crate::owner::kept_login).await.unwrap_or_else(|| Err("not finished".into()));
+		has_login.set(Some(login.map(|login| login.is_some())));
+	});
+	let now = has_login.read().clone();
+	match now {
+		None => rsx! { Spinner { large: true } },
+		Some(has_login) => rsx! { Operator { has_login } },
+	}
+}
+
+#[component]
+fn Operator(has_login: Result<bool, String>) -> Element {
+	let ctx = use_context::<AppCtx>();
+	let lock = use_context::<WalletCtx>().lock;
+	let mut token = use_signal(String::new);
+	let busy = *lock.busy.read();
+	let mut remove = move || lock.forgotten_with_token(ctx, std::mem::take(&mut *token.write()));
+	match has_login {
+		Ok(true) => rsx! {
+			p { "Enter an admin token of your LSP or the token this app signs in with. It removes the password, and this app stays signed in." }
 			div { class: "stack lock-form",
-				Field { label: "Recovery phrase",
-					TextArea { value: phrase(), rows: 3, placeholder: "12 or 24 words", oninput: move |text| phrase.set(text) }
+				Field { label: "Token", hint: "The first admin token is in <storage_dir>/<network>/gui.macaroon.",
+					PasswordInput { value: token(), oninput: move |text| token.set(text), onenter: move |_| {
+						if !token.peek().trim().is_empty() {
+							remove();
+						}
+					} }
 				}
 				FormError { text: lock.error.read().clone() }
-				button { class: "btn primary block", disabled: busy || phrase.read().trim().is_empty(), onclick: remove, "Remove the password" }
+				button { class: "btn primary block", disabled: busy || token.read().trim().is_empty(), onclick: move |_| remove(),
+					if busy {
+						Spinner {}
+					}
+					"Remove the password"
+				}
 			}
-		} else {
-			p { "This removes the password and signs this app out of your LSP. You need the token to sign in again. Your LSP keeps running." }
+		},
+		Ok(false) => rsx! {
+			p { "This app has no saved login for an LSP. You can remove the password and sign in again with a token." }
 			FormError { text: lock.error.read().clone() }
-			button {
-				class: "btn danger block",
-				disabled: busy,
-				onclick: move |_| {
-					crate::actions::forget_lsp(ctx);
-					lock.change(None);
-				},
-				"Sign out and remove the password"
-			}
-		}
-		button { class: "btn ghost", onclick: move |_| onback.call(()), "Back" }
+			button { class: "btn primary block", disabled: busy, onclick: move |_| lock.forgotten_without_login(ctx), "Remove the password" }
+		},
+		Err(why) => rsx! { p { "{why}" } },
 	}
 }
 
@@ -222,6 +269,9 @@ mod tests {
 			"choose" => rsx! { ChooseDialog {} },
 			"access" | "off" => rsx! { Access {} },
 			"forgot" => rsx! { Forgotten { onback: |_| () } },
+			"login" => rsx! { Operator { has_login: Ok(true) } },
+			"no login" => rsx! { Operator { has_login: Ok(false) } },
+			"shut" => rsx! { Operator { has_login: Err("Your system keychain can't be opened".to_string()) } },
 			_ => rsx! { LockScreen {} },
 		}
 	}
@@ -242,11 +292,17 @@ mod tests {
 	}
 
 	#[test]
-	fn who_forgot_it_needs_the_phrase_or_gives_up_the_login() {
+	fn who_forgot_it_needs_the_phrase_or_a_token() {
 		let html = draw(LockState::Locked, true, "forgot");
-		assert!(html.contains("recovery phrase of the wallet") && !html.contains("Sign out"));
+		assert!(html.contains("recovery phrase of the wallet") && !html.contains("token"));
+		// Until the app knows whether it has a login, there is nothing to click but Back.
 		let html = draw(LockState::Locked, false, "forgot");
-		assert!(html.contains("Sign out and remove the password") && !html.contains("textarea"));
+		assert!(html.matches("<button").count() == 1 && html.contains(">Back<"));
+		let html = draw(LockState::Locked, false, "login");
+		assert!(html.contains("Enter an admin token of your LSP") && html.contains("disabled") && html.contains("type=\"password\""));
+		let html = draw(LockState::Locked, false, "no login");
+		assert!(html.contains("no saved login") && !html.contains("disabled"));
+		assert!(!draw(LockState::Locked, false, "shut").contains("<button"));
 	}
 
 	#[test]

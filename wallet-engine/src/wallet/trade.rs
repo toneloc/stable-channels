@@ -3,7 +3,7 @@
 use super::stability::{random_bytes, LOST_AFTER_SECS};
 use super::Wallet;
 use crate::control::{ControlMessage, Rejected, Sync, TradeRef};
-use crate::money::{accepted_backing, plan_trade, quote_moved, Side, TradeRefusal};
+use crate::money::{accepted_backing, plan_trade, quote_moved, within_balance, Side, TradeRefusal};
 use crate::node::{payment_id_of, Keysend, PaymentState, SendFailure};
 use crate::snapshot::{numbers, Notice};
 use crate::store::settle::{self, InboxRow};
@@ -285,7 +285,7 @@ impl Wallet {
         let now = self.now();
         let undecided = self.undecided()? || self.splice_pending()?;
         let live = self.open_channel()?.map(|(_, live)| live.receiver_sats);
-        // After a while the LSP's decision is followed as far as the balance goes: it already holds the new target.
+        // After a while the LSP's decision is followed even if the balance is short: it already holds the new target.
         let waited = now - row.received_at >= BALANCE_WAIT_SECS && !undecided;
         let applied = self.db.change_books(
             &trade.user_channel_id,
@@ -310,7 +310,7 @@ impl Wallet {
                         return Ok(Change::Leave(false));
                     }
                     books.expected_usd = sync.expected_usd;
-                    books.backing_sats = backing.min(live);
+                    books.backing_sats = within_balance(backing, live, sync.backing_sats);
                     books.sync_version = sync.sync_version;
                     settle::stop_waiting(tx, &books.user_channel_id, sync.sync_version)?;
                 }
@@ -347,6 +347,7 @@ impl From<StoreError> for TradeRefusal {
 
 #[cfg(test)]
 mod tests {
+    use crate::destination::Destination;
     use crate::fake::{fake_signature, LSP, ME};
     use crate::money::{Side, TradeRefusal};
     use crate::node::*;
@@ -505,6 +506,61 @@ mod tests {
         assert_eq!(rig.sides().1, 59_900 - 4_545);
     }
 
+    /// Sells dollars at $100,000 a bitcoin. The LSP's answer is late, and the price rises 10% first.
+    fn sold_dollars_before_a_rise(cents: u64) -> (Rig, Trade) {
+        let mut rig = Rig::with_channel();
+        rig.wallet.place_trade(Side::Buy, cents, PRICE).unwrap();
+        let trade = trade(&rig);
+        fee_paid(&mut rig, &trade);
+        rig.price.set(Some(110_000.0));
+        rig.wait(3_600);
+        rig.restart();
+        rig.wallet.tick();
+        (rig, trade)
+    }
+
+    /// The gain the wallet paid the LSP, in sats. The first payment is the trade's fee.
+    fn gain_paid(rig: &mut Rig) -> Vec<u64> {
+        let sent = rig.node.sent().split_off(1);
+        for payment in &sent {
+            rig.push(NodeEvent::PaymentSucceeded {
+                payment_id: payment_id_of(&payment.preimage),
+                fee_msat: None,
+            });
+        }
+        sent.iter()
+            .map(|payment| payment.amount_msat / 1000)
+            .collect()
+    }
+
+    #[test]
+    fn no_gain_is_paid_on_dollars_that_a_late_answer_may_have_sold() {
+        let (mut rig, trade) = sold_dollars_before_a_rise(5_000);
+        assert_eq!(gain_paid(&mut rig), [0; 0], "all $50.00 are sold");
+        answer(&mut rig, "a1", accepted(&trade, 5));
+        assert_eq!((rig.sides(), status(&rig)), ((0.0, 0), "accepted".into()));
+    }
+
+    #[test]
+    fn the_gain_on_the_dollars_that_stay_is_paid_before_a_late_answer() {
+        let (mut rig, trade) = sold_dollars_before_a_rise(2_500);
+        // $27.50 against $25.00, not $55.00 against $50.00.
+        assert_eq!(gain_paid(&mut rig), [2_272]);
+        answer(&mut rig, "a1", accepted(&trade, 5));
+        assert_eq!(rig.sides(), (25.0, 25_000 - 2_272));
+    }
+
+    #[test]
+    fn the_rest_of_the_gain_is_paid_when_the_trade_is_rejected() {
+        let (mut rig, trade) = sold_dollars_before_a_rise(2_500);
+        assert_eq!(gain_paid(&mut rig), [2_272]);
+        answer(&mut rig, "a1", rejected(&trade, "unsafe_allocation"));
+        rig.wait(3_600);
+        rig.wallet.tick();
+        // $55.00 against $50.00.
+        assert_eq!(gain_paid(&mut rig).iter().sum::<u64>(), 4_545);
+    }
+
     #[test]
     fn a_rejection_leaves_the_books_and_shows_fixed_text() {
         let mut rig = Rig::with_channel();
@@ -591,6 +647,47 @@ mod tests {
         assert_eq!(status(&rig), "accepted");
         assert_eq!(rig.sides().1, 55_000);
         assert!((rig.sides().0 - 59.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_result_that_waited_behind_a_stuck_payment_ends_as_the_lsps() {
+        for held in [60, 301, 3_600] {
+            let mut rig = Rig::with_channel();
+            rig.wallet.place_trade(Side::Sell, 10_000, PRICE).unwrap();
+            let trade = trade(&rig);
+            rig.node.set_balance(199_000);
+            fee_paid(&mut rig, &trade);
+            let payment_id = "cd".repeat(32);
+            let to = Destination::Invoice {
+                text: "invoice".into(),
+                payment_id: payment_id.clone(),
+                msat: None,
+                expires_at: rig.time() + 86_400,
+            };
+            let review = rig.wallet.review_send(&to, Some(100_000)).unwrap();
+            rig.wallet.send(&review).unwrap();
+            rig.node.set_balance(99_000);
+            rig.node.with(|node| node.in_flight = true);
+            // The LSP accepted the trade when the balance was 199,000 sats.
+            let mut result = accepted(&trade, 1);
+            result["backing_sats"] = json!(149_000);
+            answer(&mut rig, "a1", result);
+            rig.wait(held);
+            rig.wallet.tick();
+            rig.node.with(|node| node.in_flight = false);
+            rig.push(NodeEvent::PaymentSucceeded {
+                payment_id,
+                fee_msat: Some(0),
+            });
+            rig.wallet.tick();
+            // The payment took 50,000 sats more than the bitcoin side had.
+            let payload = json!({"type": "SYNC_V1", "channel_id": "aa".repeat(32), "user_channel_id": "99", "expected_usd": 99.0, "backing_sats": 99_000, "sync_version": 2});
+            answer(&mut rig, "s2", payload);
+            rig.wait(301);
+            rig.wallet.tick();
+            assert_eq!(rig.sides(), (99.0, 99_000), "held for {held} seconds");
+            assert_eq!(status(&rig), "accepted");
+        }
     }
 
     #[test]

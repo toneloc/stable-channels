@@ -28,6 +28,17 @@ pub enum SendStep {
 	Result { payment_id: Option<String>, result: SendResult },
 }
 
+/// The amount of a payment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HowMuch {
+	/// What the payee asks for.
+	Asked,
+	/// The payee gets all of it.
+	Sats(u64),
+	/// From [Send max]: the fee may come out of it.
+	Most(u64),
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum SendResult {
 	OnItsWay,
@@ -182,7 +193,7 @@ impl SendForm {
 	}
 
 	/// What the engine should look at, or none with the reason in `error`.
-	pub fn review(&mut self, snapshot: &WalletSnapshot) -> Option<(Destination, Option<u64>)> {
+	pub fn review(&mut self, snapshot: &WalletSnapshot) -> Option<(Destination, HowMuch)> {
 		if self.step != SendStep::Form {
 			return None;
 		}
@@ -192,10 +203,10 @@ impl SendForm {
 			Some(Err(_)) => return None,
 			None => return self.refuse("Enter an invoice, an offer or a bitcoin address."),
 		};
-		let sats = if self.fixed_sats().is_some() {
-			None
-		} else if self.most.is_some() {
-			self.most
+		let much = if self.fixed_sats().is_some() {
+			HowMuch::Asked
+		} else if let Some(sats) = self.most {
+			HowMuch::Most(sats)
 		} else {
 			let trusted = snapshot.price.filter(|price| price.trusted);
 			if self.entry.unit == EntryUnit::Usd && trusted.is_none() && !self.entry.text.is_empty() {
@@ -203,13 +214,13 @@ impl SendForm {
 				return self.refuse("There is no fresh BTC/USD price right now. Enter the amount in sats.");
 			}
 			match self.entry.sats(trusted.map(|price| price.usd)).filter(|sats| *sats > 0) {
-				Some(sats) => Some(sats),
+				Some(sats) => HowMuch::Sats(sats),
 				None => return self.refuse(&SendRefusal::NoAmount.to_string()),
 			}
 		};
 		self.error = None;
 		self.step = SendStep::Reviewing;
-		Some((to, sats))
+		Some((to, much))
 	}
 
 	fn refuse<T>(&mut self, why: &str) -> Option<T> {
@@ -336,13 +347,15 @@ fn result_of(payment: &Payment) -> SendResult {
 /// Asks the engine what the payment on screen takes.
 pub fn review(wallet: WalletCtx) {
 	let mut form = wallet.send;
-	let Some((to, sats)) = form.write().review(&wallet.snapshot.peek()) else { return };
+	let Some((to, much)) = form.write().review(&wallet.snapshot.peek()) else { return };
 	let turn = form.peek().turn;
 	let handle = wallet.handle();
 	spawn_forever(async move {
-		let answer = match handle {
-			Some(handle) => handle.review_send(to, sats).await,
-			None => Err(SendRefusal::LspOffline),
+		let answer = match (handle, much) {
+			(Some(handle), HowMuch::Asked) => handle.review_send(to, None).await,
+			(Some(handle), HowMuch::Sats(sats)) => handle.review_send(to, Some(sats)).await,
+			(Some(handle), HowMuch::Most(sats)) => handle.review_most(to, sats).await,
+			(None, _) => Err(SendRefusal::LspOffline),
 		};
 		form.write().reviewed(turn, answer);
 	});
@@ -546,16 +559,19 @@ mod tests {
 	fn a_review_asks_for_what_the_form_says() {
 		let ask = |mut form: SendForm, snapshot: &WalletSnapshot| {
 			let asked = form.review(snapshot);
-			(asked.map(|(_, sats)| sats), form.step == SendStep::Reviewing, form.error)
+			(asked.map(|(_, much)| much), form.step == SendStep::Reviewing, form.error)
 		};
-		assert_eq!(ask(form(invoice(Some(1_500)), ""), &account()), (Some(None), true, None));
-		assert_eq!(ask(form(invoice(None), "10"), &account()), (Some(Some(10_000)), true, None));
+		assert_eq!(ask(form(invoice(Some(1_500)), ""), &account()), (Some(HowMuch::Asked), true, None));
+		assert_eq!(ask(form(invoice(None), "10"), &account()), (Some(HowMuch::Sats(10_000)), true, None));
 		let mut all = form(address(None), "");
 		all.take_most(all.turn, 40_001, price());
 		assert_eq!(all.entry.text, "40.00");
-		assert_eq!(ask(all.clone(), &account()), (Some(Some(40_001)), true, None), "to the last sat");
+		assert_eq!(ask(all.clone(), &account()), (Some(HowMuch::Most(40_001)), true, None), "to the last sat");
 		all.type_in("39", price());
-		assert_eq!(ask(all, &account()), (Some(Some(39_000)), true, None));
+		assert_eq!(ask(all, &account()), (Some(HowMuch::Sats(39_000)), true, None), "typing is not [Send max]");
+		let mut fixed = form(address(Some(40_001)), "");
+		fixed.most = Some(40_001);
+		assert_eq!(ask(fixed, &account()), (Some(HowMuch::Asked), true, None), "the payee's amount is paid in full");
 		for (form, error) in [
 			(SendForm::new(price()), "Enter an invoice"),
 			(form(address(None), ""), "valid amount"),
@@ -584,7 +600,7 @@ mod tests {
 		assert_eq!((typed.entry.text.as_str(), typed.entry.unit), ("", EntryUnit::Sats));
 		assert!(typed.error.as_ref().unwrap().contains("in sats"));
 		typed.type_in("2500", old);
-		assert_eq!(typed.review(&WalletSnapshot { price: old, ..account() }).unwrap().1, Some(2_500));
+		assert_eq!(typed.review(&WalletSnapshot { price: old, ..account() }).unwrap().1, HowMuch::Sats(2_500));
 		let mut form = SendForm::new(None);
 		assert_eq!(form.entry.unit, EntryUnit::Sats);
 		form.type_in("1", price());

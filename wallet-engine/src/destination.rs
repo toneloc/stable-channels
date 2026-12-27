@@ -358,6 +358,18 @@ mod tests {
             parse(&format!("bitcoin:?lno={text}")),
             Ok(Destination::Offer { .. })
         ));
+        let text = invoice(Bitcoin, Some(5_000_000), 1, NOW, 600);
+        let link = format!("bitcoin:{SEGWIT}?amount=0.0001&lightning={text}");
+        assert!(
+            matches!(
+                parse(&link),
+                Ok(Destination::Invoice {
+                    msat: Some(5_000_000),
+                    ..
+                })
+            ),
+            "the invoice's own amount counts"
+        );
         // A Lightning part this wallet cannot read leaves the address.
         assert_eq!(
             parse(&format!("bitcoin:{SEGWIT}?lightning=lnbc1broken")),

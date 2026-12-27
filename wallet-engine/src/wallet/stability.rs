@@ -1,10 +1,11 @@
 //! Paying the LSP what the USD side gained.
 
 use super::Wallet;
-use crate::money::{stability_action, unset_backing, StabilityAction};
+use crate::money::{accepted_backing, stability_action, unset_backing, StabilityAction};
 use crate::node::{payment_id_of, Keysend, PaymentState, SendFailure};
 use crate::store::payments::{self, Payment};
 use crate::store::settle::{self, StabilityOut};
+use crate::store::trades;
 use crate::store::{Books, Change, Result, StoreError};
 use serde_json::json;
 use stable_channels::audit::audit_event;
@@ -41,11 +42,28 @@ impl Wallet {
         if self.waits_for_lsp_books(&books)? {
             return Ok(());
         }
-        let StabilityAction::Pay { sats } =
+        let StabilityAction::Pay { mut sats } =
             stability_action(books.expected_usd, books.backing_sats, price)
         else {
             return Ok(());
         };
+        // The LSP may have booked an unanswered trade already and gives nothing back: only what is owed either way is paid.
+        if let Some(trade) = self
+            .db
+            .read(|conn| trades::open_trade(conn, &books.user_channel_id))?
+        {
+            let traded = accepted_backing(
+                trade.new_backing_sats,
+                trade.old_backing_sats,
+                books.backing_sats,
+                trade.old_expected_usd,
+                books.expected_usd,
+            );
+            match stability_action(trade.new_expected_usd, traded, price) {
+                StabilityAction::Pay { sats: with_trade } => sats = sats.min(with_trade),
+                _ => return Ok(()),
+            }
+        }
         let now = self.now();
         // A payment dated in the future means the clock was set back, not that one was just made.
         let cooling =

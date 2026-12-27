@@ -989,6 +989,52 @@ mod tests {
     }
 
     #[test]
+    fn a_close_right_after_a_splice_became_final_is_not_mixed_up_with_it() {
+        for mine in [true, false] {
+            let mut rig = rig();
+            if mine {
+                rig.node.with(|state| {
+                    state.onchain = OnchainView {
+                        total_sats: 80_000,
+                        spendable_sats: 80_000,
+                    }
+                });
+                rig.wallet.move_in().unwrap();
+            }
+            rig.splice("e1");
+            rig.node.set_balance(279_700);
+            rig.node.with(|state| {
+                state.channels[0].funding = Some(outpoint("e1", 1));
+                state.onchain = OnchainView::default();
+            });
+            // No periodic check runs between the news and the close.
+            rig.push(NodeEvent::ChannelReady {
+                user_channel_id: "7".to_string(),
+            });
+            rig.wallet.close_account(true).unwrap();
+            builds(&rig);
+            dropped(&mut rig, false, ClosingState::NotOnChain);
+            let answers = Answers {
+                spends: [
+                    (
+                        outpoint("f0", 0),
+                        Spend::Spent {
+                            by: "e1".repeat(32),
+                            height: Some(901),
+                        },
+                    ),
+                    (outpoint("e1", 1), Spend::Unspent),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            rig.wallet.learn_from_the_chain(answers);
+            assert_eq!(history(&rig)[0], close_row("pending", None), "mine: {mine}");
+            assert_eq!(to_send(&rig), ["0200", "0201"], "it still has to go out");
+        }
+    }
+
+    #[test]
     fn a_close_of_the_old_funding_ends_a_move_as_failed() {
         let mut rig = rig();
         rig.node.with(|state| {

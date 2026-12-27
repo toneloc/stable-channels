@@ -714,6 +714,8 @@ pub struct Connection {
 	/// Logins in a row that got no answer, and when the app tries the next one by itself.
 	pub failures: u32,
 	pub retry_at: Option<u64>,
+	/// Address and certificate of the LSP the token belongs to. None for one that was only typed.
+	pub token_lsp: Option<[String; 2]>,
 	pub network: String,
 	pub chain_source: ChainSourceConfig,
 	/// Token name and permissions for tests, which have no daemon to log in to.
@@ -734,6 +736,7 @@ impl Connection {
 	#[cfg(not(target_arch = "wasm32"))]
 	pub fn mark_kept(&mut self) {
 		self.kept_as(self.login_fields());
+		self.own_token();
 	}
 
 	/// This login is kept now. The fields may have changed since it worked.
@@ -742,9 +745,50 @@ impl Connection {
 		(self.saved, self.kept) = (true, Some(fields));
 	}
 
+	/// No login is kept on this computer any more.
+	#[cfg(not(target_arch = "wasm32"))]
+	pub fn not_kept(&mut self) {
+		(self.saved, self.kept) = (false, None);
+	}
+
 	/// False once the user has changed a field, so nothing is overwritten or tried behind their back.
 	pub fn is_kept(&self) -> bool {
 		self.saved && self.kept == Some(self.login_fields())
+	}
+
+	fn lsp(&self) -> [String; 2] {
+		[&self.server_url, &self.tls_cert_path].map(Clone::clone)
+	}
+
+	pub fn type_token(&mut self, token: String) {
+		(self.token, self.token_lsp) = (token, None);
+	}
+
+	/// The token was saved for the LSP in the fields, came with its config or was accepted by it.
+	pub fn own_token(&mut self) {
+		self.token_lsp = (!self.token.is_empty()).then(|| self.lsp());
+	}
+
+	/// For every change of the address or the certificate. A token is never offered to another LSP, and the remembered one comes back with its own.
+	pub fn check_token(&mut self) {
+		if self.token_lsp.as_ref().is_some_and(|lsp| *lsp != self.lsp()) {
+			self.type_token(String::new());
+		}
+		if let Some([address, token, certificate]) = self.kept.clone().filter(|_| self.saved && self.token.is_empty()) {
+			if [address, certificate] == self.lsp() {
+				self.token = token;
+				self.own_token();
+			}
+		}
+	}
+
+	/// An LSP took the login `used`. False when the fields hold another one by now.
+	pub fn accepted(&mut self, used: &[String; 3]) -> bool {
+		if self.token == used[1] {
+			self.token_lsp = Some([used[0].clone(), used[2].clone()]);
+			self.check_token();
+		}
+		self.login_fields() == *used
 	}
 
 	/// Permissions of the logged-in token, from its last Login or WhoAmI; none without a session.
@@ -1274,6 +1318,8 @@ pub struct AppCtx {
 	/// Bumped whenever ledger identifier/filters change; stale ledger results are dropped.
 	pub ledger_gen: Signal<u64>,
 	pub status_seq: Signal<u64>,
+	/// Bumped by every login and every end of a session. The answer to an older login is dropped.
+	pub login_seq: Signal<u64>,
 	/// True when a daemon config was found at startup (native only).
 	pub auto_connect: Signal<bool>,
 }
@@ -1299,6 +1345,7 @@ impl AppCtx {
 			tooltip: Signal::new(None),
 			ledger_gen: Signal::new(0),
 			status_seq: Signal::new(0),
+			login_seq: Signal::new(0),
 			auto_connect: Signal::new(auto_connect),
 		}
 	}
@@ -1408,6 +1455,56 @@ impl AppCtx {
 #[cfg(test)]
 mod tests {
 	use std::cell::RefCell;
+
+	fn at(address: &str, token: &str) -> Connection {
+		Connection { server_url: address.into(), token: token.into(), tls_cert_path: "a.crt".into(), ..Connection::new() }
+	}
+
+	#[test]
+	fn a_token_leaves_the_form_with_its_lsp() {
+		let changes: [fn(&mut Connection); 2] = [|c| c.server_url = "b:3002".into(), |c| c.tls_cert_path = "b.crt".into()];
+		for change in changes {
+			for (how, stays) in [("typed", true), ("accepted", false), ("loaded", false)] {
+				let mut conn = at("a:3002", "");
+				conn.type_token("0201".into());
+				match how {
+					"accepted" => assert!(conn.accepted(&conn.login_fields().clone())),
+					"loaded" => conn.own_token(),
+					_ => {},
+				}
+				conn.check_token();
+				assert_eq!(conn.token, "0201", "{how}: nothing changed yet");
+				change(&mut conn);
+				conn.check_token();
+				assert_eq!(conn.token == "0201", stays, "{how}");
+			}
+		}
+	}
+
+	#[test]
+	fn the_remembered_token_comes_back_with_its_lsp() {
+		let mut conn = at("a:3002", "0201");
+		conn.mark_kept();
+		conn.server_url = "b:3002".into();
+		conn.check_token();
+		assert_eq!(conn.token, "");
+		conn.server_url = "a:3002".into();
+		conn.check_token();
+		assert!(conn.token == "0201" && conn.is_kept());
+	}
+
+	#[test]
+	fn a_token_accepted_elsewhere_does_not_stay_for_the_next_address() {
+		let mut conn = at("a:3002", "0201");
+		let used = conn.login_fields();
+		// The user typed another address while the login was on its way.
+		conn.server_url = "b:3002".into();
+		assert!(!conn.accepted(&used));
+		assert_eq!(conn.token, "");
+		conn.type_token("0302".into());
+		assert!(!conn.accepted(&used));
+		assert_eq!(conn.token, "0302", "a newer token is not touched");
+	}
 
 	#[test]
 	fn three_messages_are_shown_and_errors_stay_longest() {

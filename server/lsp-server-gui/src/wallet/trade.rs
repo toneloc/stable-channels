@@ -11,6 +11,7 @@ use super::amounts::{Entry, EntryUnit};
 use super::home::btc_text;
 use super::{aside, WalletCtx, WalletDialog};
 use crate::format::format_usd;
+use crate::lock::Guard;
 use crate::platform::sleep_ms;
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -187,8 +188,13 @@ pub fn result(outcome: &TradeOutcome) -> Shown {
 	Shown { icon, tone, title, text, done: icon.is_some() }
 }
 
-/// Sends the order that is on the check step and follows it for as long as its result is on screen.
+/// Sends the order on the check step, after the app password when payments need it: its fee is a payment.
 pub fn place(wallet: WalletCtx) {
+	wallet.lock.guard(Guard::Payment, move || place_now(wallet));
+}
+
+/// Follows the order for as long as its result is on screen.
+fn place_now(wallet: WalletCtx) {
 	let mut form = wallet.trade;
 	let Some((side, cents, price)) = form.write().confirm() else { return };
 	let handle = wallet.handle();

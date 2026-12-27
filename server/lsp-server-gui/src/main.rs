@@ -16,6 +16,8 @@ mod lock;
 mod login;
 #[cfg(not(target_arch = "wasm32"))]
 mod notify;
+#[cfg(not(target_arch = "wasm32"))]
+mod owner;
 mod platform;
 #[cfg(not(target_arch = "wasm32"))]
 mod profile;

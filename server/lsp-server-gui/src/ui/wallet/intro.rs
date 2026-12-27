@@ -5,6 +5,7 @@ use wallet_engine::engine::OpenMode;
 
 use crate::state::AppCtx;
 use crate::ui::widgets::{BrandMark, Icon};
+use crate::ui::wallet::start::OldApp;
 use crate::wallet::intro::{Intro, IntroPage};
 use crate::wallet::{self, WalletCtx};
 
@@ -39,6 +40,9 @@ pub fn IntroPages(onrestore: EventHandler<()>) -> Element {
 				Art { page: now.page }
 				h1 { "{title}" }
 				p { "{text}" }
+				if matches!(now.page, IntroPage::Welcome | IntroPage::Ready) {
+					OldApp {}
+				}
 				if now.page == IntroPage::Welcome {
 					Consent {}
 				}

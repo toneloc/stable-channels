@@ -4,10 +4,11 @@ use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::bitcoin::Network;
 use ldk_node::lightning::ln::msgs::SocketAddress;
 use stable_channels::constants::{
-    DEFAULT_CHAIN_URL, DEFAULT_LSP_ADDRESS, DEFAULT_LSP_PUBKEY, FALLBACK_CHAIN_URL,
+    DEFAULT_CHAIN_URL, DEFAULT_LSP_ADDRESS, DEFAULT_LSP_PUBKEY, DEFAULT_USER_ALIAS,
+    FALLBACK_CHAIN_URL,
 };
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use stable_channels::constants::DEFAULT_NETWORK;
 
@@ -135,6 +136,19 @@ pub fn default_data_dir() -> Option<PathBuf> {
     Some(dirs::data_local_dir()?.join("StableChannels").join(folder))
 }
 
+/// Whether the old desktop wallet left one of its own on this computer. It is never opened: a copy of a channel's data can cost its money.
+pub fn has_old_wallet() -> bool {
+    dirs::data_dir().is_some_and(|base| old_wallet_in(&base))
+}
+
+fn old_wallet_in(base: &Path) -> bool {
+    let folder = base.join("StableChannels").join(DEFAULT_USER_ALIAS);
+    // The words, or the key of a wallet from before there were words.
+    ["seed_phrase", "keys_seed"]
+        .iter()
+        .any(|key| folder.join(key).is_file())
+}
+
 /// A developer's build for a test network never opens the real wallet.
 fn folder_name(network: &str) -> String {
     match network {
@@ -152,6 +166,22 @@ mod tests {
         FALLBACK_CHAIN_URL,
     };
     use std::path::PathBuf;
+
+    #[test]
+    fn the_old_wallet_is_noticed_by_its_key() {
+        for (file, found) in [
+            ("seed_phrase", true),
+            ("keys_seed", true),
+            ("audit_log.txt", false),
+        ] {
+            let base = tempfile::tempdir().unwrap();
+            assert!(!old_wallet_in(base.path()));
+            let folder = base.path().join("StableChannels").join("user");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(file), "x").unwrap();
+            assert_eq!(old_wallet_in(base.path()), found, "{file}");
+        }
+    }
 
     #[test]
     fn a_test_network_is_never_the_real_wallet() {

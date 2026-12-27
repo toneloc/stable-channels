@@ -84,13 +84,18 @@ fn apply_config(ctx: AppCtx, gui_config: GuiConfig, path: Option<String>) {
 	let mut conn = ctx.conn;
 	let mut c = conn.write();
 	c.server_url = gui_config.server_url;
-	// A pasted config can't reach the daemon's files, so keep a typed token rather than blank it.
-	if !gui_config.token.is_empty() {
-		c.token = gui_config.token;
-	}
 	c.network = gui_config.network;
-	if let Some(path) = path {
+	let has_files = path.is_some();
+	if has_files {
 		c.tls_cert_path = gui_config.tls_cert_path;
+	}
+	// A pasted config can't reach the daemon's files, so a token that was only typed stays.
+	if has_files || !gui_config.token.is_empty() {
+		c.token = gui_config.token;
+		c.own_token();
+	}
+	c.check_token();
+	if let Some(path) = path {
 		c.config_file_path = Some(path);
 		let mut forms = ctx.forms;
 		forms.write().chain_source = crate::state::ChainSourceForm::from_config(&gui_config.chain_source);
@@ -140,10 +145,14 @@ fn ConnectionCard() -> Element {
 					}
 				}
 				Field { label: "Server URL",
-					TextInput { value: server_url, mono: true, placeholder: "localhost:3002", oninput: move |v| conn.write().server_url = v }
+					TextInput { value: server_url, mono: true, placeholder: "localhost:3002", oninput: move |v| {
+						let mut c = conn.write();
+						c.server_url = v;
+						c.check_token();
+					} }
 				}
 				Field { label: "Token", hint: HINT_TOKEN,
-					TextInput { value: token, mono: true, password: true, placeholder: token_hint, oninput: move |v| conn.write().token = v }
+					TextInput { value: token, mono: true, password: true, placeholder: token_hint, oninput: move |v| conn.write().type_token(v) }
 				}
 				{cert}
 				{keep}
@@ -191,14 +200,20 @@ fn cert_field(ctx: AppCtx, value: String) -> Element {
 			// Default cert is tls.crt; list the common extensions so macOS's NSOpenPanel does not grey out the real file.
 			if let Some(path) = crate::platform::pick_file(&[("Certificate", &["crt", "cert", "pem", "der"])]).await {
 				let mut conn = ctx.conn;
-				conn.write().tls_cert_path = path.display().to_string();
+				let mut c = conn.write();
+				c.tls_cert_path = path.display().to_string();
+				c.check_token();
 			}
 		});
 	};
 	rsx! {
 		Field { label: "TLS certificate", hint: "The LSP's self-signed certificate, at <storage_dir>/tls.crt",
 			div { class: "row nowrap",
-				div { class: "grow", TextInput { value, mono: true, placeholder: "/path/to/tls.crt", oninput: move |v| conn.write().tls_cert_path = v } }
+				div { class: "grow", TextInput { value, mono: true, placeholder: "/path/to/tls.crt", oninput: move |v| {
+					let mut c = conn.write();
+					c.tls_cert_path = v;
+					c.check_token();
+				} } }
 				button { class: "btn", disabled: ctx.busy(crate::state::Op::FileDialog), onclick: browse, "Browse…" }
 			}
 		}
@@ -420,4 +435,39 @@ fn ChainSourceCard() -> Element {
 #[component]
 fn ChainSourceCard() -> Element {
 	rsx! {}
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+	use super::*;
+	use crate::state::{Connection, Forms, Nav, Prefs};
+
+	#[component]
+	fn Probe() -> Element {
+		use_hook(|| dioxus::core::provide_root_context(AppCtx::new(Connection::new(), Forms::default(), Nav::default(), Prefs::default(), false)));
+		rsx! {}
+	}
+
+	#[test]
+	fn another_lsps_config_never_keeps_the_token_of_the_one_before() {
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("sc-config.toml");
+		// This LSP has not made its token yet.
+		std::fs::write(&file, "[node]\nnetwork = \"signet\"\nrest_service_address = \"127.0.0.1:3111\"\n[storage.disk]\ndir_path = \"data\"\n").unwrap();
+		for (with_files, accepted, stays) in [(true, true, false), (true, false, false), (false, true, false), (false, false, true)] {
+			let mut dom = VirtualDom::new(Probe);
+			dom.rebuild_in_place();
+			dom.in_scope(ScopeId::ROOT, || {
+				let ctx = consume_context::<AppCtx>();
+				let mut conn = ctx.conn;
+				conn.write().type_token("0201".into());
+				if accepted {
+					conn.write().own_token();
+				}
+				apply_config(ctx, config::load_config(&file).unwrap(), with_files.then(|| file.display().to_string()));
+				assert!(conn.peek().server_url.contains("3111"));
+				assert_eq!(conn.peek().token == "0201", stays, "file {with_files}, accepted {accepted}");
+			});
+		}
+	}
 }

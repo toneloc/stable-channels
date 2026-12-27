@@ -239,6 +239,8 @@ impl Wallet {
         match event {
             NodeEvent::ChannelReady { .. } => {
                 self.adopt_channel()?;
+                // A close can come before the next check and must know the new funding.
+                self.remember_seen()?;
                 self.settle_opening()?;
                 self.settle_moves()
             }

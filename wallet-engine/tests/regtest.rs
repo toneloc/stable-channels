@@ -622,10 +622,12 @@ async fn a_rejected_sale_changes_nothing() {
         wallet.trades(1).unwrap()[0].status == "rejected"
     })
     .await;
-    assert!(matches!(
-        notices.recv().await.unwrap(),
-        Notice::TradeRejected { .. }
-    ));
+    // The notice of the first payment can still be on its way.
+    let rejected = |notice| matches!(notice, Notice::TradeRejected { .. });
+    let told = async { while !rejected(notices.recv().await.unwrap()) {} };
+    tokio::time::timeout(Duration::from_secs(10), told)
+        .await
+        .unwrap();
     let channel = shown(&wallet).unwrap();
     assert_eq!((channel.usd, channel.usd_sats), (0.0, 0));
     assert!(wallet.quit());

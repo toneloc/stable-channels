@@ -10,9 +10,12 @@ use crate::format::now_secs;
 use crate::platform;
 use crate::state::AppCtx;
 use crate::ui::widgets::{Check, Icon, Modal, SegBtn, Spinner};
+use crate::ui::wallet::start::OldApp;
 use crate::wallet::restore::{self, OldWallet, RestoreForm, Step};
 use crate::wallet::words::{is_invalid, suggestions, Focus};
 use crate::wallet::{WalletCtx, WalletState};
+
+const ONE_LSP: &str = "The app can only ask the Stable Channels LSP whether this wallet has an open account. If you used another LSP, first close the account where the wallet still works. The phrase alone may not bring back its money.";
 
 /// The boxes on the page, to move the cursor between them.
 type Boxes = CopyValue<Vec<Option<Rc<MountedData>>>>;
@@ -63,6 +66,7 @@ pub fn Restore() -> Element {
 					h1 { "Restore wallet" }
 					p { "Enter each word in order, or paste your full recovery phrase into any box." }
 				}
+				OldApp {}
 				if let Some(old) = old {
 					div { class: "notice warning",
 						Icon { name: "alert", size: 18 }
@@ -96,6 +100,7 @@ pub fn Restore() -> Element {
 						WordBox { key: "{at}", at, boxes, disabled: busy }
 					}
 				}
+				p { class: "wallet-note left", {ONE_LSP} }
 				if let Some(text) = now.error.clone().or(now.hint().map(String::from)) {
 					div { class: "field-preview error", role: "alert", "{text}" }
 				}

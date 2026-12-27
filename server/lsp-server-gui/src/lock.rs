@@ -1,5 +1,6 @@
 //! The app password: what it guards, where it is kept and when the app locks itself. It covers the screen, the wallet keeps running behind it.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,6 +12,8 @@ use wallet_engine::password::Password;
 use wallet_engine::seed::{parse_words, KeyStore, SeedVault};
 
 use crate::platform::aside;
+use crate::state::AppCtx;
+use crate::{actions, owner};
 
 const ACCOUNT: &str = "app-lock";
 const SMALLEST_PASSWORD: usize = 6;
@@ -26,7 +29,7 @@ pub struct LockSettings {
 	pub password: Password,
 	/// Asks when the app starts and after a while without use.
 	pub app_lock: bool,
-	/// Asks before bitcoin leaves the wallet.
+	/// Asks before the wallet pays, trades or moves bitcoin.
 	pub payments: bool,
 	pub idle_minutes: u32,
 }
@@ -360,6 +363,45 @@ impl LockCtx {
 			self.error.set(Some("This is not the recovery phrase of the wallet on this computer.".into()));
 		}
 	}
+
+	/// Without a wallet, a token of the LSP proves it. The app then goes on as after a start.
+	pub fn forgotten_with_token(self, ctx: AppCtx, token: String) {
+		self.remove_after(async move {
+			let login = aside(owner::kept_login).await.unwrap_or_else(|| Err("not finished".into()))?;
+			owner::prove(login.ok_or("This app has no login any more. Go back and try again.")?, token.trim().to_string()).await?;
+			actions::start_over(ctx);
+			Ok(())
+		});
+	}
+
+	/// For an app without any login: there is nothing to prove and nothing to protect.
+	pub fn forgotten_without_login(self, ctx: AppCtx) {
+		self.remove_after(async move {
+			if aside(owner::kept_login).await.unwrap_or_else(|| Err("not finished".into()))?.is_some() {
+				return Err("This app signs in to an LSP by now. Go back and try again.".into());
+			}
+			if actions::sign_out(ctx).await { Ok(()) } else { Err("The login could not be removed, so the password stays.".into()) }
+		});
+	}
+
+	/// Removes the password once `proof` is there.
+	fn remove_after(mut self, proof: impl Future<Output = Result<(), String>> + 'static) {
+		if self.busy.replace(true) {
+			return;
+		}
+		self.error.set(None);
+		spawn_forever(async move {
+			let proof = proof.await;
+			self.busy.set(false);
+			match proof {
+				Ok(()) => {
+					self.tries.write().right();
+					self.change(None);
+				},
+				Err(why) => self.error.set(Some(why)),
+			}
+		});
+	}
 }
 
 fn now() -> i64 {
@@ -629,7 +671,7 @@ mod tests {
 
 	#[test]
 	fn every_action_that_needs_it_asks_before_it_starts() {
-		use crate::wallet::{backup, close, fixtures as wallets, lsp, onchain, restore, send, WalletDialog};
+		use crate::wallet::{backup, close, fixtures as wallets, lsp, onchain, restore, send, trade, WalletDialog};
 		let ctx = |dom: &VirtualDom| dom.in_scope(ScopeId::ROOT, wallets::app);
 		let (dom, mut wallet, _) = started(LockState::Open, true);
 		let app = ctx(&dom);
@@ -642,6 +684,13 @@ mod tests {
 			send::send(wallet);
 			asked(Guard::Payment);
 			assert!(matches!(wallet.send.peek().step, send::SendStep::Check(_)), "still on the check step");
+			for side in [wallet_engine::money::Side::Buy, wallet_engine::money::Side::Sell] {
+				let checked = trade::TradeStep::Check { cents: 1_000, price: 100_000.0 };
+				wallet.trade.set(trade::TradeForm { step: checked.clone(), ..trade::TradeForm::new(side, None) });
+				trade::place(wallet);
+				assert_eq!(wallet.trade.peek().step, checked, "a trade pays a fee");
+				asked(Guard::Payment);
+			}
 			for dialog in [WalletDialog::Move { sats: 5_000 }, WalletDialog::OpenAccount { sats: 5_000, fee_sats: 1, high_fee: false }] {
 				wallet.ask_for(dialog);
 				onchain::confirm(wallet);
@@ -781,6 +830,21 @@ mod tests {
 			assert!(lock.error.peek().as_ref().unwrap().contains("did not save this: "));
 			assert!(*lock.state.peek() == LockState::Open && lock.settings.peek().is_some());
 		});
+	}
+
+	#[test]
+	fn without_a_wallet_the_password_goes_only_after_the_proof() {
+		let (mut dom, wallet, keys) = started(LockState::Locked, true);
+		let lock = wallet.lock;
+		dom.in_scope(ScopeId::ROOT, || lock.remove_after(async { Err("This token has no admin rights.".into()) }));
+		until(&mut dom, || lock.error.peek().is_some());
+		dom.in_scope(ScopeId::ROOT, || {
+			assert!(*lock.state.peek() == LockState::Locked && !*lock.busy.peek());
+			assert!(load(&*keys).unwrap().is_some(), "the password stays");
+			lock.remove_after(async { Ok(()) });
+		});
+		until(&mut dom, || *lock.state.peek() == LockState::Off);
+		assert_eq!(load(&*keys), Ok(None));
 	}
 
 	#[test]

@@ -315,6 +315,8 @@ pub struct WalletCtx {
 	/// The page for recovery words, while it is open.
 	pub restore: Signal<Option<RestoreForm>>,
 	pub fresh: Signal<Option<Fresh>>,
+	/// The old desktop wallet is still on this computer.
+	pub old_app: Signal<bool>,
 	pub state: Signal<WalletState>,
 	pub snapshot: Signal<WalletSnapshot>,
 	/// A question about closing the app.
@@ -354,6 +356,7 @@ impl WalletCtx {
 			intro: Signal::new(Intro::default()),
 			restore: Signal::new(None),
 			fresh: Signal::new(None),
+			old_app: Signal::new(crate::files::has_old_wallet()),
 			state: Signal::new(WalletState::None),
 			snapshot: Signal::new(WalletSnapshot::default()),
 			asking: Signal::new(None),

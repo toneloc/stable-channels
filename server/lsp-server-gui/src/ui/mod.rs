@@ -58,7 +58,7 @@ pub fn startup() -> (Connection, Forms, bool) {
 
 /// A config that the app was started with or beside comes before the remembered login.
 #[cfg(not(target_arch = "wasm32"))]
-fn start_with(
+pub fn start_with(
 	found: Option<(std::path::PathBuf, crate::config::GuiConfig)>, remembered: Option<crate::profile::LspProfile>,
 ) -> (Connection, Forms, bool) {
 	use crate::profile::LspProfile;
@@ -90,6 +90,7 @@ fn start_with(
 		conn.server_url = config.server_url;
 		conn.token = config.token;
 		conn.tls_cert_path = config.tls_cert_path;
+		conn.own_token();
 		conn.network = config.network;
 		forms.chain_source = crate::state::ChainSourceForm::from_config(&config.chain_source);
 		conn.chain_source = config.chain_source;
@@ -183,6 +184,7 @@ pub fn App() -> Element {
 					let idle = !matches!(conn.peek().status, ConnectionStatus::Connected);
 					if idle && conn.peek().token.trim().is_empty() {
 						conn.write().token = token;
+						conn.write().own_token();
 						// Leave the Settings landing page once the zero-input login succeeded.
 						let mut nav = ctx.nav;
 						if actions::connect_now(ctx).await && nav.peek().active_tab == ActiveTab::Settings {
@@ -579,6 +581,13 @@ mod tests {
 		assert!(conn.is_kept() && auto, "the login says what is wrong and tries again");
 		let (conn, _, auto) = start_with(found(), None);
 		assert!(!conn.saved && conn.remember && auto);
+		std::fs::create_dir_all(dir.path().join("data/signet")).unwrap();
+		std::fs::write(dir.path().join("data/signet/gui.macaroon"), "0201").unwrap();
+		let (mut conn, _, _) = start_with(found(), None);
+		assert_eq!(conn.token, "0201");
+		conn.server_url = "203.0.113.5:3002".into();
+		conn.check_token();
+		assert_eq!(conn.token, "", "it belongs to the LSP of that config");
 		assert!(!start_with(None, None).2);
 	}
 

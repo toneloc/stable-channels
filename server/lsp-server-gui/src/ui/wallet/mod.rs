@@ -223,6 +223,41 @@ mod tests {
 	}
 
 	#[test]
+	fn a_restore_says_which_lsp_is_asked() {
+		let html = restoring(NOTHING, Step::Typing, "", None);
+		assert!(html.contains("only ask the Stable Channels LSP") && html.contains("If you used another LSP"));
+	}
+
+	#[component]
+	fn OldAppProbe(old: bool, restoring: bool, seen: bool) -> Element {
+		use_context_provider(|| {
+			let prefs = Prefs { intro_done: seen, ..Default::default() };
+			AppCtx::new(Connection::new(), Forms::default(), Nav::default(), prefs, false)
+		});
+		use_context_provider(|| {
+			let mut wallet = WalletCtx::new();
+			wallet.old_app.set(old);
+			wallet.restore.set(restoring.then(|| RestoreForm::new(0)));
+			wallet
+		});
+		rsx! { WalletSide {} }
+	}
+
+	#[test]
+	fn the_old_wallet_is_named_before_a_new_one_is_made() {
+		// The first page, the page with both choices and the page for the words.
+		for (restoring, seen) in [(false, false), (false, true), (true, true)] {
+			for old in [true, false] {
+				let mut dom = VirtualDom::new_with_props(OldAppProbe, OldAppProbeProps { old, restoring, seen });
+				dom.rebuild_in_place();
+				let html = dioxus_ssr::render(&dom);
+				assert_eq!(html.contains("close that channel in the old version first"), old, "{restoring} {seen}");
+				assert_eq!(html.contains("releases/tag/v0.9.9"), old);
+			}
+		}
+	}
+
+	#[test]
 	fn the_word_boxes_help_and_keep_quiet() {
 		let html = restoring(NOTHING, Step::Typing, "ab", Some(0));
 		assert_eq!(html.matches("aria-label=\"Word ").count(), 12);

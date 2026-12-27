@@ -217,9 +217,6 @@ impl Wallet {
 
     /// None while it cannot be applied yet.
     fn apply_sync(&self, row: &InboxRow, sync: &Sync) -> Result<Option<&'static str>> {
-        // An undecided send hides sats that may come back, and the lowest balance would cut the backing for good.
-        let hidden = self.undecided()?;
-        let splice = self.splice_pending()?;
         let Some((_, live)) = self.open_channel()? else {
             return Ok(self.db.books()?.is_none().then_some("channel closed"));
         };
@@ -233,9 +230,6 @@ impl Wallet {
                 if sync.sync_version <= books.sync_version {
                     return Ok(Change::Leave(Some("out of date")));
                 }
-                if hidden {
-                    return Ok(Change::Leave(None));
-                }
                 let outcome = sync_backing(&SyncInput {
                     target_usd: sync.expected_usd,
                     peer_backing: sync.backing_sats,
@@ -248,10 +242,6 @@ impl Wallet {
                 let SyncOutcome::Backing(backing) = outcome else {
                     return Ok(Change::Leave(None));
                 };
-                // Cut to a balance that a splice shows too low.
-                if splice && backing == live.receiver_sats {
-                    return Ok(Change::Leave(None));
-                }
                 books.expected_usd = sync.expected_usd;
                 books.backing_sats = backing;
                 books.sync_version = sync.sync_version;
@@ -284,12 +274,17 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
+    use crate::destination::Destination;
     use crate::fake::{channel_closed, fake_signature, LSP};
+    use crate::money::Side;
     use crate::node::*;
     use crate::snapshot::Notice;
-    use crate::wallet::tests::Rig;
+    use crate::wallet::tests::{Rig, START};
     use serde_json::{json, Value};
     use stable_channels::constants::{SIGNED_STABILITY_TLV_TYPE, STABLE_CHANNEL_TLV_TYPE};
+    use stable_channels::stable::reconcile_forwarded;
+    use stable_channels::types::{StableChannel, USD};
+    use std::collections::VecDeque;
 
     fn signed_by(payload: &str, signer: &str) -> Vec<u8> {
         json!({"payload": payload, "signature": fake_signature(payload.as_bytes(), signer)})
@@ -597,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sync_waits_while_a_send_hides_part_of_the_balance() {
+    fn a_sync_is_not_cut_while_a_send_hides_part_of_the_balance() {
         let mut rig = Rig::with_channel();
         rig.node.set_balance(30_000);
         rig.node.with(|node| node.in_flight = true);
@@ -638,5 +633,226 @@ mod tests {
         assert_eq!(rig.db.saved_work().unwrap(), 0);
         sync(&mut rig, 40.0, 40_000, 6);
         assert_eq!((rig.unhandled(), rig.db.saved_work().unwrap()), (0, 0));
+    }
+
+    /// The wallet beside an LSP that books payments by the shared rule, both at the same price.
+    struct Pair {
+        rig: Rig,
+        lsp: StableChannel,
+        version: u64,
+        /// The LSP signs its books only once they fit the balance.
+        unsigned: bool,
+        /// Signed messages that have not arrived yet.
+        on_the_way: VecDeque<(f64, u64, u64)>,
+    }
+
+    impl Pair {
+        /// $500 held by 500,000 sats, beside this much bitcoin.
+        fn new(bitcoin: u64) -> Self {
+            let rig = Rig::with_channel();
+            rig.node.set_balance(500_000 + bitcoin);
+            rig.set_books(500.0, 500_000);
+            let lsp = StableChannel {
+                expected_usd: USD::from_f64(500.0),
+                backing_sats: 500_000,
+                ..Default::default()
+            };
+            Self {
+                rig,
+                lsp,
+                version: 0,
+                unsigned: false,
+                on_the_way: VecDeque::new(),
+            }
+        }
+
+        fn live(&self) -> u64 {
+            self.rig.node.state.lock().unwrap().channels[0].receiver_sats
+        }
+
+        fn send(&mut self, index: u8, sats: u64) {
+            let to = Destination::Invoice {
+                text: format!("invoice {index}"),
+                payment_id: hex::encode([index; 32]),
+                msat: None,
+                expires_at: START + 86_400,
+            };
+            let review = self.rig.wallet.review_send(&to, Some(sats)).unwrap();
+            self.rig.wallet.send(&review).unwrap();
+            self.rig.node.set_balance(self.live() - sats);
+            self.rig.node.with(|node| node.in_flight = true);
+        }
+
+        fn fails(&mut self, index: u8, sats: u64, others: bool) {
+            self.rig.node.set_balance(self.live() + sats);
+            self.rig.node.with(|node| node.in_flight = others);
+            self.rig.push(NodeEvent::PaymentFailed {
+                payment_id: hex::encode([index; 32]),
+                reason: None,
+            });
+            self.sign();
+        }
+
+        fn lands(&mut self, index: u8, sats: u64, others: bool) {
+            self.rig.node.with(|node| node.in_flight = others);
+            self.rig.push(NodeEvent::PaymentSucceeded {
+                payment_id: hex::encode([index; 32]),
+                fee_msat: Some(0),
+            });
+            let before = self.live() + sats;
+            self.unsigned |= reconcile_forwarded(&mut self.lsp, before, sats, 100_000.0).is_some();
+            self.sign();
+        }
+
+        fn sign(&mut self) {
+            if self.unsigned && self.lsp.backing_sats <= self.live() {
+                self.unsigned = false;
+                self.version += 1;
+                self.on_the_way.push_back((
+                    self.lsp.expected_usd.0,
+                    self.lsp.backing_sats,
+                    self.version,
+                ));
+            }
+        }
+
+        /// The oldest message on its way arrives, and the wallet makes its regular check.
+        fn arrives(&mut self) {
+            if let Some((usd, backing, version)) = self.on_the_way.pop_front() {
+                sync(&mut self.rig, usd, backing, version);
+            }
+            self.rig.wallet.tick();
+        }
+
+        fn same_books(&mut self, what: &str) {
+            while !self.on_the_way.is_empty() {
+                self.arrives();
+            }
+            self.rig.wallet.tick();
+            let (usd, backing) = self.rig.sides();
+            let lsp = (self.lsp.expected_usd.0, self.lsp.backing_sats);
+            assert!(
+                (usd - lsp.0).abs() < 0.001 && backing.abs_diff(lsp.1) <= 1,
+                "{what}: {:?}, but the LSP has {lsp:?}",
+                (usd, backing)
+            );
+        }
+    }
+
+    #[test]
+    fn two_syncs_during_a_stuck_payment_leave_the_lsps_books() {
+        for second in [120_000, 250_000] {
+            for stuck_lands in [true, false] {
+                let mut pair = Pair::new(50_000);
+                pair.send(1, 30_000);
+                pair.send(2, 100_000);
+                pair.lands(2, 100_000, true);
+                pair.arrives();
+                pair.send(3, second);
+                pair.lands(3, second, true);
+                pair.arrives();
+                if stuck_lands {
+                    pair.lands(1, 30_000, false);
+                } else {
+                    pair.fails(1, 30_000, false);
+                }
+                pair.same_books(&format!(
+                    "then {second}, the stuck one lands: {stuck_lands}"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn two_syncs_during_a_splice_leave_the_lsps_books() {
+        let mut pair = Pair::new(0);
+        pair.rig.splice("ab");
+        for (index, sats) in [(1, 100_000), (2, 120_000)] {
+            pair.send(index, sats);
+            pair.lands(index, sats, false);
+            pair.arrives();
+        }
+        let live = pair.live();
+        pair.rig.splice_final("ab", live + 50_000);
+        pair.same_books("50,000 sats added");
+    }
+
+    #[test]
+    fn a_sync_from_before_the_last_payment_is_not_cut_to_its_balance() {
+        let mut pair = Pair::new(0);
+        pair.send(1, 100_000);
+        pair.lands(1, 100_000, false);
+        pair.send(2, 250_000);
+        pair.lands(2, 250_000, false);
+        // The first message arrives when the balance is already the second payment's.
+        pair.arrives();
+        pair.same_books("one behind the other");
+    }
+
+    #[test]
+    fn a_payment_without_a_price_and_one_after_it_leave_the_lsps_books() {
+        let mut pair = Pair::new(0);
+        pair.rig.price.set(None);
+        pair.send(1, 20_000);
+        pair.lands(1, 20_000, false);
+        pair.rig.price.set(Some(100_000.0));
+        pair.send(2, 30_000);
+        pair.lands(2, 30_000, false);
+        pair.same_books("both messages after both payments");
+    }
+
+    #[test]
+    fn a_sync_from_before_a_stability_payment_does_not_hold_up_trades() {
+        let mut rig = Rig::with_channel();
+        // All dollars. The wallet paid its share after the LSP signed, so that balance never comes back.
+        rig.node.set_balance(49_850);
+        rig.set_books(50.0, 49_850);
+        sync(&mut rig, 50.01, 50_000, 5);
+        rig.wallet.tick();
+        assert_eq!(
+            (rig.books().sync_version, rig.db.saved_work().unwrap()),
+            (5, 0)
+        );
+        rig.wallet.place_trade(Side::Buy, 2_000, 100_000.0).unwrap();
+    }
+
+    /// Payments that overlap, land or fail in any order, with messages that arrive whenever they like.
+    #[test]
+    fn whatever_payments_do_the_books_end_as_the_lsps() {
+        for seed in 1..=150u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut below = |limit: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % limit
+            };
+            let mut pair = Pair::new(below(100_000));
+            let mut open: Vec<(u8, u64)> = vec![];
+            let mut next = 1;
+            for _ in 0..40 {
+                match below(4) {
+                    0 if next < 30 && pair.live() > 60_000 => {
+                        let sats = 1_000 + below(pair.live() / 3);
+                        pair.send(next, sats);
+                        open.push((next, sats));
+                        next += 1;
+                    }
+                    1 | 2 if !open.is_empty() => {
+                        let (index, sats) = open.remove(below(open.len() as u64) as usize);
+                        if below(3) == 0 {
+                            pair.fails(index, sats, !open.is_empty());
+                        } else {
+                            pair.lands(index, sats, !open.is_empty());
+                        }
+                    }
+                    _ => pair.arrives(),
+                }
+            }
+            while let Some((index, sats)) = open.pop() {
+                pair.lands(index, sats, !open.is_empty());
+            }
+            pair.same_books(&format!("run {seed}"));
+        }
     }
 }

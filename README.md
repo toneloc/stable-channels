@@ -18,7 +18,7 @@ The Stable Channels Wallet lets users maintain a portion of their bitcoin as a s
 - iOS — in App Store review; link coming soon. The App Store build configuration currently does not include the stability feature.
 - [Android (Google Play)](https://play.google.com/store/apps/details?id=com.stablechannels.app) — recommended on Android
 - [Android APK](https://github.com/toneloc/stable-channels/releases/latest/download/stable-channels-android.apk) — debug build without push notifications; see the note below
-- Mac, Windows and Linux: the [latest release](https://github.com/toneloc/stable-channels/releases/latest)
+- Mac, Windows and Linux: the [latest release](https://github.com/toneloc/stable-channels/releases/latest). From version 0.12 on, the files are:
   - macOS 11 or newer: `Stable-Channels-mac.dmg`. Open it and drag the app to Applications.
   - Windows 10 or 11: `Stable-Channels-setup.exe`. It needs no administrator.
   - Linux: `Stable-Channels-linux-x86_64.deb` or `Stable-Channels-linux-arm64.deb` for Ubuntu 22.04, Debian 12 and newer, and a `.tar.gz` for other distributions that have `libxdo.so.3` (Arch and Alpine have only a newer one)
@@ -102,7 +102,19 @@ Their first lines name what they need to sign the result. Without that the packa
 
 The recovery phrase in it is encrypted with a key that only your system's keychain has, so a copy of this folder is not a backup. Write the words down with **Settings → Backup**.
 
-Version 0.11 and older kept their wallet in `StableChannels/user`. The app leaves that folder alone and does not open it.
+#### From the old desktop wallet
+
+Versions before 0.12 kept their wallet in `StableChannels/user`. The app says so when it finds one, leaves that folder alone and does not open it. To take the money along:
+
+1. Open the wallet in [the old version](https://github.com/toneloc/stable-channels/releases/tag/v0.9.9) and close its channel in the settings.
+2. Wait until the closed channel's bitcoin is on-chain.
+3. Restore the same recovery phrase in this app, or send the bitcoin to an address of its new wallet.
+
+Restoring the phrase while the channel is still open can only force-close it.
+
+#### A forgotten app password
+
+The recovery phrase of the wallet removes it. Without a wallet, the token this app signs in with or an admin token of your LSP does. If those are lost too, delete the entry `app-lock` of `com.stablechannels.wallet` in your system's keychain. The password guards the screen, not the files on the computer.
 
 #### Another network or LSP
 

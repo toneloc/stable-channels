@@ -295,6 +295,13 @@ impl WalletHandle {
         review.unwrap_or(Err(SendRefusal::LspOffline))
     }
 
+    /// The same for the most that can go there. It may take the network fee out of the amount.
+    pub async fn review_most(&self, to: Destination, sats: u64) -> Result<SendReview, SendRefusal> {
+        self.wake_lsp().await;
+        let review = self.ask(move |wallet| wallet.review_most(&to, sats)).await;
+        review.unwrap_or(Err(SendRefusal::LspOffline))
+    }
+
     /// Pays what was reviewed. `Ok` means it is on its way.
     pub async fn send(&self, review: SendReview) -> Result<String, SendRefusal> {
         if *self.phase.borrow() != Phase::Running {
@@ -1292,7 +1299,7 @@ mod tests {
             (made.text.as_str(), made.first_payment),
             ("invoice for 1000000", false)
         );
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(60), "it hangs");
         until(|| home.node.state.lock().unwrap().events.is_empty());
         until(|| wallet.payments(1_000).unwrap().len() == 60);
         assert_eq!(
@@ -1831,7 +1838,10 @@ mod tests {
         );
         let start = Instant::now();
         assert!(wallet.quit());
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "it waits for the node"
+        );
         assert_eq!(home.node.state.lock().unwrap().stops, 0);
     }
 

@@ -671,6 +671,9 @@ mod tests {
 				_ => None,
 			});
 		}
+		if name.ends_with("-old") {
+			wallet.old_app.set(true);
+		}
 		if let Some(step) = name.strip_prefix("restore-") {
 			use crate::wallet::restore::{RestoreForm, Step};
 			let mut form = RestoreForm::new(crate::format::now_secs());
@@ -765,6 +768,8 @@ mod tests {
 			("intro-stay", nothing, Side::Wallet, WalletState::None, None, false),
 			("intro-control", nothing, Side::Wallet, WalletState::None, None, false),
 			("intro-ready", nothing, Side::Wallet, WalletState::None, None, false),
+			("welcome-old", nothing, Side::Wallet, WalletState::None, None, false),
+			("restore-old", nothing, Side::Wallet, WalletState::None, None, false),
 			("add-wallet", LSP, Side::Wallet, WalletState::None, None, false),
 			("restore-empty", nothing, Side::Wallet, WalletState::None, None, false),
 			("restore-typing", nothing, Side::Wallet, WalletState::None, None, false),

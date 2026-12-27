@@ -331,7 +331,7 @@ pub fn accepted_backing(
 #[derive(Clone, Copy, Debug)]
 pub struct SyncInput {
     pub target_usd: f64,
-    /// The LSP's own figure: it may only lower the wallet's.
+    /// The LSP's own figure: it may only lower the wallet's, and shows whether `live_sats` is the balance it signed for.
     pub peer_backing: u64,
     pub live_sats: u64,
     pub price: Option<f64>,
@@ -349,26 +349,45 @@ pub enum SyncOutcome {
     Retry,
 }
 
-/// The wallet's own backing for a target the LSP signed.
+/// Whether the LSP signed for this balance: it signs only what fits the balance it sees, give or take a sat of
+/// rounding. When its number fits here too, it has already booked every payment that is missing from this balance.
+fn signed_for(live_sats: u64, peer_backing: u64) -> bool {
+    peer_backing <= live_sats.saturating_add(1)
+}
+
+/// Cuts a backing to the balance, but only to one the LSP signed for. Any other cut would count the missing sats
+/// twice, because the next sync takes them too.
+pub fn within_balance(backing: u64, live_sats: u64, peer_backing: u64) -> u64 {
+    if signed_for(live_sats, peer_backing) {
+        backing.min(live_sats)
+    } else {
+        backing
+    }
+}
+
+/// The wallet's own backing for a target the LSP signed. It is above `live_sats` while the balance is not the one
+/// the LSP signed for.
 pub fn sync_backing(sync: &SyncInput) -> SyncOutcome {
-    let lowest = sync.backing_sats.min(sync.peer_backing).min(sync.live_sats);
+    let or_retry = |backing: u64| {
+        if backing > 0 {
+            SyncOutcome::Backing(backing)
+        } else {
+            SyncOutcome::Retry
+        }
+    };
+    let within = |backing: u64| within_balance(backing, sync.live_sats, sync.peer_backing);
+    let lowest = within(sync.backing_sats.min(sync.peer_backing));
     if sync.target_usd == 0.0 {
         return SyncOutcome::Backing(lowest);
     }
-    if sync.answers_waiting_send && sync.peer_backing > 0 {
-        return if lowest > 0 {
-            SyncOutcome::Backing(lowest)
-        } else {
-            SyncOutcome::Retry
-        };
+    // A newer payment is missing from this balance: target and backing move together, and `repair_overflow` books it.
+    let late =
+        !signed_for(sync.live_sats, sync.peer_backing) && sync.target_usd > sync.expected_usd;
+    if sync.answers_waiting_send && sync.peer_backing > 0 && !late {
+        return or_retry(lowest);
     }
     if sync.backing_sats > 0 && sync.target_usd == sync.expected_usd {
-        let kept = sync.backing_sats.min(sync.live_sats);
-        return if kept > 0 {
-            SyncOutcome::Backing(kept)
-        } else {
-            SyncOutcome::Retry
-        };
+        return or_retry(within(sync.backing_sats));
     }
     let Some(price) = sync.price.filter(|price| usable_price(*price)) else {
         return SyncOutcome::NeedsPrice;
@@ -382,17 +401,12 @@ pub fn sync_backing(sync: &SyncInput) -> SyncOutcome {
     ) {
         return SyncOutcome::Backing(backing);
     }
-    // The LSP already decided this, so it is followed as far as the live balance goes instead of refused.
+    // The LSP already decided this, so it is followed as far as the balance goes instead of refused.
     let sats = |usd: f64| (usd / price * SATS_IN_BTC as f64).floor() as u64;
     let backing = sats(sync.target_usd)
         .saturating_add(sync.backing_sats)
-        .saturating_sub(sats(sync.expected_usd))
-        .min(sync.live_sats);
-    if backing > 0 {
-        SyncOutcome::Backing(backing)
-    } else {
-        SyncOutcome::Retry
-    }
+        .saturating_sub(sats(sync.expected_usd));
+    or_retry(within(backing))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -788,18 +802,68 @@ mod tests {
         // An LSP decision above the live balance is followed as far as the balance goes.
         assert_eq!(
             sync_backing(&SyncInput {
+                peer_backing: 55_000,
                 live_sats: 55_000,
                 ..sync(60.0)
             }),
             SyncOutcome::Backing(55_000)
         );
-        assert_eq!(
-            sync_backing(&SyncInput {
-                live_sats: 0,
-                ..sync(60.0)
-            }),
-            SyncOutcome::Retry
-        );
+        // This balance is not the one the LSP signed for, so the backing still moves by the whole change.
+        for live_sats in [55_000, 0] {
+            assert_eq!(
+                sync_backing(&SyncInput {
+                    live_sats,
+                    ..sync(60.0)
+                }),
+                SyncOutcome::Backing(60_999)
+            );
+        }
+    }
+
+    #[test]
+    fn a_backing_is_cut_only_to_the_balance_the_lsp_signed_for() {
+        let lower = SyncInput {
+            live_sats: 30_000,
+            ..sync(40.0)
+        };
+        for (peer_backing, backing) in [
+            (30_000, 30_000),
+            (30_001, 30_000),
+            // The rest is hidden and may come back, or a newer payment took it and its own sync is on the way.
+            (30_002, 41_000),
+        ] {
+            assert_eq!(
+                sync_backing(&SyncInput {
+                    peer_backing,
+                    ..lower
+                }),
+                SyncOutcome::Backing(backing),
+                "{peer_backing}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_answer_to_an_open_send_takes_the_lower_backing_unless_a_newer_payment_is_missing() {
+        for (target, live_sats, backing) in [
+            (60.0, 200_000, 51_000),
+            (40.0, 200_000, 45_000),
+            // The balance is short, but the LSP's own number is still the lower one.
+            (40.0, 30_000, 45_000),
+            (60.0, 30_000, 60_999),
+        ] {
+            let answer = SyncInput {
+                peer_backing: if target > 50.0 { 60_000 } else { 45_000 },
+                live_sats,
+                answers_waiting_send: true,
+                ..sync(target)
+            };
+            assert_eq!(
+                sync_backing(&answer),
+                SyncOutcome::Backing(backing),
+                "${target} beside {live_sats} sats"
+            );
+        }
     }
 
     #[test]
@@ -843,10 +907,18 @@ mod tests {
         assert_eq!(sync_backing(&same), SyncOutcome::Backing(51_000));
         assert_eq!(
             sync_backing(&SyncInput {
+                peer_backing: 40_000,
                 live_sats: 40_000,
                 ..same
             }),
             SyncOutcome::Backing(40_000)
+        );
+        assert_eq!(
+            sync_backing(&SyncInput {
+                live_sats: 40_000,
+                ..same
+            }),
+            SyncOutcome::Backing(51_000)
         );
     }
 
@@ -879,6 +951,7 @@ mod tests {
         );
         assert_eq!(
             sync_backing(&SyncInput {
+                peer_backing: 301,
                 live_sats: 300,
                 ..closing
             }),
@@ -916,6 +989,7 @@ mod tests {
         );
         assert_eq!(
             sync_backing(&SyncInput {
+                peer_backing: 20_001,
                 live_sats: 20_000,
                 ..answer
             }),

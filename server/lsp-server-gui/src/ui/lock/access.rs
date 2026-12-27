@@ -78,7 +78,7 @@ pub fn Access() -> Element {
 					on_payments(|settings, on| settings.payments = on == 1, u32::from(on));
 				},
 			}
-			p { "Ask for the password before every payment and before bitcoin moves between your accounts." }
+			p { "Ask for the password before your wallet pays or trades and before bitcoin moves between your accounts." }
 			p { "The recovery phrase, another wallet, another provider and closing the account always need the password." }
 			if !*lock.choosing.read() && lock.asking.read().is_none() {
 				FormError { text: lock.error.read().clone() }
@@ -141,7 +141,7 @@ fn Choose() -> Element {
 				} else if has_wallet {
 					p { "If you forget it, the recovery phrase of your wallet removes it." }
 				} else {
-					p { "If you forget it, you can remove it by signing this app out of your LSP." }
+					p { "If you forget it, an admin token of your LSP removes it." }
 				}
 				Field { label: "New password", hint: "At least 6 characters",
 					PasswordInput { value: first(), oninput: move |text| first.set(text), onenter: move |_| save() }

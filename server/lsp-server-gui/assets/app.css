@@ -3103,6 +3103,11 @@ details.status-guide {
 	font-size: 13px;
 }
 
+.old-app {
+	margin: 12px 0;
+	text-align: left;
+}
+
 .notice.success {
 	background: color-mix(in srgb, var(--green) 12%, transparent);
 	color: var(--text);
