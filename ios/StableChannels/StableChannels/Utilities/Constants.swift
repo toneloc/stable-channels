@@ -124,7 +124,7 @@ enum Constants {
     static let minDisplayUSD: Double = 2.0
     static let maxChannelUSD: Double = 100.0
     /// Stable-channel trade fee paid to the LSP as the TRADE_V1 keysend amount.
-    static let stableChannelTradeFeeRate: Double = 0.01
+    static let stableChannelTradeFeeRate = TradeProtocol.feeRate
     static let estimatedOnchainSendVBytes: UInt64 = 140
     static let estimatedOnchainSendAllVBytes: UInt64 = 250
     static let estimatedSpliceOutVBytes: UInt64 = 180
