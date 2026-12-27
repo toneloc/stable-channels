@@ -57,6 +57,7 @@
 		4910718F307CF1A7005314F1 /* LNURLAvatar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4910718E307CF1A7005314F1 /* LNURLAvatar.swift */; };
 		49107191307CF1B6005314F1 /* SendDomainPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49107190307CF1B6005314F1 /* SendDomainPolicyTests.swift */; };
 		4917BDF430CAFE1200C90718 /* ChannelOpenGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4917BDF330CAFE1200C90718 /* ChannelOpenGateTests.swift */; };
+		491C00B630E1B6D4005475B8 /* SyncDebtTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 491C00B530E1B6D4005475B8 /* SyncDebtTests.swift */; };
 		491D2E883008F96B0009FADF /* PaymentDetailCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 491D2E873008F96B0009FADF /* PaymentDetailCoordinator.swift */; };
 		49206DF53073A8A200217838 /* SendAmountCalculator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49206DF43073A8A200217838 /* SendAmountCalculator.swift */; };
 		49206DF73073A8D100217838 /* LemniscateBloomIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49206DF63073A8D100217838 /* LemniscateBloomIcon.swift */; };
@@ -522,6 +523,7 @@
 		4910718E307CF1A7005314F1 /* LNURLAvatar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LNURLAvatar.swift; sourceTree = "<group>"; };
 		49107190307CF1B6005314F1 /* SendDomainPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendDomainPolicyTests.swift; sourceTree = "<group>"; };
 		4917BDF330CAFE1200C90718 /* ChannelOpenGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelOpenGateTests.swift; sourceTree = "<group>"; };
+		491C00B530E1B6D4005475B8 /* SyncDebtTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncDebtTests.swift; sourceTree = "<group>"; };
 		491D2E873008F96B0009FADF /* PaymentDetailCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaymentDetailCoordinator.swift; sourceTree = "<group>"; };
 		49206DF43073A8A200217838 /* SendAmountCalculator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendAmountCalculator.swift; sourceTree = "<group>"; };
 		49206DF63073A8D100217838 /* LemniscateBloomIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LemniscateBloomIcon.swift; sourceTree = "<group>"; };
@@ -1743,6 +1745,7 @@
 				49DDD01B3054000100B5A146 /* StabilityStatusAdaptersTests.swift */,
 				498CE38230B6F9F7009D89F5 /* StabilitySurfaceTests.swift */,
 				499DBE752FD2DADF003E89F9 /* StaggeredTaskLauncherTests.swift */,
+				491C00B530E1B6D4005475B8 /* SyncDebtTests.swift */,
 				49F36400000000000000A005 /* ToRemoteRecoveryTests.swift */,
 				49B22AA630983B1700447D17 /* TradeFormModelTests.swift */,
 				498CE38330B6F9F7009D89F5 /* TradeServiceAvailabilityTests.swift */,
@@ -1946,6 +1949,7 @@
 				499B40AC2F9D46C70004CB73 /* PendingPushPaymentTests.swift in Sources */,
 				4944458530540C3500B5A146 /* BinarySearchTests.swift in Sources */,
 				49A3297D300CC81D003EC383 /* WalletErrorMessagesTests.swift in Sources */,
+				491C00B630E1B6D4005475B8 /* SyncDebtTests.swift in Sources */,
 				49206DFC3073A90200217838 /* SlideToSendButtonTests.swift in Sources */,
 				49206DFD3073A90200217838 /* SendFlowModelTests.swift in Sources */,
 				49206DFE3073A90200217838 /* CurveGeometryTests.swift in Sources */,
