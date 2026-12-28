@@ -37,13 +37,19 @@ fn load_token_from_file(token_path: &Path) -> Option<String> {
 	(!token.is_empty()).then_some(token)
 }
 
-/// The daemon's data folder: a relative one counts from the config file, or else from where this app was started.
-fn storage_dir(dir_path: &str, config_dir: Option<&Path>) -> PathBuf {
-	let given = PathBuf::from(dir_path);
-	match config_dir.map(|dir| dir.join(&given)) {
-		Some(beside) if beside.exists() || !given.exists() => beside,
+/// The daemon's data folder: a relative one counts from where this app was started if the token is there, or else from
+/// the config file.
+fn storage_dir(dir_path: &str, network: &str, config_dir: Option<&Path>, started_in: &Path) -> PathBuf {
+	let given = started_in.join(dir_path);
+	match config_dir.map(|dir| dir.join(dir_path)) {
+		Some(beside) if !token_file(&given, network).exists() && (beside.exists() || !given.exists()) => beside,
 		_ => given,
 	}
+}
+
+/// Where the daemon keeps the GUI admin token.
+fn token_file(storage_dir: &Path, network: &str) -> PathBuf {
+	storage_dir.join(network_to_dir_name(network)).join("gui.macaroon")
 }
 
 /// Chain source type for UI selection
@@ -147,11 +153,11 @@ struct EsploraConfig {
 
 impl GuiConfig {
 	fn read(toml: TomlConfig, config_dir: Option<&Path>) -> Self {
-		let storage_dir = storage_dir(&toml.storage.disk.dir_path, config_dir);
+		let storage_dir = storage_dir(&toml.storage.disk.dir_path, &toml.node.network, config_dir, Path::new(""));
 		let tls_cert_path = storage_dir.join("tls.crt");
 
 		// The daemon makes the GUI admin token; its config holds no token.
-		let token_path = storage_dir.join(network_to_dir_name(&toml.node.network)).join("gui.macaroon");
+		let token_path = token_file(&storage_dir, &toml.node.network);
 		let token = load_token_from_file(&token_path).unwrap_or_default();
 
 		let chain_source = if let Some(btc) = toml.bitcoind {
@@ -344,6 +350,22 @@ mod tests {
 		assert_eq!(config.token, "0201");
 		assert_eq!(Path::new(&config.tls_cert_path), dir.path().join("./data/lsp/tls.crt"));
 		assert_eq!(config.token_path, dir.path().join("./data/lsp/signet/gui.macaroon"));
+	}
+
+	#[test]
+	fn a_storage_folder_with_the_token_where_the_app_was_started_comes_first() {
+		let dir = tempfile::tempdir().unwrap();
+		let (started, config) = (dir.path().join("started"), dir.path().join("config"));
+		let found = || storage_dir("./data/lsp", "mainnet", Some(&config), &started);
+		assert_eq!(found(), config.join("./data/lsp"), "neither is there");
+		std::fs::create_dir_all(started.join("data/lsp/bitcoin")).unwrap();
+		assert_eq!(found(), started.join("./data/lsp"));
+		std::fs::create_dir_all(config.join("data/lsp/bitcoin")).unwrap();
+		assert_eq!(found(), config.join("./data/lsp"), "no token in either");
+		std::fs::write(started.join("data/lsp/bitcoin/gui.macaroon"), "0201").unwrap();
+		assert_eq!(found(), started.join("./data/lsp"));
+		std::fs::write(config.join("data/lsp/bitcoin/gui.macaroon"), "0301").unwrap();
+		assert_eq!(found(), started.join("./data/lsp"), "where the daemon reads it from too");
 	}
 
 	#[test]

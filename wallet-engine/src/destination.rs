@@ -139,10 +139,11 @@ pub fn parse_btc(text: &str) -> Option<u64> {
     (1..=MAX_SATS).contains(&sats).then_some(sats)
 }
 
+/// The text after the scheme. Some links have two slashes there.
 fn strip_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
-    let head = text.get(..scheme.len())?;
+    let (head, rest) = text.split_at_checked(scheme.len())?;
     head.eq_ignore_ascii_case(scheme)
-        .then(|| &text[scheme.len()..])
+        .then(|| rest.strip_prefix("//").unwrap_or(rest))
 }
 
 fn parse_link(link: &str, network: Network, lightning: bool) -> Result<Destination, SendRefusal> {
@@ -291,6 +292,8 @@ mod tests {
             text.clone(),
             format!("  lightning:{text}\n"),
             format!("LIGHTNING:{}", text.to_uppercase()),
+            format!("lightning://{text}"),
+            format!("Lightning://{}", text.to_uppercase()),
         ] {
             assert_eq!(parse(&input), Ok(expected.clone()), "{input}");
         }
@@ -327,6 +330,52 @@ mod tests {
             SEGWIT.to_uppercase()
         );
         assert_eq!(parse(&link), onchain(SEGWIT, Some(12_345)));
+    }
+
+    #[test]
+    fn links_with_two_slashes_are_read_like_the_others() {
+        for link in [
+            format!("bitcoin://{SEGWIT}?amount=0.00012345"),
+            format!("BITCOIN://{}?amount=0.00012345", SEGWIT.to_uppercase()),
+        ] {
+            assert_eq!(parse(&link), onchain(SEGWIT, Some(12_345)), "{link}");
+        }
+        let text = invoice(Bitcoin, None, 1, NOW, 600);
+        let link = format!("bitcoin://{SEGWIT}?amount=0.0001&lightning={text}");
+        assert!(matches!(
+            parse(&link),
+            Ok(Destination::Invoice {
+                msat: Some(10_000_000),
+                ..
+            })
+        ));
+        assert_eq!(
+            parse_destination(&link, Bitcoin, false),
+            onchain(SEGWIT, Some(10_000))
+        );
+        for (link, reason) in [
+            (
+                format!("bitcoin://{SEGWIT}?req-escrow=1"),
+                SendRefusal::Unreadable,
+            ),
+            (
+                format!("bitcoin://{SEGWIT}?amount=1&amount=2"),
+                SendRefusal::Unreadable,
+            ),
+            (format!("//{SEGWIT}"), SendRefusal::Unreadable),
+            (format!("bitcoin:////{SEGWIT}"), SendRefusal::Unreadable),
+            ("bitcoin://".to_string(), SendRefusal::Unreadable),
+            (
+                "bitcoin://tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
+                SendRefusal::WrongNetwork,
+            ),
+            (
+                "lightning://someone@example.com".to_string(),
+                SendRefusal::NeedsInvoice,
+            ),
+        ] {
+            assert_eq!(parse(&link), Err(reason), "{link}");
+        }
     }
 
     #[test]

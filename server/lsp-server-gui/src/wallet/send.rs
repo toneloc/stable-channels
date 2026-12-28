@@ -102,7 +102,7 @@ impl SendForm {
 		if self.busy() {
 			return;
 		}
-		let text = once(text.trim());
+		let text = payee(text);
 		self.to = text.to_string();
 		self.found = (!text.is_empty()).then(|| read(text));
 		self.entry.text.clear();
@@ -128,7 +128,7 @@ impl SendForm {
 		}
 		match codes {
 			Ok(codes) => {
-				let Some(code) = codes.iter().find(|code| read(code.trim()).is_ok()).or(codes.first()) else { return };
+				let Some(code) = codes.iter().find(|code| read(payee(code)).is_ok()).or(codes.first()) else { return };
 				self.send_to(code, read);
 			},
 			Err(error) => self.picture = Picture::Failed(error),
@@ -271,6 +271,11 @@ impl SendForm {
 			},
 		};
 	}
+}
+
+/// The first line of a copied text or a code. Notes can follow it.
+fn payee(text: &str) -> &str {
+	once(text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default())
 }
 
 /// Half of a text that was pasted twice in a row.
@@ -504,6 +509,17 @@ mod tests {
 			Ok(address(None))
 		});
 		assert_eq!(form.to, ADDRESS);
+	}
+
+	#[test]
+	fn only_the_first_line_of_copied_text_is_read() {
+		let mut form = SendForm::new(price());
+		let read = |text: &str| if text == ADDRESS { Ok(address(None)) } else { Err(SendRefusal::Unreadable) };
+		form.send_to(&format!("\n  {ADDRESS} \r\nThank you!"), read);
+		assert_eq!((form.to.as_str(), form.destination()), (ADDRESS, Some(&address(None))));
+		let turn = form.look();
+		form.looked(turn, Ok(vec!["https://example.com".into(), format!("{ADDRESS}\nTable 4")]), read);
+		assert_eq!((form.to.as_str(), form.destination()), (ADDRESS, Some(&address(None))));
 	}
 
 	#[test]
