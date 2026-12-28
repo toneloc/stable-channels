@@ -1,5 +1,4 @@
 import SCForceClose
-import SQLite3
 @testable import StableChannels
 import XCTest
 
@@ -29,7 +28,7 @@ private final class OwnForceCloseMockURLProtocol: URLProtocol {
         var hook: (() -> Void)?
         Self.lock.lock()
         if request.httpMethod == "POST" {
-            let data = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
+            let data = request.sentBody ?? Data()
             Self.posted.append(String(decoding: data, as: UTF8.self))
             Self.postedHosts.append(url.host ?? "")
             if Self.rejectingHosts.contains(url.host ?? "") {
@@ -51,26 +50,10 @@ private final class OwnForceCloseMockURLProtocol: URLProtocol {
         }
         Self.lock.unlock()
         hook?()
-        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(body.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        respond(url, status, body)
     }
 
     override func stopLoading() {}
-
-    private static func read(_ stream: InputStream) -> Data {
-        stream.open()
-        defer { stream.close() }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 1024)
-        while stream.hasBytesAvailable {
-            let count = stream.read(&buffer, maxLength: buffer.count)
-            if count <= 0 { break }
-            data.append(buffer, count: count)
-        }
-        return data
-    }
 }
 
 final class OwnForceCloseTests: XCTestCase {
@@ -563,27 +546,13 @@ final class OwnForceCloseTests: XCTestCase {
     }
 
     func testReadsOnlyMonitorsAndTheirUpdates() throws {
-        let dataDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("OwnForceClose-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dataDir) }
-        var db: OpaquePointer?
-        XCTAssertEqual(sqlite3_open(dataDir.appendingPathComponent("ldk_node_data.sqlite").path, &db), SQLITE_OK)
-        sqlite3_exec(
-            db,
-            """
-            CREATE TABLE ldk_node_data (primary_namespace TEXT NOT NULL, secondary_namespace TEXT NOT NULL,
-                key TEXT NOT NULL, value BLOB);
-            INSERT INTO ldk_node_data VALUES ('monitors', '', 'aa_1', x'0102');
-            INSERT INTO ldk_node_data VALUES ('monitor_updates', 'aa_1', '3', x'03');
-            INSERT INTO ldk_node_data VALUES ('', '', 'manager', x'04');
-            INSERT INTO ldk_node_data VALUES ('archived_monitors', '', 'bb_0', x'05');
-            """,
-            nil,
-            nil,
-            nil
-        )
-        sqlite3_close(db)
+        let dataDir = try makeTemporaryDirectory()
+        try LdkStoreFixture.make(in: dataDir, """
+        INSERT INTO ldk_node_data VALUES ('monitors', '', 'aa_1', x'0102');
+        INSERT INTO ldk_node_data VALUES ('monitor_updates', 'aa_1', '3', x'03');
+        INSERT INTO ldk_node_data VALUES ('', '', 'manager', x'04');
+        INSERT INTO ldk_node_data VALUES ('archived_monitors', '', 'bb_0', x'05');
+        """)
 
         let values = try OwnForceClose.readMonitors(dataDir: dataDir)
             .sorted { $0.primaryNamespace < $1.primaryNamespace }

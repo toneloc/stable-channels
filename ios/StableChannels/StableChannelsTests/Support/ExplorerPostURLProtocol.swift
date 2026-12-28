@@ -1,5 +1,33 @@
 import Foundation
 
+extension URLProtocol {
+    /// Finishes the request with this answer.
+    func respond(_ url: URL, _ status: Int, _ body: String) {
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+extension URLRequest {
+    /// The body as sent: URLSession hands a URLProtocol the body as a stream.
+    var sentBody: Data? {
+        if let httpBody { return httpBody }
+        guard let stream = httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+}
+
 /// Answers `POST /tx` per explorer host, so tests can make one explorer slow or silent.
 final class ExplorerPostURLProtocol: URLProtocol {
     enum Behavior {
@@ -45,11 +73,4 @@ final class ExplorerPostURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
-
-    private func respond(_ url: URL, _ status: Int, _ body: String) {
-        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(body.utf8))
-        client?.urlProtocolDidFinishLoading(self)
-    }
 }

@@ -1744,7 +1744,7 @@ final class SendFlowModelTests: XCTestCase {
 /// Stands in for biometrics: counts prompts, records whether the send was in flight, runs an
 /// optional hook while the prompt is open, then answers with `allows`.
 @MainActor
-private final class AuthProbe: BiometricAuthenticating {
+final class AuthProbe: BiometricAuthenticating {
     var allows = false
     var model: SendFlowModel?
     var duringAuth: (() async -> Void)?

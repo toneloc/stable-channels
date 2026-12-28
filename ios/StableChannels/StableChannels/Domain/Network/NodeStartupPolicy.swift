@@ -18,6 +18,8 @@ enum NodeStartupPolicy {
         case retry
         /// Surface the error.
         case fail
+        /// The LDK store check stopped the start; retrying cannot fix it.
+        case halt
     }
 
     /// The preferred provider, every other provider once, then the preferred provider again
@@ -51,10 +53,17 @@ enum NodeStartupPolicy {
         return min(baseRetryDelay * (1 << exponent), maxDelay)
     }
 
-    /// No network wins, so the user sees the offline page instead of retries that cannot succeed.
+    /// A store halt wins over everything: no retry or offline recovery may start the node on that store.
+    /// Then no network wins, so the user sees the offline page instead of retries that cannot succeed.
     /// Online, a transient chain-source failure retries even when its text looks like a network
     /// drop ("timed out"); other offline-looking errors go offline and the rest are surfaced.
-    static func failureOutcome(isNetworkOffline: Bool, looksOffline: Bool, isRetryable: Bool) -> FailureOutcome {
+    static func failureOutcome(
+        isStoreHalt: Bool = false,
+        isNetworkOffline: Bool,
+        looksOffline: Bool,
+        isRetryable: Bool
+    ) -> FailureOutcome {
+        if isStoreHalt { return .halt }
         if isNetworkOffline { return .offline }
         if isRetryable { return .retry }
         return looksOffline ? .offline : .fail

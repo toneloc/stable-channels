@@ -35,6 +35,12 @@ enum WalletRestorePolicy {
     static func removesFailedRestore(hadWallet: Bool, isNodeRunning: Bool) -> Bool {
         !hadWallet && !isNodeRunning
     }
+
+    /// The screen a restore paused after its wipe goes back to. The old store is gone, so the halt screen
+    /// would offer a restore that already ran, and its halt turns away the start that opens the restored wallet.
+    static func phaseAfterPausedRestore(prior: AppState.Phase) -> AppState.Phase {
+        prior == .storeHalt ? .offline : prior
+    }
 }
 
 /// The app lifecycle states seed screens react to, kept free of SwiftUI so the rule stays testable.

@@ -175,6 +175,25 @@ final class NodeStartupPolicyTests: XCTestCase {
         )
     }
 
+    /// A store halt is never retried and never sent to the offline page, whose recovery would start the node again.
+    func testFailureOutcome_storeHaltBeatsEveryOtherSignal() {
+        for offline in [false, true] {
+            for looksOffline in [false, true] {
+                for retryable in [false, true] {
+                    XCTAssertEqual(
+                        NodeStartupPolicy.failureOutcome(
+                            isStoreHalt: true,
+                            isNetworkOffline: offline,
+                            looksOffline: looksOffline,
+                            isRetryable: retryable
+                        ),
+                        .halt
+                    )
+                }
+            }
+        }
+    }
+
     func testHasRetriesLeft_stopsAtTheBudget() {
         XCTAssertTrue(NodeStartupPolicy.hasRetriesLeft(retryAttempt: 0, maxRetries: 6))
         XCTAssertTrue(NodeStartupPolicy.hasRetriesLeft(retryAttempt: 5, maxRetries: 6))

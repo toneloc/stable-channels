@@ -13,19 +13,9 @@ final class LdkDbMaintenanceTests: XCTestCase {
     private let monitor = Data([5, 5, 5])
 
     override func setUpWithError() throws {
-        dataDir = FileManager.default.temporaryDirectory.appendingPathComponent("LdkDb-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        dataDir = try makeTemporaryDirectory()
         maintenance = LdkDbMaintenance(dataDir: dataDir, log: { _ in })
-        try exec("""
-        CREATE TABLE ldk_node_data (
-            primary_namespace TEXT NOT NULL, secondary_namespace TEXT DEFAULT '' NOT NULL,
-            key TEXT NOT NULL CHECK (key <> ''), value BLOB,
-            PRIMARY KEY (primary_namespace, secondary_namespace, key))
-        """)
-    }
-
-    override func tearDownWithError() throws {
-        try? FileManager.default.removeItem(at: dataDir)
+        try LdkStoreFixture.make(in: dataDir)
     }
 
     // MARK: - Extract

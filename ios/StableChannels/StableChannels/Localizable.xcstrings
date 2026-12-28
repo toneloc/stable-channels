@@ -2933,6 +2933,72 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Sending onchain..." } }
       }
     },
+    "store_halt_export" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Export database for support"
+          }
+        }
+      }
+    },
+    "store_halt_message" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Part of the wallet's saved channel data is missing on this phone. Starting anyway could close your Lightning channel, so the app stopped here. Your funds are still held in the channel's saved records. Export the database and send it to support."
+          }
+        }
+      }
+    },
+    "store_halt_restore" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Restore from recovery phrase"
+          }
+        }
+      }
+    },
+    "store_halt_restore_message" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Restoring replaces the wallet data on this phone. Your recovery phrase brings back onchain funds, not the open Lightning channel. Export the database first so support can still help with the channel."
+          }
+        }
+      }
+    },
+    "store_halt_restore_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Restore from recovery phrase?"
+          }
+        }
+      }
+    },
+    "store_halt_title" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Your wallet did not start"
+          }
+        }
+      }
+    },
     "summary_deposits_count" : {
       "extractionState" : "manual",
       "localizations" : {

@@ -24,4 +24,15 @@ final class WalletRestorePolicyTests: XCTestCase {
         XCTAssertFalse(WalletRestorePolicy.removesFailedRestore(hadWallet: false, isNodeRunning: true))
         XCTAssertFalse(WalletRestorePolicy.removesFailedRestore(hadWallet: true, isNodeRunning: true))
     }
+
+    /// The halt screen is gone once the wipe ran; the restored wallet opens from the offline page instead.
+    func testPausedRestoreFromTheHaltScreen_goesToTheOfflinePage() {
+        XCTAssertEqual(WalletRestorePolicy.phaseAfterPausedRestore(prior: .storeHalt), .offline)
+    }
+
+    func testPausedRestoreFromAnyOtherScreen_goesBackToIt() {
+        for prior: AppState.Phase in [.wallet, .offline, .syncing, .onboarding] {
+            XCTAssertEqual(WalletRestorePolicy.phaseAfterPausedRestore(prior: prior), prior)
+        }
+    }
 }
