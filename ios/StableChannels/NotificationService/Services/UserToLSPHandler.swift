@@ -237,6 +237,8 @@ final class UserToLSPHandler: PaymentHandler {
                 )
                 return
             }
+            // Before the call: LDK may add the HTLC even when the call then throws.
+            SettleWait.noteSend()
             let paymentId = try node.spontaneousPayment().sendWithCustomTlvs(
                 amountMsat: amountMsat,
                 nodeId: Constants.lspPubkey,

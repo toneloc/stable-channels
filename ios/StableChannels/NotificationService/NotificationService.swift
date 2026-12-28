@@ -93,6 +93,11 @@ class NotificationService: UNNotificationServiceExtension {
     /// and deliver the notification.
     private static let lspSpliceDeadlineSecs: TimeInterval = 24
 
+    /// Latest point, counted from `extensionStart`, until which the run may wait for its payments
+    /// to settle off the channel before stopping the node (see SettleWait). Leaves ~4s of the
+    /// ~30s window to stop the node and deliver the notification.
+    private static let settleDeadlineSecs: TimeInterval = 26
+
     // MARK: - Dependencies (injected for testability)
 
     private var logger: Logger = FileLogger(appGroup: Constants.appGroup)
@@ -145,6 +150,7 @@ class NotificationService: UNNotificationServiceExtension {
         withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
     ) {
         extensionStart = Date()
+        SettleWait.resetActivity()
         self.contentHandler = contentHandler
         self.bestAttemptContent = (request.content.mutableCopy() as? UNMutableNotificationContent)
 
@@ -384,6 +390,7 @@ class NotificationService: UNNotificationServiceExtension {
                 }
                 shared?.synchronize()
 
+                self.waitForSettleBeforeStop()
                 self.stopHeartbeat()
                 self.cleanup()
                 self.finish(resultContent)
@@ -464,6 +471,34 @@ class NotificationService: UNNotificationServiceExtension {
     }
 
     // MARK: - Cleanup
+
+    /// If this run moved a payment, wait (within what is left of the window) for its HTLCs to
+    /// settle off the LSP channel before the node stops. Returns early if the window expires: the
+    /// expiry handler stops the node itself.
+    private func waitForSettleBeforeStop() {
+        guard SettleWait.hadActivity, let node else { return }
+        let budget = min(
+            SettleWait.maxWait,
+            extensionStart.addingTimeInterval(Self.settleDeadlineSecs).timeIntervalSinceNow
+        )
+        guard budget > 0 else {
+            logger.log("Settle wait skipped: no time left in the window")
+            return
+        }
+        let outcome = SettleWait.waitUntilSettled(
+            unsettled: {
+                SettleWait.unsettledMsat(node.listBalances().lightningBalances, peer: Constants.lspPubkey)
+            },
+            maxWait: budget,
+            isCancelled: { [weak self] in
+                guard let self else { return true }
+                self.lifecycleLock.lock()
+                defer { self.lifecycleLock.unlock() }
+                return self.timeExpired
+            }
+        )
+        logger.log("Settle wait: \(outcome)")
+    }
 
     private func cleanup() {
         logger.log("CLEANUP")

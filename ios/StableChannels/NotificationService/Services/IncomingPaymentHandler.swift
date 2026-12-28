@@ -29,6 +29,7 @@ final class IncomingPaymentHandler: PaymentHandler {
                 Thread.sleep(forTimeInterval: 0.5)
                 continue
             }
+            SettleWait.note(event)
             switch event {
             case .paymentReceived(let paymentId, let paymentHash, let amountMsat, let customRecords):
                 if price <= 0 {

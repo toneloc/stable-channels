@@ -177,6 +177,8 @@
 		499127922FFEC7B700D9C81F /* NotificationContentMutator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 499127912FFEC7B700D9C81F /* NotificationContentMutator.swift */; };
 		4991305A30B75C840092EEA7 /* StabilityNotificationCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4991305930B75C840092EEA7 /* StabilityNotificationCopy.swift */; };
 		4991305B30B75C840092EEA7 /* StabilityNotificationCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4991305930B75C840092EEA7 /* StabilityNotificationCopy.swift */; };
+		5E771E0B30C0000100A1B2C3 /* SettleWait.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E771E0A30C0000100A1B2C3 /* SettleWait.swift */; };
+		5E771E0C30C0000100A1B2C3 /* SettleWait.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E771E0A30C0000100A1B2C3 /* SettleWait.swift */; };
 		4991305D30B75CBF0092EEA7 /* PaymentTypeLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4991305C30B75CBF0092EEA7 /* PaymentTypeLabel.swift */; };
 		4991306030B75CD30092EEA7 /* StabilityNotificationCopyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4991305F30B75CD30092EEA7 /* StabilityNotificationCopyTests.swift */; };
 		4991306130B75CD30092EEA7 /* PaymentTypeLabelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4991305E30B75CD30092EEA7 /* PaymentTypeLabelTests.swift */; };
@@ -356,6 +358,7 @@
 		49F363000000000000000B /* ClosedChannelFunds.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49F363000000000000000A /* ClosedChannelFunds.swift */; };
 		49F363010000000000000B /* HomeClosedChannelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49F363010000000000000A /* HomeClosedChannelView.swift */; };
 		49F363020000000000000B /* ClosedChannelFundsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49F363020000000000000A /* ClosedChannelFundsTests.swift */; };
+		5E771E0E30C0000100A1B2C3 /* SettleWaitTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E771E0D30C0000100A1B2C3 /* SettleWaitTests.swift */; };
 		49F36400000000000000B001 /* Secp256k1.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49F36400000000000000A001 /* Secp256k1.swift */; };
 		49F36400000000000000B002 /* ToRemoteKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49F36400000000000000A002 /* ToRemoteKeys.swift */; };
 		49F36400000000000000B003 /* ToRemoteSweep.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49F36400000000000000A003 /* ToRemoteSweep.swift */; };
@@ -628,6 +631,7 @@
 		4991278E2FFEC05D00D9C81F /* StableControlParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StableControlParser.swift; sourceTree = "<group>"; };
 		499127912FFEC7B700D9C81F /* NotificationContentMutator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationContentMutator.swift; sourceTree = "<group>"; };
 		4991305930B75C840092EEA7 /* StabilityNotificationCopy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityNotificationCopy.swift; sourceTree = "<group>"; };
+		5E771E0A30C0000100A1B2C3 /* SettleWait.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettleWait.swift; sourceTree = "<group>"; };
 		4991305C30B75CBF0092EEA7 /* PaymentTypeLabel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaymentTypeLabel.swift; sourceTree = "<group>"; };
 		4991305E30B75CD30092EEA7 /* PaymentTypeLabelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaymentTypeLabelTests.swift; sourceTree = "<group>"; };
 		4991305F30B75CD30092EEA7 /* StabilityNotificationCopyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityNotificationCopyTests.swift; sourceTree = "<group>"; };
@@ -800,6 +804,7 @@
 		49F363000000000000000A /* ClosedChannelFunds.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClosedChannelFunds.swift; sourceTree = "<group>"; };
 		49F363010000000000000A /* HomeClosedChannelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeClosedChannelView.swift; sourceTree = "<group>"; };
 		49F363020000000000000A /* ClosedChannelFundsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClosedChannelFundsTests.swift; sourceTree = "<group>"; };
+		5E771E0D30C0000100A1B2C3 /* SettleWaitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettleWaitTests.swift; sourceTree = "<group>"; };
 		49F36400000000000000A001 /* Secp256k1.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Secp256k1.swift; sourceTree = "<group>"; };
 		49F36400000000000000A002 /* ToRemoteKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToRemoteKeys.swift; sourceTree = "<group>"; };
 		49F36400000000000000A003 /* ToRemoteSweep.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToRemoteSweep.swift; sourceTree = "<group>"; };
@@ -1172,6 +1177,7 @@
 				4CA0D23CEA05C64B7326A0BC /* SpliceEvents.swift */,
 				4991277E2FFEB50B00D9C81F /* SQLitePaymentDatabase.swift */,
 				4991305930B75C840092EEA7 /* StabilityNotificationCopy.swift */,
+				5E771E0A30C0000100A1B2C3 /* SettleWait.swift */,
 				4991278E2FFEC05D00D9C81F /* StableControlParser.swift */,
 				A20400000000000000000001 /* TradeProtocol.swift */,
 				4991277F2FFEB50B00D9C81F /* UserToLSPHandler.swift */,
@@ -1615,6 +1621,7 @@
 				498CE36F30B5DC3B009D89F5 /* ChannelPresenceTests.swift */,
 				DF83E9374F720B69A8635A4F /* ChannelSweepTests.swift */,
 				49F363020000000000000A /* ClosedChannelFundsTests.swift */,
+				5E771E0D30C0000100A1B2C3 /* SettleWaitTests.swift */,
 				49D4DB072FD02F4E0074ACD2 /* CloseTxidResolverTests.swift */,
 				4964B09030D65FF300290C14 /* CollateralPresentationTests.swift */,
 				49206DF83073A90200217838 /* CurveGeometryTests.swift */,
@@ -1851,6 +1858,7 @@
 				490A1339304F147D005CDA39 /* SpliceBroadcastCheckerTests.swift in Sources */,
 				49E6F92C30C87A7800E2F83A /* BackupImportServiceTests.swift in Sources */,
 				49F363020000000000000B /* ClosedChannelFundsTests.swift in Sources */,
+				5E771E0E30C0000100A1B2C3 /* SettleWaitTests.swift in Sources */,
 				49F36400000000000000B005 /* ToRemoteRecoveryTests.swift in Sources */,
 				49F36456000000000000B003 /* OwnForceCloseTests.swift in Sources */,
 				498CE37930B5EAB5009D89F5 /* TradeServiceGateTests.swift in Sources */,
@@ -2147,6 +2155,7 @@
 				49206E183073C27600217838 /* SendLoadingView.swift in Sources */,
 				49206E193073C27600217838 /* SendSuccessStepView.swift in Sources */,
 				4991305A30B75C840092EEA7 /* StabilityNotificationCopy.swift in Sources */,
+				5E771E0B30C0000100A1B2C3 /* SettleWait.swift in Sources */,
 				49206E1A3073C27600217838 /* NetworkFeeSelectorView.swift in Sources */,
 				496A44432FCD4F75005AF12F /* QRInputToolbar.swift in Sources */,
 				496A44442FCD4F75005AF12F /* QRCodeExtractor.swift in Sources */,
@@ -2243,6 +2252,7 @@
 				49A0F0033029000000000001 /* PriceOracle.swift in Sources */,
 				4991278C2FFEB51600D9C81F /* PaymentDatabase.swift in Sources */,
 				4991305B30B75C840092EEA7 /* StabilityNotificationCopy.swift in Sources */,
+				5E771E0C30C0000100A1B2C3 /* SettleWait.swift in Sources */,
 				499127922FFEC7B700D9C81F /* NotificationContentMutator.swift in Sources */,
 				6CC27037A08B1EC6BC4E3B4F /* NotificationService.swift in Sources */,
 				499127802FFEB50B00D9C81F /* IncomingPaymentHandler.swift in Sources */,
