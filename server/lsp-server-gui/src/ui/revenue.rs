@@ -16,6 +16,9 @@ const HELP_UNTRACKED: &str = "This node's LDK Server does not report these trans
 const HELP_JIT_OPENS: &str = "On-chain fees the LSP paid to open private channels for users. Opening is free for them, so this is what the free service costs.";
 const HELP_JIT: &str = "Opening fee skimmed from a JIT channel's first payment. Zero while the LSP opens channels for free.";
 
+/// Totals older than this are marked: the daemon has missed its updates.
+pub const SNAPSHOT_OLD_SECS: i64 = 180;
+
 pub const EARNED: [&str; 3] = ["trade_fee", "routing_fee", "jit_fee"];
 pub const SPENT: [&str; 9] = [
 	"jit_open_fee", "channel_funding_fee", "close_fee", "close_fee_bump", "claim_sweep_fee", "onchain_fee", "lightning_send_fee",
@@ -275,7 +278,7 @@ pub fn Revenue() -> Element {
 				}
 			}
 			div { class: "row", style: "gap: 8px;",
-				span { class: if age > 180 { "small pill warning" } else { "small muted" }, "as of {as_of}" }
+				span { class: if age > SNAPSHOT_OLD_SECS { "small pill warning" } else { "small muted" }, "as of {as_of}" }
 				RefreshBtn { busy: loading, onclick: refresh }
 			}
 		}

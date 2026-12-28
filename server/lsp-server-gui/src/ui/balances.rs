@@ -214,7 +214,21 @@ pub fn Balances() -> Element {
 	}
 }
 
-fn lightning_balance_row(
+/// The full channel id of a Lightning balance row.
+pub(crate) fn lightning_balance_channel(balance: &sc_rest_client::ldk_server_grpc::types::lightning_balance::BalanceType) -> &str {
+	use sc_rest_client::ldk_server_grpc::types::lightning_balance::BalanceType;
+
+	match balance {
+		BalanceType::ClaimableOnChannelClose(b) => &b.channel_id,
+		BalanceType::ClaimableAwaitingConfirmations(b) => &b.channel_id,
+		BalanceType::ContentiousClaimable(b) => &b.channel_id,
+		BalanceType::MaybeTimeoutClaimableHtlc(b) => &b.channel_id,
+		BalanceType::MaybePreimageClaimableHtlc(b) => &b.channel_id,
+		BalanceType::CounterpartyRevokedOutputClaimable(b) => &b.channel_id,
+	}
+}
+
+pub(crate) fn lightning_balance_row(
 	balance: &sc_rest_client::ldk_server_grpc::types::lightning_balance::BalanceType,
 	fmt: &dyn Fn(u64) -> String,
 ) -> [String; 4] {
@@ -260,7 +274,7 @@ fn lightning_balance_row(
 	}
 }
 
-fn pending_sweep_text(
+pub(crate) fn pending_sweep_text(
 	balance: &sc_rest_client::ldk_server_grpc::types::pending_sweep_balance::BalanceType,
 	fmt: &dyn Fn(u64) -> String,
 ) -> (String, &'static str) {
