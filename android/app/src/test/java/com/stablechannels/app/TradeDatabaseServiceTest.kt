@@ -975,8 +975,8 @@ class TradeDatabaseServiceTest {
 
     @Test
     fun uncorrelatedSyncAtZeroTargetPreservesTheResidue() {
-        // A zero-target LSP SYNC keeps min(current backing, the LSP's signed backing, receiver)
-        // so residue the LSP still books settles via the stability machinery (#322).
+        // A zero-target LSP SYNC keeps only the residue that was owed before it, which settles via
+        // the stability machinery (#322): 20_000 sats less the 10_000 that back the $10 target.
         val identifier = "6f".repeat(32)
         val service = DatabaseService(context)
         service.saveChannel(
@@ -1000,13 +1000,10 @@ class TradeDatabaseServiceTest {
             )
         val applied = service.applyUncorrelatedSyncIfNewer(sync, trustedPrice = 100_000.0)
         assertEquals(TradeControlApplyStatus.APPLIED, applied.status)
-        assertEquals(
-            15_000L,
-            applied.localBackingSats,
-        ) // min(20_000 backing, 20_000 signed, 15_000 receiver)
+        assertEquals(10_000L, applied.localBackingSats)
         val row = service.loadChannel("33")
         assertEquals(0.0, row?.expectedUSD ?: -1.0, 0.0001)
-        assertEquals(15_000L, row?.backingSats)
+        assertEquals(10_000L, row?.backingSats)
         service.close()
     }
 

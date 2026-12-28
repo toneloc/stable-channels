@@ -1816,40 +1816,16 @@ class DatabaseService(context: Context) :
             val currentExpected = row[1] as Double
             val currentBacking = row[2] as Long
             val receiverSats = row[3] as Long
-            // The LSP serialises its raw target, and its reconcile can leave a sub-cent remainder;
-            // that is a zero target, as the desktop's normalize_trade_expected_usd treats it.
-            val syncExpected = TradeProtocol.normalizeExpectedUsd(sync.expectedUsd)
-            // A sync that answers a send still waiting for the LSP's books carries the backing the
-            // LSP booked for that send, at its own price. Worked out from the target change at
-            // today's price instead, the backing ends off the LSP's whenever the price moved, and
-            // the next stability payment pays or claims the gap. Other corrections keep the
-            // wallet's own backing, as before.
-            val answersWaitingSend =
-                sync.backingSats > 0L &&
-                    syncAnswersWaitingSend(db, localUserChannelId, sync.syncVersion)
             val localBacking =
-                // A zero-target sync keeps leftover backing only up to what the LSP still
-                // books: its signed residue settles via the stability machinery (#322), while
-                // a backing of 0 means the LSP already booked the close and the wallet's stale
-                // pre-exit allocation must be released, not paid away as phantom surplus.
-                if (syncExpected == 0.0) {
-                    currentBacking.coerceAtMost(sync.backingSats).coerceAtMost(receiverSats)
-                } else if (answersWaitingSend) {
-                    // The LSP's figure may lower the backing to what it booked, never raise it
-                    // past what the wallet held or the channel holds.
-                    minOf(currentBacking, sync.backingSats, receiverSats).takeIf { it > 0L }
-                        ?: return rollbackResult(db, TradeControlApplyStatus.RETRY)
-                } else if (currentBacking > 0L && sync.expectedUsd == currentExpected) {
-                    currentBacking.coerceAtMost(receiverSats)
-                } else {
-                    TradeProtocol.syncBackingAfterDelta(
-                        receiverSats,
-                        currentBacking,
-                        currentExpected,
-                        sync.expectedUsd,
-                        trustedPrice,
-                    ) ?: return rollbackResult(db, TradeControlApplyStatus.RETRY)
-                }
+                SyncBacking.afterUncorrelatedSync(
+                    receiverSats,
+                    currentBacking,
+                    currentExpected,
+                    sync,
+                    trustedPrice,
+                    answersWaitingSend =
+                        syncAnswersWaitingSend(db, localUserChannelId, sync.syncVersion),
+                ) ?: return rollbackResult(db, TradeControlApplyStatus.RETRY)
             val cv =
                 ContentValues().apply {
                     put("expected_usd", sync.expectedUsd)
