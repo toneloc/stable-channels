@@ -249,6 +249,7 @@ impl Wallet {
 mod tests {
     use crate::destination::{Destination, SendRefusal};
     use crate::explorer::{Answers, Sight};
+    use crate::fake::ADDRESS;
     use crate::node::*;
     use crate::snapshot::Notice;
     use crate::wallet::tests::Rig;
@@ -289,7 +290,7 @@ mod tests {
 
     fn pay(rig: &mut Rig, sats: u64) -> Result<String, SendRefusal> {
         let to = Destination::Onchain {
-            address: "bc1q".to_string(),
+            address: ADDRESS.to_string(),
             sats: None,
         };
         let review = rig.wallet.review_send(&to, Some(sats))?;

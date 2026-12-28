@@ -232,6 +232,13 @@ fn parse_address(
     })
 }
 
+/// The smallest amount the network passes on to this address.
+pub(crate) fn smallest_output(address: &str) -> Option<u64> {
+    let address = Address::<NetworkUnchecked>::from_str(address).ok()?;
+    let script = address.assume_checked().script_pubkey();
+    Some(script.minimal_non_dust().to_sat())
+}
+
 /// A literal `+` stays: offers use it.
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();

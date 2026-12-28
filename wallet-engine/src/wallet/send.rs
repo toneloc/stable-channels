@@ -2,7 +2,7 @@
 
 use super::stability::LOST_AFTER_SECS;
 use super::{MoveRefusal, Wallet};
-use crate::destination::{is_invoice_of, Destination, SendRefusal};
+use crate::destination::{is_invoice_of, smallest_output, Destination, SendRefusal};
 use crate::money::{overflow, spend_takes_lsp_sats, ChannelNumbers};
 use crate::node::{PaymentState, SendFailure};
 use crate::snapshot::{numbers, Notice};
@@ -36,8 +36,6 @@ pub struct SendReview {
     pub from_usd: f64,
 }
 
-/// The smallest output the network passes on, whatever the address.
-const SMALLEST_OUTPUT_SATS: u64 = 546;
 const MOVE_OUT_VBYTES: u64 = 180;
 const SEND_VBYTES: u64 = 140;
 const SEND_ALL_VBYTES: u64 = 250;
@@ -103,8 +101,9 @@ impl Wallet {
         if msat == 0 {
             return Err(SendRefusal::NoAmount);
         }
-        if let Destination::Onchain { .. } = to {
-            return self.review_address(to, msat / 1000, may_empty);
+        if let Destination::Onchain { address, .. } = to {
+            let min_sats = smallest_output(address).ok_or(SendRefusal::Unreadable)?;
+            return self.review_address(to, msat / 1000, min_sats, may_empty);
         }
         let (books, live) = self.open_channel()?.ok_or(SendRefusal::NoChannel)?;
         if !live.usable {
@@ -133,12 +132,11 @@ impl Wallet {
         &self,
         to: &Destination,
         sats: u64,
+        min_sats: u64,
         may_empty: bool,
     ) -> Result<SendReview, SendRefusal> {
-        if sats < SMALLEST_OUTPUT_SATS {
-            return Err(SendRefusal::TooSmall {
-                min_sats: SMALLEST_OUTPUT_SATS,
-            });
+        if sats < min_sats {
+            return Err(SendRefusal::TooSmall { min_sats });
         }
         if self.pays_from_channel()? {
             let channel = self.channel_for_address()?;
@@ -179,9 +177,9 @@ impl Wallet {
                 max_sats: max_sats.saturating_sub(fee),
             });
         }
-        if everything && sats < fee + SMALLEST_OUTPUT_SATS {
+        if everything && sats < fee + min_sats {
             return Err(SendRefusal::TooSmall {
-                min_sats: fee + SMALLEST_OUTPUT_SATS,
+                min_sats: fee + min_sats,
             });
         }
         Ok(SendReview {
@@ -564,7 +562,7 @@ impl From<StoreError> for SendRefusal {
 #[cfg(test)]
 mod tests {
     use crate::destination::{parse_destination, Destination, SendRefusal};
-    use crate::fake::{fake_signature, own_invoice, LSP};
+    use crate::fake::{fake_signature, own_invoice, ADDRESS, LSP};
     use crate::money::{Side, TradeRefusal};
     use crate::node::*;
     use crate::snapshot::Notice;
@@ -598,7 +596,7 @@ mod tests {
 
     fn address() -> Destination {
         Destination::Onchain {
-            address: "bc1q".to_string(),
+            address: ADDRESS.to_string(),
             sats: None,
         }
     }
@@ -1136,7 +1134,7 @@ mod tests {
             }
         });
         assert_eq!(send(&mut rig, &address(), 30_000), Ok("move-1".to_string()));
-        assert_eq!(moves_out(&rig), [("bc1q".to_string(), 30_000)]);
+        assert_eq!(moves_out(&rig), [(ADDRESS.to_string(), 30_000)]);
         assert_eq!(rig.node.state.lock().unwrap().onchain_sends, []);
         let row = history(&rig);
         assert_eq!(
@@ -1147,7 +1145,7 @@ mod tests {
             ),
             ("move_out", "sent", "pending")
         );
-        assert_eq!(row.destination.as_deref(), Some("bc1q"));
+        assert_eq!(row.destination.as_deref(), Some(ADDRESS));
         assert_eq!(send(&mut rig, &address(), 1_000), Err(SendRefusal::Moving));
         // The node shows the lower of the two possible balances from here on.
         rig.node.set_balance(169_600);
@@ -1186,6 +1184,73 @@ mod tests {
     }
 
     #[test]
+    fn a_very_small_payment_the_node_refuses_leaves_nothing_behind() {
+        let mut rig = Rig::with_channel();
+        rig.node
+            .with(|node| node.move_answers.push_back(Err("no".to_string())));
+        assert_eq!(send(&mut rig, &address(), 294), Err(SendRefusal::NotSent));
+        assert_eq!(rig.db.payments(10).unwrap(), []);
+        assert_eq!(rig.db.open_moves().unwrap(), []);
+        assert!(send(&mut rig, &address(), 294).is_ok());
+        assert_eq!(moves_out(&rig).last().unwrap().1, 294);
+    }
+
+    #[test]
+    fn every_kind_of_address_has_its_own_smallest_amount() {
+        let onchain_only = Rig::empty();
+        onchain_only.node.with(|node| {
+            node.onchain = OnchainView {
+                total_sats: 40_000,
+                spendable_sats: 40_000,
+            }
+        });
+        for rig in [Rig::with_channel(), onchain_only] {
+            for (address, min_sats) in [
+                ("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", 546),
+                ("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", 540),
+                (ADDRESS, 294),
+                (
+                    "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3",
+                    330,
+                ),
+                (
+                    "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr",
+                    330,
+                ),
+            ] {
+                let to = Destination::Onchain {
+                    address: address.to_string(),
+                    sats: None,
+                };
+                let review = |sats| rig.wallet.review_send(&to, Some(sats));
+                assert_eq!(
+                    review(min_sats - 1),
+                    Err(SendRefusal::TooSmall { min_sats }),
+                    "{address}"
+                );
+                assert_eq!(review(min_sats).unwrap().msat, min_sats * 1000);
+            }
+        }
+    }
+
+    #[test]
+    fn everything_can_go_as_long_as_the_address_gets_enough() {
+        let rig = Rig::empty();
+        let most = |sats| {
+            rig.node.with(|node| {
+                node.onchain = OnchainView {
+                    total_sats: sats,
+                    spendable_sats: sats,
+                }
+            });
+            rig.wallet.review_most(&address(), sats)
+        };
+        // The fee of 500 comes out of the amount.
+        assert_eq!(most(793), Err(SendRefusal::TooSmall { min_sats: 794 }));
+        assert!(most(794).is_ok());
+    }
+
+    #[test]
     fn the_review_shows_fee_and_dollars_taken() {
         let rig = Rig::with_channel();
         let review = |sats| rig.wallet.review_send(&address(), Some(sats)).unwrap();
@@ -1207,8 +1272,8 @@ mod tests {
             Err(SendRefusal::TooMuch { max_sats })
         );
         assert_eq!(
-            send(&mut rig, &address(), 545),
-            Err(SendRefusal::TooSmall { min_sats: 546 })
+            send(&mut rig, &address(), 293),
+            Err(SendRefusal::TooSmall { min_sats: 294 })
         );
         assert!(send(&mut rig, &address(), max_sats).is_ok());
     }
@@ -1327,8 +1392,8 @@ mod tests {
         assert_eq!(
             sends,
             [
-                ("bc1q".to_string(), Some(30_000)),
-                ("bc1q".to_string(), None)
+                (ADDRESS.to_string(), Some(30_000)),
+                (ADDRESS.to_string(), None)
             ]
         );
         let row = history(&rig);
@@ -1338,7 +1403,7 @@ mod tests {
                 row.txid.as_deref(),
                 row.destination.as_deref()
             ),
-            ("onchain", Some("tx-2"), Some("bc1q"))
+            ("onchain", Some("tx-2"), Some(ADDRESS))
         );
         assert_eq!(
             send(&mut Rig::empty(), &address(), 1_000),
@@ -1367,7 +1432,7 @@ mod tests {
             }
         });
         let link = Destination::Onchain {
-            address: "bc1q".to_string(),
+            address: ADDRESS.to_string(),
             sats: Some(40_000),
         };
         // The same number as the balance is still an amount, and the fee has to fit beside it.
@@ -1383,7 +1448,7 @@ mod tests {
         assert_eq!(review.from, PaidFrom::Onchain { everything: false });
         rig.wallet.send(&review).unwrap();
         let sends = rig.node.state.lock().unwrap().onchain_sends.clone();
-        assert_eq!(sends, [("bc1q".to_string(), Some(39_720))]);
+        assert_eq!(sends, [(ADDRESS.to_string(), Some(39_720))]);
     }
 
     #[test]

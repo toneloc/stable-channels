@@ -1100,7 +1100,7 @@ fn start_wait(failures: u32) -> u64 {
 mod tests {
     use super::*;
     use crate::explorer::Sight;
-    use crate::fake::{lsp_channel, FakeExplorer, FakeNode, LSP, OTHER_LSP};
+    use crate::fake::{lsp_channel, FakeExplorer, FakeNode, ADDRESS, LSP, OTHER_LSP};
     use crate::node::{NodeEvent, OnchainView};
     use crate::price::ManualPrice;
     use crate::seed::{KeyStoreError, MemoryKeyStore};
@@ -1557,7 +1557,7 @@ mod tests {
         });
         until(|| home.explorer.asked.lock().unwrap().len() == 1);
         let to = Destination::Onchain {
-            address: "bc1q".to_string(),
+            address: ADDRESS.to_string(),
             sats: None,
         };
         // The explorers have not answered, and the wallet works all the same.

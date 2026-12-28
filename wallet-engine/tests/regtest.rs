@@ -41,7 +41,9 @@ use wallet_engine::restore::{look, Found};
 use wallet_engine::seed::MemoryKeyStore;
 use wallet_engine::snapshot::{ChannelSnapshot, Notice, WalletSnapshot};
 use wallet_engine::store::payments::Payment;
-use wallet_engine::wallet::{CloseRefusal, CloseReview, ClosingStep, MoveRefusal, OpenOffer};
+use wallet_engine::wallet::{
+    CloseRefusal, CloseReview, ClosingStep, MoveRefusal, OpenOffer, PaidFrom,
+};
 
 const FIRST_SATS: u64 = 100_000;
 /// What a sale of 50 dollars leaves in USD after the 1% fee, and its sats at 100,000 dollars.
@@ -874,6 +876,58 @@ async fn money_moves_into_the_channel_and_out_again() {
     let sent = &history(&wallet, "move_out")[0];
     assert_eq!(sent.amount_msat, 100_000_000);
     assert_eq!(total(&wallet), left - sent.fee_msat / 1000);
+    assert!(wallet.quit());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires bitcoind + electrs (run with --ignored)"]
+async fn the_smallest_amount_reaches_an_address() {
+    const SMALLEST: u64 = 294;
+    let town = Town::new().await;
+    let wallet = town.open(OpenMode::Create).await;
+    town.deposit(&wallet, 50_000).await;
+    for from in [PaidFrom::Onchain { everything: false }, PaidFrom::Channel] {
+        if from == PaidFrom::Channel {
+            town.pay(&wallet, FIRST_SATS, true).await;
+            let range = FIRST_SATS + 49_000..=FIRST_SATS + 50_000;
+            town.mine_until("the channel works", &wallet, 1, range, |now| {
+                now.channel.as_ref().is_some_and(|channel| channel.usable)
+            })
+            .await;
+        }
+        let stranger = town.stranger();
+        let to = wallet.destination(&stranger).unwrap();
+        assert_eq!(
+            wallet.review_send(to.clone(), Some(SMALLEST - 1)).await,
+            Err(SendRefusal::TooSmall { min_sats: SMALLEST })
+        );
+        let mut review = wallet.review_send(to.clone(), Some(SMALLEST)).await;
+        for _ in 0..50 {
+            match review {
+                Err(SendRefusal::NotConfirmed) => town.mine(&wallet, 1).await,
+                _ => break,
+            }
+            review = wallet.review_send(to.clone(), Some(SMALLEST)).await;
+        }
+        let review = review.unwrap();
+        assert_eq!(review.from, from);
+        let before = total(&wallet);
+        wallet.send(review).await.unwrap();
+        let range = before - SMALLEST - 1_000..=before;
+        town.mine_until("the payment is out", &wallet, 1, range, |now| {
+            now.moving.is_none() && now.total_sats <= before - SMALLEST
+        })
+        .await;
+        if town.received_by(&stranger) == 0 {
+            town.mine(&wallet, 1).await;
+        }
+        assert_eq!(town.received_by(&stranger), SMALLEST);
+    }
+    let sent = &history(&wallet, "move_out")[0];
+    assert_eq!(
+        (sent.status.as_str(), sent.amount_msat),
+        ("completed", SMALLEST * 1000)
+    );
     assert!(wallet.quit());
 }
 

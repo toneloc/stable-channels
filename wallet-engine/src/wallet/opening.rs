@@ -514,7 +514,7 @@ mod tests {
     use super::*;
     use crate::destination::{Destination, SendRefusal};
     use crate::explorer::{Answers, Sight};
-    use crate::fake::{channel_closed, lsp_channel, outpoint};
+    use crate::fake::{channel_closed, lsp_channel, outpoint, ADDRESS};
     use crate::node::*;
     use crate::receive::ReceiveOptions;
     use crate::wallet::closing::CloseRefusal;
@@ -720,7 +720,7 @@ mod tests {
     fn a_send_the_node_does_not_list_yet_blocks_the_offer() {
         let mut rig = rig();
         let to = Destination::Onchain {
-            address: "bc1q".to_string(),
+            address: ADDRESS.to_string(),
             sats: None,
         };
         let review = rig.wallet.review_send(&to, Some(30_000)).unwrap();
@@ -847,7 +847,7 @@ mod tests {
             Err(OpenRefusal::AlreadyOpening)
         );
         let to = Destination::Onchain {
-            address: "bc1q".to_string(),
+            address: ADDRESS.to_string(),
             sats: None,
         };
         assert_eq!(
