@@ -103,6 +103,17 @@ class SyncDebtTest {
     }
 
     @Test
+    fun aSyncIsNotAppliedWhenATargetHasNoSatsValue() {
+        val huge = 1e300
+        assertNull(storedBacking(Case("no price", 0.0, 100_000, 0, price = 0.0)))
+        assertNull(storedBacking(Case("the old target", 40.0, 40_000, 0, target = huge)))
+        assertNull(storedBacking(Case("the new target", huge, 100_000, 0)))
+        // A channel holding every sat a Long can count still has no room for this target.
+        val everySatInUsd = Long.MAX_VALUE.toDouble() / 100_000_000
+        assertNull(TradeProtocol.tradeBackingAfterDelta(Long.MAX_VALUE, 0, 0.0, everySatInUsd, 1.0))
+    }
+
+    @Test
     fun onlyTheLspCanSendASync() {
         assertNotNull(receive(signedSync(0.0, 100_000)))
         assertNull(receive(signedSync(0.0, 100_000, signature = "someone-else")))

@@ -1,5 +1,6 @@
 package com.stablechannels.app.services
 
+import com.stablechannels.app.domain.stability.StabilityAllocation
 import com.stablechannels.app.util.Constants
 import java.util.Locale
 import kotlin.math.ceil
@@ -108,8 +109,8 @@ data class StabilizationSnapshot(
         if (
             searching &&
                 backingSats == 0L &&
-                floor(target / price * Constants.SATS_IN_BTC) ==
-                    floor(expectedUsd / price * Constants.SATS_IN_BTC)
+                StabilityAllocation.floorTargetSats(target, price) ==
+                    StabilityAllocation.floorTargetSats(expectedUsd, price)
         )
             return true
         val backing =

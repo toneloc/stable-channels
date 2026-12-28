@@ -1,5 +1,7 @@
 package com.stablechannels.app.services
 
+import com.stablechannels.app.domain.stability.SettlementPolicy
+import com.stablechannels.app.domain.stability.StabilityAllocation
 import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.toHex
@@ -343,24 +345,16 @@ object TradeProtocol {
         val receiverUsd = receiverSats.toDouble() / Constants.SATS_IN_BTC.toDouble() * price
         if (normalizedExpected > receiverUsd) return null
         if (normalizedExpected == 0.0) {
-            return if (!allocationDriftIsActionable(currentBackingSats, currentExpectedUsd, price))
-                0L
-            else null
+            val value = currentBackingSats.toDouble() / Constants.SATS_IN_BTC.toDouble() * price
+            val drift = value - currentExpectedUsd
+            return if (SettlementPolicy.driftNeedsSettlement(drift, currentExpectedUsd)) null
+            else 0L
         }
 
-        val currentTarget = currentExpectedUsd / price * Constants.SATS_IN_BTC.toDouble()
-        val newTarget = normalizedExpected / price * Constants.SATS_IN_BTC.toDouble()
-        if (
-            !currentTarget.isFinite() ||
-                !newTarget.isFinite() ||
-                currentTarget < 0.0 ||
-                newTarget < 0.0 ||
-                currentTarget >= Long.MAX_VALUE.toDouble() ||
-                newTarget >= Long.MAX_VALUE.toDouble()
-        )
-            return null
-        val currentTargetSats = floor(currentTarget).toLong()
-        val newTargetSats = floor(newTarget).toLong()
+        val currentTargetSats =
+            StabilityAllocation.floorTargetSats(currentExpectedUsd, price) ?: return null
+        val newTargetSats =
+            StabilityAllocation.floorTargetSats(normalizedExpected, price) ?: return null
         var backing =
             try {
                 if (normalizedExpected >= currentExpectedUsd) {
@@ -422,16 +416,11 @@ object TradeProtocol {
 
         // Use cumulative floors, as trades do, without repricing the existing position or
         // adopting the peer's backing. This preserves unsettled drift through corrections.
-        val currentTarget = currentExpectedUsd / price * Constants.SATS_IN_BTC.toDouble()
-        val newTarget = newExpectedUsd / price * Constants.SATS_IN_BTC.toDouble()
-        if (
-            !currentTarget.isFinite() ||
-                !newTarget.isFinite() ||
-                currentTarget >= Long.MAX_VALUE.toDouble() ||
-                newTarget >= Long.MAX_VALUE.toDouble()
-        )
-            return null
-        val delta = floor(newTarget).toLong() - floor(currentTarget).toLong()
+        val currentTargetSats =
+            StabilityAllocation.floorTargetSats(currentExpectedUsd, price) ?: return null
+        val newTargetSats =
+            StabilityAllocation.floorTargetSats(newExpectedUsd, price) ?: return null
+        val delta = newTargetSats - currentTargetSats
         val backing =
             if (delta >= 0L) {
                 // Clamp before adding to avoid overflowing a Long on a large correction.
@@ -502,17 +491,7 @@ object TradeProtocol {
         val correlation =
             when (present) {
                 0 -> null
-                3 ->
-                    TradeCorrelation(
-                            payload.getString("trade_id"),
-                            payload.getString("trade_payment_id"),
-                            payload.getString("request_hash"),
-                        )
-                        .takeIf {
-                            isCanonicalIdentifier(it.tradeId) &&
-                                isCanonicalIdentifier(it.tradePaymentId) &&
-                                isCanonicalIdentifier(it.requestHash)
-                        } ?: return null
+                3 -> parseCorrelation(payload) ?: return null
                 else -> return null
             }
         return TradeControlMessage.Sync(
@@ -524,6 +503,19 @@ object TradeProtocol {
             correlation,
         )
     }
+
+    /** The three ids that tie a result to its trade, or null when one is malformed. */
+    private fun parseCorrelation(payload: JSONObject): TradeCorrelation? =
+        TradeCorrelation(
+                payload.getString("trade_id"),
+                payload.getString("trade_payment_id"),
+                payload.getString("request_hash"),
+            )
+            .takeIf {
+                isCanonicalIdentifier(it.tradeId) &&
+                    isCanonicalIdentifier(it.tradePaymentId) &&
+                    isCanonicalIdentifier(it.requestHash)
+            }
 
     private fun parseRejection(payload: JSONObject): TradeControlMessage.Rejected? {
         val allowed =
@@ -538,22 +530,10 @@ object TradeProtocol {
             )
         if (payload.keys().asSequence().any { it !in allowed }) return null
         val channelId = payload.getString("channel_id")
-        val correlation =
-            TradeCorrelation(
-                payload.getString("trade_id"),
-                payload.getString("trade_payment_id"),
-                payload.getString("request_hash"),
-            )
+        val correlation = parseCorrelation(payload) ?: return null
         val reason = payload.getString("reason_code")
         val decidedAt = jsonInteger(payload, "decided_at") ?: return null
-        if (
-            !isCanonicalIdentifier(channelId) ||
-                !isCanonicalIdentifier(correlation.tradeId) ||
-                !isCanonicalIdentifier(correlation.tradePaymentId) ||
-                !isCanonicalIdentifier(correlation.requestHash) ||
-                reason !in rejectionReasons ||
-                decidedAt < 0L
-        )
+        if (!isCanonicalIdentifier(channelId) || reason !in rejectionReasons || decidedAt < 0L)
             return null
         return TradeControlMessage.Rejected(channelId, correlation, reason, decidedAt)
     }
@@ -587,19 +567,6 @@ object TradeProtocol {
             is Long -> value
             else -> null
         }
-    }
-
-    private fun allocationDriftIsActionable(
-        backingSats: Long,
-        expectedUsd: Double,
-        price: Double,
-    ): Boolean {
-        val currentValue = backingSats.toDouble() / Constants.SATS_IN_BTC.toDouble() * price
-        val driftUsd = abs(currentValue - expectedUsd)
-        if (expectedUsd < 0.01) return driftUsd >= Constants.STABILITY_THRESHOLD_USD
-        val driftPercent = driftUsd / expectedUsd * 100.0
-        return driftUsd >= Constants.STABILITY_THRESHOLD_USD &&
-            driftPercent >= Constants.STABILITY_THRESHOLD_PERCENT
     }
 
     private fun randomIdentifier(): String =

@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.stablechannels.app.R
 import com.stablechannels.app.StableChannelsApp
+import com.stablechannels.app.domain.stability.SettlementPolicy
 import com.stablechannels.app.services.AuditService
 import com.stablechannels.app.services.ChannelValue
 import com.stablechannels.app.services.DatabaseService
@@ -38,7 +39,6 @@ import com.stablechannels.app.util.PriceOracleException
 import com.stablechannels.app.util.StabilityFreshness
 import java.io.File
 import java.util.concurrent.TimeUnit
-import kotlin.math.abs
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -1287,7 +1287,7 @@ class StabilityProcessingService : Service() {
 
         // A sub-cent target with backing is an unsettled LSP surplus (#322), not "no position":
         // fall through so the surplus settles as a normal above-par payment.
-        if (expectedUsd < 0.01 && backingSats == 0L) {
+        if (expectedUsd < Constants.MINIMUM_STABLE_USD && backingSats == 0L) {
             Log.d(TAG, "No stable position, skipping")
             return
         }
@@ -1303,16 +1303,9 @@ class StabilityProcessingService : Service() {
             }
 
         val dollarsFromPar = stableUsdValue - expectedUsd
-        // Clamp the denominator: at a zero/tiny target an unclamped ratio would pin the residue
-        // inside the deadband (percentFromPar == 0) and block its settlement.
-        val percentFromPar =
-            abs(dollarsFromPar / maxOf(expectedUsd, StabilityService.MINIMUM_STABLE_USD)) * 100.0
-
-        if (
-            percentFromPar < Constants.STABILITY_THRESHOLD_PERCENT ||
-                abs(dollarsFromPar) < Constants.STABILITY_THRESHOLD_USD
-        ) {
-            Log.d(TAG, "Within threshold (${percentFromPar}%), skipping")
+        if (!SettlementPolicy.driftNeedsSettlement(dollarsFromPar, expectedUsd)) {
+            val percent = SettlementPolicy.percentFromPar(dollarsFromPar, expectedUsd)
+            Log.d(TAG, "Within threshold (${percent}%), skipping")
             return
         }
 
@@ -1321,11 +1314,7 @@ class StabilityProcessingService : Service() {
             return
         }
 
-        // Stable allocations are sat-denominated — floor to whole sats so the signed amount
-        // matches the keysend exactly (mirrors src/stable.rs).
-        val amountMsat =
-            Math.floor(dollarsFromPar / price * Constants.SATS_IN_BTC * 1000).toLong() / 1000L *
-                1000L
+        val amountMsat = SettlementPolicy.settlementAmountMsat(dollarsFromPar, price)
         if (amountMsat <= 0) return
 
         Log.d(TAG, "Sending stability payment: $amountMsat msat ($$dollarsFromPar)")

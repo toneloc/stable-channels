@@ -1,6 +1,7 @@
 package com.stablechannels.app.services
 
 import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.signedEnvelope
 import com.stablechannels.app.util.toHex
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -93,12 +94,7 @@ object StabilityPaymentProtocol {
                 now + Constants.STABILITY_PAYMENT_TTL_SECS,
             ) ?: return null
         val signature = sign(payload.toByteArray(Charsets.UTF_8))
-        return JSONObject()
-            .apply {
-                put("payload", payload)
-                put("signature", signature)
-            }
-            .toString()
+        return signedEnvelope(payload, signature)
     }
 
     fun parsePayload(payloadStr: String): StabilityPayment? {

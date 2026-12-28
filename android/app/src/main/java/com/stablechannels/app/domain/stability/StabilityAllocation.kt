@@ -8,7 +8,8 @@ object StabilityAllocation {
     /** Whole sats that back [usd] at [price], or null when that is not a real amount. */
     fun floorTargetSats(usd: Double, price: Double): Long? {
         val sats = usd / price * Constants.SATS_IN_BTC.toDouble()
-        val isAmount = price > 0.0 && sats >= 0.0 && sats < Long.MAX_VALUE.toDouble()
+        val isAmount =
+            price > 0.0 && price.isFinite() && sats >= 0.0 && sats < Long.MAX_VALUE.toDouble()
         return if (isAmount) floor(sats).toLong() else null
     }
 

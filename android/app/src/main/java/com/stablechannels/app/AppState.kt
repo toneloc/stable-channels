@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.google.firebase.messaging.FirebaseMessaging
 import com.stablechannels.app.domain.ChannelSnapshot
 import com.stablechannels.app.domain.balance.BalanceLaunchCache
+import com.stablechannels.app.domain.stability.SettlementPolicy
 import com.stablechannels.app.models.*
 import com.stablechannels.app.push.CpuHold
 import com.stablechannels.app.push.FCMService
@@ -36,7 +37,6 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToLong
@@ -4325,9 +4325,7 @@ class AppState(private val context: Context) : ViewModel() {
             if (now - sc.lastStabilityPayment < Constants.STABILITY_PAYMENT_COOLDOWN_SECS.toLong())
                 return
 
-            // Stable allocations are sat-denominated — floor to whole sats so the signed
-            // amount matches the keysend exactly (mirrors src/stable.rs).
-            val amountMsat = (USD(abs(result.dollarsFromPar)).toMsats(price) / 1000L) * 1000L
+            val amountMsat = SettlementPolicy.settlementAmountMsat(result.dollarsFromPar, price)
             if (amountMsat == 0L) return
 
             // Chain-freshness gate (see #243): never pay on a stale chain tip, and check
@@ -4385,7 +4383,7 @@ class AppState(private val context: Context) : ViewModel() {
             val recheck = StabilityService.checkStabilityAction(revalidated, price)
             val recheckedAmountMsat =
                 if (recheck.action == StabilityService.StabilityAction.PAY) {
-                    (USD(abs(recheck.dollarsFromPar)).toMsats(price) / 1000L) * 1000L
+                    SettlementPolicy.settlementAmountMsat(recheck.dollarsFromPar, price)
                 } else 0L
             if (recheckedAmountMsat != amountMsat) {
                 try {
