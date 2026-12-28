@@ -68,7 +68,7 @@ pub fn notify_note(wanted: bool, permission: Permission) -> (&'static str, bool)
 		_ if !wanted => ("Payments and trouble are only shown in the app.", false),
 		Permission::Denied => ("Notifications are switched off for Stable Channels in your system settings.", true),
 		Permission::Never => ("Notifications work only in the installed app.", false),
-		Permission::Unknown | Permission::Allowed => ("Tells you about payments and trouble while the window is closed.", false),
+		Permission::Unknown | Permission::Allowed => ("Tells you about payments and trouble while the wallet is not on screen.", false),
 	}
 }
 
@@ -78,7 +78,7 @@ mod tests {
 
 	#[test]
 	fn the_note_says_what_really_happens() {
-		assert!(notify_note(true, Permission::Allowed).0.contains("while the window is closed"));
+		assert!(notify_note(true, Permission::Allowed).0.contains("while the wallet is not on screen"));
 		assert_eq!(notify_note(true, Permission::Denied), ("Notifications are switched off for Stable Channels in your system settings.", true));
 		assert!(!notify_note(false, Permission::Denied).1, "nobody wants them");
 	}

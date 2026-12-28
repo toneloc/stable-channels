@@ -3299,9 +3299,8 @@ details.status-guide {
 	border-color: color-mix(in srgb, var(--red) 45%, transparent);
 }
 
-/* An error toast stays until dismissed, so while one shows, an open dialog or side panel ends above it instead of
-   hiding its buttons. A centred dialog this tall ends 84px above the bottom; shorter ones do not move. Success
-   toasts fade on their own and move nothing. */
+/* While an error toast shows, an open dialog or side panel ends above it instead of hiding its buttons. A centred
+   dialog this tall ends 84px above the bottom; shorter ones do not move. Success toasts are short and move nothing. */
 .app:has(.toast.error) .modal {
 	max-height: calc(100vh - 168px);
 }

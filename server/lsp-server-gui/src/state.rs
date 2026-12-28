@@ -202,7 +202,7 @@ pub struct Prefs {
 	/// Refresh the visible page in the background.
 	#[serde(default = "default_true")]
 	pub auto_refresh: bool,
-	/// The side that was open last.
+	/// The side that was chosen last. The LSP's keeps its place in the app also without a saved login.
 	#[serde(default)]
 	pub side: Side,
 	/// The user was told that closing the window keeps the wallet running.
@@ -652,16 +652,18 @@ pub struct StatusMessage {
 	pub side: Side,
 }
 
-/// Most messages on screen at once.
+/// Most messages of one side at once.
 const MAX_TOASTS: usize = 3;
 
 /// Adds a message. A repeated one moves to the end, and a success makes room before an unread error does.
 pub fn push_toast(toasts: &mut Vec<StatusMessage>, message: StatusMessage) {
-	toasts.retain(|old| (&old.text, old.side) != (&message.text, message.side));
+	let side = message.side;
+	toasts.retain(|old| (&old.text, old.side) != (&message.text, side));
 	toasts.push(message);
-	while toasts.len() > MAX_TOASTS {
-		let oldest_success = toasts.iter().position(|old| !old.is_error);
-		toasts.remove(oldest_success.unwrap_or(0));
+	while toasts.iter().filter(|old| old.side == side).count() > MAX_TOASTS {
+		let oldest = |any: bool| toasts.iter().position(|old| old.side == side && (any || !old.is_error));
+		let Some(leaves) = oldest(false).or_else(|| oldest(true)) else { break };
+		toasts.remove(leaves);
 	}
 }
 
@@ -711,6 +713,8 @@ pub struct Connection {
 	pub kept: Option<[String; 3]>,
 	/// The LSP refused the token, so only the user can sign in again.
 	pub refused: bool,
+	/// The message that says why there is no login.
+	pub told: Option<u64>,
 	/// Logins in a row that got no answer, and when the app tries the next one by itself.
 	pub failures: u32,
 	pub retry_at: Option<u64>,
@@ -1301,8 +1305,10 @@ pub struct AppCtx {
 	pub conn: Signal<Connection>,
 	pub prefs: Signal<Prefs>,
 	pub nav: Signal<Nav>,
-	/// Messages on screen, the newest last.
+	/// Messages of both sides, the newest last.
 	pub toasts: Signal<Vec<StatusMessage>>,
+	/// The side on screen.
+	pub open_side: Signal<Side>,
 	/// What is set up on this computer.
 	pub parts: Signal<Parts>,
 	pub price: Signal<Option<GetPriceResponse>>,
@@ -1332,6 +1338,7 @@ impl AppCtx {
 			prefs: Signal::new(prefs),
 			nav: Signal::new(nav),
 			toasts: Signal::new(Vec::new()),
+			open_side: Signal::new(prefs.side),
 			parts: Signal::new(Parts { wallet: false, lsp: true }),
 			price: Signal::new(None),
 			now: Signal::new(crate::format::now_secs()),
@@ -1430,11 +1437,11 @@ impl AppCtx {
 
 	/// The side on screen (subscribes to changes).
 	pub fn side(&self) -> Side {
-		self.parts.read().shown(self.prefs.read().side)
+		self.parts.read().shown(*self.open_side.read())
 	}
 
 	pub fn side_peek(&self) -> Side {
-		self.parts.peek().shown(self.prefs.peek().side)
+		self.parts.peek().shown(*self.open_side.peek())
 	}
 
 	/// Someone who runs an LSP wants to manage it here: its side opens where the login is entered.
@@ -1444,8 +1451,17 @@ impl AppCtx {
 		self.show(Side::Lsp);
 	}
 
-	/// Shows one side; the app opens there next time too.
+	/// What the user finds when the window opens again.
+	pub fn show_first(mut self) {
+		let first = self.parts.peek().first();
+		self.open_side.set(first);
+	}
+
+	/// The user chose this side.
 	pub fn show(mut self, side: Side) {
+		if *self.open_side.peek() != side {
+			self.open_side.set(side);
+		}
 		if self.prefs.peek().side != side {
 			self.prefs.write().side = side;
 		}
@@ -1524,6 +1540,10 @@ mod tests {
 		assert_eq!(ids(&toasts), [5, 6, 7]);
 		push_toast(&mut toasts, message(8, "late", true));
 		assert_eq!(ids(&toasts), [6, 7, 8], "only then the oldest error");
+		for id in 9..12 {
+			push_toast(&mut toasts, StatusMessage { side: Side::Wallet, ..message(id, &id.to_string(), true) });
+		}
+		assert_eq!(ids(&toasts), [6, 7, 8, 9, 10, 11], "one side never pushes out what the other has to say");
 	}
 
 	use sc_rest_client::ldk_server_grpc::endpoints::*;

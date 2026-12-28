@@ -1005,6 +1005,7 @@ mod tests {
             rig.node.set_balance(279_700);
             rig.node.with(|state| {
                 state.channels[0].funding = Some(outpoint("e1", 1));
+                state.channels[0].value_sats += 79_700;
                 state.onchain = OnchainView::default();
             });
             // No periodic check runs between the news and the close.

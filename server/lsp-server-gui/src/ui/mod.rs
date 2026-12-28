@@ -107,7 +107,10 @@ pub fn App() -> Element {
 		let (conn, forms, auto_connect) = startup();
 		let mut prefs = platform::load_prefs();
 		let parts = crate::shell::Parts::on_this_computer(&prefs, auto_connect);
-		prefs.side = parts.first(prefs.side);
+		let first = parts.first();
+		if first == Side::Lsp {
+			prefs.side = first;
+		}
 		// First launch with no connection to auto-attempt: land on Settings so connecting is obvious.
 		let nav = Nav {
 			active_tab: if auto_connect { ActiveTab::Overview } else { ActiveTab::Settings },
@@ -115,6 +118,7 @@ pub fn App() -> Element {
 		};
 		let mut ctx = AppCtx::new(conn, forms, nav, prefs, auto_connect);
 		ctx.parts.set(parts);
+		ctx.open_side.set(first);
 		ctx
 	});
 

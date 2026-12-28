@@ -103,6 +103,15 @@ pub fn start_from(
     Ok(())
 }
 
+/// The transaction was the LSP's, so the node starts this move only now.
+pub fn ask_again(conn: &Connection, id: i64, now: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE moves SET txid = NULL, vout = NULL, status = 'asked', created_at = ?2 WHERE id = ?1",
+        params![id, now],
+    )?;
+    Ok(())
+}
+
 impl WalletDb {
     /// The newest moves of a channel first; without a channel those of all.
     pub fn moves(&self, user_channel_id: Option<&str>) -> Result<Vec<Move>> {

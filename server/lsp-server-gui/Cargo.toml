@@ -75,3 +75,4 @@ winres = "0.1"
 [dev-dependencies]
 dioxus-ssr = "0.7.10"
 tempfile = "3"
+tokio = { version = "1.38.0", features = ["test-util"] }

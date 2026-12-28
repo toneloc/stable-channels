@@ -218,14 +218,14 @@ fn system_text(notice: &Notice, price: Option<ShownPrice>, locked: bool) -> Stri
 	private.to_string()
 }
 
-/// `focused`: the window is in front of the user, who sees the message there.
-fn tells_system(focused: bool, wanted: bool) -> bool {
-	wanted && !focused
+/// `focused`: the window is in front of the user, who sees the message there on the wallet's side.
+fn tells_system(focused: bool, side: Side, wanted: bool) -> bool {
+	wanted && !(focused && side == Side::Wallet)
 }
 
-/// Tells the user through the system when the app is not in front.
+/// Tells the user through the system when the wallet is not in front.
 fn tell_system(ctx: AppCtx, wallet: WalletCtx, text: impl FnOnce(bool) -> String) {
-	if tells_system(*wallet.focused.peek(), ctx.prefs.peek().notify) {
+	if tells_system(*wallet.focused.peek(), ctx.side_peek(), ctx.prefs.peek().notify) {
 		let locked = wallet.lock.state.peek().covers(*wallet.lock.hint.peek());
 		crate::notify::show(text(locked));
 	}
@@ -778,8 +778,15 @@ mod tests {
 
 	#[test]
 	fn the_system_is_told_only_when_nobody_looks() {
-		for (focused, wanted, tells) in [(true, true, false), (false, true, true), (false, false, false), (true, false, false)] {
-			assert_eq!(tells_system(focused, wanted), tells, "{focused} {wanted}");
+		for (focused, side, wanted, tells) in [
+			(true, Side::Wallet, true, false),
+			(true, Side::Lsp, true, true),
+			(false, Side::Wallet, true, true),
+			(false, Side::Lsp, true, true),
+			(false, Side::Wallet, false, false),
+			(true, Side::Lsp, false, false),
+		] {
+			assert_eq!(tells_system(focused, side, wanted), tells, "{focused} {side:?} {wanted}");
 		}
 	}
 

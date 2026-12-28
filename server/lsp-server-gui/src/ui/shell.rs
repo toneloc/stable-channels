@@ -1,5 +1,7 @@
 //! What is around both sides of the app: the switch at the top and the messages.
 
+use std::rc::Rc;
+
 use dioxus::prelude::*;
 
 use crate::platform;
@@ -43,7 +45,7 @@ pub fn Shell() -> Element {
 					}
 				}
 				PasswordDialogs {}
-				Toasts { side }
+				Toasts { side, locked }
 				TooltipLayer {}
 			}
 			if locked {
@@ -92,6 +94,14 @@ mod wallet_parts {
 		}
 	}
 
+	/// Tells whether the window is somewhere on the screen.
+	pub fn use_window_seen() -> Rc<dyn Fn() -> bool> {
+		use_hook(|| {
+			let window = try_consume_context::<dioxus::desktop::DesktopContext>();
+			Rc::new(move || window.as_ref().is_none_or(|window| window.is_visible() && !window.is_minimized()))
+		})
+	}
+
 	pub fn use_wallet_dot() -> Option<Dot> {
 		let wallet = use_context::<WalletCtx>();
 		let dot = wallet_dot(&wallet.state.read(), &wallet.snapshot.read());
@@ -133,13 +143,17 @@ mod wallet_parts {
 		false
 	}
 
+	pub fn use_window_seen() -> Rc<dyn Fn() -> bool> {
+		use_hook(|| Rc::new(|| true))
+	}
+
 	pub fn use_wallet_dot() -> Option<Dot> {
 		None
 	}
 }
 
 pub use wallet_parts::WalletCorner;
-use wallet_parts::{use_locked, use_wallet_dot, LockPage, PasswordDialogs, WalletDialogs, WalletPane};
+use wallet_parts::{use_locked, use_wallet_dot, use_window_seen, LockPage, PasswordDialogs, WalletDialogs, WalletPane};
 
 #[component]
 fn SwitchBar(side: Side) -> Element {
@@ -184,9 +198,9 @@ fn Half(on: bool, side: Side, label: &'static str, dot: Option<Dot>, children: E
 	}
 }
 
-/// Messages: a success fades after a few seconds, an error stays until it is dismissed.
+/// Messages, each only on the side that it is about.
 #[component]
-fn Toasts(side: Side) -> Element {
+fn Toasts(side: Side, locked: bool) -> Element {
 	let ctx = use_context::<AppCtx>();
 	let toasts = ctx.toasts.read().clone();
 	if toasts.is_empty() {
@@ -195,49 +209,66 @@ fn Toasts(side: Side) -> Element {
 	rsx! {
 		div { class: if side == Side::Lsp { "toasts lsp" } else { "toasts" },
 			for message in toasts {
-				Toast { key: "{message.id}", away: message.side != side, message }
+				Toast { key: "{message.id}", here: message.side == side, locked, message }
 			}
 		}
 	}
 }
 
-/// `away`: it is about the side that is not on screen.
+/// How long a message stays, in milliseconds.
+const SUCCESS_STAYS: u64 = 6_000;
+const ERROR_STAYS: u64 = 10_000;
+
+/// Whether the time of a message runs: not while someone points at it, and for an error only while it can be read.
+fn time_runs(is_error: bool, seen: bool, held: bool) -> bool {
+	!held && (seen || !is_error)
+}
+
+/// Goes by itself. `here`: its side is on screen.
 #[component]
-fn Toast(message: StatusMessage, away: bool) -> Element {
+fn Toast(message: StatusMessage, here: bool, locked: bool) -> Element {
+	const STEP: u64 = 250;
 	let ctx = use_context::<AppCtx>();
-	let StatusMessage { id, is_error, side, text } = message;
-	use_future(move || async move {
-		if !is_error {
-			platform::sleep_ms(6_000).await;
+	let StatusMessage { id, is_error, text, .. } = message;
+	let window = use_window_seen();
+	let mut readable = use_hook(|| CopyValue::new(false));
+	let mut held = use_hook(|| CopyValue::new(false));
+	readable.set(here && !locked);
+	use_future(move || {
+		let window = window.clone();
+		async move {
+			let mut left = if is_error { ERROR_STAYS } else { SUCCESS_STAYS };
+			while left > 0 {
+				platform::sleep_ms(STEP).await;
+				let seen = readable() && window();
+				if !seen {
+					// Nothing tells when the pointer left a message that went out of sight.
+					held.set(false);
+				}
+				if time_runs(is_error, seen, held()) {
+					left -= STEP;
+				}
+			}
 			ctx.dismiss(id);
 		}
 	});
-	let tag = match side {
-		_ if !away => "",
-		Side::Wallet => "Wallet: ",
-		Side::Lsp => "Server: ",
-	};
+	if !here {
+		return rsx! {};
+	}
 	rsx! {
 		div {
 			class: if is_error { "toast error" } else { "toast" },
 			role: "status",
 			"aria-live": "polite",
+			// Whoever points at it is still reading.
+			onmouseenter: move |_| held.set(true),
+			onmouseleave: move |_| held.set(false),
 			if is_error {
 				span { style: "color: var(--red-text); display: inline-flex;", Icon { name: "alert", size: 16 } }
 			} else {
 				span { style: "color: var(--green-text); display: inline-flex;", Icon { name: "check", size: 16 } }
 			}
-			span { class: "text", title: "{text}", "{tag}{text}" }
-			if away {
-				button {
-					class: "btn sm ghost",
-					onclick: move |_| {
-						ctx.show(side);
-						ctx.dismiss(id);
-					},
-					"View"
-				}
-			}
+			span { class: "text", title: "{text}", "{text}" }
 			button { class: "icon-btn", "aria-label": "Dismiss", onclick: move |_| ctx.dismiss(id), Icon { name: "x", size: 14 } }
 		}
 	}
@@ -918,7 +949,7 @@ mod tests {
 	fn a_lost_login_does_not_leave_the_wallet() {
 		let html = page(Start { parts: BOTH, refused: true, ..Default::default() });
 		assert_eq!(sides(&html), [Some(true), Some(false)]);
-		assert!(html.contains("Server: "), "the message says which side it is about");
+		assert!(!html.contains("toast error") && html.contains("title=\"Sign in again\""), "only the switch says it here");
 	}
 
 	#[test]
@@ -935,9 +966,83 @@ mod tests {
 	}
 
 	#[test]
-	fn a_message_of_the_other_side_leads_there() {
-		let message = |side| page(Start { parts: BOTH, side, message: Some((Side::Lsp, "peer lost")), ..Default::default() });
-		assert!(message(Side::Wallet).contains("Server: peer lost") && message(Side::Wallet).contains(">View<"));
-		assert!(!message(Side::Lsp).contains("Server: peer lost") && !message(Side::Lsp).contains(">View<"));
+	fn a_message_stays_on_its_own_side() {
+		for about in [Side::Wallet, Side::Lsp] {
+			for side in [Side::Wallet, Side::Lsp] {
+				let html = page(Start { parts: BOTH, side, message: Some((about, "peer lost")), ..Default::default() });
+				assert_eq!(html.contains("peer lost"), side == about, "{about:?} on {side:?}");
+			}
+		}
+	}
+
+	/// A page whose clock only the test moves.
+	struct Clocked {
+		runtime: tokio::runtime::Runtime,
+		dom: VirtualDom,
+	}
+
+	impl Clocked {
+		fn new(start: Start) -> Self {
+			let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+			let mut dom = VirtualDom::new_with_props(Probe, ProbeProps { start });
+			dom.rebuild_in_place();
+			Self { runtime, dom }
+		}
+
+		fn wait(&mut self, seconds: u64) -> String {
+			let dom = &mut self.dom;
+			self.runtime.block_on(async {
+				let end = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
+				while tokio::time::timeout_at(end, dom.wait_for_work()).await.is_ok() {
+					dom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+				}
+				dom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+			});
+			dioxus_ssr::render(&self.dom)
+		}
+
+		fn does(&self, act: impl FnOnce(AppCtx, WalletCtx)) {
+			self.dom.in_scope(ScopeId::APP, || act(consume_context(), consume_context()));
+		}
+	}
+
+	#[test]
+	fn every_message_goes_by_itself() {
+		let mut page = Clocked::new(Start { parts: BOTH, side: Side::Lsp, message: Some((Side::Lsp, "peer lost")), ..Default::default() });
+		page.does(|ctx, _| ctx.success("Copied"));
+		let html = page.wait(5);
+		assert!(html.contains("peer lost") && html.contains("Copied"));
+		let html = page.wait(3);
+		assert!(html.contains("peer lost") && !html.contains("Copied"), "an error stays longer");
+		assert!(!page.wait(4).contains("peer lost"));
+	}
+
+	#[test]
+	fn an_error_waits_until_someone_can_read_it() {
+		let mut page = Clocked::new(Start { parts: BOTH, message: Some((Side::Lsp, "peer lost")), ..Default::default() });
+		page.does(|ctx, _| ctx.success("Copied"));
+		assert!(!page.wait(60).contains("peer lost"));
+		page.does(|ctx, _| ctx.show(Side::Lsp));
+		let html = page.wait(8);
+		assert!(html.contains("peer lost") && !html.contains("Copied"), "old good news is not shown late");
+		assert!(!page.wait(4).contains("peer lost"));
+	}
+
+	#[test]
+	fn a_message_stays_while_someone_points_at_it() {
+		for (is_error, seen, runs) in [(true, true, true), (true, false, false), (false, true, true), (false, false, true)] {
+			assert_eq!(time_runs(is_error, seen, false), runs, "{is_error} {seen}");
+			assert!(!time_runs(is_error, seen, true));
+		}
+	}
+
+	#[test]
+	fn a_message_behind_the_lock_waits_too() {
+		let mut page = Clocked::new(Start { parts: BOTH, message: Some((Side::Wallet, "not sent")), ..Default::default() });
+		page.does(|_, wallet| drop(crate::lock::fixtures::locked_with(wallet.lock, crate::lock::LockState::Locked, false)));
+		page.wait(60);
+		page.does(|_, wallet| wallet.lock.state.clone().set(crate::lock::LockState::Off));
+		assert!(page.wait(8).contains("not sent"));
+		assert!(!page.wait(4).contains("not sent"));
 	}
 }

@@ -37,9 +37,9 @@ impl Parts {
 		self.lsp && (self.wallet || shown == Side::Wallet)
 	}
 
-	/// The side the app opens with. An operator without a wallet starts at the LSP.
-	pub fn first(self, wanted: Side) -> Side {
-		if self.lsp && !self.wallet { Side::Lsp } else { self.shown(wanted) }
+	/// The side the app opens with. Only an operator without a wallet starts at the LSP.
+	pub fn first(self) -> Side {
+		if self.lsp && !self.wallet { Side::Lsp } else { Side::Wallet }
 	}
 
 	/// The window's size and its smallest size.
@@ -102,12 +102,11 @@ mod tests {
 	}
 
 	#[test]
-	fn the_app_opens_where_there_is_something() {
-		let table = [(NOTHING, Side::Wallet, Side::Wallet), (WALLET, Side::Lsp, Side::Wallet), (LSP, Side::Wallet, Side::Lsp)];
-		for (parts, wanted, side) in table {
-			assert_eq!(parts.first(wanted), side, "{parts:?}");
+	fn the_app_opens_on_the_wallet_when_there_is_one() {
+		let table = [(NOTHING, Side::Wallet), (WALLET, Side::Wallet), (BOTH, Side::Wallet), (LSP, Side::Lsp)];
+		for (parts, side) in table {
+			assert_eq!(parts.first(), side, "{parts:?}");
 		}
-		assert_eq!([Side::Wallet, Side::Lsp].map(|side| BOTH.first(side)), [Side::Wallet, Side::Lsp]);
 	}
 
 	#[test]

@@ -15,7 +15,8 @@ pub fn Lsp() -> Element {
 	let ctx = use_context::<AppCtx>();
 	let wallet = use_context::<WalletCtx>();
 	let mut form = wallet.lsp;
-	use_drop(move || form.write().changed = false);
+	// Who comes back later starts without the old reason.
+	use_drop(move || form.write().error = None);
 	let online = *wallet.state.read() == WalletState::Open(Phase::Running);
 	let snapshot = wallet.snapshot.read();
 	let state = form.read().clone();
@@ -38,9 +39,6 @@ pub fn Lsp() -> Element {
 		}
 		if is_own {
 			p { class: "wallet-note left", {OWN_LSP} }
-		}
-		if state.changed && online {
-			div { class: "notice success", role: "status", Icon { name: "check", size: 18 } span { "LSP updated successfully." } }
 		}
 		if let Some(why) = blocked(&snapshot) {
 			div { class: "notice warning", Icon { name: "alert", size: 18 } span { "{why}" } }
@@ -183,7 +181,6 @@ mod tests {
 		assert!(own.contains("Custom") && own.contains("Back to Stable Channels") && own.contains("may not bring back"));
 		let html = draw(empty(), WalletState::Open(Phase::Starting), LspForm::default());
 		assert!(html.contains("disabled") && html.contains("Reconnect to switch"));
-		assert!(draw(empty(), running(), LspForm { changed: true, ..Default::default() }).contains("LSP updated"));
 	}
 
 	#[test]

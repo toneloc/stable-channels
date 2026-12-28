@@ -136,6 +136,15 @@ pub fn set_tx(conn: &Connection, payment_id: &str, txid: Option<&str>, status: &
     Ok(())
 }
 
+/// For a move that turned out not to be in its transaction.
+pub fn clear_tx(conn: &Connection, payment_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE payments SET txid = NULL, height = NULL WHERE payment_id = ?1",
+        [payment_id],
+    )?;
+    Ok(())
+}
+
 /// Keeps a transaction that belongs to a move or a close from getting a row of its own.
 pub fn hide_tx(conn: &Connection, txid: &str) -> Result<()> {
     conn.execute(
@@ -198,11 +207,11 @@ impl WalletDb {
         })
     }
 
-    /// Payments whose transaction is not final yet.
+    /// Payments whose transaction is not final yet, and finished moves whose block is not known yet.
     pub fn unconfirmed(&self) -> Result<Vec<Payment>> {
         self.read(|conn| {
             let mut statement = conn.prepare(&format!(
-                "{SELECT} WHERE status = 'pending' AND txid IS NOT NULL ORDER BY id"
+                "{SELECT} WHERE txid IS NOT NULL AND (status = 'pending' OR status = 'completed' AND kind = 'move_in' AND height IS NULL) ORDER BY id"
             ))?;
             let rows = statement.query_map([], read)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)

@@ -17,6 +17,8 @@ const ANSWER_WAIT_SECS: i64 = 600;
 const RESTART_WAIT_SECS: i64 = 30;
 const SMALLEST_MOVE_SATS: u64 = 1_000;
 const MOVE_IN_VBYTES: u64 = 250;
+/// After so many confirmations the on-chain wallet lists every transaction that took its coins.
+const SURELY_READ_DEPTH: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoveKind {
@@ -284,14 +286,32 @@ impl Wallet {
             .moves(Some(&open.user_channel_id))?
             .iter()
             .any(|other| other.id != open.id && other.funding.as_ref() == Some(funding));
-        let not_mine = open.status == "asked" && !open.explains(live);
+        let not_mine = match open.kind.as_str() {
+            "in" => !self.took_my_coins(open, funding, live),
+            _ => open.status == "asked" && !open.explains(live),
+        };
         if of_another || not_mine {
             let (receiver, value) = (live.receiver_sats, live.value_sats);
-            return self
-                .db
-                .write(|tx| moves::start_from(tx, open.id, funding, receiver, value));
+            let taken_for_mine = open.is_mine() && open.funding.as_ref() == Some(funding);
+            let now = self.now();
+            return self.db.write(|tx| {
+                moves::start_from(tx, open.id, funding, receiver, value)?;
+                if taken_for_mine {
+                    moves::ask_again(tx, open.id, now)?;
+                    payments::clear_tx(tx, &open.payment_id())?;
+                }
+                Ok(())
+            });
         }
         self.move_done(open, Some((funding, live.value_sats)))
+    }
+
+    /// Whether this funding holds the coins of my move in, and is not a splice of the LSP alone.
+    fn took_my_coins(&self, open: &Move, funding: &Outpoint, live: &ChannelView) -> bool {
+        let grown = live.value_sats.saturating_sub(open.value_before);
+        // Half allows for payments meanwhile. After more of them the on-chain wallet has long listed it.
+        let mine = live.receiver_sats >= open.receiver_before + grown.min(open.sats) / 2;
+        (grown > 0 && mine) || self.lists(&funding.txid)
     }
 
     /// A closed channel ends every move: it either became final before the close or never will.
@@ -397,7 +417,9 @@ impl Wallet {
         let mine = open.iter().find(|open| open.payment_id() == row.payment_id);
         let in_channel =
             row.status == "completed" || mine.is_some_and(|open| self.has_arrived(open));
-        if !in_channel || row.txid.is_some_and(|txid| self.lists(&txid)) {
+        // One that is this deep and still not listed was the LSP's: these coins never left.
+        let not_mine = payments::depth(row.height, self.node.height()) >= SURELY_READ_DEPTH;
+        if !in_channel || not_mine || row.txid.is_some_and(|txid| self.lists(&txid)) {
             return Ok(0);
         }
         Ok((row.amount_msat + row.fee_msat) / 1000)
@@ -443,6 +465,7 @@ fn funding_text(live: &ChannelView) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::explorer::{Answers, Sight};
     use crate::fake::{channel_closed, outpoint};
     use crate::node::*;
     use crate::wallet::tests::Rig;
@@ -476,9 +499,30 @@ mod tests {
 
     /// The channel's new funding is final.
     fn locked(rig: &Rig, byte: &str, receiver_sats: u64) {
+        resized(rig, byte, receiver_sats, 500_000);
+    }
+
+    fn resized(rig: &Rig, byte: &str, receiver_sats: u64, lsp_sats: u64) {
         rig.node.set_balance(receiver_sats);
-        rig.node
-            .with(|state| state.channels[0].funding = Some(outpoint(byte, 1)));
+        rig.node.with(|state| {
+            state.channels[0].funding = Some(outpoint(byte, 1));
+            state.channels[0].value_sats = receiver_sats + lsp_sats;
+        });
+    }
+
+    /// The on-chain wallet knows that its coins went into the channel.
+    fn listed(rig: &Rig, byte: &str) {
+        rig.node.with(|state| {
+            state.onchain = OnchainView::default();
+            state.onchain_txs = vec![OnchainTx {
+                txid: byte.repeat(32),
+                incoming: false,
+                sats: 79_700,
+                fee_sats: 300,
+                height: None,
+                seen_at: 1,
+            }];
+        });
     }
 
     /// Kind, status and txid of the newest row in the history.
@@ -554,8 +598,6 @@ mod tests {
         assert_eq!(rig.wallet.snapshot().unwrap().total_sats, 280_000);
         // The on-chain wallet still shows the coins that the channel already has.
         locked(&rig, "e1", 279_700);
-        rig.node
-            .with(|state| state.channels[0].value_sats += 79_700);
         assert_eq!(rig.wallet.snapshot().unwrap().total_sats, 279_700);
         rig.push(NodeEvent::ChannelReady {
             user_channel_id: "7".to_string(),
@@ -588,8 +630,6 @@ mod tests {
         let mut rig = rig();
         rig.wallet.move_in().unwrap();
         negotiated(&mut rig, "e1");
-        rig.node
-            .with(|state| state.channels[0].value_sats = 779_700);
         locked(&rig, "e1", 279_700);
         rig.wallet.tick();
         let row = rig.db.payments(1).unwrap().remove(0);
@@ -823,6 +863,141 @@ mod tests {
         locked(&rig, "e1", 279_700);
         rig.wallet.tick();
         assert_eq!(newest(&rig), row("completed", Some("e1")));
+    }
+
+    #[test]
+    fn a_splice_of_the_lsp_that_comes_first_does_not_finish_my_move() {
+        for told in [true, false] {
+            let mut rig = rig();
+            rig.wallet.move_in().unwrap();
+            if told {
+                negotiated(&mut rig, "1f");
+            }
+            resized(&rig, "1f", 200_000, 520_000);
+            rig.wallet.tick();
+            assert_eq!(newest(&rig), row("pending", None), "told: {told}");
+            assert_eq!(rig.wallet.take_notices(), []);
+            assert_eq!(rig.wallet.snapshot().unwrap().total_sats, 280_000);
+            negotiated(&mut rig, "e1");
+            resized(&rig, "e1", 279_700, 520_000);
+            rig.wallet.tick();
+            assert_eq!(newest(&rig), row("completed", Some("e1")));
+            let moved = rig.db.payments(1).unwrap().remove(0);
+            assert_eq!((moved.amount_msat, moved.fee_msat), (79_700_000, 300_000));
+            listed(&rig, "e1");
+            assert_eq!(rig.wallet.snapshot().unwrap().total_sats, 279_700);
+            assert!(!rig.wallet.is_recording().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_move_that_never_starts_after_the_lsps_splice_leaves_the_money_free() {
+        // The LSP's splice comes while the wallet still waits, or after it gave up.
+        for waited in [0, 600] {
+            let mut rig = rig();
+            rig.wallet.move_in().unwrap();
+            rig.wait(waited);
+            rig.wallet.tick();
+            negotiated(&mut rig, "1f");
+            rig.wait(3_600);
+            resized(&rig, "1f", 200_000, 520_000);
+            rig.wallet.tick();
+            rig.wallet.take_notices();
+            // The node starts the move only now, so it gets its ten minutes.
+            rig.wait(599);
+            rig.wallet.tick();
+            assert_eq!(newest(&rig), row("pending", None), "waited: {waited}");
+            rig.wait(1);
+            rig.wallet.tick();
+            assert_eq!(newest(&rig), row("failed", None));
+            assert_eq!(rig.wallet.take_notices(), [not_done()]);
+            assert_eq!(rig.wallet.snapshot().unwrap().total_sats, 280_000);
+            assert!(!rig.wallet.is_recording().unwrap());
+            assert!(rig.wallet.move_in().is_ok());
+        }
+    }
+
+    #[test]
+    fn a_splice_of_the_lsp_keeps_what_is_known_of_my_later_one() {
+        let mut rig = rig();
+        rig.wallet.move_in().unwrap();
+        negotiated(&mut rig, "1f");
+        negotiated(&mut rig, "e1");
+        resized(&rig, "1f", 200_000, 520_000);
+        rig.wallet.tick();
+        assert_eq!(newest(&rig), row("pending", Some("e1")));
+        resized(&rig, "e1", 279_700, 520_000);
+        rig.wallet.tick();
+        assert_eq!(newest(&rig), row("completed", Some("e1")));
+    }
+
+    #[test]
+    fn a_move_that_the_fee_or_a_payment_ate_is_still_mine() {
+        // The network took more than half of it.
+        let mut rig = rig();
+        rig.wallet.move_in().unwrap();
+        negotiated(&mut rig, "e1");
+        locked(&rig, "e1", 230_000);
+        rig.wallet.tick();
+        assert_eq!(newest(&rig), row("completed", Some("e1")));
+        let moved = rig.db.payments(1).unwrap().remove(0);
+        assert_eq!(
+            (moved.amount_msat, moved.fee_msat),
+            (30_000_000, 50_000_000)
+        );
+        // Most of it was spent over Lightning before the funding was final.
+        let mut rig = super::tests::rig();
+        rig.wallet.move_in().unwrap();
+        negotiated(&mut rig, "e1");
+        listed(&rig, "e1");
+        resized(&rig, "e1", 205_000, 574_700);
+        rig.wallet.tick();
+        assert_eq!(newest(&rig), row("completed", Some("e1")));
+    }
+
+    #[test]
+    fn coins_that_never_left_come_back_once_the_transaction_is_deep() {
+        let mut rig = rig();
+        rig.wallet.move_in().unwrap();
+        negotiated(&mut rig, "1f");
+        // A payment that arrives during the LSP's splice makes it look like the move.
+        resized(&rig, "1f", 260_000, 460_000 + 20_000);
+        rig.wallet.tick();
+        assert_eq!(newest(&rig), row("completed", Some("1f")));
+        let onchain = |rig: &Rig| rig.wallet.snapshot().unwrap().onchain.total_sats;
+        let asks = |rig: &Rig| {
+            let questions = rig.wallet.chain_questions().unwrap();
+            questions.txs.contains(&"1f".repeat(32))
+        };
+        assert_eq!(onchain(&rig), 0);
+        assert!(asks(&rig));
+        rig.wallet.learn_from_the_chain(Answers {
+            txs: [("1f".repeat(32), Sight::Confirmed { height: 901 })].into(),
+            ..Default::default()
+        });
+        assert!(!asks(&rig));
+        rig.node.with(|state| state.height = 905);
+        assert_eq!(onchain(&rig), 0, "the node may not have read its block yet");
+        assert_eq!(rig.wallet.move_in(), Err(MoveRefusal::Busy));
+        rig.node.with(|state| state.height = 906);
+        assert_eq!(onchain(&rig), 80_000);
+        assert!(rig.wallet.move_in().is_ok());
+    }
+
+    #[test]
+    fn a_move_forgets_the_block_of_the_lsps_transaction() {
+        let mut rig = rig();
+        rig.wallet.move_in().unwrap();
+        negotiated(&mut rig, "1f");
+        rig.wallet.learn_from_the_chain(Answers {
+            txs: [("1f".repeat(32), Sight::Confirmed { height: 901 })].into(),
+            ..Default::default()
+        });
+        assert_eq!(rig.db.payments(1).unwrap()[0].height, Some(901));
+        resized(&rig, "1f", 200_000, 520_000);
+        rig.wallet.tick();
+        let moved = rig.db.payments(1).unwrap().remove(0);
+        assert_eq!((moved.txid, moved.height), (None, None));
     }
 
     #[test]

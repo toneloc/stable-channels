@@ -41,7 +41,7 @@ use wallet_engine::restore::{look, Found};
 use wallet_engine::seed::MemoryKeyStore;
 use wallet_engine::snapshot::{ChannelSnapshot, Notice, WalletSnapshot};
 use wallet_engine::store::payments::Payment;
-use wallet_engine::wallet::{CloseRefusal, CloseReview, ClosingStep, OpenOffer};
+use wallet_engine::wallet::{CloseRefusal, CloseReview, ClosingStep, MoveRefusal, OpenOffer};
 
 const FIRST_SATS: u64 = 100_000;
 /// What a sale of 50 dollars leaves in USD after the 1% fee, and its sats at 100,000 dollars.
@@ -1440,6 +1440,68 @@ async fn a_move_survives_a_restart() {
         "completed" => assert_eq!(inside, total(&wallet)),
         "failed" => assert_eq!((inside, total(&wallet)), (start, all)),
         other => panic!("{other}"),
+    }
+    assert!(wallet.quit());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires bitcoind + electrs (run with --ignored)"]
+async fn a_move_beside_a_splice_of_the_lsp_books_only_its_own_coins() {
+    const DEPOSIT: u64 = 100_000;
+    let town = Town::new().await;
+    let wallet = town.with_dollars().await;
+    // The LSP's splice is agreed before the wallet's own starts, with it, or after it, depending on the pause.
+    for pause in [0, 35, 45, 60] {
+        town.deposit(&wallet, DEPOSIT).await;
+        let all = total(&wallet);
+        let (_, peer) = town.lsp.channel();
+        let channels = town.lsp.node.list_channels();
+        let channel = channels
+            .iter()
+            .find(|channel| channel.counterparty_node_id == peer)
+            .unwrap();
+        let splice = town
+            .lsp
+            .node
+            .splice_in(&channel.user_channel_id, peer, 20_000);
+        splice.unwrap();
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+        let asked = wallet.move_in().await;
+        let what = format!("everything is final after a pause of {pause} ms, {asked:?}");
+        // The reserve grows with the account, and only a part of that shows at once.
+        town.mine_until(&what, &wallet, 1, all - 2_000..=all, |now| {
+            let usable = now.channel.as_ref().is_some_and(|channel| channel.usable);
+            let waits = asked.is_ok() && now.onchain.total_sats > 0;
+            now.moving.is_none() && usable && !waits
+        })
+        .await;
+        if asked.is_err() {
+            let mut moved = wallet.move_in().await;
+            while matches!(moved, Err(MoveRefusal::Busy | MoveRefusal::NotConfirmed)) {
+                town.mine(&wallet, 1).await;
+                moved = wallet.move_in().await;
+            }
+            moved.unwrap();
+            town.mine_until("the money is in", &wallet, 1, all - 2_000..=all, |now| {
+                now.moving.is_none() && now.onchain.total_sats == 0
+            })
+            .await;
+        }
+        let moved = &history(&wallet, "move_in")[0];
+        let (arrived, fee) = (moved.amount_msat / 1000, moved.fee_msat / 1000);
+        println!(
+            "pause {pause}: {asked:?}, arrived {arrived}, fee {fee}, {}",
+            moved.status
+        );
+        assert_eq!(moved.status, "completed", "{what}");
+        assert!(
+            arrived >= DEPOSIT - 2_000 && fee <= 2_000,
+            "{what}: {arrived} and {fee}"
+        );
+        town.until("the coins are known to be gone", || {
+            wallet.snapshot().borrow().onchain.total_sats == 0
+        })
+        .await;
     }
     assert!(wallet.quit());
 }

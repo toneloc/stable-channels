@@ -339,6 +339,7 @@ fn closed(ctx: AppCtx, wallet: WalletCtx) -> Option<Then> {
 		return Some(Then::Show);
 	}
 	explained(ctx, wallet);
+	ctx.show_first();
 	wallet.focused.clone().set(false);
 	(does == OnClose::Minimise).then_some(Then::Minimise)
 }
@@ -359,6 +360,7 @@ pub fn keep_running(ctx: AppCtx, wallet: WalletCtx) {
 		crate::notify::ask();
 	}
 	explained(ctx, wallet);
+	ctx.show_first();
 	wallet.focused.clone().set(false);
 	if *wallet.tray.peek() {
 		window().set_visible(false);

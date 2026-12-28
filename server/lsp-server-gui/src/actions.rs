@@ -147,7 +147,22 @@ pub fn end_session(ctx: AppCtx, reason: String) {
 	close_dialog(ctx);
 	let mut nav = ctx.nav;
 	nav.write().active_tab = ActiveTab::Settings;
+	tell_no_login(ctx, reason);
+}
+
+fn tell_no_login(ctx: AppCtx, reason: String) {
 	ctx.error(reason);
+	let mut conn = ctx.conn;
+	conn.write().told = Some(*ctx.status_seq.peek());
+}
+
+/// The reason is gone, so its message goes too, also when nobody has seen it yet.
+fn take_back_no_login(ctx: AppCtx) {
+	let mut conn = ctx.conn;
+	let told = conn.write().told.take();
+	if let Some(id) = told {
+		ctx.dismiss(id);
+	}
 }
 
 /// Run `fut` for `op` unless it is already running; `on_ok` applies the result and errors toast.
@@ -414,6 +429,7 @@ fn drop_login(ctx: AppCtx) {
 	let mut parts = ctx.parts;
 	let wallet = parts.peek().wallet;
 	parts.write().lsp = !wallet;
+	ctx.show(if wallet { Side::Wallet } else { Side::Lsp });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -467,7 +483,7 @@ fn login_failed(ctx: AppCtx, reason: String, by_itself: bool) {
 	clear_data(ctx);
 	// One message for one outage; the state stays in view.
 	if !again {
-		ctx.error(reason);
+		tell_no_login(ctx, reason);
 	}
 }
 
@@ -560,6 +576,7 @@ fn finish_login(
 		c.failures = 0;
 		c.retry_at = None;
 	}
+	take_back_no_login(ctx);
 	if same && !by_itself {
 		#[cfg(not(target_arch = "wasm32"))]
 		keep_login(ctx);
@@ -583,7 +600,7 @@ fn finish_login(
 /// Ends the session here and on the daemon, and forgets what it loaded.
 pub fn disconnect(ctx: AppCtx) {
 	end_quietly(ctx);
-	ctx.error("Disconnected");
+	ctx.success("Disconnected");
 }
 
 fn end_quietly(ctx: AppCtx) {
@@ -600,6 +617,7 @@ fn end_quietly(ctx: AppCtx) {
 	if let Some(client) = client {
 		log_out(client);
 	}
+	take_back_no_login(ctx);
 	clear_data(ctx);
 }
 
@@ -2842,6 +2860,56 @@ NHhGIw==
 		});
 	}
 
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn an_error_about_the_login_goes_when_the_login_works() {
+		for refused in [false, true] {
+			let (dom, ctx) = remembered();
+			dom.in_scope(ScopeId::ROOT, || {
+				if refused {
+					end_session(ctx, "token revoked or expired".into());
+				} else {
+					login_failed(ctx, "connection refused".into(), true);
+				}
+				ctx.error("Payment failed");
+				let used = ctx.conn.peek().login_fields();
+				let mine = begin_login(ctx);
+				assert!(finish_login(ctx, mine, test_client(), used, Ok(()), true));
+				let left: Vec<_> = ctx.toasts.peek().iter().map(|toast| toast.text.clone()).collect();
+				assert_eq!(left.len(), 2, "{left:?}");
+				assert!(left[0] == "Payment failed" && left[1].starts_with("Connected as"), "{left:?}");
+			});
+		}
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn a_wallet_user_who_forgets_the_lsp_starts_without_its_side() {
+		for (wallet, side) in [(true, Side::Wallet), (false, Side::Lsp)] {
+			let (dom, ctx) = remembered();
+			dom.in_scope(ScopeId::ROOT, || {
+				let mut parts = ctx.parts;
+				parts.set(crate::shell::Parts { wallet, lsp: true });
+				ctx.show(Side::Lsp);
+				drop_login(ctx);
+				assert_eq!((ctx.prefs.peek().side, ctx.side_peek()), (side, side));
+			});
+		}
+	}
+
+	#[test]
+	fn a_closed_window_opens_on_the_wallet_again() {
+		let (dom, ctx) = remembered();
+		dom.in_scope(ScopeId::ROOT, || {
+			let mut parts = ctx.parts;
+			parts.set(crate::shell::Parts { wallet: true, lsp: true });
+			ctx.show(Side::Lsp);
+			ctx.show_first();
+			assert_eq!(ctx.side_peek(), Side::Wallet);
+			assert_eq!(ctx.prefs.peek().side, Side::Lsp, "the app still knows that an LSP is run here");
+		});
+	}
+
 	#[test]
 	fn the_hidden_lsp_side_keeps_what_the_switch_counts() {
 		for (side, balances) in [(Side::Lsp, false), (Side::Wallet, true)] {
@@ -2968,7 +3036,7 @@ NHhGIw==
 			dom.process_events();
 		}
 		assert!(ctx.conn.peek().status == ConnectionStatus::Disconnected, "the answer of a login that was given up");
-		assert_eq!(shown(ctx), Some(("Disconnected".into(), true)));
+		assert_eq!(shown(ctx), Some(("Disconnected".into(), false)), "the user asked for it");
 	}
 
 	#[cfg(not(target_arch = "wasm32"))]

@@ -8,6 +8,7 @@ use wallet_engine::snapshot::WalletSnapshot;
 
 use super::WalletCtx;
 use crate::lock::Guard;
+use crate::shell::Side;
 use crate::state::AppCtx;
 
 /// The provider of the wallet that is open.
@@ -34,8 +35,6 @@ pub struct LspForm {
 	pub address: String,
 	pub busy: bool,
 	pub error: Option<String>,
-	/// The wallet opened again with the new one.
-	pub changed: bool,
 }
 
 impl LspForm {
@@ -61,7 +60,7 @@ impl LspForm {
 		if self.busy {
 			return false;
 		}
-		(self.busy, self.error, self.changed) = (true, None, false);
+		(self.busy, self.error) = (true, None);
 		true
 	}
 
@@ -104,7 +103,7 @@ pub fn back_to_standard(ctx: AppCtx, wallet: WalletCtx) {
 }
 
 fn change(ctx: AppCtx, wallet: WalletCtx, peer: Option<LspPeer>) {
-	let mut form = wallet.lsp;
+	let (mut ctx, mut form) = (ctx, wallet.lsp);
 	if !form.write().start() {
 		return;
 	}
@@ -118,7 +117,8 @@ fn change(ctx: AppCtx, wallet: WalletCtx, peer: Option<LspPeer>) {
 			Ok(()) => {
 				// The wallet has ended itself. Only a new start uses the new provider.
 				super::open(ctx, wallet, OpenMode::Existing);
-				form.set(LspForm { changed: true, ..LspForm::default() });
+				form.set(LspForm::default());
+				ctx.tell(Side::Wallet, "LSP updated successfully.", false);
 			},
 			Err(why) => form.write().refused(why),
 		}
