@@ -24,7 +24,7 @@ mod stream_checkpoint;
 
 pub use booked_balance::{BookChange, BookOutcome, BookReason, BookedBalance, BooksCheck, CheckState, ForwardCursor, GapDirection, GapKind, KeptPayment, PeerCount};
 pub use forward_history::fingerprint as forward_detail_fingerprint;
-pub use stable_cuts::{OpenStableCut, StableCutReview, StableCutReviewOutcome, STABLE_CUT_EVENT, STABLE_CUT_REVIEWED_EVENT};
+pub use stable_cuts::{OpenStableCut, StableCutReview, StableCutReviewOutcome, SPLICE_NOT_LOCKED, STABLE_CUT_EVENT, STABLE_CUT_REVIEWED_EVENT};
 
 /// Outcome of `record_payment_and_maybe_update_backing`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -413,6 +413,27 @@ pub(crate) fn figures_add_up(channel: &Channel, lsp_msat: u64, held_msat: u64, p
     left_out_msat(channel, lsp_msat, held_msat, paying_msat).unsigned_abs() <= u128::from(SPLICE_ALLOWANCE_MSAT)
 }
 
+/// Whether a splice-out of either side waits to lock: the listing's value is still the old funding's, and `lsp_msat`, the LSP's side as the monitor has it, is the newest one's, so together with the payments in flight the figures leave out what the splice takes. A payment the LSP has just claimed is on its side there, so it leaves nothing out.
+pub(crate) fn splice_out_waits(channel: &Channel, lsp_msat: u64, held_msat: u64, paying_msat: u64) -> bool {
+    left_out_msat(channel, lsp_msat, held_msat, paying_msat) > i128::from(SPLICE_ALLOWANCE_MSAT)
+}
+
+/// Sats LDK leaves out of the user's listed side while a splice-in of the LSP's waits to lock: it lists the lesser of the two fundings, each less its own 1% reserve, beside the reserve of the old one. `lsp_msat` is the LSP's side as the monitor has it, which already holds the sats being added.
+pub(crate) fn left_out_by_lsp_splice_in(channel: &Channel, lsp_msat: u64, held_msat: u64, paying_msat: u64) -> u64 {
+    let (value_sats, reserve_sats) = (i128::from(channel.channel_value_sats), i128::from(channel.counterparty_unspendable_punishment_reserve));
+    let listed_msat = channel.outbound_capacity_msat.saturating_add(channel.unspendable_punishment_reserve.unwrap_or(0).saturating_mul(1000));
+    // A payment the LSP has just claimed raises its side alone, and one that failed and is not acknowledged raises the whole alone; a splice-in raises both, the whole by 1% less, so it is no more than either allows.
+    let by_side_msat = i128::from(lsp_msat) - i128::from(listed_msat);
+    let anchors_msat = i128::from(2 * ANCHOR_SATS * 1000);
+    let by_whole_msat = (anchors_msat - left_out_msat(channel, lsp_msat, held_msat, paying_msat) + value_sats * 10 - reserve_sats * 1000) * 100 / 99;
+    let added_msat = by_side_msat.min(by_whole_msat);
+    // A channel without a reserve keeps none.
+    if reserve_sats == 0 || added_msat <= i128::from(SPLICE_ALLOWANCE_MSAT) {
+        return 0;
+    }
+    u64::try_from((value_sats + added_msat / 1000) / 100 - reserve_sats).unwrap_or(0)
+}
+
 /// Whether a side that moved by `moved_msat` moved by a splice part of `delta_msat`: no less than the part less the splice allowance, and no more than the part plus the allowance and the money on its way (`on_the_way_msat`); a part the allowance covers is no evidence either way.
 fn moved_by(moved_msat: u64, delta_msat: u64, on_the_way_msat: u64) -> bool {
     delta_msat > SPLICE_ALLOWANCE_MSAT
@@ -907,6 +928,33 @@ mod tests {
             (61_660_001, 0, 0, false, "over by more, as beside an LSP splice-in that is not locked"),
         ] {
             assert_eq!(figures_add_up(&ch, lsp_msat, held_msat, paying_msat), adds_up, "{case}");
+        }
+    }
+
+    #[test]
+    fn an_lsp_splice_in_leaves_out_the_reserve_it_adds() {
+        // A 100,000-sat channel with 40,000 on the user's side and 60,000 on the LSP's, 1,000 of each their reserve, listed `short_sats` low on the user's side.
+        let channel = |value_sats, reserve_sats, short_sats| Channel {
+            channel_value_sats: value_sats, outbound_capacity_msat: 59_000_000, unspendable_punishment_reserve: Some(1_000),
+            inbound_capacity_msat: (40_000 - reserve_sats - short_sats) * 1000, counterparty_unspendable_punishment_reserve: reserve_sats, ..Default::default()
+        };
+        for (value_sats, reserve_sats, short_sats, lsp_msat, held_msat, left_out_sats, case) in [
+            (100_000, 1_000, 10_000, 1_060_000_000, 0, 10_000, "1,000,000 sats added"),
+            (100_000, 1_000, 10_000, 1_059_340_000, 0, 9_993, "both anchors left out"),
+            (100_000, 1_000, 10_000, 1_060_099_999, 0, 10_000, "a reserve is in whole sats"),
+            (100_000, 1_000, 0, 60_000_000, 0, 0, "none added"),
+            (100_000, 1_000, 16, 61_660_000, 0, 0, "no more than the figures may be off by"),
+            (100_000, 1_000, 16, 61_661_000, 0, 16, "just more"),
+            (100_000, 1_000, 0, 30_000_000, 0, 0, "sats taken out"),
+            (100_000, 1_000, 20_000, 80_000_000, 0, 0, "a payment of 20,000 the LSP has just claimed"),
+            (100_000, 1_000, 0, 60_000_000, 20_000_000, 0, "a failed payment of 20,000 that is not acknowledged"),
+            (100_000, 1_000, 20_000, 80_000_000, 20_000_000, 200, "one of each, which read alike"),
+            (100_000, 1_000, 30_000, 1_080_000_000, 0, 10_006, "1,000,000 added beside a claimed payment, to within the anchors"),
+            (100_000, 1_000, 10_000, 1_060_000_000, 20_000_000, 10_000, "and beside a failed one"),
+            (100_000, 0, 0, 1_060_000_000, 0, 0, "a channel without a reserve"),
+            (40_000, 1_000, 0, 90_000_000, 0, 0, "a reserve still over 1% of the larger channel"),
+        ] {
+            assert_eq!(left_out_by_lsp_splice_in(&channel(value_sats, reserve_sats, short_sats), lsp_msat, held_msat, 0), left_out_sats, "{case}");
         }
     }
 

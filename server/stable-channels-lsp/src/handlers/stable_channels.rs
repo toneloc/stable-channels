@@ -193,6 +193,9 @@ fn open_cut_to_proto(open: OpenCutNow) -> sc_protos::stable::OpenStableCut {
         confirm_only: !confirm_only_reason.is_empty(),
         confirm_only_reason,
         blocked_reason: open.blocked.map(|refusal| refusal.status().to_owned()).unwrap_or_default(),
+        source: cut.source.unwrap_or_else(|| "balance_check".to_owned()),
+        doubt: cut.doubt.unwrap_or_default(),
+        splice_waits: open.splice_waits,
     }
 }
 
@@ -326,8 +329,11 @@ mod tests {
             btc_price: 125_000.0,
             expected_usd_after: 900.0,
             backing_sats_after: 720_000,
+            source: None,
+            doubt: None,
+            channel_value_sats: None,
         };
-        let open = |give_back_sats, give_back_usd, give_back_refusal, blocked| OpenCutNow { cut: cut.clone(), give_back_sats, give_back_usd, give_back_refusal, blocked };
+        let open = |give_back_sats, give_back_usd, give_back_refusal, blocked| OpenCutNow { cut: cut.clone(), give_back_sats, give_back_usd, give_back_refusal, blocked, splice_waits: false };
         let free = open_cut_to_proto(open(80_000, 100.0, None, None));
         assert_eq!((free.cut_id, free.cut_at_ms, free.sats_deducted, free.backing_sats_after), (4_117, 1_766_400_000_000, 80_000, 720_000));
         assert_eq!((free.usd_deducted, free.price_at_cut, free.expected_usd_after), (100.0, 125_000.0, 900.0));
@@ -364,11 +370,36 @@ mod tests {
             btc_price: 93_500.0,
             expected_usd_after: 0.0,
             backing_sats_after: 0,
+            source: None,
+            doubt: None,
+            channel_value_sats: None,
         };
-        let listed = |cut: stable_channels::db::OpenStableCut| open_cut_to_proto(OpenCutNow { cut, give_back_sats: 0, give_back_usd: 0.0, give_back_refusal: None, blocked: None });
+        let listed = |cut: stable_channels::db::OpenStableCut| open_cut_to_proto(OpenCutNow { cut, give_back_sats: 0, give_back_usd: 0.0, give_back_refusal: None, blocked: None, splice_waits: false });
         assert_eq!(listed(cut.clone()).price_at_cut, 93_500.0);
         // A row that stored no price lists none.
         assert_eq!(listed(stable_channels::db::OpenStableCut { btc_price: 0.0, ..cut }).price_at_cut, 0.0);
+    }
+
+    #[test]
+    fn the_list_says_what_made_a_cut_and_why_it_is_in_doubt() {
+        let cut = |source: Option<&str>, doubt: Option<&str>| stable_channels::db::OpenStableCut {
+            id: 4_119,
+            occurred_at_ms: 1_766_400_120_000,
+            channel_id: "5d0c3e7a91b2f46c8e1a37d905bf62c4a8e3d17f6b09c25e4f8a1d3c7b6e9052".into(),
+            user_channel_id: "201866329415087326954011873260549137612".into(),
+            sats_deducted: 80_000,
+            usd_deducted: 100.0,
+            btc_price: 125_000.0,
+            expected_usd_after: 900.0,
+            backing_sats_after: 720_000,
+            source: source.map(str::to_owned),
+            doubt: doubt.map(str::to_owned),
+            channel_value_sats: None,
+        };
+        for (source, doubt, splice_waits) in [(None, None, false), (Some("forward"), Some("payment_pending"), false), (None, Some("splice_not_locked"), true)] {
+            let listed = open_cut_to_proto(OpenCutNow { cut: cut(source, doubt), give_back_sats: 0, give_back_usd: 0.0, give_back_refusal: None, blocked: None, splice_waits });
+            assert_eq!((listed.source.as_str(), listed.doubt.as_str(), listed.splice_waits), (source.unwrap_or("balance_check"), doubt.unwrap_or(""), splice_waits));
+        }
     }
 
     #[test]

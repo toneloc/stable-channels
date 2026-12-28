@@ -21,7 +21,10 @@ const HELP_ROLE: &str = "Whether this side is acting as the stable-value receive
 const HELP_NOTE: &str = "Your note for this channel. Don't put secrets here.";
 const HELP_CUTS: &str = "Cuts to this channel's stable target that no one has reviewed yet.";
 const HELP_CUT_REASON: &str = "Why you chose this, kept with the review in the channel's history. Don't put secrets here.";
-const CUTS_INTRO: &str = "The balance check lowers a channel's stable target when the user's balance stays below the backing on two checks in a row. A payment or a splice that lowered it while another payment of the user's was still pending, or while the node's figures for the channel were missing or did not add up, is listed too. Each such cut waits here until someone confirms it as the user's spend, or gives it back because it was not a spend.";
+const CUTS_INTRO: &str = "Each cut lowered this channel's stable target and may have taken too much. Confirm it if the user spent the sats, or give it back if they did not.";
+const HELP_CUTS_WAITING: &str = "A splice-out on this channel has not locked yet, so there is nothing to review until it has.";
+/// Shown for a cut whose splice-out still waits to lock.
+const SPLICE_WAITS: &str = "A splice-out on this channel has not locked yet. Once it has, the LSP confirms this cut by itself if the splice-out took these sats. There is nothing to do until then.";
 const CONFIRM_TITLE: &str = "Confirm as the user's spend";
 const CONFIRM_EFFECT: &str = "Nothing changes: the cut stands, the target and the backing stay as they are, and confirming sends nothing to the user's wallet. The cut leaves this list and cannot be given back later.";
 const GIVE_BACK_TITLE: &str = "Give back: not a spend";
@@ -66,8 +69,10 @@ struct StableRow {
 	gap_kind: Option<String>,
 	/// When the books were last checked, in unix milliseconds; None before the first check, or from a daemon that does not say.
 	checked_at_ms: Option<i64>,
-	/// Balance-check cuts on this channel that no one has reviewed.
+	/// Cuts on this channel that no one has reviewed.
 	open_cuts: usize,
+	/// Those of them whose splice-out still waits to lock, so there is nothing to review yet.
+	waiting_cuts: usize,
 }
 
 /// Why the daemon refuses a review or a give-back; it sends each as a sentence of its own, never as a code.
@@ -198,11 +203,31 @@ fn give_back_refusal(cut: &OpenStableCut) -> Option<String> {
 fn cut_state(cut: &OpenStableCut) -> (&'static str, &'static str) {
 	if !confirm_allowed(cut) {
 		("Cannot be reviewed now", "muted")
+	} else if cut.splice_waits {
+		("Waiting for the splice-out", "muted")
 	} else if give_back_allowed(cut) {
 		("Can be given back", "success")
 	} else {
 		("Can only be confirmed", "warning")
 	}
+}
+
+/// What made the cut and why it may have taken too much; None from a daemon that does not say, or for a source this version does not know.
+fn cut_cause(cut: &OpenStableCut) -> Option<String> {
+	let made_by = match (cut.source.as_str(), cut.doubt.as_str()) {
+		("balance_check", "") => return Some("The balance check made this cut: the user's balance stayed below the backing on two checks in a row.".to_owned()),
+		("balance_check", _) => "The balance check made this cut",
+		("forward", _) => "A payment out of the channel made this cut",
+		("splice", _) => "A splice made this cut",
+		_ => return None,
+	};
+	Some(match cut.doubt.as_str() {
+		"payment_pending" => format!("{made_by} while another payment of the user's was pending. If that payment failed, its sats came back and the cut took too much."),
+		"balances_unread" | "channel_not_in_report" => format!("{made_by} while the LSP could not read the channel's figures from its node, so it may have taken too much."),
+		"balances_do_not_add_up" => format!("{made_by} while the node's figures for the channel did not add up, as when a splice has not locked or a payment is still settling, so it may have taken too much."),
+		"splice_not_locked" => format!("{made_by} while a splice-out on the channel waited to lock."),
+		_ => format!("{made_by}."),
+	})
 }
 
 /// Sats with their dollars, as "100,000 sats ($100.00)".
@@ -238,17 +263,19 @@ fn give_back_preview(cut: &OpenStableCut) -> Option<String> {
 	Some(format!("Giving it back now returns {back}. That is part of the cut, which took {took}. What is left out is not given back later: a cut is reviewed only once."))
 }
 
-/// How many of the listed cuts are on this channel.
-fn open_cut_count(cuts: &[OpenStableCut], user_channel_id: &str) -> usize {
-	cuts.iter().filter(|cut| cut.user_channel_id == user_channel_id).count()
+/// How many of the listed cuts are on this channel, and how many of those wait for a splice-out to lock.
+fn open_cut_count(cuts: &[OpenStableCut], user_channel_id: &str) -> (usize, usize) {
+	let own = || cuts.iter().filter(|cut| cut.user_channel_id == user_channel_id);
+	(own().count(), own().filter(|cut| cut.splice_waits).count())
 }
 
-/// The row's marker for its open cuts; None when it has none.
-fn cuts_marker(count: usize) -> Option<String> {
-	match count {
-		0 => None,
-		1 => Some("1 cut to review".to_owned()),
-		n => Some(format!("{n} cuts to review")),
+/// The row's marker for its open cuts, its tone and its tooltip; None when it has none.
+fn cuts_marker(open: usize, waiting: usize) -> Option<(String, &'static str, &'static str)> {
+	match open.saturating_sub(waiting) {
+		0 if open == 0 => None,
+		0 => Some(("Splice-out not locked".to_owned(), "muted", HELP_CUTS_WAITING)),
+		1 => Some(("1 cut to review".to_owned(), "warning", HELP_CUTS)),
+		n => Some((format!("{n} cuts to review"), "warning", HELP_CUTS)),
 	}
 }
 
@@ -365,7 +392,8 @@ pub fn StableChannels() -> Element {
 	let rows: Option<Vec<StableRow>> = ctx.data.read().stable_channels.as_ref().map(|resp| {
 		resp.channels
 			.iter()
-			.map(|ch| StableRow {
+			.map(|ch| (ch, open_cut_count(&cuts, &ch.user_channel_id)))
+			.map(|(ch, (open_cuts, waiting_cuts))| StableRow {
 				channel_id: ch.channel_id.clone(),
 				user_channel_id: ch.user_channel_id.clone(),
 				counterparty: ch.counterparty.clone(),
@@ -382,7 +410,8 @@ pub fn StableChannels() -> Element {
 				gap_since_ms: ch.books_gap_since_ms,
 				gap_kind: ch.books_gap_kind.clone(),
 				checked_at_ms: ch.books_checked_at_ms,
-				open_cuts: open_cut_count(&cuts, &ch.user_channel_id),
+				open_cuts,
+				waiting_cuts,
 			})
 			.collect()
 	});
@@ -517,8 +546,8 @@ fn StableRowView(row: StableRow) -> Element {
 			td { class: "right",
 				span { class: "amount",
 					span { class: "num", style: "color: var(--green-text); font-weight: 700;", "{format_usd(row.expected_usd)}" }
-					if let Some(marker) = cuts_marker(row.open_cuts) {
-						span { class: "pill warning", style: "height: 18px; padding: 0 6px; margin-top: 2px;", title: HELP_CUTS, "{marker}" }
+					if let Some((marker, tone, help)) = cuts_marker(row.open_cuts, row.waiting_cuts) {
+						span { class: "pill {tone}", style: "height: 18px; padding: 0 6px; margin-top: 2px;", title: help, "{marker}" }
 					}
 				}
 			}
@@ -620,7 +649,7 @@ fn EditCard() -> Element {
 	}
 }
 
-/// A channel's balance-check cuts that wait for a review, and the review of one: confirm it as the user's spend, or give it back.
+/// A channel's cuts that wait for a review, and the review of one: confirm it as the user's spend, or give it back.
 #[component]
 pub fn ReviewStableCutsDialog() -> Element {
 	let ctx = use_context::<AppCtx>();
@@ -724,7 +753,7 @@ pub fn ReviewStableCutsDialog() -> Element {
 		let gone = form.notice.clone().filter(says_gone).unwrap_or_else(|| if cuts.is_some() { CUT_GONE } else { CUTS_NOT_LOADED }.to_owned());
 		return rsx! {
 			Modal {
-				title: "Review a balance-check cut",
+				title: "Review a cut",
 				icon,
 				wide: true,
 				onclose: move |_| cancel(),
@@ -766,7 +795,7 @@ pub fn ReviewStableCutsDialog() -> Element {
 	};
 	rsx! {
 		Modal {
-			title: "Review a balance-check cut",
+			title: "Review a cut",
 			sub: "A cut is reviewed once, and the review is kept in the channel's history",
 			icon,
 			wide: true,
@@ -790,6 +819,12 @@ pub fn ReviewStableCutsDialog() -> Element {
 				if let Some(now) = channel_now {
 					Kv { label: "Channel now", "{now}" }
 				}
+			}
+			if let Some(cause) = cut_cause(&cut) {
+				p { "{cause}" }
+			}
+			if cut.splice_waits {
+				div { class: "notice", Icon { name: "info", size: 16 } span { "{SPLICE_WAITS}" } }
 			}
 			if !can_review {
 				div { class: "notice", Icon { name: "info", size: 16 } span { "This token can read cuts but cannot review them (needs {permission_for(REVIEW_STABLE_CUT_PATH)})." } }
@@ -859,6 +894,12 @@ fn CutListRow(cut: OpenStableCut, can_review: bool) -> Element {
 				strong { "{cut_when(&cut)}" }
 				span { class: "small", "{cut_taken_line(&cut)}" }
 				span { class: "small muted", "{cut_left_line(&cut)}" }
+				if let Some(cause) = cut_cause(&cut) {
+					span { class: "small muted", "{cause}" }
+				}
+				if cut.splice_waits {
+					span { class: "small", "{SPLICE_WAITS}" }
+				}
 			}
 			div { class: "row nowrap end", style: "gap: 8px;",
 				Pill { tone, "{state}" }
@@ -896,7 +937,15 @@ pub(crate) mod cut_fixtures {
 			confirm_only: false,
 			confirm_only_reason: String::new(),
 			blocked_reason: String::new(),
+			source: "balance_check".into(),
+			doubt: String::new(),
+			splice_waits: false,
 		}
+	}
+
+	/// A cut made beside a splice-out that has not locked yet.
+	pub(crate) fn waiting_cut(cut_id: u64) -> OpenStableCut {
+		OpenStableCut { doubt: "splice_not_locked".into(), splice_waits: true, ..confirm_only_cut(cut_id, CutRefusal::NotCovered) }
 	}
 
 	/// The same cut as the list reports it when only confirming is taken, in the daemon's words for `reason`.
@@ -912,7 +961,7 @@ pub(crate) mod cut_fixtures {
 
 #[cfg(test)]
 mod tests {
-	use super::cut_fixtures::{blocked_cut, confirm_only_cut, open_cut, CUT_AT_MS, CUT_UID, OTHER_CUT_UID};
+	use super::cut_fixtures::{blocked_cut, confirm_only_cut, open_cut, waiting_cut, CUT_AT_MS, CUT_UID, OTHER_CUT_UID};
 	use super::*;
 	use crate::state::{Connection, CutChoice, CutReviewResult, Forms, Nav, Prefs};
 
@@ -935,6 +984,7 @@ mod tests {
 			gap_kind: None,
 			checked_at_ms: None,
 			open_cuts: 0,
+			waiting_cuts: 0,
 		}
 	}
 
@@ -999,12 +1049,17 @@ mod tests {
 	fn the_marker_counts_only_the_channels_own_open_cuts() {
 		let other = OpenStableCut { user_channel_id: OTHER_CUT_UID.into(), ..open_cut(4_121) };
 		let cuts = vec![open_cut(4_117), other, open_cut(4_130)];
-		assert_eq!(open_cut_count(&cuts, CUT_UID), 2);
-		assert_eq!(open_cut_count(&cuts, OTHER_CUT_UID), 1);
-		assert_eq!(open_cut_count(&cuts, "189476124653200987495269098788434301048"), 0);
-		assert_eq!(cuts_marker(0), None, "no open cut, no marker");
-		assert_eq!(cuts_marker(1).as_deref(), Some("1 cut to review"));
-		assert_eq!(cuts_marker(2).as_deref(), Some("2 cuts to review"));
+		assert_eq!(open_cut_count(&cuts, CUT_UID), (2, 0));
+		assert_eq!(open_cut_count(&cuts, OTHER_CUT_UID), (1, 0));
+		assert_eq!(open_cut_count(&cuts, "189476124653200987495269098788434301048"), (0, 0));
+		let marker = |open, waiting| cuts_marker(open, waiting).map(|(text, tone, _)| (text, tone));
+		assert_eq!(marker(0, 0), None, "no open cut, no marker");
+		assert_eq!(marker(1, 0), Some(("1 cut to review".to_owned(), "warning")));
+		assert_eq!(marker(2, 0), Some(("2 cuts to review".to_owned(), "warning")));
+		// One whose splice-out has not locked is nothing to review yet.
+		assert_eq!(open_cut_count(&[open_cut(1), waiting_cut(2)], CUT_UID), (2, 1));
+		assert_eq!(marker(2, 1), Some(("1 cut to review".to_owned(), "warning")));
+		assert_eq!(marker(1, 1), Some(("Splice-out not locked".to_owned(), "muted")));
 	}
 
 	#[test]
@@ -1162,6 +1217,20 @@ mod tests {
 		assert_eq!(LIST_FAILED_REVIEW, "The LSP could not read what a review of this cut needs, so the cut cannot be reviewed right now.");
 		assert_eq!(LIST_FAILED_GIVE_BACK, "The LSP could not read what a give-back of this cut needs, so nothing can be given back right now.");
 		assert_eq!(cut_refusal_text(CutRefusal::Failed.daemon_words()), CutRefusal::Failed.sentence(), "a refused review still says nothing was changed");
+	}
+
+	#[test]
+	fn a_cut_says_what_made_it_and_why_it_may_have_taken_too_much() {
+		let cause = |source: &str, doubt: &str| cut_cause(&OpenStableCut { source: source.into(), doubt: doubt.into(), ..open_cut(4_117) });
+		assert!(cause("balance_check", "").unwrap().contains("on two checks in a row"));
+		assert_eq!(cause("balance_check", "splice_not_locked").unwrap(), "The balance check made this cut while a splice-out on the channel waited to lock.");
+		assert_eq!(cause("forward", "payment_pending").unwrap(), "A payment out of the channel made this cut while another payment of the user's was pending. If that payment failed, its sats came back and the cut took too much.");
+		for (doubt, says) in [("balances_unread", "could not read"), ("channel_not_in_report", "could not read"), ("balances_do_not_add_up", "did not add up")] {
+			let text = cause("splice", doubt).unwrap();
+			assert!(text.starts_with("A splice made this cut while") && text.contains(says), "{text}");
+		}
+		assert_eq!(cause("forward", "something_new").unwrap(), "A payment out of the channel made this cut.", "a doubt this version does not know is left out");
+		assert_eq!((cause("", ""), cause("something_new", "")), (None, None), "nothing is claimed for a daemon that does not say");
 	}
 
 	#[test]

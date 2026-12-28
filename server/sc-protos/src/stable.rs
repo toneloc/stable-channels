@@ -468,6 +468,15 @@ pub struct OpenStableCut {
 	/// Why no review of this cut is accepted right now; empty when one is.
 	#[prost(string, tag = "14")]
 	pub blocked_reason: ::prost::alloc::string::String,
+	/// What made the cut: "balance_check", "forward" for a payment, or "splice"; empty from a daemon that does not say.
+	#[prost(string, tag = "15")]
+	pub source: ::prost::alloc::string::String,
+	/// Why the cut may be more than the user spent: "payment_pending", "balances_unread", "channel_not_in_report", "balances_do_not_add_up" or "splice_not_locked"; empty when the balance check has nothing to add.
+	#[prost(string, tag = "16")]
+	pub doubt: ::prost::alloc::string::String,
+	/// True while the splice-out the cut was made beside still waits to lock; the LSP confirms the cut by itself if that splice-out turns out to have taken it.
+	#[prost(bool, tag = "17")]
+	pub splice_waits: bool,
 }
 
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -572,6 +581,9 @@ mod tests {
 				confirm_only: true,
 				confirm_only_reason: "trade_after_cut".into(),
 				blocked_reason: "check_open".into(),
+				source: "forward".into(),
+				doubt: "payment_pending".into(),
+				splice_waits: true,
 			}],
 		};
 		assert_eq!(ListOpenStableCutsResponse::decode(list.encode_to_vec().as_slice()).unwrap(), list);
