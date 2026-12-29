@@ -31,6 +31,24 @@
 		490224CC302F90A500DF84AA /* PriceServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 490224CB302F90A500DF84AA /* PriceServiceTests.swift */; };
 		4904A0903055544100582069 /* UnifiedBalanceLaunchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4904A08F3055544100582069 /* UnifiedBalanceLaunchView.swift */; };
 		4904A0913055544100582069 /* BalanceScaleKinematics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4904A08B3055544100582069 /* BalanceScaleKinematics.swift */; };
+		4909F6D730E18D0300409CEB /* StabilizationPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6D130E18D0300409CEB /* StabilizationPolicy.swift */; };
+		4909F6D830E18D0300409CEB /* TradeControlMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6D430E18D0300409CEB /* TradeControlMessage.swift */; };
+		4909F6D930E18D0300409CEB /* StabilitySettlement.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6D030E18D0300409CEB /* StabilitySettlement.swift */; };
+		4909F6DA30E18D0300409CEB /* BitcoinUnits.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6CB30E18D0300409CEB /* BitcoinUnits.swift */; };
+		4909F6DB30E18D0300409CEB /* TradeBacking.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6D330E18D0300409CEB /* TradeBacking.swift */; };
+		4909F6DC30E18D0300409CEB /* TradeValidationError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6D530E18D0300409CEB /* TradeValidationError.swift */; };
+		4909F6DD30E18D0300409CEB /* SignedJSON.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6CD30E18D0300409CEB /* SignedJSON.swift */; };
+		4909F6DE30E18D0300409CEB /* StabilityAllocation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6CF30E18D0300409CEB /* StabilityAllocation.swift */; };
+		4909F6DF30E18D0300409CEB /* HexString.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6CC30E18D0300409CEB /* HexString.swift */; };
+		4909F6E030E18D0300409CEB /* StabilizationPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6D130E18D0300409CEB /* StabilizationPolicy.swift */; };
+		4909F6E130E18D0300409CEB /* TradeControlMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6D430E18D0300409CEB /* TradeControlMessage.swift */; };
+		4909F6E230E18D0300409CEB /* StabilitySettlement.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6D030E18D0300409CEB /* StabilitySettlement.swift */; };
+		4909F6E330E18D0300409CEB /* BitcoinUnits.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6CB30E18D0300409CEB /* BitcoinUnits.swift */; };
+		4909F6E430E18D0300409CEB /* TradeBacking.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6D330E18D0300409CEB /* TradeBacking.swift */; };
+		4909F6E530E18D0300409CEB /* TradeValidationError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6D530E18D0300409CEB /* TradeValidationError.swift */; };
+		4909F6E630E18D0300409CEB /* SignedJSON.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6CD30E18D0300409CEB /* SignedJSON.swift */; };
+		4909F6E730E18D0300409CEB /* StabilityAllocation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6CF30E18D0300409CEB /* StabilityAllocation.swift */; };
+		4909F6E830E18D0300409CEB /* HexString.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4909F6CC30E18D0300409CEB /* HexString.swift */; };
 		490A1335304F1467005CDA39 /* SpliceBroadcastChecker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 490A1332304F1467005CDA39 /* SpliceBroadcastChecker.swift */; };
 		490A1339304F147D005CDA39 /* SpliceBroadcastCheckerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 490A1336304F147D005CDA39 /* SpliceBroadcastCheckerTests.swift */; };
 		490A133B304F147D005CDA39 /* TradeSyncParityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 490A1338304F147D005CDA39 /* TradeSyncParityTests.swift */; };
@@ -39,6 +57,7 @@
 		4910718F307CF1A7005314F1 /* LNURLAvatar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4910718E307CF1A7005314F1 /* LNURLAvatar.swift */; };
 		49107191307CF1B6005314F1 /* SendDomainPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49107190307CF1B6005314F1 /* SendDomainPolicyTests.swift */; };
 		4917BDF430CAFE1200C90718 /* ChannelOpenGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4917BDF330CAFE1200C90718 /* ChannelOpenGateTests.swift */; };
+		491C00B630E1B6D4005475B8 /* SyncDebtTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 491C00B530E1B6D4005475B8 /* SyncDebtTests.swift */; };
 		491D2E883008F96B0009FADF /* PaymentDetailCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 491D2E873008F96B0009FADF /* PaymentDetailCoordinator.swift */; };
 		49206DF53073A8A200217838 /* SendAmountCalculator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49206DF43073A8A200217838 /* SendAmountCalculator.swift */; };
 		49206DF73073A8D100217838 /* LemniscateBloomIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49206DF63073A8D100217838 /* LemniscateBloomIcon.swift */; };
@@ -487,6 +506,15 @@
 		490224CB302F90A500DF84AA /* PriceServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceServiceTests.swift; sourceTree = "<group>"; };
 		4904A08B3055544100582069 /* BalanceScaleKinematics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BalanceScaleKinematics.swift; sourceTree = "<group>"; };
 		4904A08F3055544100582069 /* UnifiedBalanceLaunchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnifiedBalanceLaunchView.swift; sourceTree = "<group>"; };
+		4909F6CB30E18D0300409CEB /* BitcoinUnits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BitcoinUnits.swift; sourceTree = "<group>"; };
+		4909F6CC30E18D0300409CEB /* HexString.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HexString.swift; sourceTree = "<group>"; };
+		4909F6CD30E18D0300409CEB /* SignedJSON.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignedJSON.swift; sourceTree = "<group>"; };
+		4909F6CF30E18D0300409CEB /* StabilityAllocation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityAllocation.swift; sourceTree = "<group>"; };
+		4909F6D030E18D0300409CEB /* StabilitySettlement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilitySettlement.swift; sourceTree = "<group>"; };
+		4909F6D130E18D0300409CEB /* StabilizationPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilizationPolicy.swift; sourceTree = "<group>"; };
+		4909F6D330E18D0300409CEB /* TradeBacking.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TradeBacking.swift; sourceTree = "<group>"; };
+		4909F6D430E18D0300409CEB /* TradeControlMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TradeControlMessage.swift; sourceTree = "<group>"; };
+		4909F6D530E18D0300409CEB /* TradeValidationError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TradeValidationError.swift; sourceTree = "<group>"; };
 		490A1332304F1467005CDA39 /* SpliceBroadcastChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceBroadcastChecker.swift; sourceTree = "<group>"; };
 		490A1336304F147D005CDA39 /* SpliceBroadcastCheckerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpliceBroadcastCheckerTests.swift; sourceTree = "<group>"; };
 		490A1338304F147D005CDA39 /* TradeSyncParityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TradeSyncParityTests.swift; sourceTree = "<group>"; };
@@ -495,6 +523,7 @@
 		4910718E307CF1A7005314F1 /* LNURLAvatar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LNURLAvatar.swift; sourceTree = "<group>"; };
 		49107190307CF1B6005314F1 /* SendDomainPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendDomainPolicyTests.swift; sourceTree = "<group>"; };
 		4917BDF330CAFE1200C90718 /* ChannelOpenGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelOpenGateTests.swift; sourceTree = "<group>"; };
+		491C00B530E1B6D4005475B8 /* SyncDebtTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncDebtTests.swift; sourceTree = "<group>"; };
 		491D2E873008F96B0009FADF /* PaymentDetailCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaymentDetailCoordinator.swift; sourceTree = "<group>"; };
 		49206DF43073A8A200217838 /* SendAmountCalculator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendAmountCalculator.swift; sourceTree = "<group>"; };
 		49206DF63073A8D100217838 /* LemniscateBloomIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LemniscateBloomIcon.swift; sourceTree = "<group>"; };
@@ -974,6 +1003,37 @@
 			);
 			sourceTree = "<group>";
 		};
+		4909F6CE30E18D0300409CEB /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				4909F6CB30E18D0300409CEB /* BitcoinUnits.swift */,
+				4909F6CC30E18D0300409CEB /* HexString.swift */,
+				4909F6CD30E18D0300409CEB /* SignedJSON.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		4909F6D230E18D0300409CEB /* Stability */ = {
+			isa = PBXGroup;
+			children = (
+				4909F6CF30E18D0300409CEB /* StabilityAllocation.swift */,
+				4909F6D030E18D0300409CEB /* StabilitySettlement.swift */,
+				4909F6D130E18D0300409CEB /* StabilizationPolicy.swift */,
+			);
+			path = Stability;
+			sourceTree = "<group>";
+		};
+		4909F6D630E18D0300409CEB /* Trade */ = {
+			isa = PBXGroup;
+			children = (
+				4909F6D330E18D0300409CEB /* TradeBacking.swift */,
+				4909F6D430E18D0300409CEB /* TradeControlMessage.swift */,
+				A20400000000000000000001 /* TradeProtocol.swift */,
+				4909F6D530E18D0300409CEB /* TradeValidationError.swift */,
+			);
+			path = Trade;
+			sourceTree = "<group>";
+		};
 		49206E003073A91800217838 /* Send */ = {
 			isa = PBXGroup;
 			children = (
@@ -1173,9 +1233,11 @@
 				4991277E2FFEB50B00D9C81F /* SQLitePaymentDatabase.swift */,
 				4991305930B75C840092EEA7 /* StabilityNotificationCopy.swift */,
 				4991278E2FFEC05D00D9C81F /* StableControlParser.swift */,
-				A20400000000000000000001 /* TradeProtocol.swift */,
 				4991277F2FFEB50B00D9C81F /* UserToLSPHandler.swift */,
 				499127762FFEB4DB00D9C81F /* Protocols */,
+				4909F6CE30E18D0300409CEB /* Shared */,
+				4909F6D230E18D0300409CEB /* Stability */,
+				4909F6D630E18D0300409CEB /* Trade */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -1683,6 +1745,7 @@
 				49DDD01B3054000100B5A146 /* StabilityStatusAdaptersTests.swift */,
 				498CE38230B6F9F7009D89F5 /* StabilitySurfaceTests.swift */,
 				499DBE752FD2DADF003E89F9 /* StaggeredTaskLauncherTests.swift */,
+				491C00B530E1B6D4005475B8 /* SyncDebtTests.swift */,
 				49F36400000000000000A005 /* ToRemoteRecoveryTests.swift */,
 				49B22AA630983B1700447D17 /* TradeFormModelTests.swift */,
 				498CE38330B6F9F7009D89F5 /* TradeServiceAvailabilityTests.swift */,
@@ -1886,6 +1949,7 @@
 				499B40AC2F9D46C70004CB73 /* PendingPushPaymentTests.swift in Sources */,
 				4944458530540C3500B5A146 /* BinarySearchTests.swift in Sources */,
 				49A3297D300CC81D003EC383 /* WalletErrorMessagesTests.swift in Sources */,
+				491C00B630E1B6D4005475B8 /* SyncDebtTests.swift in Sources */,
 				49206DFC3073A90200217838 /* SlideToSendButtonTests.swift in Sources */,
 				49206DFD3073A90200217838 /* SendFlowModelTests.swift in Sources */,
 				49206DFE3073A90200217838 /* CurveGeometryTests.swift in Sources */,
@@ -2138,6 +2202,15 @@
 				49206E143073C27600217838 /* SendRecipientStepView.swift in Sources */,
 				49305EA630AACE1500537257 /* LdkDbMaintenance.swift in Sources */,
 				49206E153073C27600217838 /* SendAmountStepView.swift in Sources */,
+				4909F6E030E18D0300409CEB /* StabilizationPolicy.swift in Sources */,
+				4909F6E130E18D0300409CEB /* TradeControlMessage.swift in Sources */,
+				4909F6E230E18D0300409CEB /* StabilitySettlement.swift in Sources */,
+				4909F6E330E18D0300409CEB /* BitcoinUnits.swift in Sources */,
+				4909F6E430E18D0300409CEB /* TradeBacking.swift in Sources */,
+				4909F6E530E18D0300409CEB /* TradeValidationError.swift in Sources */,
+				4909F6E630E18D0300409CEB /* SignedJSON.swift in Sources */,
+				4909F6E730E18D0300409CEB /* StabilityAllocation.swift in Sources */,
+				4909F6E830E18D0300409CEB /* HexString.swift in Sources */,
 				49206E163073C27600217838 /* SendDestinationBadgeView.swift in Sources */,
 				49206E173073C27600217838 /* SendConfirmCards.swift in Sources */,
 				49B22AA030983AF200447D17 /* EsploraTransaction.swift in Sources */,
@@ -2236,6 +2309,15 @@
 				499127902FFEC05D00D9C81F /* StableControlParser.swift in Sources */,
 				4991306230B75D370092EEA7 /* BuildFeatures.swift in Sources */,
 				4981EF17309A7432000A1062 /* SharedDefaultsKey.swift in Sources */,
+				4909F6D730E18D0300409CEB /* StabilizationPolicy.swift in Sources */,
+				4909F6D830E18D0300409CEB /* TradeControlMessage.swift in Sources */,
+				4909F6D930E18D0300409CEB /* StabilitySettlement.swift in Sources */,
+				4909F6DA30E18D0300409CEB /* BitcoinUnits.swift in Sources */,
+				4909F6DB30E18D0300409CEB /* TradeBacking.swift in Sources */,
+				4909F6DC30E18D0300409CEB /* TradeValidationError.swift in Sources */,
+				4909F6DD30E18D0300409CEB /* SignedJSON.swift in Sources */,
+				4909F6DE30E18D0300409CEB /* StabilityAllocation.swift in Sources */,
+				4909F6DF30E18D0300409CEB /* HexString.swift in Sources */,
 				A20400000000000000000003 /* TradeProtocol.swift in Sources */,
 				4991278B2FFEB51600D9C81F /* PriceFetcher.swift in Sources */,
 				49A368E6309B9171009FF99E /* SharedNodeSyncConstants.swift in Sources */,

@@ -93,7 +93,7 @@ final class LSPToUserHandler: PaymentHandler {
             content = mutator.buildEmpty(base: baseContent)
             shouldPersist = false
         } else if received {
-            let usd = LSPWakeReceipts.usd(receivedAmountSats, price: price)
+            let usd = BitcoinUnits.usd(sats: receivedAmountSats, price: price)
             content = mutator.buildForStabilityReceived(
                 base: baseContent,
                 amountSats: receivedAmountSats,
@@ -131,10 +131,6 @@ struct LSPWakeReceipts {
     private(set) var receivedAmountSats: UInt64 = 0
     private(set) var handledStableControl = false
     private(set) var deferStableControlToForeground = false
-
-    static func usd(_ sats: UInt64, price: Double) -> Double {
-        return BitcoinUnits.usd(sats: sats, price: price)
-    }
 
     mutating func receive(
         paymentId: PaymentId?,
@@ -213,7 +209,7 @@ struct LSPWakeReceipts {
                 paymentType: "stability",
                 direction: "received",
                 amountMsat: amountMsat,
-                amountUSD: Self.usd(amountSats, price: price),
+                amountUSD: BitcoinUnits.usd(sats: amountSats, price: price),
                 btcPrice: price,
                 backingDeltaSats: Int64(amountSats),
                 userChannelId: db.activeUserChannelId(),
@@ -235,7 +231,7 @@ struct LSPWakeReceipts {
             paymentType: "lightning",
             direction: "received",
             amountMsat: amountMsat,
-            amountUSD: Self.usd(amountMsat / 1000, price: price),
+            amountUSD: BitcoinUnits.usd(sats: amountMsat / 1000, price: price),
             btcPrice: price,
             backingDeltaSats: nil,
             userChannelId: nil,

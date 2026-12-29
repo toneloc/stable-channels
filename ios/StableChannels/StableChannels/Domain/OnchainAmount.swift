@@ -57,7 +57,7 @@ enum OnchainAmount {
 
     /// USD value of `sats` at `price`, or nil when no price is known.
     static func usd(sats: Int64, price: Double) -> Double? {
-        price > 0 ? Double(sats) / Double(Constants.satsInBTC) * price : nil
+        price > 0 ? BitcoinUnits.usd(sats: sats, price: price) : nil
     }
 
     /// USD value of `msats` at `price`, or nil when no price is known.

@@ -99,7 +99,7 @@ final class IncomingPaymentHandler: PaymentHandler {
                         paymentType: "stability",
                         direction: "received",
                         amountMsat: amountMsat,
-                        amountUSD: self.calculateUSD(amountMsat / 1000, price: price),
+                        amountUSD: BitcoinUnits.usd(sats: amountMsat / 1000, price: price),
                         btcPrice: price,
                         backingDeltaSats: Int64(amountMsat / 1000),
                         userChannelId: db.activeUserChannelId(),
@@ -119,7 +119,7 @@ final class IncomingPaymentHandler: PaymentHandler {
                         paymentType: "lightning",
                         direction: "received",
                         amountMsat: amountMsat,
-                        amountUSD: self.calculateUSD(amountMsat / 1000, price: price),
+                        amountUSD: BitcoinUnits.usd(sats: amountMsat / 1000, price: price),
                         btcPrice: price,
                         backingDeltaSats: nil,
                         userChannelId: nil,
@@ -212,9 +212,5 @@ final class IncomingPaymentHandler: PaymentHandler {
         }
 
         completion(content, shouldPersist)
-    }
-
-    private func calculateUSD(_ sats: UInt64, price: Double) -> Double {
-        BitcoinUnits.usd(sats: sats, price: price)
     }
 }

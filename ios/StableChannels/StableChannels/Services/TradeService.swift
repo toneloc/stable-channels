@@ -197,14 +197,7 @@ final class TradeService {
         let paymentIdString: String
         do {
             let signature = try nodeService.signMessage(Array(prepared.requestPayload.utf8))
-            let envelope: [String: Any] = [
-                "payload": prepared.requestPayload,
-                "signature": signature
-            ]
-            let envelopeData = try JSONSerialization.data(
-                withJSONObject: envelope,
-                options: [.sortedKeys, .withoutEscapingSlashes]
-            )
+            let envelopeData = try SignedJSON.envelope(payload: prepared.requestPayload, signature: signature)
             let paymentId = try nodeService.sendKeysendWithTLV(
                 amountMsat: prepared.feeMsat,
                 to: sc.counterparty,

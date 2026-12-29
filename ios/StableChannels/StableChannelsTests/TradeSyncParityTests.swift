@@ -664,20 +664,46 @@ extension TradeSyncParityTests {
         XCTAssertEqual(afterFall(false), 44_444)
     }
 
-    func testUncorrelatedSyncBackingAtZeroTargetKeepsOnlyWhatTheLspBooks() {
-        let backing: (UInt64, UInt64, UInt64) -> UInt64? = { current, signed, receiver in
+    func testAZeroTargetSyncKeepsOnlyWhatWasAlreadyOwed() {
+        // $50 is 50,000 sats at this price; backing above that is owed to the LSP.
+        let backing: (Double, UInt64, UInt64, UInt64) -> UInt64? = { expected, current, signed, receiver in
             TradeProtocol.uncorrelatedSyncBacking(
                 receiverSats: receiver,
                 currentBackingSats: current,
-                currentExpectedUSD: 60,
+                currentExpectedUSD: expected,
                 sync: self.correctionSync(0, backing: signed),
                 price: Self.correctionPrice
             )
         }
-        XCTAssertEqual(backing(20_000, 20_000, 15_000), 15_000)
-        XCTAssertEqual(backing(20_000, 5_000, 15_000), 5_000)
-        XCTAssertEqual(backing(60_000, 0, 100_000), 0)
-        XCTAssertEqual(backing(0, 5_000, 100_000), 0)
+        // Nothing was owed, so nothing may be, whatever the LSP signs.
+        XCTAssertEqual(backing(50, 50_000, 50_000, 100_000), 0)
+        XCTAssertEqual(backing(50, 45_000, 45_000, 100_000), 0)
+        // What was owed stays owed, up to what the LSP books and the channel holds (#322).
+        XCTAssertEqual(backing(50, 55_000, 55_000, 100_000), 5_000)
+        XCTAssertEqual(backing(50, 55_000, 2_000, 100_000), 2_000)
+        XCTAssertEqual(backing(50, 55_000, 55_000, 3_000), 3_000)
+        XCTAssertEqual(backing(50, 55_000, 0, 100_000), 0)
+        // The target was already zero: the leftover still settles.
+        XCTAssertEqual(backing(0, 5_000, 5_000, 100_000), 5_000)
+        XCTAssertEqual(backing(0, 0, 5_000, 100_000), 0)
+    }
+
+    func testASyncForAWaitingSendCannotAddADebt() {
+        let backing: (Double, UInt64) -> UInt64? = { target, held in
+            TradeProtocol.uncorrelatedSyncBacking(
+                receiverSats: 99_000,
+                currentBackingSats: held,
+                currentExpectedUSD: 50,
+                sync: self.correctionSync(target, backing: held),
+                price: Self.correctionPrice,
+                answersWaitingSend: true
+            )
+        }
+        // A small send waits and the LSP signs away almost the whole target, or all of it.
+        XCTAssertEqual(backing(1, 50_000), 1_000)
+        XCTAssertEqual(backing(0, 50_000), 0)
+        // The 5,000 sats owed before the send stay owed after it.
+        XCTAssertEqual(backing(1, 55_000), 6_000)
     }
 
     func testCorrectionClampsAnOverCapacityAllocationAndSurvivesReplay() throws {
@@ -783,14 +809,25 @@ extension TradeSyncParityTests {
     }
 
     func testUncorrelatedSyncAtZeroTargetPreservesTheResidueTheLspStillBooks() throws {
-        try saveBooks(expected: 10, backing: 20_000, receiver: 15_000)
+        // $50 backed by 55,000 sats, then 53,000 sats are spent: 2,000 of the 5,000 owed remain.
+        try saveBooks(expected: 50, backing: 55_000, receiver: 2_000)
         let result = service.channelRepo.applyUncorrelatedSyncIfNewer(
-            correctionSync(0, backing: 20_000),
+            correctionSync(0, backing: 2_000),
             trustedPrice: Self.correctionPrice
         )
         XCTAssertEqual(result.status, .applied)
-        XCTAssertEqual(result.localBackingSats, 15_000)
-        try assertBooks(0, 15_000, 1)
+        XCTAssertEqual(result.localBackingSats, 2_000)
+        try assertBooks(0, 2_000, 1)
+    }
+
+    func testUnrequestedZeroTargetSyncCannotCreateAnOutgoingSettlement() throws {
+        try saveBooks(expected: 100, backing: 100_000, receiver: 200_000)
+        let result = service.channelRepo.applyUncorrelatedSyncIfNewer(
+            correctionSync(0, backing: 100_000),
+            trustedPrice: Self.correctionPrice
+        )
+        XCTAssertEqual(result.status, .applied)
+        try assertBooks(0, 0, 1)
     }
 
     func testUncorrelatedSyncAtZeroTargetReleasesWhatTheLspBookedAsClosed() throws {
