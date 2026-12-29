@@ -49,7 +49,7 @@ struct OnChainReviewSheet: View {
                         )
 
                         SendConfirmReceivesCard(
-                            amountSats: model.sendAmountSats(appState: appState),
+                            amountMsat: model.sendAmountMsat(appState: appState),
                             btcPrice: appState.accountingBTCPrice
                         )
 
@@ -130,7 +130,7 @@ struct OnChainReviewSheet: View {
 
         let sendAll = model.sendsAllFromOnchainWallet
         let authReason = sendAll ? "Confirm onchain withdrawal" : "Confirm onchain send"
-        await model.performSend(appState: appState, authReason: authReason) { sats in
+        await model.performSend(appState: appState, authReason: authReason) { amountMsat in
             let result: SendPaymentResult
             if sendAll {
                 result = try await SendPaymentExecutor.sendAllOnchain(
@@ -142,7 +142,7 @@ struct OnChainReviewSheet: View {
             } else {
                 result = try await SendPaymentExecutor.sendOnchain(
                     address: address,
-                    effectiveSats: sats,
+                    effectiveSats: amountMsat / 1_000,
                     price: appState.accountingBTCPrice,
                     feeRateSatVb: model.effectiveFeeRateSatVb,
                     appState: appState
@@ -150,7 +150,7 @@ struct OnChainReviewSheet: View {
             }
             // A splice-out has no txid until negotiation completes, so its receipt stays pending.
             model.showSuccess(
-                sentSats: sendAll ? sats : result.sentAmountSats,
+                sentMsat: sendAll ? amountMsat : result.sentAmountMsat,
                 txid: result.txid,
                 isPending: result.txid == nil
             )

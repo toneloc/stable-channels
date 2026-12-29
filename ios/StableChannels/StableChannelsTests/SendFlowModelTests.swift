@@ -678,15 +678,15 @@ final class SendFlowModelTests: XCTestCase {
     }
 
     func testSendPaymentResult_exposesOutcomeAccessors() {
-        let lightning = SendPaymentResult(sentAmountSats: 10, outcome: .lightning(paymentId: "pid"))
+        let lightning = SendPaymentResult(sentAmountMsat: 10_000, outcome: .lightning(paymentId: "pid"))
         XCTAssertEqual(lightning.paymentId, "pid")
         XCTAssertNil(lightning.txid)
 
-        let onchain = SendPaymentResult(sentAmountSats: 10, outcome: .onchain(txid: "txid"))
+        let onchain = SendPaymentResult(sentAmountMsat: 10_000, outcome: .onchain(txid: "txid"))
         XCTAssertEqual(onchain.txid, "txid")
         XCTAssertNil(onchain.paymentId)
 
-        let splice = SendPaymentResult(sentAmountSats: 10, outcome: .spliceOut)
+        let splice = SendPaymentResult(sentAmountMsat: 10_000, outcome: .spliceOut)
         XCTAssertNil(splice.paymentId)
         XCTAssertNil(splice.txid)
     }
@@ -855,7 +855,12 @@ final class SendFlowModelTests: XCTestCase {
         model.loadLNURLQuoteIfNeeded(appState: appState)
         await waitUntil { model.lnurlQuote != nil }
 
-        model.applySettlement(.failed(reason: "Route not found"), sentSats: 50, paymentId: "pid", appState: appState)
+        model.applySettlement(
+            .failed(reason: "Route not found"),
+            sentMsat: 50_000,
+            paymentId: "pid",
+            appState: appState
+        )
 
         XCTAssertEqual(model.errorMessage, "Route not found")
         await waitUntil { await service.fetchInvoiceCallCount == 2 }
@@ -1040,24 +1045,24 @@ final class SendFlowModelTests: XCTestCase {
 
     func testApplySettlement_timedOutStaysPendingNotCompleted() {
         let model = SendFlowModel()
-        model.applySettlement(.timedOut, sentSats: 21000, paymentId: "pid", appState: AppState())
+        model.applySettlement(.timedOut, sentMsat: 21_000_000, paymentId: "pid", appState: AppState())
 
         XCTAssertEqual(model.step, .success)
         XCTAssertEqual(model.successStatus, .pending)
         XCTAssertEqual(model.successPaymentId, "pid")
-        XCTAssertEqual(model.sentAmountSats, 21000)
+        XCTAssertEqual(model.sentAmountMsat, 21_000_000)
     }
 
     func testApplySettlement_settledCompletesAndFailedStaysOnStep() {
         let settled = SendFlowModel()
-        settled.applySettlement(.settled, sentSats: 1000, paymentId: "pid", appState: AppState())
+        settled.applySettlement(.settled, sentMsat: 1_000_000, paymentId: "pid", appState: AppState())
         XCTAssertEqual(settled.successStatus, .completed)
 
         let failed = SendFlowModel()
         failed.step = .confirm
         failed.applySettlement(
             .failed(reason: "Route not found"),
-            sentSats: 1000,
+            sentMsat: 1_000_000,
             paymentId: "pid",
             appState: AppState()
         )
@@ -1067,7 +1072,7 @@ final class SendFlowModelTests: XCTestCase {
 
     func testApplyLateSettlement_pendingReceiptFollowsOutcome() {
         let settled = SendFlowModel()
-        settled.applySettlement(.timedOut, sentSats: 1000, paymentId: "pid", appState: AppState())
+        settled.applySettlement(.timedOut, sentMsat: 1_000_000, paymentId: "pid", appState: AppState())
         settled.applyLateSettlement(.timedOut, appState: AppState())
         XCTAssertEqual(settled.successStatus, .pending)
         settled.applyLateSettlement(.settled, appState: AppState())
@@ -1075,7 +1080,7 @@ final class SendFlowModelTests: XCTestCase {
         XCTAssertEqual(settled.successStatus, .completed)
 
         let failed = SendFlowModel()
-        failed.applySettlement(.timedOut, sentSats: 1000, paymentId: "pid", appState: AppState())
+        failed.applySettlement(.timedOut, sentMsat: 1_000_000, paymentId: "pid", appState: AppState())
         failed.applyLateSettlement(.failed(reason: "Route not found"), appState: AppState())
         XCTAssertEqual(failed.step, .confirm)
         XCTAssertEqual(failed.errorMessage, "Route not found")
@@ -1084,7 +1089,7 @@ final class SendFlowModelTests: XCTestCase {
 
     func testApplyLateSettlement_ignoredWhenReceiptIsNotPending() {
         let model = SendFlowModel()
-        model.applySettlement(.settled, sentSats: 1000, paymentId: "pid", appState: AppState())
+        model.applySettlement(.settled, sentMsat: 1_000_000, paymentId: "pid", appState: AppState())
         model.applyLateSettlement(.failed(reason: "Route not found"), appState: AppState())
         XCTAssertEqual(model.step, .success)
         XCTAssertEqual(model.successStatus, .completed)
@@ -1489,9 +1494,9 @@ final class SendFlowModelTests: XCTestCase {
         return (appState, db)
     }
 
-    private func seedPayment(_ db: DatabaseService, id: String, status: String) throws {
+    private func seedPayment(_ db: DatabaseService, id: String, status: String, amountMsat: UInt64 = 1_000_000) throws {
         _ = try db.paymentRepo.recordPayment(
-            paymentId: id, paymentType: "lightning", direction: "sent", amountMsat: 1_000_000,
+            paymentId: id, paymentType: "lightning", direction: "sent", amountMsat: amountMsat,
             amountUSD: nil, btcPrice: nil, counterparty: nil, status: "pending"
         )
         if status != "pending" {
@@ -1563,6 +1568,68 @@ final class SendFlowModelTests: XCTestCase {
         XCTAssertEqual(rows, 0, "nothing may be recorded before the balance guard passes")
     }
 
+    func testExecuteSend_fixedSubSatInvoicePaysOriginalInvoice() async throws {
+        let (appState, db) = try makeAppStateWithDatabase()
+        appState.lightningBalanceSats = 51 // 500 msat + 50,005 msat fee ceiling, rounded up once.
+        let model = SendFlowModel(expectedNetwork: .regtest)
+        // Signed regtest invoice for 500 msat with a 100-year expiry.
+        model.inputText = "lnbcrt5n1pj48ugqdq02djkuepqw3jhxaqpp579kstmrt9yjg6trp4kc7jf3l0rj00wkwrw24q99z69u89nlyqexssp5qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs9qrsgqxq8zals8sqcqpj9jxr2ud9q646z0n5g5e4avra5jfc8hqsk84za22fc9tvxlemujy8jg8cklxm83s0nl3hsmpl8078c83c0wcsduxke48sqlkt8zrhxxqp4350mu"
+        let invoice = try Bolt11Invoice.fromStr(invoiceStr: model.inputText)
+        XCTAssertEqual(invoice.amountMilliSatoshis(), 500)
+        var paid: [Bolt11Invoice] = []
+        appState.concreteNodeService.sendPaymentOverride = { invoice in
+            paid.append(invoice)
+            try self.seedPayment(db, id: "sub-sat", status: "completed", amountMsat: 500)
+            return "sub-sat"
+        }
+
+        await model.proceedFromRecipient(appState: appState)
+        XCTAssertEqual(model.step, .confirm)
+        XCTAssertEqual(model.sendAmountMsat(appState: appState), 500)
+        XCTAssertEqual(model.totalDebitSats(appState: appState), 51)
+        await model.executeSend(appState: appState)
+
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(paid, [invoice])
+        XCTAssertEqual(model.step, .success)
+        XCTAssertEqual(model.sentAmountMsat, 500)
+    }
+
+    func testExecuteSend_rechecksFractionalInvoiceAndFeeAgainstLatestBalance() async {
+        let appState = AppState()
+        appState.lightningBalanceSats = 52
+        let model = SendFlowModel(expectedNetwork: .regtest)
+        // 999 msat + 50,009 msat fee ceiling exceeds 51 sats.
+        model.inputText = "lnbcrt9990p1pj48ugqdq02djkuepqw3jhxaqpp579kstmrt9yjg6trp4kc7jf3l0rj00wkwrw24q99z69u89nlyqexssp5qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs9qrsgqxq8zals8sqcqpjfr3vjp39gfk3p5rym0ark6qur4w50kq0yxhxtu3sqn3sep83ungn5xr0f855h3nelx9jsgqnhp8d6v2dtc6rk358jncjknyle78yr4gqlhjjvs"
+        await model.proceedFromRecipient(appState: appState)
+        XCTAssertEqual(model.step, .confirm)
+        XCTAssertEqual(model.totalDebitSats(appState: appState), 52)
+
+        appState.lightningBalanceSats = 51
+        XCTAssertTrue(model.isInsufficientBalance(appState: appState))
+        await model.performSend(appState: appState, authReason: "send") { _ in
+            XCTFail("A drop below the full debit must block dispatch")
+        }
+        XCTAssertTrue(model.errorMessage?.hasPrefix("Amount exceeds your balance") == true)
+    }
+
+    func testAmountlessInvoiceStillRequiresPositiveManualAmount() async {
+        let appState = AppState()
+        appState.lightningBalanceSats = 100
+        let model = SendFlowModel(expectedNetwork: .regtest)
+        model.inputText = "lnbcrt1pj48ugqdq02djkuepqw3jhxaqpp579kstmrt9yjg6trp4kc7jf3l0rj00wkwrw24q99z69u89nlyqexssp5qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs9qrsgqxq8zals8sqcqpjppym3cu3xk63zqkyadq0uqmtjf9x58lx4m40c9vs0zalrjss3lz9cqla7wdsr00x89g2fprdc0av4gmg5pekyd7yv0ct2j83lsp0hlqqrduzqk"
+        await model.proceedFromRecipient(appState: appState)
+        XCTAssertEqual(model.step, .amount)
+        await model.performSend(appState: appState, authReason: "send") { _ in
+            XCTFail("An empty manual amount must block dispatch")
+        }
+        XCTAssertEqual(model.errorMessage, "Invalid amount.")
+
+        model.amountUnit = .sats
+        model.amountInputText = "1"
+        XCTAssertEqual(model.sendAmountMsat(appState: appState), 1_000)
+    }
+
     func testEstimatedFeeSats_fixedAmountBolt11UsesExactMsatNotRoundedSats() throws {
         let raw = "lnbc1pn8g249pp5f6ytj32ty90jhvw69enf30hwfgdhyymjewywcmfjevflg6s4z86qdqqcqzzgxqyz5vqrzjqwnvuc0u4txn35cafc7w94gxvq5p3cu9dd95f7hlrh0fvs46wpvhdfjjzh2j9f7ye5qqqqryqqqqthqqpysp5mm832athgcal3m7h35sc29j63lmgzvwc5smfjh2es65elc2ns7dq9qrsgqu2xcje2gsnjp0wn97aknyd3h58an7sjj6nhcrm40846jxphv47958c6th76whmec8ttr2wmg6sxwchvxmsc00kqrzqcga6lvsf9jtqgqy5yexa"
         let invoice = try Bolt11Invoice.fromStr(invoiceStr: raw)
@@ -1588,7 +1655,7 @@ final class SendFlowModelTests: XCTestCase {
         SendPreflight.Input(
             isOnline: isOnline,
             isFeeRateReady: isFeeRateReady,
-            amountSats: amountSats,
+            amountMsat: amountSats * 1_000,
             totalDebitSats: totalDebitSats,
             availableSats: availableSats,
             sendsAllFromOnchainWallet: sendsAllFromOnchainWallet
@@ -1703,7 +1770,7 @@ final class SendFlowModelTests: XCTestCase {
 
         await model.performSend(appState: appState, authReason: "first") { dispatched.append($0) }
 
-        XCTAssertEqual(dispatched, [1_000])
+        XCTAssertEqual(dispatched, [1_000_000])
         XCTAssertEqual(probe.calls, 1)
         XCTAssertNil(model.errorMessage)
         XCTAssertFalse(model.isSending)

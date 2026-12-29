@@ -118,7 +118,7 @@ struct SendConfirmAddressCard: View {
 
 /// Displays the net amount the recipient will receive in USD and BTC.
 struct SendConfirmReceivesCard: View {
-    let amountSats: UInt64
+    let amountMsat: UInt64
     let btcPrice: Double
 
     var body: some View {
@@ -128,13 +128,14 @@ struct SendConfirmReceivesCard: View {
                 .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 4) {
-                let usd = BitcoinUnits.usd(sats: amountSats, price: btcPrice)
-                if btcPrice > 0 {
-                    Text(usd.usdFormatted)
+                if let usd = SendAmountCalculator.usdText(amountMsat: amountMsat, btcPrice: btcPrice) {
+                    Text(usd)
                         .font(.system(size: 26, weight: .bold, design: .rounded))
                         .foregroundStyle(.primary)
                 }
-                Text(verbatim: "\(amountSats.btcSpacedFormatted) BTC (\(amountSats.formatted()) sats)")
+                let btc = SendAmountCalculator.btcText(amountMsat: amountMsat)
+                let sats = SendAmountCalculator.satsText(amountMsat: amountMsat)
+                Text(verbatim: "\(btc) (\(sats))")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }

@@ -15,7 +15,7 @@ enum SendPaymentOutcome: Equatable, Sendable {
 
 /// Output result from a successfully dispatched payment.
 struct SendPaymentResult: Equatable, Sendable {
-    let sentAmountSats: UInt64
+    let sentAmountMsat: UInt64
     let outcome: SendPaymentOutcome
 
     var paymentId: String? {
@@ -34,7 +34,7 @@ struct SendPaymentResult: Equatable, Sendable {
 struct SendPaymentExecutor {
     static func execute(
         destination: SendDestination,
-        effectiveSats: UInt64,
+        amountMsat: UInt64,
         feeRateSatVb: Double? = nil,
         lnurlQuote: LNURLInvoiceQuote?,
         appState: AppState
@@ -42,22 +42,21 @@ struct SendPaymentExecutor {
         let price = appState.accountingBTCPrice
 
         switch destination {
-        case .bolt11(let invoice, _, let msat):
+        case .bolt11(let invoice, _, _):
             return try await sendBolt11(
                 invoice: invoice,
-                msat: msat,
-                effectiveSats: effectiveSats,
+                amountMsat: amountMsat,
                 price: price,
                 appState: appState
             )
         case .bolt12(let offer, _):
-            return try await sendBolt12(offer: offer, effectiveSats: effectiveSats, price: price, appState: appState)
+            return try await sendBolt12(offer: offer, msat: amountMsat, price: price, appState: appState)
         case .lightningAddress, .lnurlPay:
             return try sendLNURL(quote: lnurlQuote, price: price, appState: appState)
         case .onchain(let address, _):
             return try await sendOnchain(
                 address: address,
-                effectiveSats: effectiveSats,
+                effectiveSats: amountMsat / 1_000,
                 price: price,
                 feeRateSatVb: feeRateSatVb,
                 appState: appState
@@ -67,8 +66,7 @@ struct SendPaymentExecutor {
 
     private static func sendBolt11(
         invoice: Bolt11Invoice,
-        msat: UInt64?,
-        effectiveSats: UInt64,
+        amountMsat: UInt64,
         price: Double,
         appState: AppState
     ) async throws -> SendPaymentResult {
@@ -79,29 +77,25 @@ struct SendPaymentExecutor {
                 userInfo: [NSLocalizedDescriptionKey: InvoicePayability.expired.userMessage ?? ""]
             )
         }
-        let actualMsat: UInt64
+        let fixedMsat = invoice.amountMilliSatoshis() ?? 0
+        guard amountMsat > 0, fixedMsat == 0 || fixedMsat == amountMsat else { throw NSError(
+            domain: "Send",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Invalid amount"]
+        ) }
+        try appState.ensureNoUnsettledSurplus(amountMsat: amountMsat)
         let paymentId: PaymentId
-        if let msat, msat > 0 {
-            actualMsat = msat
-            try appState.ensureNoUnsettledSurplus(amountMsat: actualMsat)
+        if fixedMsat > 0 {
             paymentId = try appState.nodeService.sendPayment(invoice: invoice)
         } else {
-            actualMsat = effectiveSats * 1000
-            guard actualMsat > 0 else { throw NSError(
-                domain: "Send",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Invalid amount"]
-            ) }
-            try appState.ensureNoUnsettledSurplus(amountMsat: actualMsat)
-            paymentId = try appState.nodeService.sendPaymentUsingAmount(invoice: invoice, amountMsat: actualMsat)
+            paymentId = try appState.nodeService.sendPaymentUsingAmount(invoice: invoice, amountMsat: amountMsat)
         }
-        recordPayment(id: "\(paymentId)", type: "lightning", msat: actualMsat, price: price, appState: appState)
-        return SendPaymentResult(sentAmountSats: actualMsat / 1000, outcome: .lightning(paymentId: "\(paymentId)"))
+        recordPayment(id: "\(paymentId)", type: "lightning", msat: amountMsat, price: price, appState: appState)
+        return SendPaymentResult(sentAmountMsat: amountMsat, outcome: .lightning(paymentId: "\(paymentId)"))
     }
 
-    private static func sendBolt12(offer: Offer, effectiveSats: UInt64, price: Double,
+    private static func sendBolt12(offer: Offer, msat: UInt64, price: Double,
                                    appState: AppState) async throws -> SendPaymentResult {
-        let msat = effectiveSats * 1000
         guard msat > 0 else { throw NSError(
             domain: "Send",
             code: 1,
@@ -110,7 +104,7 @@ struct SendPaymentExecutor {
         try appState.ensureNoUnsettledSurplus(amountMsat: msat)
         let paymentId = try appState.nodeService.sendBolt12UsingAmount(offer: offer, amountMsat: msat)
         recordPayment(id: "\(paymentId)", type: "bolt12", msat: msat, price: price, appState: appState)
-        return SendPaymentResult(sentAmountSats: effectiveSats, outcome: .lightning(paymentId: "\(paymentId)"))
+        return SendPaymentResult(sentAmountMsat: msat, outcome: .lightning(paymentId: "\(paymentId)"))
     }
 
     /// Pays exactly the invoice the confirm step showed; it was validated by LNURLService when quoted.
@@ -133,7 +127,7 @@ struct SendPaymentExecutor {
             ])
         }
         recordPayment(id: "\(paymentId)", type: "lnurl", msat: msat, price: price, appState: appState)
-        return SendPaymentResult(sentAmountSats: msat / 1000, outcome: .lightning(paymentId: "\(paymentId)"))
+        return SendPaymentResult(sentAmountMsat: msat, outcome: .lightning(paymentId: "\(paymentId)"))
     }
 
     static func sendOnchain(
@@ -194,7 +188,7 @@ struct SendPaymentExecutor {
                     amountSats: effectiveSats
                 )
             }
-            return SendPaymentResult(sentAmountSats: effectiveSats, outcome: .spliceOut)
+            return SendPaymentResult(sentAmountMsat: effectiveSats * 1_000, outcome: .spliceOut)
         } else {
             let txid = try appState.nodeService.sendOnchain(
                 address: address,
@@ -211,7 +205,7 @@ struct SendPaymentExecutor {
                 txid: txid,
                 appState: appState
             )
-            return SendPaymentResult(sentAmountSats: effectiveSats, outcome: .onchain(txid: txid))
+            return SendPaymentResult(sentAmountMsat: effectiveSats * 1_000, outcome: .onchain(txid: txid))
         }
     }
 
@@ -255,7 +249,7 @@ struct SendPaymentExecutor {
             appState: appState
         )
         appState.onchainSendBroadcasted(amountSats: onchainSats, isSendAll: true, txid: txid)
-        return SendPaymentResult(sentAmountSats: onchainSats, outcome: .onchain(txid: txid))
+        return SendPaymentResult(sentAmountMsat: onchainSats * 1_000, outcome: .onchain(txid: txid))
     }
 
     private static func recordPayment(

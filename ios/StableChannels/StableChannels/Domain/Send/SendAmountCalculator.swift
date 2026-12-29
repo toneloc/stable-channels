@@ -81,6 +81,27 @@ enum SendAmountCalculator {
     private static let maxSats = Decimal(2_100_000_000_000_000)
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
 
+    /// Omit fiat when there is no quote or the formatted value would show a zero payment.
+    static func usdText(amountMsat: UInt64, btcPrice: Double) -> String? {
+        guard btcPrice > 0 else { return nil }
+        let text = BitcoinUnits.usd(msats: amountMsat, price: btcPrice).usdFormatted
+        return text == 0.0.usdFormatted ? nil : text
+    }
+
+    /// Preserve the three extra BTC digits on a fractional-sat Lightning payment.
+    static func btcText(amountMsat: UInt64) -> String {
+        let sats = amountMsat / 1_000
+        let remainder = amountMsat % 1_000
+        guard remainder > 0 else { return "\(sats.btcSpacedFormatted) BTC" }
+        let digits = String(format: "%03d", Int(remainder))
+        return "\(sats.btcSpacedFormatted)\u{2009}\(digits) BTC"
+    }
+
+    static func satsText(amountMsat: UInt64) -> String {
+        if amountMsat < 1_000, amountMsat > 0 { return "\(amountMsat) msat" }
+        return "\((Decimal(amountMsat) / 1_000).formatted()) sats"
+    }
+
     /// Parses user text as a non-negative decimal. Rejects signs, exponents and anything that is
     /// not digits with at most one decimal point.
     static func parseDecimal(_ text: String) -> Decimal? {

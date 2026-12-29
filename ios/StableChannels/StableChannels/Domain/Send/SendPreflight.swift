@@ -5,7 +5,7 @@ enum SendPreflight {
     struct Input: Equatable {
         let isOnline: Bool
         let isFeeRateReady: Bool
-        let amountSats: UInt64
+        let amountMsat: UInt64
         let totalDebitSats: UInt64
         let availableSats: UInt64
         /// The on-chain wallet send-all spends whatever the wallet holds, so it has no amount or
@@ -25,7 +25,7 @@ enum SendPreflight {
         guard input.isOnline else { return .offline }
         guard input.isFeeRateReady else { return .feeRateNotReady }
         if input.sendsAllFromOnchainWallet { return .proceed }
-        guard input.amountSats > 0 else { return .invalidAmount }
+        guard input.amountMsat > 0 else { return .invalidAmount }
         guard input.totalDebitSats <= input.availableSats, input.availableSats > 0 else {
             return .exceedsBalance(availableSats: input.availableSats)
         }

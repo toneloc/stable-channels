@@ -82,14 +82,12 @@ struct SendSuccessStepView: View {
             Text(verbatim: successTitle)
                 .font(.title2.weight(.bold))
 
-            let sats = model.sentAmountSats
-            let price = appState.accountingBTCPrice
-            if price > 0 {
-                let usd = BitcoinUnits.usd(sats: sats, price: price)
-                Text(usd.usdFormatted)
+            let msat = model.sentAmountMsat
+            if let usd = SendAmountCalculator.usdText(amountMsat: msat, btcPrice: appState.accountingBTCPrice) {
+                Text(usd)
                     .font(.system(size: 28, weight: .bold, design: .rounded))
             }
-            Text(verbatim: "\(sats.btcSpacedFormatted) BTC")
+            Text(verbatim: SendAmountCalculator.btcText(amountMsat: msat))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
@@ -294,7 +292,7 @@ struct SendSuccessStepView: View {
         domain: "0xprabal.com",
         url: URL(string: "https://0xprabal.com/.well-known/lnurlp/prabal")!
     )
-    model.sentAmountSats = 50_000
+    model.sentAmountMsat = 50_000_000
     model.successPaymentId = "f4a22400938b8120c1928374a8d9b1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8"
     return ZStack {
         Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
@@ -312,7 +310,7 @@ struct SendSuccessStepView: View {
         domain: "0xprabal.com",
         url: URL(string: "https://0xprabal.com/.well-known/lnurlp/prabal")!
     )
-    model.sentAmountSats = 50_000
+    model.sentAmountMsat = 50_000_000
     model.successPaymentId = "f4a22400938b8120c1928374a8d9b1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8"
     return ZStack {
         Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
@@ -329,7 +327,7 @@ struct SendSuccessStepView: View {
         address: "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
         amountSats: 250_000
     )
-    model.sentAmountSats = 250_000
+    model.sentAmountMsat = 250_000_000
     model.successTxid = "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
     return ZStack {
         Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
@@ -346,7 +344,7 @@ struct SendSuccessStepView: View {
         domain: "domain.com",
         url: URL(string: "https://domain.com")!
     )
-    model.sentAmountSats = 125_000
+    model.sentAmountMsat = 125_000_000
     model.isPendingSettlement = true
     model.successPaymentId = "3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
     return ZStack {

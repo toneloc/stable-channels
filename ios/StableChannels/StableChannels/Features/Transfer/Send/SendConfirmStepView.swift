@@ -20,9 +20,8 @@ struct SendConfirmStepView: View {
                         )
                     }
 
-                    let sats = model.sendAmountSats(appState: appState)
                     SendConfirmReceivesCard(
-                        amountSats: sats,
+                        amountMsat: model.sendAmountMsat(appState: appState),
                         btcPrice: appState.accountingBTCPrice
                     )
 
@@ -50,10 +49,7 @@ struct SendConfirmStepView: View {
                         feeLabel: feeCardLabel,
                         estimatedFeeSats: model.estimatedFeeSats(appState: appState),
                         rateSatVb: isLightning ? nil : model.effectiveFeeRateSatVb,
-                        totalDebitSats: PaymentFeeEstimator.saturatingAdd(
-                            sats,
-                            model.estimatedFeeSats(appState: appState)
-                        ),
+                        totalDebitSats: model.totalDebitSats(appState: appState),
                         btcPrice: appState.accountingBTCPrice
                     )
 

@@ -29,7 +29,7 @@ extension SendFlowModel {
         }
 
         let sendsAll = sendsEntireOnchainBalance(appState: appState)
-        await performSend(appState: appState, authReason: "Confirm payment to \(dest.displayTitle)") { sats in
+        await performSend(appState: appState, authReason: "Confirm payment to \(dest.displayTitle)") { amountMsat in
             let result: SendPaymentResult
             if sendsAll, case .onchain(let address, _) = dest {
                 result = try await SendPaymentExecutor.sendAllOnchain(
@@ -42,7 +42,7 @@ extension SendFlowModel {
                 do {
                     result = try await SendPaymentExecutor.execute(
                         destination: dest,
-                        effectiveSats: sats,
+                        amountMsat: amountMsat,
                         feeRateSatVb: effectiveFeeRateSatVb,
                         lnurlQuote: quotedInvoice,
                         appState: appState
@@ -56,12 +56,12 @@ extension SendFlowModel {
             switch result.outcome {
             case .onchain(let txid):
                 // Already broadcast into the mempool.
-                showSuccess(sentSats: sendsAll ? sats : result.sentAmountSats, txid: txid, isPending: false)
+                showSuccess(sentMsat: sendsAll ? amountMsat : result.sentAmountMsat, txid: txid, isPending: false)
 
             case .spliceOut:
                 // The splice confirms on-chain; there is no payment to await and no txid until
                 // negotiation completes. Home shows it as a pending move meanwhile.
-                showSuccess(sentSats: result.sentAmountSats, isPending: true)
+                showSuccess(sentMsat: result.sentAmountMsat, isPending: true)
 
             case .lightning(let pid):
                 let timeout: TimeInterval
@@ -76,7 +76,7 @@ extension SendFlowModel {
                     timeoutSeconds: timeout,
                     appState: appState
                 )
-                applySettlement(outcome, sentSats: result.sentAmountSats, paymentId: pid, appState: appState)
+                applySettlement(outcome, sentMsat: result.sentAmountMsat, paymentId: pid, appState: appState)
             }
         }
     }
@@ -177,7 +177,7 @@ extension SendFlowModel {
     func performSend(
         appState: AppState,
         authReason: String,
-        dispatch: (_ amountSats: UInt64) async throws -> Void
+        dispatch: (_ amountMsat: UInt64) async throws -> Void
     ) async {
         guard !isSending else { return }
         isSending = true
@@ -187,11 +187,11 @@ extension SendFlowModel {
             resetToken += 1
         }
 
-        let sats = sendAmountSats(appState: appState)
+        let amountMsat = sendAmountMsat(appState: appState)
         let decision = SendPreflight.evaluate(SendPreflight.Input(
             isOnline: appState.isOnline,
             isFeeRateReady: isFeeRateReady,
-            amountSats: sats,
+            amountMsat: amountMsat,
             totalDebitSats: totalDebitSats(appState: appState),
             availableSats: availableSpendableSats(appState: appState),
             sendsAllFromOnchainWallet: sendsAllFromOnchainWallet
@@ -210,7 +210,7 @@ extension SendFlowModel {
 
         appState.ensureLSPConnected()
         do {
-            try await dispatch(sats)
+            try await dispatch(amountMsat)
         } catch {
             errorMessage = WalletErrorMessages.operation(error, fallback: error.localizedDescription)
         }
@@ -238,18 +238,18 @@ extension SendFlowModel {
     /// it must stay pending so an unconfirmed payment never renders as "Payment Sent".
     func applySettlement(
         _ outcome: PaymentSettlementOutcome,
-        sentSats: UInt64,
+        sentMsat: UInt64,
         paymentId: String,
         appState: AppState
     ) {
         switch outcome {
         case .settled:
-            showSuccess(sentSats: sentSats, paymentId: paymentId, isPending: false)
+            showSuccess(sentMsat: sentMsat, paymentId: paymentId, isPending: false)
         case .failed(let reason):
             errorMessage = reason
             refreshLNURLQuoteAfterFailure(appState: appState)
         case .timedOut:
-            showSuccess(sentSats: sentSats, paymentId: paymentId, isPending: true)
+            showSuccess(sentMsat: sentMsat, paymentId: paymentId, isPending: true)
         }
     }
 
@@ -282,8 +282,8 @@ extension SendFlowModel {
         }
     }
 
-    func showSuccess(sentSats: UInt64, paymentId: String? = nil, txid: String? = nil, isPending: Bool) {
-        sentAmountSats = sentSats
+    func showSuccess(sentMsat: UInt64, paymentId: String? = nil, txid: String? = nil, isPending: Bool) {
+        sentAmountMsat = sentMsat
         successPaymentId = paymentId
         successTxid = txid
         isPendingSettlement = isPending

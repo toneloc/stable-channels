@@ -2,6 +2,15 @@ import XCTest
 @testable import StableChannels
 
 final class SendAmountCalculatorTests: XCTestCase {
+    func testInvoiceAmountTextPreservesFractionalSats() {
+        XCTAssertNil(SendAmountCalculator.usdText(amountMsat: 500, btcPrice: 100_000))
+        XCTAssertEqual(SendAmountCalculator.usdText(amountMsat: 1_000_000, btcPrice: 100_000), 1.0.usdFormatted)
+        XCTAssertEqual(SendAmountCalculator.satsText(amountMsat: 500), "500 msat")
+        XCTAssertEqual(SendAmountCalculator.btcText(amountMsat: 500), "0.00\u{2009}000\u{2009}000\u{2009}500 BTC")
+        XCTAssertEqual(SendAmountCalculator.btcText(amountMsat: 1_001), "0.00\u{2009}000\u{2009}001\u{2009}001 BTC")
+        XCTAssertEqual(SendAmountCalculator.btcText(amountMsat: 1_000), "\(UInt64(1).btcSpacedFormatted) BTC")
+    }
+
     func testComputeEffectiveSatsAcrossUnits() {
         let btcPrice: Double = 65_000
 

@@ -682,6 +682,9 @@ class NodeService: AppNodeService {
     }
 
     func sendPayment(invoice: Bolt11Invoice) throws -> PaymentId {
+        #if DEBUG
+            if let sendPaymentOverride { return try sendPaymentOverride(invoice) }
+        #endif
         guard let node else { throw NodeServiceError.notRunning }
         // Amountless invoices are rejected by LDK's send(); don't fabricate an amount for the cap.
         let routeParameters = invoice.amountMilliSatoshis().map { userRouteParameters(amountMsat: $0) }
@@ -753,6 +756,7 @@ class NodeService: AppNodeService {
         var sendStabilityPaymentOverride: ((UInt64, PublicKey, [CustomTlvRecord]) throws -> PaymentId)?
         var signMessageOverride: (([UInt8]) throws -> String)?
         var spliceOutOverride: ((UserChannelId, PublicKey, String, UInt64) throws -> Void)?
+        var sendPaymentOverride: ((Bolt11Invoice) throws -> PaymentId)?
         var sendPaymentUsingAmountOverride: ((Bolt11Invoice, UInt64) throws -> PaymentId)?
     #endif
 

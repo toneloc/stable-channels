@@ -40,7 +40,7 @@ final class SendFlowModel {
     var errorMessage: String?
     var successPaymentId: String?
     var successTxid: String?
-    var sentAmountSats: UInt64 = 0
+    var sentAmountMsat: UInt64 = 0
     var isPendingSettlement: Bool = false
     var feeRateSatVb: Double?
     var recommendedFees: RecommendedFees?
@@ -146,9 +146,6 @@ final class SendFlowModel {
                 if case .onchain(_, let amountSats) = target, let amountSats, amountSats > 0 {
                     amountUnit = .sats
                     amountInputText = "\(amountSats)"
-                } else if case .bolt11(_, _, let msat) = target, let msat, msat > 0 {
-                    amountUnit = .sats
-                    amountInputText = "\(msat / 1000)"
                 } else {
                     amountInputText = ""
                 }
@@ -249,9 +246,19 @@ final class SendFlowModel {
         )
     }
 
+    /// Read the principal from the invoice being paid, never from the whole-sat entry field.
+    private var fixedInvoiceMsat: UInt64? {
+        if case .bolt11(_, _, let msat?) = destination, msat > 0 { return msat }
+        return lnurlQuote?.amountMsat
+    }
+
+    func sendAmountMsat(appState: AppState) -> UInt64 {
+        if let fixedInvoiceMsat { return fixedInvoiceMsat }
+        return PaymentFeeEstimator.saturatingMultiply(sendAmountSats(appState: appState), 1_000)
+    }
+
     func estimatedFeeSats(appState: AppState) -> UInt64 {
-        // A fixed-amount invoice is priced from its exact msat amount so no sub-sat remainder escapes the ceiling.
-        if case .bolt11(_, _, let msat?) = destination, msat > 0 {
+        if let msat = fixedInvoiceMsat {
             return PaymentFeeEstimator.maxLightningRoutingFeeSats(amountMsat: msat)
         }
         return estimatedFeeSatsForAmount(sats: sendAmountSats(appState: appState), appState: appState)
@@ -297,12 +304,11 @@ final class SendFlowModel {
         }
     }
 
-    /// The amount this send moves: the typed amount, or for Max the largest amount that fits after
+    /// The whole-sat amount for manual and on-chain sends. For Max use the largest amount that fits after
     /// the fee at the currently selected tier, so every tier stays selectable and nothing is left over.
     /// For the on-chain wallet send-all it is what the recipient receives: the balance less the fee.
     func sendAmountSats(appState: AppState) -> UInt64 {
-        // A quoted LNURL invoice fixes the amount, so what is shown, checked and paid cannot drift apart.
-        if let lnurlQuote { return lnurlQuote.amountMsat / 1000 }
+        if let fixedInvoiceMsat { return fixedInvoiceMsat / 1_000 }
         if sendsAllFromOnchainWallet {
             let balance = availableSpendableSats(appState: appState)
             let fee = estimatedFeeSatsForAmount(sats: balance, appState: appState)
@@ -315,6 +321,9 @@ final class SendFlowModel {
     /// What leaves the wallet: amount plus fee, or the whole on-chain balance for the on-chain wallet send-all.
     func totalDebitSats(appState: AppState) -> UInt64 {
         if sendsAllFromOnchainWallet { return availableSpendableSats(appState: appState) }
+        if let msat = fixedInvoiceMsat {
+            return PaymentFeeEstimator.maxLightningDebitSats(amountMsat: msat)
+        }
         return PaymentFeeEstimator.saturatingAdd(
             sendAmountSats(appState: appState),
             estimatedFeeSats(appState: appState)
@@ -485,7 +494,7 @@ final class SendFlowModel {
         errorMessage = nil
         successPaymentId = nil
         successTxid = nil
-        sentAmountSats = 0
+        sentAmountMsat = 0
         isPendingSettlement = false
         isSending = false
         isFetchingLNURL = false
