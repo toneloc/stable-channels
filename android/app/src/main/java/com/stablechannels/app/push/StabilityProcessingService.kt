@@ -23,12 +23,14 @@ import com.stablechannels.app.services.SignedSettlementValidation
 import com.stablechannels.app.services.SpliceEventRecorder
 import com.stablechannels.app.services.StabilityPaymentProtocol
 import com.stablechannels.app.services.StabilityService
+import com.stablechannels.app.services.TradeControl
 import com.stablechannels.app.services.TradeControlApplyStatus
 import com.stablechannels.app.services.TradeControlMessage
 import com.stablechannels.app.services.TradeProtocol
 import com.stablechannels.app.services.UnconfirmedStabilitySend
 import com.stablechannels.app.services.channelValue
 import com.stablechannels.app.services.lspFunding
+import com.stablechannels.app.util.BitcoinUnits
 import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.LspPreferencesManager
 import com.stablechannels.app.util.NamedPrice
@@ -302,7 +304,7 @@ class StabilityProcessingService : Service() {
 
         if (amountMsat != TradeProtocol.RESULT_CONTROL_AMOUNT_MSAT) return true
         val message =
-            TradeProtocol.parseSignedControl(
+            TradeControl.parseSignedControl(
                 tlv.value,
                 LspPreferencesManager.getLspPubkey(this),
             ) { msg, sig, pk ->
@@ -960,9 +962,7 @@ class StabilityProcessingService : Service() {
                     }
                 }
                 val amountUsd =
-                    if (btcPrice > 0)
-                        (amountMsat.toDouble() / 1000.0 / Constants.SATS_IN_BTC) * btcPrice
-                    else 0.0
+                    if (btcPrice > 0) BitcoinUnits.usdFromMsats(amountMsat, btcPrice) else 0.0
                 db.execSQL(
                     "INSERT INTO payments (payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, status) VALUES (?, ?, ?, ?, ?, ?, 'completed')",
                     arrayOf<Any?>(
@@ -1302,7 +1302,7 @@ class StabilityProcessingService : Service() {
         // Calculate stability check using backing_sats from DB
         val stableUsdValue =
             if (backingSats > 0) {
-                (backingSats.toDouble() / Constants.SATS_IN_BTC) * price
+                BitcoinUnits.usdFromSats(backingSats, price)
             } else {
                 0.0
             }

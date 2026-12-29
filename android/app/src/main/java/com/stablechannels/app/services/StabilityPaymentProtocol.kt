@@ -1,11 +1,8 @@
 package com.stablechannels.app.services
 
 import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.integerOrNull
 import com.stablechannels.app.util.signedEnvelope
-import com.stablechannels.app.util.toHex
-import java.nio.ByteBuffer
-import java.nio.charset.CodingErrorAction
-import java.security.SecureRandom
 import org.json.JSONObject
 
 data class StabilityPayment(
@@ -33,7 +30,7 @@ object StabilityPaymentProtocol {
     const val DIRECTION_USER_TO_LSP = "user_to_lsp"
     const val DIRECTION_LSP_TO_USER = "lsp_to_user"
 
-    fun newSettlementId(): String = ByteArray(32).also { SecureRandom().nextBytes(it) }.toHex()
+    fun newSettlementId(): String = TradeProtocol.randomIdentifier()
 
     fun buildPayload(
         settlementId: String,
@@ -103,11 +100,11 @@ object StabilityPaymentProtocol {
             if (payload.optString("type") != Constants.STABILITY_PAYMENT_MESSAGE_TYPE) return null
             val settlementId = payload.optString("settlement_id")
             val channelId = payload.optString("channel_id")
-            val amountMsat = jsonInteger(payload, "amount_msat")
+            val amountMsat = payload.integerOrNull("amount_msat")
             val direction = payload.optString("direction")
             val expectedUsd = (payload.opt("expected_usd") as? Number)?.toDouble()
-            val createdAt = jsonInteger(payload, "created_at")
-            val expiresAt = jsonInteger(payload, "expires_at")
+            val createdAt = payload.integerOrNull("created_at")
+            val expiresAt = payload.integerOrNull("expires_at")
             if (
                 !TradeProtocol.isCanonicalIdentifier(settlementId) ||
                     !TradeProtocol.isCanonicalIdentifier(channelId) ||
@@ -160,11 +157,7 @@ object StabilityPaymentProtocol {
         }
         val raw =
             try {
-                Charsets.UTF_8.newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(data))
-                    .toString()
+                data.decodeToString(throwOnInvalidSequence = true)
             } catch (_: Exception) {
                 return SignedSettlementValidation.Invalid("utf8")
             }
@@ -204,16 +197,5 @@ object StabilityPaymentProtocol {
             return SignedSettlementValidation.Invalid("signature")
         }
         return SignedSettlementValidation.Valid(payment)
-    }
-
-    private fun jsonInteger(payload: JSONObject, key: String): Long? {
-        val value = payload.opt(key)
-        return when (value) {
-            is Byte -> value.toLong()
-            is Short -> value.toLong()
-            is Int -> value.toLong()
-            is Long -> value
-            else -> null
-        }
     }
 }

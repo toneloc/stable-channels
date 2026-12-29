@@ -3,13 +3,14 @@ package com.stablechannels.app
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.stablechannels.app.domain.stability.StabilityAllocation
+import com.stablechannels.app.domain.trade.TradeBacking
 import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.models.USD
 import com.stablechannels.app.services.DatabaseService
 import com.stablechannels.app.services.StabilityService
 import com.stablechannels.app.services.SyncBacking
+import com.stablechannels.app.services.TradeControl
 import com.stablechannels.app.services.TradeControlMessage
-import com.stablechannels.app.services.TradeProtocol
 import com.stablechannels.app.util.signedEnvelope
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -101,7 +102,7 @@ class SyncDebtTest {
         assertNull(storedBacking(Case("the new target", huge, 100_000, 0)))
         // A channel holding every sat a Long can count still has no room for this target.
         val everySatInUsd = Long.MAX_VALUE.toDouble() / 100_000_000
-        assertNull(TradeProtocol.tradeBackingAfterDelta(Long.MAX_VALUE, 0, 0.0, everySatInUsd, 1.0))
+        assertNull(TradeBacking.tradeBackingAfterDelta(Long.MAX_VALUE, 0, 0.0, everySatInUsd, 1.0))
     }
 
     @Test
@@ -153,7 +154,10 @@ class SyncDebtTest {
 
     private fun owedSats(target: Double, backing: Long, price: Double): Long {
         val needed =
-            StabilityAllocation.floorTargetSats(TradeProtocol.normalizeExpectedUsd(target), price)!!
+            StabilityAllocation.floorTargetSats(
+                StabilityAllocation.normalizeExpectedUsd(target),
+                price,
+            )!!
         return (backing - needed).coerceAtLeast(0)
     }
 
@@ -177,7 +181,7 @@ class SyncDebtTest {
 
     /** The wallet's side: null when it refuses the message. */
     private fun receive(data: ByteArray): TradeControlMessage.Sync? =
-        TradeProtocol.parseSignedControl(data, LSP) { _, signature, key ->
+        TradeControl.parseSignedControl(data, LSP) { _, signature, key ->
             signature == SIGNATURE && key == LSP
         } as? TradeControlMessage.Sync
 

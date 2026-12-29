@@ -1,6 +1,7 @@
 package com.stablechannels.app.models
 
 import android.content.Context
+import com.stablechannels.app.util.BitcoinUnits
 import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.LspPreferencesManager
 import com.stablechannels.app.util.btcSpacedFormatted
@@ -39,14 +40,12 @@ data class USD(val amount: Double = 0.0) {
         val ZERO = USD(0.0)
 
         fun fromBitcoin(btc: Bitcoin, price: Double): USD {
-            return USD(btc.toBTC() * price)
+            return USD(BitcoinUnits.usdFromSats(btc.sats, price))
         }
     }
 
     fun toMsats(price: Double): Long {
-        val btcValue = amount / price
-        val sats = btcValue * Constants.SATS_IN_BTC
-        val millisats = sats * 1000.0
+        val millisats = BitcoinUnits.satsFromUsd(amount, price) * 1000.0
         return abs(millisats).toLong()
     }
 

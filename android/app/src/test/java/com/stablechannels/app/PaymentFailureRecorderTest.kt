@@ -5,6 +5,7 @@ import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.models.USD
 import com.stablechannels.app.services.*
+import com.stablechannels.app.services.TradeControl
 import com.stablechannels.app.util.Constants
 import java.io.File
 import org.json.JSONObject
@@ -309,14 +310,14 @@ class PaymentFailureRecorderTest {
                     .toString()
                     .toByteArray()
             val rejection =
-                TradeProtocol.parseSignedControl(bytes, "provider") { _, sig, peer ->
+                TradeControl.parseSignedControl(bytes, "provider") { _, sig, peer ->
                     sig == "test-signature" && peer == "provider"
                 } as TradeControlMessage.Rejected
             assertEquals(TradeControlApplyStatus.APPLIED, db.applyTradeRejection(rejection).status)
             val outcome = db.terminalTradeOutcome(pid)!!
             assertFalse(outcome.accepted)
             assertFalse(outcome.sendFailed)
-            assertEquals(TradeProtocol.rejectionMessage(code), outcome.message)
+            assertEquals(TradeControl.rejectionMessage(code), outcome.message)
             assertEquals(
                 TradeControlApplyStatus.DUPLICATE,
                 db.applyTradeRejection(rejection).status,

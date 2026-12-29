@@ -1,6 +1,7 @@
 package com.stablechannels.app.services
 
 import com.stablechannels.app.domain.stability.StabilityAllocation
+import com.stablechannels.app.domain.trade.TradeBacking
 
 /** The backing the wallet keeps when the LSP corrects the target outside a trade. */
 object SyncBacking {
@@ -15,7 +16,7 @@ object SyncBacking {
     ): Long? {
         // The LSP serialises its raw target, and its reconcile can leave a sub-cent remainder;
         // that is a zero target, as the desktop's normalize_trade_expected_usd treats it.
-        val newExpectedUsd = TradeProtocol.normalizeExpectedUsd(sync.expectedUsd)
+        val newExpectedUsd = StabilityAllocation.normalizeExpectedUsd(sync.expectedUsd)
         // Two corrections take the LSP's own backing figure. A zero target keeps leftover backing
         // the LSP still books, so its residue settles (#322), and releases the rest. A sync that
         // answers a send still waiting for the LSP's books carries the backing the LSP booked for
@@ -37,7 +38,7 @@ object SyncBacking {
         if (currentBackingSats > 0L && sync.expectedUsd == currentExpectedUsd) {
             return currentBackingSats.coerceAtMost(receiverSats)
         }
-        return TradeProtocol.syncBackingAfterDelta(
+        return TradeBacking.syncBackingAfterDelta(
             receiverSats,
             currentBackingSats,
             currentExpectedUsd,

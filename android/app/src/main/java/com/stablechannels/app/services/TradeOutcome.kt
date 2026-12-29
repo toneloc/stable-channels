@@ -13,7 +13,7 @@ data class TradeOutcome(
                 "rejected" ->
                     TradeOutcome(
                         false,
-                        TradeProtocol.rejectionMessage(reasonCode ?: "internal_failure"),
+                        TradeControl.rejectionMessage(reasonCode ?: "internal_failure"),
                     )
                 "send_failed" ->
                     TradeOutcome(

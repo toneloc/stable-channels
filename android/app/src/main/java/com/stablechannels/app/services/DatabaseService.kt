@@ -7,7 +7,9 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
 import androidx.core.database.sqlite.transaction
+import com.stablechannels.app.domain.trade.TradeBacking
 import com.stablechannels.app.models.*
+import com.stablechannels.app.util.BitcoinUnits
 import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.HistoricalPrices
 import java.io.File
@@ -782,7 +784,7 @@ class DatabaseService(context: Context) :
                 return null
             }
             val overflowSats = currentBacking - receiverSats
-            val usdOverflow = (overflowSats.toDouble() / Constants.SATS_IN_BTC) * price
+            val usdOverflow = BitcoinUnits.usdFromSats(overflowSats, price)
             val newExpected = maxOf(currentExpected - usdOverflow, 0.0)
             // Report only the target drop; past the zero boundary the overflow is surplus.
             val usdDeducted = currentExpected - newExpected
@@ -876,7 +878,7 @@ class DatabaseService(context: Context) :
                 return null
             }
             val overflowSats = currentBacking - receiverSats
-            val usdToDeduct = (overflowSats.toDouble() / Constants.SATS_IN_BTC) * price
+            val usdToDeduct = BitcoinUnits.usdFromSats(overflowSats, price)
             val newExpected = maxOf(currentExpected - usdToDeduct, 0.0)
             // Preserve sats: the overflow left the channel, so what remains IS the backing.
             // Re-pegging backing to newExpected/price (the old behaviour) left backing above the
@@ -1589,7 +1591,7 @@ class DatabaseService(context: Context) :
                     tradeUserChannelId != sync.userChannelId ||
                     storedPaymentId != null && storedPaymentId != correlation.tradePaymentId ||
                     kotlin.math.abs(storedExpected - sync.expectedUsd) >
-                        TradeProtocol.EXPECTED_USD_TOLERANCE
+                        TradeBacking.EXPECTED_USD_TOLERANCE
             )
                 return rollbackResult(db, TradeControlApplyStatus.INVALID)
             if (status == "accepted") {
@@ -1633,7 +1635,7 @@ class DatabaseService(context: Context) :
             val currentExpected = channel[4] as Double
             val allocationApplied = sync.syncVersion > currentVersion
             val acceptedBacking =
-                TradeProtocol.acceptedTradeBacking(
+                TradeBacking.acceptedTradeBacking(
                     newBackingSats = storedBacking,
                     oldBackingSats = storedOldBacking,
                     currentBackingSats = currentBacking,
@@ -1951,7 +1953,7 @@ class DatabaseService(context: Context) :
                 put("status", "pending")
                 put("fee_msat", 0L)
                 if (price > 0.0) {
-                    put("amount_usd", amountMsat.toDouble() / 1000 / Constants.SATS_IN_BTC * price)
+                    put("amount_usd", BitcoinUnits.usdFromMsats(amountMsat, price))
                     put("btc_price", price)
                 } else {
                     putNull("amount_usd")
@@ -2207,8 +2209,7 @@ class DatabaseService(context: Context) :
                         put("amount_msat", unbooked.amountMsat)
                         put(
                             "amount_usd",
-                            unbooked.amountMsat.toDouble() / 1000 / Constants.SATS_IN_BTC *
-                                unbooked.price,
+                            BitcoinUnits.usdFromMsats(unbooked.amountMsat, unbooked.price),
                         )
                         put("btc_price", unbooked.price)
                         put("status", "failed")

@@ -2,7 +2,7 @@ package com.stablechannels.app.domain.balance
 
 import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.USD
-import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.BitcoinUnits
 
 /**
  * Pure domain calculation splitting the claimable Lightning channel balance into stable-USD backing
@@ -25,7 +25,7 @@ data class ChannelAllocation(
             if (!btcPrice.isFinite() || btcPrice <= 0.0) {
                 return 0L
             }
-            val calculated = (stableUSD / btcPrice) * Constants.SATS_IN_BTC
+            val calculated = BitcoinUnits.satsFromUsd(stableUSD, btcPrice)
             if (!calculated.isFinite() || calculated <= 0.0) return 0L
             // While backing is loading, the estimate also cannot exceed the claimable balance.
             return calculated.toLong().coerceAtMost(lightning)

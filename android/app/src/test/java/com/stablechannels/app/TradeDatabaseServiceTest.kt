@@ -7,6 +7,7 @@ import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.models.USD
 import com.stablechannels.app.services.DatabaseService
 import com.stablechannels.app.services.StabilityService
+import com.stablechannels.app.services.TradeControl
 import com.stablechannels.app.services.TradeControlApplyStatus
 import com.stablechannels.app.services.TradeControlMessage
 import com.stablechannels.app.services.TradeCorrelation
@@ -433,7 +434,7 @@ class TradeDatabaseServiceTest {
             )
         assertEquals(TradeControlApplyStatus.APPLIED, service.applyTradeRejection(rejection).status)
         assertEquals(
-            TradeOutcome(false, TradeProtocol.rejectionMessage("quote_deviation")),
+            TradeOutcome(false, TradeControl.rejectionMessage("quote_deviation")),
             service.terminalTradeOutcome(rejectedPaymentId),
         )
 
@@ -903,7 +904,7 @@ class TradeDatabaseServiceTest {
         val failure = service.mostRecentTradeFailure(3600)
         assertNotNull(failure)
         assertEquals(paymentId, failure!!.paymentId)
-        assertEquals(TradeProtocol.rejectionMessage("quote_deviation"), failure.outcome.message)
+        assertEquals(TradeControl.rejectionMessage("quote_deviation"), failure.outcome.message)
 
         // Outside the window it is stale news — History carries it instead.
         service.writableDatabase.execSQL("UPDATE trades SET resolved_at = resolved_at - 7200")

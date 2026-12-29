@@ -1,6 +1,6 @@
 package com.stablechannels.app.services
 
-import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.BitcoinUnits
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -60,7 +60,7 @@ object MissedReceiveRecovery {
         if (receives.isEmpty() || spliceWithoutTxid()) return emptyList()
         val price = btcPrice.takeIf { it > 0 }
         return receives.filter { receive ->
-            val amountUsd = price?.let { receive.sats.toDouble() / Constants.SATS_IN_BTC * it }
+            val amountUsd = price?.let { BitcoinUnits.usdFromSats(receive.sats, it) }
             insertIfNew(receive, amountUsd, price) != -1L
         }
     }

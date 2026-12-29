@@ -1,13 +1,18 @@
 package com.stablechannels.app.domain.stability
 
+import com.stablechannels.app.util.BitcoinUnits
 import com.stablechannels.app.util.Constants
 import kotlin.math.floor
 
 /** Sat amounts behind a dollar target. */
 object StabilityAllocation {
+    /** A target under one cent counts as no target. */
+    fun normalizeExpectedUsd(value: Double): Double =
+        if (value.isFinite() && value >= 0.0 && value < Constants.MINIMUM_STABLE_USD) 0.0 else value
+
     /** Whole sats that back [usd] at [price], or null when that is not a real amount. */
     fun floorTargetSats(usd: Double, price: Double): Long? {
-        val sats = usd / price * Constants.SATS_IN_BTC.toDouble()
+        val sats = BitcoinUnits.satsFromUsd(usd, price)
         val isAmount =
             price > 0.0 && price.isFinite() && sats >= 0.0 && sats < Long.MAX_VALUE.toDouble()
         return if (isAmount) floor(sats).toLong() else null

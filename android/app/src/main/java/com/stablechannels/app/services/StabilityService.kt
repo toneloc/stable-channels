@@ -5,6 +5,7 @@ import com.stablechannels.app.domain.stability.StabilityAllocation
 import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.models.USD
+import com.stablechannels.app.util.BitcoinUnits
 import com.stablechannels.app.util.Constants
 import kotlin.math.max
 import kotlin.math.min
@@ -38,7 +39,7 @@ object StabilityService {
             return Pair(updated, null)
         }
         val overflowSats = updated.backingSats - updated.stableReceiverBTC.sats
-        val usdToDeduct = (overflowSats.toDouble() / Constants.SATS_IN_BTC) * price
+        val usdToDeduct = BitcoinUnits.usdFromSats(overflowSats, price)
         val oldExpected = updated.expectedUSD.amount
         val newExpected = max(oldExpected - usdToDeduct, 0.0)
         updated.expectedUSD = USD(newExpected)
@@ -87,7 +88,7 @@ object StabilityService {
         val updated = sc.copy()
         updated.expectedUSD = USD(newExpectedUSD)
         if (price > 0) {
-            updated.backingSats = ((newExpectedUSD / price) * Constants.SATS_IN_BTC).roundToLong()
+            updated.backingSats = BitcoinUnits.satsFromUsd(newExpectedUSD, price).roundToLong()
         }
         recomputeNative(updated)
         return updated
@@ -104,7 +105,7 @@ object StabilityService {
         val nativeSats = max(sc.stableReceiverBTC.sats - sc.backingSats, 0L)
         val overflowSats = amountMsat / 1000 - nativeSats
         if (overflowSats <= 0) return false
-        val overflowUsd = overflowSats.toDouble() / Constants.SATS_IN_BTC * price
+        val overflowUsd = BitcoinUnits.usdFromSats(overflowSats, price)
         return overflowUsd > sc.expectedUSD.amount
     }
 
@@ -127,7 +128,7 @@ object StabilityService {
             return StabilityCheckResult(StabilityAction.STABLE, 0.0, 0.0, targetUSD, 0.0)
         }
 
-        val stableUSDValue = (sc.backingSats.toDouble() / Constants.SATS_IN_BTC) * price
+        val stableUSDValue = BitcoinUnits.usdFromSats(sc.backingSats, price)
 
         val dollarsFromPar = stableUSDValue - targetUSD
         val percentFromPar = SettlementPolicy.percentFromPar(dollarsFromPar, targetUSD)
@@ -168,7 +169,7 @@ object StabilityService {
         val updated = sc.copy()
         updated.latestPrice = price
         updated.onchainBTC = Bitcoin(onchainBalanceSats)
-        updated.onchainUSD = USD((onchainBalanceSats.toDouble() / Constants.SATS_IN_BTC) * price)
+        updated.onchainUSD = USD(BitcoinUnits.usdFromSats(onchainBalanceSats, price))
 
         // Find matching channel
         val channel =
