@@ -1,0 +1,30 @@
+[package]
+name = "wallet-engine"
+version = "0.1.0"
+edition = "2021"
+description = "The Stable Channels wallet without a screen: one Lightning node, its books and its money rules"
+publish = false
+
+[dependencies]
+stable-channels = { path = "..", default-features = false }
+# The rev must match the root Cargo.toml.
+ldk-node = { git = "https://github.com/lightningdevkit/ldk-node", rev = "47dad6d909af0fbb53e76d07740c04df5abdde3b" }
+chrono = "0.4"
+dirs = "5.0"
+hex = "0.4.3"
+keyring = "4.2"
+ring = "0.17"
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sc-force-close = { path = "../mobile/force-close" }
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+ureq = { version = "2.10.1", features = ["json"] }
+
+[dev-dependencies]
+electrsd = { version = "0.36.1", features = ["legacy", "esplora_a33e97e1", "corepc-node_27_2"] }
+electrum-client = "0.24.0"
+rand = "0.9"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

@@ -15,127 +15,62 @@ concurrency:
 
 jobs:
   build-linux:
-    name: Linux AppImages
-    if: startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, 'build')
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    name: Linux Packages (${{ matrix.name }})
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'build')
+    strategy:
+      matrix:
+        # The oldest Ubuntu with this web view, so the program also runs on newer systems.
+        include:
+          - { name: x86_64, os: ubuntu-22.04 }
+          - { name: arm64, os: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     env:
       CARGO_NET_RETRY: 10
       CARGO_TERM_COLOR: always
 
     steps:
       - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
 
-      # ---------- Rust cache ----------
-      - uses: Swatinem/rust-cache@v2
-
-      # ---------- Rust toolchain ----------
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy,rustfmt
 
-      # ---------- AppImage tooling ----------
-      - name: Install AppImage tooling
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Install system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfuse2 patchelf gcc-aarch64-linux-gnu
-          curl -L https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage \
-               -o /usr/local/bin/linuxdeploy
-          curl -L https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage \
-               -o /usr/local/bin/appimagetool
-          chmod +x /usr/local/bin/linuxdeploy /usr/local/bin/appimagetool
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev pkg-config
 
-      # ---------- Build & package ----------
-      - name: Build AppImages
-        env:
-          OPENSSL_STATIC: "1"
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: "aarch64-linux-gnu-gcc"
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_AR: "aarch64-linux-gnu-ar"
+      - name: Build and pack the app
+        run: server/lsp-server-gui/linux/package.sh
+
+      - name: Install the package and start the program without a window
         run: |
-          #!/usr/bin/env bash
-          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends ./dist/Stable-Channels-linux-${{ matrix.name }}.deb
+          stable-channels --quit
 
-          # ─── config ──────────────────────────────────────────────────────
-          APP_NAME="Stable Channels"
-          BIN_NAME="stable-channels"
-          VERSION="0.10.0"
-          PNG_ICON="photos/sc-icon-egui.png"      
-          ARCHS=(x86_64 aarch64)           # build for x86‑64 & AArch64
-          DIST_DIR="dist"
-          # ─────────────────────────────────────────────────────────────────
-
-          require() { command -v "$1" >/dev/null || { echo "❌  $1 not found"; exit 1; }; }
-          require cargo
-          require rustup
-          require linuxdeploy
-          require appimagetool
-
-          echo "▶ Installing Rust targets…"
-          for arch in "${ARCHS[@]}"; do
-            rustup target add "${arch}-unknown-linux-gnu"
-          done
-
-          echo "▶ Building release binaries…"
-          for arch in "${ARCHS[@]}"; do
-            cargo build --release --bin "$BIN_NAME" --target "${arch}-unknown-linux-gnu"
-          done
-
-          echo "▶ Packaging AppImages…"
-          rm -rf "$DIST_DIR" && mkdir -p "$DIST_DIR"
-
-          for arch in "${ARCHS[@]}"; do
-            TARGET="${arch}-unknown-linux-gnu"
-            APPDIR="${BIN_NAME}.AppDir"
-            rm -rf "$APPDIR"
-
-            # AppDir skeleton
-            mkdir -p "$APPDIR/usr/bin" \
-                     "$APPDIR/usr/share/applications" \
-                     "$APPDIR/usr/share/icons/hicolor/512x512/apps"
-
-            cp "target/${TARGET}/release/${BIN_NAME}" "$APPDIR/usr/bin/"
-
-            # optional icon
-            if [[ -f "$PNG_ICON" ]]; then
-              cp "$PNG_ICON" "$APPDIR/usr/share/icons/hicolor/512x512/apps/${BIN_NAME}.png"
-              ICON_LINE="Icon=${BIN_NAME}"
-            else
-              echo "⚠️  $PNG_ICON not found – building without custom icon."
-              ICON_LINE="Icon=application-default-icon"
-            fi
-
-            # desktop entry
-            cat >"$APPDIR/usr/share/applications/${BIN_NAME}.desktop" <<-DESKTOP
-          [Desktop Entry]
-          Type=Application
-          Name=${APP_NAME}
-          Exec=${BIN_NAME} %u
-          ${ICON_LINE}
-          Categories=Finance;
-          Terminal=false
-          DESKTOP
-
-            # build AppImage
-            ARCH=$arch linuxdeploy --appdir "$APPDIR" --output appimage >/dev/null
-            mv ./*.AppImage "$DIST_DIR/${BIN_NAME}-${VERSION}-${arch}.AppImage"
-          done
-
-          chmod +x "$DIST_DIR"/*.AppImage
-          echo "Finished – see '$DIST_DIR/' for ready-to-ship AppImages."
-
-      # ---------- Upload artifacts ----------
       - uses: actions/upload-artifact@v7
         with:
-          name: stable-channels-linux
-          path: dist/*.AppImage
+          name: stable-channels-linux-${{ matrix.name }}
+          path: dist/Stable-Channels-linux-*
           if-no-files-found: error
 
-      - name: Publish to Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v3
+  release:
+    name: Publish to Release
+    needs: build-linux
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: stable-channels-linux-*
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
         with:
           draft: true
-          files: dist/*.AppImage
+          files: dist/Stable-Channels-linux-*
           fail_on_unmatched_files: true

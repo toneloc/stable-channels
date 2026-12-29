@@ -1,3 +1,4 @@
+use crate::shell::{Parts, Side};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -201,6 +202,24 @@ pub struct Prefs {
 	/// Refresh the visible page in the background.
 	#[serde(default = "default_true")]
 	pub auto_refresh: bool,
+	/// The side that was chosen last. The LSP's keeps its place in the app also without a saved login.
+	#[serde(default)]
+	pub side: Side,
+	/// The user was told that closing the window keeps the wallet running.
+	#[serde(default)]
+	pub close_explained: bool,
+	/// The wallet's price chart is unfolded.
+	#[serde(default)]
+	pub chart_open: bool,
+	/// The pages for a new user were gone through.
+	#[serde(default)]
+	pub intro_done: bool,
+	/// There is an app password, so nothing is shown before the keychain has answered.
+	#[serde(default)]
+	pub has_lock: bool,
+	/// The system tells about payments while the window is not in front.
+	#[serde(default = "default_true")]
+	pub notify: bool,
 }
 
 fn default_true() -> bool {
@@ -209,7 +228,17 @@ fn default_true() -> bool {
 
 impl Default for Prefs {
 	fn default() -> Self {
-		Self { display_unit: DisplayUnit::default(), theme: Theme::default(), auto_refresh: true }
+		Self {
+			display_unit: DisplayUnit::default(),
+			theme: Theme::default(),
+			auto_refresh: true,
+			side: Default::default(),
+			close_explained: false,
+			chart_open: false,
+			intro_done: false,
+			has_lock: false,
+			notify: true,
+		}
 	}
 }
 
@@ -619,6 +648,23 @@ pub struct StatusMessage {
 	pub is_error: bool,
 	/// Distinguishes consecutive identical messages so the toast timer restarts.
 	pub id: u64,
+	/// The side of the app it is about.
+	pub side: Side,
+}
+
+/// Most messages of one side at once.
+const MAX_TOASTS: usize = 3;
+
+/// Adds a message. A repeated one moves to the end, and a success makes room before an unread error does.
+pub fn push_toast(toasts: &mut Vec<StatusMessage>, message: StatusMessage) {
+	let side = message.side;
+	toasts.retain(|old| (&old.text, old.side) != (&message.text, side));
+	toasts.push(message);
+	while toasts.iter().filter(|old| old.side == side).count() > MAX_TOASTS {
+		let oldest = |any: bool| toasts.iter().position(|old| old.side == side && (any || !old.is_error));
+		let Some(leaves) = oldest(false).or_else(|| oldest(true)) else { break };
+		toasts.remove(leaves);
+	}
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -657,6 +703,23 @@ pub struct Connection {
 	pub status: ConnectionStatus,
 	pub client: Option<Arc<LspRestClient>>,
 	pub config_file_path: Option<String>,
+	/// The certificate of a remembered login, used while no file is named.
+	pub cert_pem: String,
+	/// Keep the login on this computer once it works.
+	pub remember: bool,
+	/// A login is kept on this computer. It may be another one than the fields hold.
+	pub saved: bool,
+	/// Address, token and certificate of that login as this session knows them.
+	pub kept: Option<[String; 3]>,
+	/// The LSP refused the token, so only the user can sign in again.
+	pub refused: bool,
+	/// The message that says why there is no login.
+	pub told: Option<u64>,
+	/// Logins in a row that got no answer, and when the app tries the next one by itself.
+	pub failures: u32,
+	pub retry_at: Option<u64>,
+	/// Address and certificate of the LSP the token belongs to. None for one that was only typed.
+	pub token_lsp: Option<[String; 2]>,
 	pub network: String,
 	pub chain_source: ChainSourceConfig,
 	/// Token name and permissions for tests, which have no daemon to log in to.
@@ -666,7 +729,70 @@ pub struct Connection {
 
 impl Connection {
 	pub fn new() -> Self {
-		Self { server_url: "localhost:3002".into(), ..Default::default() }
+		Self { server_url: "localhost:3002".into(), remember: true, ..Default::default() }
+	}
+
+	pub fn login_fields(&self) -> [String; 3] {
+		[&self.server_url, &self.token, &self.tls_cert_path].map(Clone::clone)
+	}
+
+	/// The fields hold the login that is kept on this computer.
+	#[cfg(not(target_arch = "wasm32"))]
+	pub fn mark_kept(&mut self) {
+		self.kept_as(self.login_fields());
+		self.own_token();
+	}
+
+	/// This login is kept now. The fields may have changed since it worked.
+	#[cfg(not(target_arch = "wasm32"))]
+	pub fn kept_as(&mut self, fields: [String; 3]) {
+		(self.saved, self.kept) = (true, Some(fields));
+	}
+
+	/// No login is kept on this computer any more.
+	#[cfg(not(target_arch = "wasm32"))]
+	pub fn not_kept(&mut self) {
+		(self.saved, self.kept) = (false, None);
+	}
+
+	/// False once the user has changed a field, so nothing is overwritten or tried behind their back.
+	pub fn is_kept(&self) -> bool {
+		self.saved && self.kept == Some(self.login_fields())
+	}
+
+	fn lsp(&self) -> [String; 2] {
+		[&self.server_url, &self.tls_cert_path].map(Clone::clone)
+	}
+
+	pub fn type_token(&mut self, token: String) {
+		(self.token, self.token_lsp) = (token, None);
+	}
+
+	/// The token was saved for the LSP in the fields, came with its config or was accepted by it.
+	pub fn own_token(&mut self) {
+		self.token_lsp = (!self.token.is_empty()).then(|| self.lsp());
+	}
+
+	/// For every change of the address or the certificate. A token is never offered to another LSP, and the remembered one comes back with its own.
+	pub fn check_token(&mut self) {
+		if self.token_lsp.as_ref().is_some_and(|lsp| *lsp != self.lsp()) {
+			self.type_token(String::new());
+		}
+		if let Some([address, token, certificate]) = self.kept.clone().filter(|_| self.saved && self.token.is_empty()) {
+			if [address, certificate] == self.lsp() {
+				self.token = token;
+				self.own_token();
+			}
+		}
+	}
+
+	/// An LSP took the login `used`. False when the fields hold another one by now.
+	pub fn accepted(&mut self, used: &[String; 3]) -> bool {
+		if self.token == used[1] {
+			self.token_lsp = Some([used[0].clone(), used[2].clone()]);
+			self.check_token();
+		}
+		self.login_fields() == *used
 	}
 
 	/// Permissions of the logged-in token, from its last Login or WhoAmI; none without a session.
@@ -1179,7 +1305,12 @@ pub struct AppCtx {
 	pub conn: Signal<Connection>,
 	pub prefs: Signal<Prefs>,
 	pub nav: Signal<Nav>,
-	pub status: Signal<Option<StatusMessage>>,
+	/// Messages of both sides, the newest last.
+	pub toasts: Signal<Vec<StatusMessage>>,
+	/// The side on screen.
+	pub open_side: Signal<Side>,
+	/// What is set up on this computer.
+	pub parts: Signal<Parts>,
 	pub price: Signal<Option<GetPriceResponse>>,
 	pub now: Signal<u64>,
 	pub data: Signal<Data>,
@@ -1193,6 +1324,8 @@ pub struct AppCtx {
 	/// Bumped whenever ledger identifier/filters change; stale ledger results are dropped.
 	pub ledger_gen: Signal<u64>,
 	pub status_seq: Signal<u64>,
+	/// Bumped by every login and every end of a session. The answer to an older login is dropped.
+	pub login_seq: Signal<u64>,
 	/// True when a daemon config was found at startup (native only).
 	pub auto_connect: Signal<bool>,
 }
@@ -1204,7 +1337,9 @@ impl AppCtx {
 			conn: Signal::new(conn),
 			prefs: Signal::new(prefs),
 			nav: Signal::new(nav),
-			status: Signal::new(None),
+			toasts: Signal::new(Vec::new()),
+			open_side: Signal::new(prefs.side),
+			parts: Signal::new(Parts { wallet: false, lsp: true }),
 			price: Signal::new(None),
 			now: Signal::new(crate::format::now_secs()),
 			data: Signal::new(Data::default()),
@@ -1217,6 +1352,7 @@ impl AppCtx {
 			tooltip: Signal::new(None),
 			ledger_gen: Signal::new(0),
 			status_seq: Signal::new(0),
+			login_seq: Signal::new(0),
 			auto_connect: Signal::new(auto_connect),
 		}
 	}
@@ -1281,23 +1417,134 @@ impl AppCtx {
 	}
 
 	pub fn success(mut self, text: impl Into<String>) {
-		self.push_status(text.into(), false);
+		self.tell(Side::Lsp, text, false);
 	}
 
 	pub fn error(mut self, text: impl Into<String>) {
-		self.push_status(text.into(), true);
+		self.tell(Side::Lsp, text, true);
 	}
 
-	fn push_status(&mut self, text: String, is_error: bool) {
+	/// Shows a message about one side of the app.
+	pub fn tell(&mut self, side: Side, text: impl Into<String>, is_error: bool) {
 		let id = *self.status_seq.peek() + 1;
 		self.status_seq.set(id);
-		self.status.set(Some(StatusMessage { text, is_error, id }));
+		push_toast(&mut self.toasts.write(), StatusMessage { text: text.into(), is_error, id, side });
+	}
+
+	pub fn dismiss(mut self, id: u64) {
+		self.toasts.write().retain(|message| message.id != id);
+	}
+
+	/// The side on screen (subscribes to changes).
+	pub fn side(&self) -> Side {
+		self.parts.read().shown(*self.open_side.read())
+	}
+
+	pub fn side_peek(&self) -> Side {
+		self.parts.peek().shown(*self.open_side.peek())
+	}
+
+	/// Someone who runs an LSP wants to manage it here: its side opens where the login is entered.
+	pub fn add_lsp(mut self) {
+		self.parts.write().lsp = true;
+		self.nav.write().active_tab = ActiveTab::Settings;
+		self.show(Side::Lsp);
+	}
+
+	/// What the user finds when the window opens again.
+	pub fn show_first(mut self) {
+		let first = self.parts.peek().first();
+		self.open_side.set(first);
+	}
+
+	/// The user chose this side.
+	pub fn show(mut self, side: Side) {
+		if *self.open_side.peek() != side {
+			self.open_side.set(side);
+		}
+		if self.prefs.peek().side != side {
+			self.prefs.write().side = side;
+		}
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use std::cell::RefCell;
+
+	fn at(address: &str, token: &str) -> Connection {
+		Connection { server_url: address.into(), token: token.into(), tls_cert_path: "a.crt".into(), ..Connection::new() }
+	}
+
+	#[test]
+	fn a_token_leaves_the_form_with_its_lsp() {
+		let changes: [fn(&mut Connection); 2] = [|c| c.server_url = "b:3002".into(), |c| c.tls_cert_path = "b.crt".into()];
+		for change in changes {
+			for (how, stays) in [("typed", true), ("accepted", false), ("loaded", false)] {
+				let mut conn = at("a:3002", "");
+				conn.type_token("0201".into());
+				match how {
+					"accepted" => assert!(conn.accepted(&conn.login_fields().clone())),
+					"loaded" => conn.own_token(),
+					_ => {},
+				}
+				conn.check_token();
+				assert_eq!(conn.token, "0201", "{how}: nothing changed yet");
+				change(&mut conn);
+				conn.check_token();
+				assert_eq!(conn.token == "0201", stays, "{how}");
+			}
+		}
+	}
+
+	#[test]
+	fn the_remembered_token_comes_back_with_its_lsp() {
+		let mut conn = at("a:3002", "0201");
+		conn.mark_kept();
+		conn.server_url = "b:3002".into();
+		conn.check_token();
+		assert_eq!(conn.token, "");
+		conn.server_url = "a:3002".into();
+		conn.check_token();
+		assert!(conn.token == "0201" && conn.is_kept());
+	}
+
+	#[test]
+	fn a_token_accepted_elsewhere_does_not_stay_for_the_next_address() {
+		let mut conn = at("a:3002", "0201");
+		let used = conn.login_fields();
+		// The user typed another address while the login was on its way.
+		conn.server_url = "b:3002".into();
+		assert!(!conn.accepted(&used));
+		assert_eq!(conn.token, "");
+		conn.type_token("0302".into());
+		assert!(!conn.accepted(&used));
+		assert_eq!(conn.token, "0302", "a newer token is not touched");
+	}
+
+	#[test]
+	fn three_messages_are_shown_and_errors_stay_longest() {
+		let message = |id: u64, text: &str, is_error: bool| StatusMessage { id, text: text.into(), is_error, side: Side::Lsp };
+		let mut toasts = Vec::new();
+		let ids = |toasts: &[StatusMessage]| toasts.iter().map(|m| m.id).collect::<Vec<_>>();
+		for (id, text, is_error) in [(1, "down", true), (2, "sent", false), (3, "saved", false)] {
+			push_toast(&mut toasts, message(id, text, is_error));
+		}
+		assert_eq!(ids(&toasts), [1, 2, 3]);
+		push_toast(&mut toasts, message(4, "copied", false));
+		assert_eq!(ids(&toasts), [1, 3, 4], "the oldest success makes room");
+		push_toast(&mut toasts, message(5, "down", true));
+		assert_eq!(ids(&toasts), [3, 4, 5], "the same message is shown once");
+		push_toast(&mut toasts, message(6, "refused", true));
+		push_toast(&mut toasts, message(7, "expired", true));
+		assert_eq!(ids(&toasts), [5, 6, 7]);
+		push_toast(&mut toasts, message(8, "late", true));
+		assert_eq!(ids(&toasts), [6, 7, 8], "only then the oldest error");
+		for id in 9..12 {
+			push_toast(&mut toasts, StatusMessage { side: Side::Wallet, ..message(id, &id.to_string(), true) });
+		}
+		assert_eq!(ids(&toasts), [6, 7, 8, 9, 10, 11], "one side never pushes out what the other has to say");
+	}
 
 	use sc_rest_client::ldk_server_grpc::endpoints::*;
 	use sc_rest_client::ldk_server_grpc::permissions::{INVOICE_PERMISSIONS, READONLY_PERMISSIONS};

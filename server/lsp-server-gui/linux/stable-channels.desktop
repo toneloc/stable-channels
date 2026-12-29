@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Stable Channels
+Comment=A bitcoin wallet with a steady dollar balance
+Exec=stable-channels
+Icon=stable-channels
+Terminal=false
+Categories=Finance;Office;
+StartupWMClass=stable-channels

@@ -22,13 +22,9 @@ fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROFILE_DIR="$(dirname "$BIN")"
-APP="$PROFILE_DIR/bundle/macos/LSP Server GUI.app"
+APP="$PROFILE_DIR/bundle/macos/Stable Channels.app"
 
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/lsp-server-gui"
-cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
-cp "$HERE/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+"$HERE/bundle.sh" "$BIN" "$APP"
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 
-exec "$APP/Contents/MacOS/lsp-server-gui" "$@"
+exec "$APP/Contents/MacOS/stable-channels" "$@"

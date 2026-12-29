@@ -43,6 +43,7 @@ use sc_rest_client::sc_protos::stable::{
 };
 
 use crate::ledger::{checked_next_cursor, merge_ledger_events};
+use crate::shell::Side;
 use crate::state::{
 	AccessForm, ActiveTab, AppCtx, ChannelLedgerForm, ChannelLedgerRequestKey, ConnectionStatus, CreatedToken, CutChoice,
 	CutReviewResult, Data, Dialog, Drawer, LogsTab, Op, QueuedRelease, ReviewStableCutForm, RevokeTokenForm, SendKind,
@@ -126,19 +127,42 @@ fn clear_data(ctx: AppCtx) {
 }
 
 /// The daemon refused the token: drop the session and land on Settings with its reason.
-fn end_session(ctx: AppCtx, reason: String) {
+pub fn end_session(ctx: AppCtx, reason: String) {
 	let mut conn = ctx.conn;
 	{
 		let mut c = conn.write();
 		c.client = None;
 		c.status = ConnectionStatus::Error(reason.clone());
+		c.refused = true;
+		c.retry_at = None;
+		// An LSP on this computer writes a new token when the old one is revoked.
+		#[cfg(not(target_arch = "wasm32"))]
+		if new_local_token(&c) {
+			c.refused = false;
+			c.retry_at = Some(0);
+		}
 	}
 	clear_data(ctx);
 	// An open dialog, a confirm step above all, closes with its session; its form survives.
 	close_dialog(ctx);
 	let mut nav = ctx.nav;
 	nav.write().active_tab = ActiveTab::Settings;
+	tell_no_login(ctx, reason);
+}
+
+fn tell_no_login(ctx: AppCtx, reason: String) {
 	ctx.error(reason);
+	let mut conn = ctx.conn;
+	conn.write().told = Some(*ctx.status_seq.peek());
+}
+
+/// The reason is gone, so its message goes too, also when nobody has seen it yet.
+fn take_back_no_login(ctx: AppCtx) {
+	let mut conn = ctx.conn;
+	let told = conn.write().told.take();
+	if let Some(id) = told {
+		ctx.dismiss(id);
+	}
 }
 
 /// Run `fut` for `op` unless it is already running; `on_ok` applies the result and errors toast.
@@ -227,48 +251,239 @@ fn client_for(ctx: AppCtx, route: &str) -> Option<Arc<LspRestClient>> {
 	}
 }
 
-/// Builds a client from the Settings fields; a missing field or unreadable certificate is reported here.
-fn build_client(ctx: AppCtx) -> Option<LspRestClient> {
-	let mut conn = ctx.conn;
+/// Builds a client from the Settings fields; the error says which field is missing or can't be used.
+fn build_client(ctx: AppCtx) -> Result<LspRestClient, String> {
+	let conn = ctx.conn;
 	let (url, token) = {
 		let c = conn.peek();
 		(c.server_url.trim().to_string(), c.token.trim().to_string())
 	};
 
 	#[cfg(not(target_arch = "wasm32"))]
-	let built = {
-		let cert_path = conn.peek().tls_cert_path.trim().to_string();
-		if url.is_empty() || token.is_empty() || cert_path.is_empty() {
-			ctx.error("Fill in all connection fields");
-			return None;
+	{
+		let certificate = certificate(&conn.peek())?;
+		if url.is_empty() || token.is_empty() || certificate.is_empty() {
+			return Err("Fill in all connection fields".to_string());
 		}
-		let cert_data = match std::fs::read(&cert_path) {
-			Ok(data) => data,
-			Err(e) => {
-				ctx.error(format!("Couldn't read the TLS certificate: {}", e));
-				return None;
-			},
-		};
-		LspRestClient::new(url, token, &cert_data)
-	};
+		LspRestClient::new(url, token, certificate.as_bytes())
+	}
 
 	#[cfg(target_arch = "wasm32")]
-	let built = {
+	{
 		if url.is_empty() || token.is_empty() {
-			ctx.error("Fill in the server URL and token");
-			return None;
+			return Err("Fill in the server URL and token".to_string());
 		}
 		// On WASM, the browser handles TLS - no certificate needed
 		LspRestClient::new(url, token, &[])
-	};
+	}
+}
 
-	match built {
-		Ok(client) => Some(client),
-		Err(e) => {
-			conn.write().status = ConnectionStatus::Error(e.clone());
-			ctx.error(e);
-			None
+/// The LSP's certificate as text: from the file that is named, or else from the remembered login.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn certificate(conn: &crate::state::Connection) -> Result<String, String> {
+	let path = conn.tls_cert_path.trim();
+	if path.is_empty() {
+		return Ok(conn.cert_pem.clone());
+	}
+	std::fs::read_to_string(path).map_err(|e| format!("Couldn't read the TLS certificate at {path}: {e}"))
+}
+
+/// Why there was nothing to log in with.
+enum NoLogin {
+	/// Trying again later may help.
+	Yet(String),
+	/// Only the user can help, so the keychain does not ask again and again.
+	AskUser(String),
+	/// The user has begun to type another login.
+	Typed,
+}
+
+/// Fills the fields from the login that is kept on this computer. An LSP on this computer may have new files since.
+#[cfg(not(target_arch = "wasm32"))]
+async fn read_saved_login(ctx: AppCtx) -> Result<(), NoLogin> {
+	let mut conn = ctx.conn;
+	let Some(profile) = crate::files::app_dir().and_then(|dir| crate::profile::load(&dir)) else { return Ok(()) };
+	match profile {
+		crate::profile::LspProfile::Local { config_path } => {
+			let config = crate::config::load_config(&config_path).map_err(NoLogin::Yet)?;
+			if config.token.is_empty() {
+				let path = config.token_path.display();
+				return Err(NoLogin::Yet(format!("There is no token at {path}. The LSP makes one when it starts")));
+			}
+			let mut c = conn.write();
+			c.server_url = config.server_url;
+			c.token = config.token;
+			c.tls_cert_path = config.tls_cert_path;
+			c.network = config.network;
+			c.mark_kept();
 		},
+		crate::profile::LspProfile::Remote { .. } if conn.peek().token.is_empty() => {
+			let (address, certificate) = {
+				let c = conn.peek();
+				(c.server_url.trim().to_string(), certificate(&c).unwrap_or_default())
+			};
+			let read = crate::platform::aside(move || crate::profile::saved_token(&*crate::files::key_store(), &address, &certificate)).await;
+			let token = match read.unwrap_or(Ok(None)) {
+				Ok(Some(token)) => token,
+				Ok(None) => return Err(NoLogin::AskUser("There is no saved token for this LSP. Enter it again".to_string())),
+				Err(e) => return Err(NoLogin::AskUser(format!("Your system keychain can't be opened: {e}"))),
+			};
+			if !conn.peek().is_kept() {
+				return Err(NoLogin::Typed);
+			}
+			let mut c = conn.write();
+			c.token = token;
+			c.mark_kept();
+		},
+		crate::profile::LspProfile::Remote { .. } => {},
+	}
+	Ok(())
+}
+
+/// Whether the LSP on this computer has another token than the one that was refused.
+#[cfg(not(target_arch = "wasm32"))]
+fn new_local_token(conn: &crate::state::Connection) -> bool {
+	let path = conn.config_file_path.as_ref().filter(|_| conn.is_kept());
+	let config = path.and_then(|path| crate::config::load_config(path).ok());
+	config.is_some_and(|config| !config.token.is_empty() && config.token != conn.token)
+}
+
+/// Whether a login that just worked is kept (true) or forgotten (false). None leaves what is kept as it is.
+#[cfg(not(target_arch = "wasm32"))]
+fn keeps(conn: &crate::state::Connection) -> Option<bool> {
+	(conn.remember || conn.is_kept()).then_some(conn.remember)
+}
+
+/// One change of the kept login at a time, in the order they were asked for: "Forget this LSP" has the last word.
+#[cfg(not(target_arch = "wasm32"))]
+static KEEPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Keeps a login that just worked, or forgets it when the user does not want that.
+#[cfg(not(target_arch = "wasm32"))]
+fn keep_login(ctx: AppCtx) {
+	use crate::profile::{self, LspProfile};
+
+	let Some(dir) = crate::files::app_dir() else { return };
+	let c = ctx.conn.peek().clone();
+	let Some(remember) = keeps(&c) else { return };
+	let local = c.config_file_path.as_ref().filter(|path| {
+		crate::config::load_config(path).is_ok_and(|config| {
+			config.server_url == c.server_url && config.token == c.token && config.tls_cert_path == c.tls_cert_path
+		})
+	});
+	let profile = match local {
+		Some(path) => LspProfile::Local { config_path: path.into() },
+		None => LspProfile::Remote {
+			address: c.server_url.trim().to_string(),
+			network: c.network.clone(),
+			certificate: certificate(&c).unwrap_or_default(),
+		},
+	};
+	let fields = c.login_fields();
+	spawn_forever(async move {
+		let _turn = KEEPING.lock().await;
+		let kept = crate::platform::aside(move || {
+			let keys = crate::files::key_store();
+			if remember {
+				profile::remember(&dir, &*keys, &profile, c.token.trim())
+			} else {
+				profile::forget(&dir, &*keys)
+			}
+		});
+		let done = kept.await.unwrap_or_else(|| Err("not finished".to_string()));
+		let mut conn = ctx.conn;
+		match done {
+			Ok(()) if remember => conn.write().kept_as(fields),
+			Ok(()) => conn.write().not_kept(),
+			Err(e) => ctx.error(format!("Your login works but could not be saved. You will be asked again next time ({e})")),
+		}
+	});
+}
+
+/// Disconnects and removes the login from this computer. The LSP itself keeps running.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn forget_lsp(ctx: AppCtx) {
+	drop_login(ctx);
+	spawn_forever(async move {
+		remove_login(ctx).await;
+	});
+}
+
+/// The same for someone who waits for it. False when a part of the login is still kept.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn sign_out(ctx: AppCtx) -> bool {
+	drop_login(ctx);
+	remove_login(ctx).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn drop_login(ctx: AppCtx) {
+	disconnect(ctx);
+	let mut conn = ctx.conn;
+	*conn.write() = crate::state::Connection::new();
+	// They can hold the login of the LSP's Bitcoin Core.
+	let (mut forms, mut view) = (ctx.forms, ctx.view);
+	*forms.write() = crate::state::Forms::default();
+	view.write().config_paste_text.clear();
+	// Without an LSP a wallet user is back to one side; an operator stays to enter another login.
+	let mut parts = ctx.parts;
+	let wallet = parts.peek().wallet;
+	parts.write().lsp = !wallet;
+	ctx.show(if wallet { Side::Wallet } else { Side::Lsp });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn remove_login(ctx: AppCtx) -> bool {
+	let Some(dir) = crate::files::app_dir() else { return false };
+	let _turn = KEEPING.lock().await;
+	let forgotten = crate::platform::aside(move || crate::profile::forget(&dir, &*crate::files::key_store())).await;
+	let forgotten = forgotten.unwrap_or_else(|| Err("not finished".to_string()));
+	match &forgotten {
+		Ok(()) => {
+			// A login that was still being saved has marked itself as kept.
+			let mut conn = ctx.conn;
+			conn.write().not_kept();
+			ctx.success("This LSP's login was removed from this computer")
+		},
+		Err(e) => ctx.error(format!("The login could not be removed completely: {e}")),
+	}
+	forgotten.is_ok()
+}
+
+/// Logs in with the login that is kept on this computer.
+pub fn connect_saved(ctx: AppCtx) {
+	spawn_forever(async move {
+		login(ctx, true).await;
+	});
+}
+
+/// Once a second: tries a remembered login again when its time has come.
+pub fn retry_login(ctx: AppCtx) {
+	let due = ctx.conn.peek().retry_at.is_some_and(|at| crate::format::now_secs() >= at);
+	if due && ctx.conn.peek().is_kept() && !busy(ctx, Op::Login) {
+		connect_saved(ctx);
+	}
+}
+
+/// The login did not get through. A remembered one is tried again later, unless trying again can't help.
+fn login_failed(ctx: AppCtx, reason: String, by_itself: bool) {
+	let mut conn = ctx.conn;
+	let again = {
+		let mut c = conn.write();
+		c.client = None;
+		c.status = ConnectionStatus::Error(reason.clone());
+		c.retry_at = None;
+		#[cfg(not(target_arch = "wasm32"))]
+		if c.is_kept() {
+			c.failures += 1;
+			c.retry_at = Some(crate::format::now_secs() + crate::profile::retry_wait(c.failures));
+		}
+		by_itself && c.failures > 1
+	};
+	clear_data(ctx);
+	// One message for one outage; the state stays in view.
+	if !again {
+		tell_no_login(ctx, reason);
 	}
 }
 
@@ -281,38 +496,90 @@ pub fn connect(ctx: AppCtx) {
 
 /// Builds the client and logs in; on success the session goes live and the pages load. Returns whether it connected.
 pub async fn connect_now(ctx: AppCtx) -> bool {
+	login(ctx, false).await
+}
+
+/// `by_itself` is a login that nobody clicked for: at start, or after one that got no answer.
+async fn login(ctx: AppCtx, by_itself: bool) -> bool {
 	if busy(ctx, Op::Login) {
 		return false;
 	}
-	let Some(client) = build_client(ctx) else { return false };
-	let client = Arc::new(client);
-	let mut pending = ctx.pending;
+	let mine = begin_login(ctx);
+	let mut conn = ctx.conn;
+	conn.write().check_token();
+	#[cfg(not(target_arch = "wasm32"))]
+	let read = if ctx.conn.peek().is_kept() { read_saved_login(ctx).await } else { Ok(()) };
+	#[cfg(target_arch = "wasm32")]
+	let read: Result<(), NoLogin> = Ok(());
+	if given_up(ctx, mine) {
+		return false;
+	}
+	let client = match read.and_then(|()| build_client(ctx).map_err(NoLogin::Yet)) {
+		Ok(client) => Arc::new(client),
+		Err(why) => {
+			let mut pending = ctx.pending;
+			pending.write().remove(Op::Login);
+			match why {
+				NoLogin::Yet(reason) if by_itself => login_failed(ctx, reason, true),
+				NoLogin::Yet(reason) => ctx.error(reason),
+				NoLogin::AskUser(reason) => end_session(ctx, reason),
+				NoLogin::Typed => {},
+			}
+			return false;
+		},
+	};
+	let used = conn.peek().login_fields();
+	let answer = client.login().await.map(drop);
+	finish_login(ctx, mine, client, used, answer, by_itself)
+}
+
+/// The number of a login that starts now.
+fn begin_login(ctx: AppCtx) -> u64 {
+	let (mut pending, mut seq) = (ctx.pending, ctx.login_seq);
 	pending.write().insert(Op::Login);
-	let login = client.login().await;
+	*seq.write() += 1;
+	let mine = *seq.peek();
+	mine
+}
+
+/// The session was ended while this login waited: disconnected, forgotten or replaced by another login.
+fn given_up(ctx: AppCtx, mine: u64) -> bool {
+	*ctx.login_seq.peek() != mine
+}
+
+fn finish_login(
+	ctx: AppCtx, mine: u64, client: Arc<LspRestClient>, used: [String; 3], answer: Result<(), LspRestError>, by_itself: bool,
+) -> bool {
+	if given_up(ctx, mine) {
+		if answer.is_ok() {
+			log_out(client);
+		}
+		return false;
+	}
+	let (mut conn, mut pending) = (ctx.conn, ctx.pending);
 	pending.write().remove(Op::Login);
-	if let Err(e) = login {
+	if let Err(e) = answer {
 		match explain(&e, true) {
 			Failure::SignedOut(reason) => end_session(ctx, reason),
-			Failure::Show(reason) => {
-				// Not a refusal of the token (the daemon or LDK Server is down): stay put so the page offers Retry.
-				let mut conn = ctx.conn;
-				{
-					let mut c = conn.write();
-					c.client = None;
-					c.status = ConnectionStatus::Error(reason.clone());
-				}
-				clear_data(ctx);
-				ctx.error(reason);
-			},
+			// Not a refusal of the token (the daemon or LDK Server is down): stay put so the page offers Retry.
+			Failure::Show(reason) => login_failed(ctx, reason, by_itself),
 		}
 		return false;
 	}
 	clear_data(ctx);
+	let same = conn.write().accepted(&used);
 	{
-		let mut conn = ctx.conn;
 		let mut c = conn.write();
 		c.client = Some(Arc::clone(&client));
 		c.status = ConnectionStatus::Connected;
+		c.refused = false;
+		c.failures = 0;
+		c.retry_at = None;
+	}
+	take_back_no_login(ctx);
+	if same && !by_itself {
+		#[cfg(not(target_arch = "wasm32"))]
+		keep_login(ctx);
 	}
 	ctx.success(format!("Connected as {}", client.token_name()));
 	fetch_node_info(ctx);
@@ -332,20 +599,48 @@ pub async fn connect_now(ctx: AppCtx) -> bool {
 
 /// Ends the session here and on the daemon, and forgets what it loaded.
 pub fn disconnect(ctx: AppCtx) {
-	let mut conn = ctx.conn;
+	end_quietly(ctx);
+	ctx.success("Disconnected");
+}
+
+fn end_quietly(ctx: AppCtx) {
+	let (mut conn, mut pending, mut seq) = (ctx.conn, ctx.pending, ctx.login_seq);
+	// A login under way is given up, so the next one does not wait for it.
+	*seq.write() += 1;
+	pending.write().remove(Op::Login);
 	let client = {
 		let mut c = conn.write();
 		c.status = ConnectionStatus::Disconnected;
+		c.retry_at = None;
 		c.client.take()
 	};
 	if let Some(client) = client {
-		// Frees the daemon's session slot; nothing waits on the answer.
-		spawn_forever(async move {
-			let _ = client.logout().await;
-		});
+		log_out(client);
 	}
+	take_back_no_login(ctx);
 	clear_data(ctx);
-	ctx.error("Disconnected");
+}
+
+/// Frees the daemon's session slot; nothing waits on the answer.
+fn log_out(client: Arc<LspRestClient>) {
+	spawn_forever(async move {
+		let _ = client.logout().await;
+	});
+}
+
+/// Goes on as after a start of the app, with the login that is kept and nothing of the session before.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn start_over(ctx: AppCtx) {
+	end_quietly(ctx);
+	let (login, fields, found) = crate::ui::startup();
+	let (mut conn, mut forms) = (ctx.conn, ctx.forms);
+	conn.set(login);
+	forms.set(fields);
+	if conn.peek().is_kept() {
+		connect_saved(ctx);
+	} else if found {
+		connect(ctx);
+	}
 }
 
 pub fn fetch_node_info(ctx: AppCtx) {
@@ -2049,8 +2344,12 @@ fn alias_of(response: GraphGetNodeResponse) -> Option<String> {
 pub fn refresh_visible(ctx: AppCtx) {
 	// On every page: the sidebar lists Queued splice-ins only while one is live, and the Channels list dots its channel.
 	fetch_queued_splices(ctx);
-	let nav = *ctx.nav.peek();
-	match nav.active_tab {
+	let tab = match ctx.side_peek() {
+		Side::Lsp => ctx.nav.peek().active_tab,
+		// The switch counts what the Overview would show.
+		Side::Wallet => ActiveTab::Overview,
+	};
+	match tab {
 		ActiveTab::Overview => {
 			fetch_node_info(ctx);
 			fetch_balances(ctx);
@@ -2255,16 +2554,14 @@ pub fn copy(ctx: AppCtx, text: &str) {
 	}
 }
 
-fn report_copy(ctx: AppCtx, ok: bool) {
-	if ok {
-		ctx.success("Copied to clipboard");
-	} else {
-		ctx.error("Clipboard is not available");
-	}
+/// Both sides of the app copy, so the message belongs to the one on the screen.
+fn report_copy(mut ctx: AppCtx, ok: bool) {
+	let text = if ok { "Copied to clipboard" } else { "Clipboard is not available" };
+	ctx.tell(ctx.side_peek(), text, !ok);
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
 	use super::*;
 	use sc_rest_client::ldk_server_grpc::types::Payment;
 
@@ -2471,7 +2768,7 @@ mod tests {
 	}
 
 	/// A self-signed certificate so tests can build a real client; no request is ever polled.
-	const TEST_CERT: &str = "-----BEGIN CERTIFICATE-----
+	pub const TEST_CERT: &str = "-----BEGIN CERTIFICATE-----
 MIIBgDCCASWgAwIBAgIUH8bXjc3DNbImV0bNNHlTEtA6IlIwCgYIKoZIzj0EAwIw
 FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTExODE5NDUyNVoYDzIxMjYxMDI1
 MTk0NTI1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
@@ -2532,7 +2829,7 @@ NHhGIw==
 		static SESSION: std::cell::Cell<Option<AppCtx>> = const { std::cell::Cell::new(None) };
 	}
 
-	fn test_client() -> Arc<LspRestClient> {
+	pub fn test_client() -> Arc<LspRestClient> {
 		Arc::new(LspRestClient::new("127.0.0.1:9".into(), "00".into(), TEST_CERT.as_bytes()).unwrap())
 	}
 
@@ -2547,6 +2844,312 @@ NHhGIw==
 		});
 		SESSION.with(|s| s.set(Some(ctx)));
 		rsx! {}
+	}
+
+	/// A context with a remembered login, for what the app does by itself.
+	fn remembered() -> (VirtualDom, AppCtx) {
+		let mut dom = VirtualDom::new(SessionProbe);
+		dom.rebuild_in_place();
+		let ctx = SESSION.with(|s| s.get()).unwrap();
+		dom.in_scope(ScopeId::ROOT, || {
+			let mut conn = ctx.conn;
+			conn.write().mark_kept();
+		});
+		(dom, ctx)
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn an_lsp_that_does_not_answer_is_tried_again_and_reported_once() {
+		let (dom, ctx) = remembered();
+		dom.in_scope(ScopeId::ROOT, || {
+			let now = crate::format::now_secs();
+			for (failure, wait) in [(1, 10), (2, 20), (3, 40)] {
+				let mut toasts = ctx.toasts;
+				toasts.write().clear();
+				login_failed(ctx, "connection refused".into(), true);
+				let at = ctx.conn.peek().retry_at.unwrap();
+				assert!((now + wait..=now + wait + 2).contains(&at), "try {failure} waits {wait} s");
+				assert_eq!(shown(ctx).is_some(), failure == 1, "one message for one outage");
+			}
+			assert!(!ctx.conn.peek().refused);
+			disconnect(ctx);
+			assert_eq!(ctx.conn.peek().retry_at, None, "the user wanted to be disconnected");
+		});
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn an_error_about_the_login_goes_when_the_login_works() {
+		for refused in [false, true] {
+			let (dom, ctx) = remembered();
+			dom.in_scope(ScopeId::ROOT, || {
+				if refused {
+					end_session(ctx, "token revoked or expired".into());
+				} else {
+					login_failed(ctx, "connection refused".into(), true);
+				}
+				ctx.error("Payment failed");
+				let used = ctx.conn.peek().login_fields();
+				let mine = begin_login(ctx);
+				assert!(finish_login(ctx, mine, test_client(), used, Ok(()), true));
+				let left: Vec<_> = ctx.toasts.peek().iter().map(|toast| toast.text.clone()).collect();
+				assert_eq!(left.len(), 2, "{left:?}");
+				assert!(left[0] == "Payment failed" && left[1].starts_with("Connected as"), "{left:?}");
+			});
+		}
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn a_wallet_user_who_forgets_the_lsp_starts_without_its_side() {
+		for (wallet, side) in [(true, Side::Wallet), (false, Side::Lsp)] {
+			let (dom, ctx) = remembered();
+			dom.in_scope(ScopeId::ROOT, || {
+				let mut parts = ctx.parts;
+				parts.set(crate::shell::Parts { wallet, lsp: true });
+				ctx.show(Side::Lsp);
+				drop_login(ctx);
+				assert_eq!((ctx.prefs.peek().side, ctx.side_peek()), (side, side));
+			});
+		}
+	}
+
+	#[test]
+	fn a_closed_window_opens_on_the_wallet_again() {
+		let (dom, ctx) = remembered();
+		dom.in_scope(ScopeId::ROOT, || {
+			let mut parts = ctx.parts;
+			parts.set(crate::shell::Parts { wallet: true, lsp: true });
+			ctx.show(Side::Lsp);
+			ctx.show_first();
+			assert_eq!(ctx.side_peek(), Side::Wallet);
+			assert_eq!(ctx.prefs.peek().side, Side::Lsp, "the app still knows that an LSP is run here");
+		});
+	}
+
+	#[test]
+	fn the_hidden_lsp_side_keeps_what_the_switch_counts() {
+		for (side, balances) in [(Side::Lsp, false), (Side::Wallet, true)] {
+			let (dom, ctx) = remembered();
+			dom.in_scope(ScopeId::ROOT, || {
+				let mut nav = ctx.nav;
+				nav.write().active_tab = ActiveTab::Logs;
+				ctx.show(side);
+				refresh_visible(ctx);
+				assert_eq!(ctx.pending.peek().has(Op::Balances), balances, "{side:?}");
+			});
+		}
+	}
+
+	#[test]
+	fn a_refused_token_is_not_tried_again() {
+		let (dom, ctx) = remembered();
+		dom.in_scope(ScopeId::ROOT, || {
+			end_session(ctx, "token revoked or expired".into());
+			let conn = ctx.conn.peek();
+			assert!(conn.refused);
+			assert_eq!(conn.retry_at, None);
+		});
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn a_new_token_of_the_lsp_on_this_computer_is_used_by_itself() {
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("sc-config.toml");
+		let text = "[node]\nnetwork = \"signet\"\nrest_service_address = \"127.0.0.1:3002\"\n[storage.disk]\ndir_path = \"data\"\n";
+		std::fs::write(&file, text).unwrap();
+		std::fs::create_dir_all(dir.path().join("data/signet")).unwrap();
+		std::fs::write(dir.path().join("data/signet/gui.macaroon"), "0202").unwrap();
+		for (refused, again) in [("0201", true), ("0202", false)] {
+			let (dom, ctx) = remembered();
+			dom.in_scope(ScopeId::ROOT, || {
+				let mut conn = ctx.conn;
+				conn.write().config_file_path = Some(file.display().to_string());
+				conn.write().token = refused.into();
+				conn.write().mark_kept();
+				end_session(ctx, "token revoked or expired".into());
+				assert_eq!((conn.peek().retry_at.is_some(), conn.peek().refused), (again, !again));
+				// A config of another LSP that is only loaded says nothing about this token.
+				conn.write().server_url = "203.0.113.5:3002".into();
+				end_session(ctx, "token revoked or expired".into());
+				assert!(conn.peek().refused && conn.peek().retry_at.is_none());
+			});
+		}
+	}
+
+	#[test]
+	fn a_copy_is_reported_on_the_side_that_asked() {
+		for side in [Side::Wallet, Side::Lsp] {
+			let (dom, ctx) = remembered();
+			dom.in_scope(ScopeId::ROOT, || {
+				ctx.show(side);
+				for ok in [true, false] {
+					report_copy(ctx, ok);
+					let toast = ctx.toasts.peek().last().cloned().unwrap();
+					assert_eq!((toast.side, toast.is_error), (side, !ok));
+				}
+			});
+		}
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn a_login_never_sends_the_token_of_another_lsp() {
+		let (mut dom, ctx) = remembered();
+		dom.in_scope(ScopeId::ROOT, || {
+			let mut conn = ctx.conn;
+			conn.write().cert_pem = TEST_CERT.into();
+			conn.write().type_token("0201".into());
+			conn.write().own_token();
+			conn.write().server_url = "127.0.0.1:9".into();
+			connect(ctx);
+		});
+		dom.process_events();
+		assert_eq!(ctx.conn.peek().token, "");
+		assert_eq!(shown(ctx), Some(("Fill in all connection fields".into(), true)), "nothing was sent");
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn a_forgotten_lsp_leaves_nothing_in_the_forms() {
+		let (dom, ctx) = remembered();
+		dom.in_scope(ScopeId::ROOT, || {
+			let (mut conn, mut forms, mut view) = (ctx.conn, ctx.forms, ctx.view);
+			let node = crate::config::ChainSourceConfig::Bitcoind { rpc_address: "127.0.0.1:8332".into(), rpc_user: "ops".into(), rpc_password: "hunter2".into() };
+			forms.write().chain_source = crate::state::ChainSourceForm::from_config(&node);
+			forms.write().onchain_send.address = "bc1q".into();
+			conn.write().chain_source = node;
+			view.write().config_paste_text = "rpc_password".into();
+			forget_lsp(ctx);
+			let form = forms.peek().chain_source.clone();
+			assert_eq!((form.btc_rpc_address, form.btc_rpc_user, form.btc_rpc_password), Default::default());
+			assert_eq!(forms.peek().onchain_send.address, "");
+			assert!(matches!(conn.peek().chain_source, crate::config::ChainSourceConfig::None));
+			assert_eq!((conn.peek().token.as_str(), view.peek().config_paste_text.as_str()), ("", ""));
+		});
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn a_login_under_way_ends_with_its_lsp() {
+		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+		let _inside = runtime.enter();
+		let (mut dom, ctx) = remembered();
+		dom.in_scope(ScopeId::ROOT, || {
+			let mut conn = ctx.conn;
+			conn.write().cert_pem = TEST_CERT.into();
+			conn.write().type_token("0201".into());
+			conn.write().server_url = "127.0.0.1:9".into();
+			connect(ctx);
+		});
+		dom.process_events();
+		assert!(busy(ctx, Op::Login));
+		dom.in_scope(ScopeId::ROOT, || disconnect(ctx));
+		assert!(!busy(ctx, Op::Login), "another login can start at once");
+		// Its answer comes after that: nobody listens on this port.
+		for _ in 0..20 {
+			let _ = runtime.block_on(tokio::time::timeout(std::time::Duration::from_millis(50), dom.wait_for_work()));
+			dom.process_events();
+		}
+		assert!(ctx.conn.peek().status == ConnectionStatus::Disconnected, "the answer of a login that was given up");
+		assert_eq!(shown(ctx), Some(("Disconnected".into(), false)), "the user asked for it");
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn a_login_that_works_too_late_signs_nobody_in() {
+		let (dom, ctx) = remembered();
+		dom.in_scope(ScopeId::ROOT, || {
+			let used = ctx.conn.peek().login_fields();
+			let late = begin_login(ctx);
+			forget_lsp(ctx);
+			assert!(!finish_login(ctx, late, test_client(), used.clone(), Ok(()), false));
+			let conn = ctx.conn.peek().clone();
+			assert!(conn.status == ConnectionStatus::Disconnected && conn.client.is_none() && conn.token.is_empty());
+			// The next one is not disturbed by it, and is the one that counts.
+			let next = begin_login(ctx);
+			assert!(!finish_login(ctx, late, test_client(), used.clone(), Ok(()), false));
+			assert!(busy(ctx, Op::Login));
+			assert!(finish_login(ctx, next, test_client(), used, Ok(()), true));
+			assert!(!busy(ctx, Op::Login) && ctx.conn.peek().status == ConnectionStatus::Connected);
+		});
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn a_login_that_is_still_being_saved_can_be_forgotten() {
+		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+		let _inside = runtime.enter();
+		let folder = crate::files::app_dir().unwrap();
+		std::fs::create_dir_all(&folder).unwrap();
+		let (mut dom, ctx) = remembered();
+		dom.in_scope(ScopeId::ROOT, || {
+			assert!(ctx.conn.peek().remember);
+			keep_login(ctx);
+			forget_lsp(ctx);
+		});
+		for _ in 0..200 {
+			if shown(ctx).is_some_and(|(text, _)| text.contains("was removed")) {
+				break;
+			}
+			let _ = runtime.block_on(tokio::time::timeout(std::time::Duration::from_millis(50), dom.wait_for_work()));
+			dom.process_events();
+		}
+		assert_eq!(shown(ctx), Some(("This LSP's login was removed from this computer".into(), false)));
+		assert_eq!(crate::profile::load(&folder), None);
+		assert!(!ctx.conn.peek().saved && ctx.conn.peek().kept.is_none());
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn only_the_remembered_login_is_tried_again() {
+		let (dom, ctx) = remembered();
+		dom.in_scope(ScopeId::ROOT, || {
+			let mut conn = ctx.conn;
+			// Another LSP, typed and tried by hand.
+			conn.write().server_url = "203.0.113.5:3002".into();
+			login_failed(ctx, "connection refused".into(), false);
+			assert_eq!(conn.peek().retry_at, None);
+			// The user starts typing while the remembered one waits for its next try.
+			conn.write().server_url = crate::state::Connection::new().server_url;
+			login_failed(ctx, "connection refused".into(), true);
+			assert!(conn.peek().retry_at.is_some());
+			conn.write().retry_at = Some(0);
+			conn.write().token = "0".into();
+			retry_login(ctx);
+			assert!(!busy(ctx, Op::Login));
+			assert_eq!(conn.peek().token, "0");
+		});
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn a_login_that_worked_is_kept_forgotten_or_left_alone() {
+		let conn = |kept: bool, other: bool, remember: bool| {
+			use crate::state::Connection;
+			let mut conn = Connection::new();
+			if kept {
+				conn.mark_kept();
+			}
+			if other {
+				conn.server_url = "203.0.113.5:3002".into();
+			}
+			conn.remember = remember;
+			conn
+		};
+		for (kept, other, remember, then) in [
+			(false, false, true, Some(true)),
+			(false, false, false, None),
+			(true, false, true, Some(true)),
+			(true, false, false, Some(false)),
+			(true, true, true, Some(true)),
+			// Another LSP for this once does not cost the remembered one.
+			(true, true, false, None),
+		] {
+			assert_eq!(keeps(&conn(kept, other, remember)), then, "{kept} {other} {remember}");
+		}
 	}
 
 	/// How the session moves on while a request is in flight.
@@ -2584,7 +3187,7 @@ NHhGIw==
 	}
 
 	fn shown(ctx: AppCtx) -> Option<(String, bool)> {
-		ctx.status.peek().as_ref().map(|s| (s.text.clone(), s.is_error))
+		ctx.toasts.peek().last().map(|s| (s.text.clone(), s.is_error))
 	}
 
 	/// The login that took over is untouched by the old session's reply.

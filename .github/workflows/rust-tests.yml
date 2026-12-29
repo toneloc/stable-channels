@@ -8,6 +8,8 @@ on:
       - "src/**"
       - "server/**"
       - "mobile/**"
+      - "tests/**"
+      - "wallet-engine/**"
       - ".github/workflows/rust-tests.yml"
   push:
     branches: [main]
@@ -17,6 +19,8 @@ on:
       - "src/**"
       - "server/**"
       - "mobile/**"
+      - "tests/**"
+      - "wallet-engine/**"
       - ".github/workflows/rust-tests.yml"
 
 permissions:
@@ -52,10 +56,35 @@ jobs:
           rustup target add wasm32-unknown-unknown
 
       - name: Run Rust tests
-        run: cargo test -p stable-channels -p stable-channels-lsp -p sc-protos -p sc-rest-client -p lsp-server-gui -p sc-force-close --locked
+        run: cargo test -p stable-channels -p stable-channels-lsp -p sc-protos -p sc-rest-client -p lsp-server-gui -p sc-force-close -p wallet-engine --locked
 
       - name: Build Rust packages
-        run: cargo build -p stable-channels -p stable-channels-lsp -p sc-protos -p sc-rest-client -p lsp-server-gui -p sc-force-close --locked
+        run: cargo build -p stable-channels -p stable-channels-lsp -p sc-protos -p sc-rest-client -p lsp-server-gui -p sc-force-close -p wallet-engine --locked
 
       - name: Check the GUI web build
         run: cargo check -p lsp-server-gui --locked --target wasm32-unknown-unknown --no-default-features --features web
+
+  # The app has code of its own for each system.
+  app:
+    name: Desktop App (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS, os: macos-15 }
+          - { name: Windows, os: windows-2022 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check the app
+        run: cargo check -p lsp-server-gui --locked

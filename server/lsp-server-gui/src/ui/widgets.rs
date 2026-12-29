@@ -110,6 +110,7 @@ pub fn Icon(name: &'static str, #[props(default = 18)] size: u32) -> Element {
 			path { d: "M7 17 17 7" }
 			path { d: "M7 7h10v10" }
 		},
+		"arrow-down-right" => rsx! { path { d: "M7 7l10 10" } path { d: "M17 7v10H7" } },
 		"arrow-down-left" => rsx! {
 			path { d: "M17 7 7 17" }
 			path { d: "M17 17H7V7" }
@@ -162,6 +163,10 @@ pub fn Icon(name: &'static str, #[props(default = 18)] size: u32) -> Element {
 			path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
 			path { d: "m17 8-5-5-5 5" }
 			path { d: "M12 3v12" }
+		},
+		"lock" => rsx! {
+			rect { x: "4", y: "11", width: "16", height: "10", rx: "2" }
+			path { d: "M8 11V7a4 4 0 0 1 8 0v4" }
 		},
 		"key" => rsx! {
 			circle { cx: "7.5", cy: "15.5", r: "5.5" }
@@ -657,11 +662,11 @@ pub fn TextArea(
 #[component]
 pub fn Check(
 	checked: bool, onchange: EventHandler<bool>, label: String, #[props(default = false)] danger: bool,
-	help: Option<String>,
+	help: Option<String>, #[props(default = false)] disabled: bool,
 ) -> Element {
 	rsx! {
 		label { class: if danger { "check danger" } else { "check" },
-			input { r#type: "checkbox", checked, onchange: move |e| onchange.call(e.checked()) }
+			input { r#type: "checkbox", checked, disabled, onchange: move |e| onchange.call(e.checked()) }
 			span { "{label}" }
 			if let Some(help) = help {
 				InfoTip { text: help }

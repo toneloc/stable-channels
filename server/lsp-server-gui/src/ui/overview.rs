@@ -10,7 +10,7 @@ use sc_rest_client::ldk_server_grpc::endpoints::{GET_BALANCES_PATH, LIST_CHANNEL
 use sc_rest_client::sc_protos::revenue::GET_REVENUE_PATH;
 use sc_rest_client::sc_protos::stable::{LIST_CHANNEL_LEDGER_EVENTS_PATH, LIST_STABLE_CHANNELS_PATH};
 
-use crate::state::{permission_for, ActiveTab, AppCtx, Drawer, Op, RevenueWindow};
+use crate::state::{permission_for, ActiveTab, AppCtx, Data, Drawer, Op, RevenueWindow};
 use crate::ui::open_drawer;
 use crate::ui::revenue::{bounded, spent_untracked, totals};
 use crate::ui::widgets::{no_access_text, Bubble, Card, Empty, Gate, Icon, NoAccess, Pill, RefreshBtn, Spinner, Stat};
@@ -24,6 +24,56 @@ const HELP_PROGRESS: &str = "Channels opening, splicing or closing, funds unlock
 const HELP_ACTIVITY: &str = "One line per trade, stability payment or channel step. Successful syncs and reconnects are only in Channel history.";
 const SHORT_LIST: usize = 15;
 const LONG_LIST: usize = 60;
+
+fn dashboard_ctx<'a>(data: &'a Data, feed: Option<&'a [FeedEntry]>, now: u64) -> dashboard::Ctx<'a> {
+	dashboard::Ctx {
+		now,
+		best_height: data.node_info.as_ref().and_then(|n| n.current_best_block.as_ref()).map(|b| b.height),
+		channels: data.channels.as_ref(),
+		balances: data.balances.as_ref(),
+		stable: data.stable_channels.as_ref(),
+		feed,
+		feed_has_more: data.activity_cursor.is_some(),
+		aliases: &data.aliases,
+	}
+}
+
+fn room_to_grow(data: &Data) -> Option<dashboard::Room> {
+	Some(dashboard::room_to_grow(data.balances.as_ref()?, data.channels.as_ref()?))
+}
+
+/// What "Needs attention" lists, the most urgent first.
+fn attention_items(
+	data: &Data, dctx: &dashboard::Ctx, price: Option<f64>, room: Option<&dashboard::Room>, fmt: &dyn Fn(u64) -> String,
+) -> Vec<Attention> {
+	let snapshot = health::Snapshot {
+		now: dctx.now,
+		price,
+		node_info: data.node_info.as_ref(),
+		channels: data.channels.as_ref(),
+		stable: data.stable_channels.as_ref(),
+		peers: data.peers.as_ref(),
+		payments: data.payments.as_ref(),
+		aliases: &data.aliases,
+	};
+	let mut items = health::attention(&snapshot, &fmt);
+	items.extend(dashboard::feed_attention(dctx, room, &fmt));
+	items.sort_by_key(|item| item.severity);
+	items
+}
+
+/// How many things need attention at the LSP and whether one is urgent. Nothing while the app is not connected.
+pub fn attention_count(ctx: AppCtx) -> (usize, bool) {
+	if !ctx.is_connected() {
+		return (0, false);
+	}
+	let data = ctx.data.read();
+	let feed = data.activity.as_ref().map(|a| dashboard::feed(&a.events));
+	// Follows new data, not the clock that ticks every second.
+	let dctx = dashboard_ctx(&data, feed.as_deref(), *ctx.now.peek());
+	let items = attention_items(&data, &dctx, ctx.price_value(), room_to_grow(&data).as_ref(), &|sats| ctx.fmt_sats(sats));
+	(items.len(), items.iter().any(|item| item.severity == Severity::Danger))
+}
 
 #[component]
 pub fn Overview() -> Element {
@@ -40,42 +90,15 @@ pub fn Overview() -> Element {
 	let fmt = |sats: u64| ctx.fmt_sats(sats);
 	let data = ctx.data.read();
 	let feed_entries = feed_memo.read();
-	let best_height = data.node_info.as_ref().and_then(|n| n.current_best_block.as_ref()).map(|b| b.height);
-	let dctx = dashboard::Ctx {
-		now,
-		best_height,
-		channels: data.channels.as_ref(),
-		balances: data.balances.as_ref(),
-		stable: data.stable_channels.as_ref(),
-		feed: feed_entries.as_deref(),
-		feed_has_more: data.activity_cursor.is_some(),
-		aliases: &data.aliases,
-	};
+	let dctx = dashboard_ctx(&data, feed_entries.as_deref(), now);
 	let users = data.stable_channels.as_ref().map(|s| dashboard::stable_users(s, data.peers.as_ref(), now));
 	let peg = data.stable_channels.as_ref().map(|s| dashboard::stabilized(s, price));
 	let week = data.revenue_week.as_ref().map(|r| (totals(&r.lines), spent_untracked(&r.untracked), r.partial));
 	let week_sub_error = data.revenue_week_error.as_ref().map(|_| {
 		if data.revenue_week_unsupported { "Revenue needs a newer LSP" } else { "Revenue unavailable right now" }
 	});
-	let room = match (data.balances.as_ref(), data.channels.as_ref()) {
-		(Some(b), Some(c)) => Some(dashboard::room_to_grow(b, c)),
-		_ => None,
-	};
-	let mut items = health::attention(
-		&health::Snapshot {
-			now,
-			price,
-			node_info: data.node_info.as_ref(),
-			channels: data.channels.as_ref(),
-			stable: data.stable_channels.as_ref(),
-			peers: data.peers.as_ref(),
-			payments: data.payments.as_ref(),
-			aliases: &data.aliases,
-		},
-		&fmt,
-	);
-	items.extend(dashboard::feed_attention(&dctx, room.as_ref(), &fmt));
-	items.sort_by_key(|item| item.severity);
+	let room = room_to_grow(&data);
+	let items = attention_items(&data, &dctx, price, room.as_ref(), &fmt);
 	let progress = dashboard::in_progress(&dctx, &fmt);
 	let window_ms = if extended { dashboard::WEEK_MS } else { dashboard::DAY_MS };
 	let recent: Option<Vec<FeedEntry>> = feed_entries.as_ref().map(|f| {

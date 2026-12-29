@@ -444,7 +444,6 @@ pub fn RevokeTokenDialog() -> Element {
 
 #[cfg(test)]
 mod tests {
-	use dioxus::prelude::*;
 	use sc_rest_client::sc_protos::access::{ListTokensResponse, TokenInfo};
 
 	use super::*;

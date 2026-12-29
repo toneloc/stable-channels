@@ -3,21 +3,21 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>LSP Server GUI</string>
+	<string>Stable Channels</string>
 	<key>CFBundleDisplayName</key>
-	<string>LSP Server GUI</string>
+	<string>Stable Channels</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.stablechannels.lsp-server-gui</string>
+	<string>com.stablechannels.mac</string>
 	<key>CFBundleExecutable</key>
-	<string>lsp-server-gui</string>
+	<string>stable-channels</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon.icns</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>@VERSION@</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>@VERSION@</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>LSMinimumSystemVersion</key>

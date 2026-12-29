@@ -165,7 +165,13 @@ pub fn random_storage_path() -> PathBuf {
 
 pub fn random_port() -> u16 {
     let mut rng = rand::rng();
-    rng.random_range(5000..32768)
+    loop {
+        let port = rng.random_range(5000..32768);
+        // Something else may already listen there.
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 pub fn random_listening_addresses() -> Vec<SocketAddress> {
