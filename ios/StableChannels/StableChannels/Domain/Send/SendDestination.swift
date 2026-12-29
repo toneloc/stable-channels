@@ -3,6 +3,7 @@ import LDKNode
 
 /// Represents a validated send destination target.
 enum SendDestination: Equatable, Sendable {
+    /// The amount for review can come from BIP21 even when the invoice itself is amountless.
     case bolt11(invoice: Bolt11Invoice, raw: String, amountMsat: UInt64?)
     case bolt12(offer: Offer, raw: String)
     case onchain(address: String, amountSats: UInt64?)

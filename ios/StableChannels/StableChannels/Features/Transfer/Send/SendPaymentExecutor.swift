@@ -79,20 +79,23 @@ struct SendPaymentExecutor {
                 userInfo: [NSLocalizedDescriptionKey: InvoicePayability.expired.userMessage ?? ""]
             )
         }
-        let actualMsat: UInt64
+        // BIP21 can supply a reviewed amount without changing the signed invoice.
+        let actualMsat = if let msat, msat > 0 {
+            msat
+        } else {
+            effectiveSats * 1_000
+        }
+        let fixedMsat = invoice.amountMilliSatoshis() ?? 0
+        guard actualMsat > 0, fixedMsat == 0 || fixedMsat == actualMsat else { throw NSError(
+            domain: "Send",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Invalid amount"]
+        ) }
+        try appState.ensureNoUnsettledSurplus(amountMsat: actualMsat)
         let paymentId: PaymentId
-        if let msat, msat > 0 {
-            actualMsat = msat
-            try appState.ensureNoUnsettledSurplus(amountMsat: actualMsat)
+        if fixedMsat > 0 {
             paymentId = try appState.nodeService.sendPayment(invoice: invoice)
         } else {
-            actualMsat = effectiveSats * 1000
-            guard actualMsat > 0 else { throw NSError(
-                domain: "Send",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Invalid amount"]
-            ) }
-            try appState.ensureNoUnsettledSurplus(amountMsat: actualMsat)
             paymentId = try appState.nodeService.sendPaymentUsingAmount(invoice: invoice, amountMsat: actualMsat)
         }
         recordPayment(id: "\(paymentId)", type: "lightning", msat: actualMsat, price: price, appState: appState)
