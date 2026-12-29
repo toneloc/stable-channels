@@ -3851,11 +3851,13 @@ impl StableChannelManager {
 
     /// Settle the books for an inbound stability payment (user above par paid the LSP).
     ///
-    /// The user's side of the channel just dropped by the payment amount, so their
-    /// stable value is back at par — reset `backing_sats` to equilibrium
-    /// (expected_usd at the current price), exactly mirroring the reset done after
-    /// the LSP *sends* a stability payment. `native_sats` is the remainder, so the
-    /// user's non-stable sats are untouched by the settlement.
+    /// The user's side of the channel just dropped by the payment amount, so reduce
+    /// `backing_sats` by the sats actually paid, clamped to the live balance. The
+    /// received amount is authoritative, so backing follows the wallet across small
+    /// price differences rather than re-anchoring to the LSP's own equilibrium; an
+    /// overpayment drives backing below par and the below-par flow tops the user back
+    /// up on the next tick. `native_sats` is the remainder, so the user's non-stable
+    /// sats are untouched except for rounding.
     ///
     /// The event carries no channel id, so the channel is attributed by amount:
     /// the tracked channel whose live user-side balance dropped by the payment
@@ -3925,6 +3927,35 @@ impl StableChannelManager {
         let (idx, live, their_sats) = matches[0];
         let channel_id = live.channel_id.clone();
         let peer_channels = peer_channel_count(&channels, &live.counterparty_node_id);
+        if !btc_price.is_finite()
+            || !self.stable_channels[idx].expected_usd.0.is_finite()
+            || self.stable_channels[idx].expected_usd.0 < 0.0
+        {
+            stable_channels::audit::audit_event(
+                "STABILITY_RECEIVE_UNATTRIBUTED",
+                serde_json::json!({
+                    "payment_id": payment_id,
+                    "amount_msat": amount_msat,
+                    "reason": "invalid_allocation_inputs",
+                }),
+            );
+            return;
+        }
+        let equilibrium_f = self.stable_channels[idx].expected_usd.0
+            / btc_price
+            * stable_channels::constants::SATS_IN_BTC as f64;
+        if !equilibrium_f.is_finite() || equilibrium_f >= u64::MAX as f64 {
+            stable_channels::audit::audit_event(
+                "STABILITY_RECEIVE_UNATTRIBUTED",
+                serde_json::json!({
+                    "payment_id": payment_id,
+                    "amount_msat": amount_msat,
+                    "reason": "invalid_allocation_inputs",
+                }),
+            );
+            return;
+        }
+        let equilibrium = equilibrium_f.floor() as u64;
         let sc = &mut self.stable_channels[idx];
         let uid = sc.user_channel_id;
 
@@ -3935,27 +3966,26 @@ impl StableChannelManager {
         // received — never blindly to equilibrium. The stability marker is unsigned and
         // carries no proof of the amount owed, so a token 1-sat payment must settle only
         // 1 sat of drift, not erase the entire above-par surplus and reclassify it as the
-        // user's own native BTC. Floor at equilibrium so a (rounding) overpayment cannot
-        // drive backing below the peg; clamp to the live balance only for the drop this payment explains.
-        let Some(settled_backing) = stable_channels::stable::backing_after_user_to_lsp_stability(
-            sc.backing_sats,
-            sc.expected_usd.0,
-            btc_price,
-            amount_sats,
-            their_sats,
-        ) else {
-            stable_channels::audit::audit_event(
-                "STABILITY_RECEIVE_UNATTRIBUTED",
-                serde_json::json!({
-                    "payment_id": payment_id,
-                    "amount_msat": amount_msat,
-                    "reason": "invalid_allocation_inputs",
-                }),
-            );
-            return;
+        // user's own native BTC. Treat the received amount as authoritative with no
+        // equilibrium floor, so backing follows the wallet across small price differences
+        // (an overpayment drives backing below par and the below-par flow tops it back up).
+        // Clamp to the live balance only for the drop this payment explains: a lower live
+        // balance is another spend or an HTLC in flight, which stays in backing for its own event.
+        let backing_before = sc.backing_sats;
+        let after_own_amount = backing_before.saturating_sub(amount_sats);
+        let settled = if backing_before > equilibrium {
+            after_own_amount
+        } else {
+            backing_before
         };
+        let ceiling = if after_own_amount > their_sats.saturating_add(1) {
+            after_own_amount
+        } else {
+            their_sats
+        };
+        let settled_backing = settled.min(ceiling);
         // Paid sats that backing does not give up are taken off a pending top-up, where they come from when it arrived without being booked yet.
-        let unabsorbed_sats = amount_sats.saturating_sub(sc.backing_sats.saturating_sub(settled_backing));
+        let unabsorbed_sats = amount_sats.saturating_sub(backing_before.saturating_sub(settled_backing));
         sc.backing_sats = settled_backing;
         sc.native_sats = their_sats.saturating_sub(sc.backing_sats);
         stable_channels::stable::recompute_native(sc);
@@ -10879,7 +10909,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn only_the_part_of_a_pay_back_that_backing_did_not_give_up_comes_off_the_top_up() {
-        // At $125k the books are 10,000 sats above par even without the unbooked top-up, so they give up 10,000 of the wallet's 12,000.
+        // At $125k the books are 10,000 sats above par even without the unbooked top-up.
+        // The signed path floors at equilibrium ($125k -> 40,000 backing), so it gives up
+        // 10,000 of the wallet's 12,000 and takes 2,000 off the top-up. The unsigned
+        // reconcile path has no equilibrium floor: it gives up the full 12,000 paid,
+        // leaving 38,000 backing and taking nothing off the top-up.
         for signed in [true, false] {
             let (mut mgr, ldk, push) = top_up_in_flight().await;
             set_receiver_sats(&ldk, 62_500);
@@ -10893,8 +10927,9 @@ pub(crate) mod tests {
                     &ldk as &dyn LdkServerCalls, 125_000.0,
                 ).await;
             }
-            assert_channel_books(&mgr, 50.0, 40_000);
-            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, 2_000, "signed={signed}");
+            let (backing_after, offset_sats) = if signed { (40_000, 2_000) } else { (38_000, 0) };
+            assert_channel_books(&mgr, 50.0, backing_after);
+            assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().readable[0].offset_sats, offset_sats, "signed={signed}");
 
             // The top-up is then booked for the 10,500 sats of it still in the channel.
             node_reports(&ldk, "fake-payment-id", PaymentStatus::Succeeded);
@@ -17265,6 +17300,51 @@ pub(crate) mod tests {
         assert_eq!(sc.backing_sats, 9_999, "a 1-sat payment settles only 1 sat of drift");
         assert_ne!(sc.backing_sats, 9_090, "backing must NOT collapse to equilibrium for a token payment");
         assert_eq!(sc.native_sats, 40_000, "the surplus is not reclassified as free native BTC");
+    }
+
+    #[tokio::test]
+    async fn divergent_price_stability_payment_follows_the_paid_amount() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mgr = make_manager();
+        // Peg target $10 at $100k: equilibrium backing = 10,000 sats; user side 50,000.
+        let fake0 = FakeLdkServer::new(vec![make_channel(
+            CHANNEL_ID_HEX, USER_CHANNEL_ID_HEX, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
+        )]);
+        mgr.edit_stable_channel(CHANNEL_ID_HEX, Some(10.0), None, &fake0 as &dyn LdkServerCalls, 100_000.0).await;
+        let push = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::push::PushService::new(&crate::config::PushConfig::default(), mgr.data_dir()),
+        ));
+        mgr.run_tick(&fake0 as &dyn LdkServerCalls, &push, 100_000.0).await;
+        assert_eq!(mgr.stable_channels[0].backing_sats, 10_000);
+        assert_eq!(mgr.stable_channels[0].stable_receiver_btc.sats, 50_000);
+
+        // Wallet at $110k pays 909 sats and re-anchors its backing to its equilibrium (~9,090).
+        // LSP at $109,500 would have equilibrium 9,132, but must follow the paid amount
+        // (10,000 - 909 = 9,091) so the two books stay within a sat.
+        let wallet_backing = (10.0 / 110_000.0 * 100_000_000.0) as u64;
+        let fake = FakeLdkServer::new(vec![make_channel(
+            CHANNEL_ID_HEX, USER_CHANNEL_ID_HEX, COUNTERPARTY_HEX, 100_000, 50_909_000, true,
+        )]);
+        mgr.handle_payment_received(
+            vec![stability_marker()],
+            Some("divergent-price-pay".to_string()),
+            Some(909_000),
+            &fake as &dyn LdkServerCalls,
+            109_500.0,
+        )
+        .await;
+
+        let sc = &mgr.stable_channels[0];
+        assert_eq!(sc.backing_sats, 9_091, "LSP backing follows the paid amount, not its own equilibrium");
+        assert_ne!(sc.backing_sats, 9_132, "backing must not re-anchor to the LSP's price");
+        assert!(
+            sc.backing_sats.abs_diff(wallet_backing) <= 1,
+            "LSP backing {} must track the wallet's {} within 1 sat",
+            sc.backing_sats,
+            wallet_backing,
+        );
+        assert_eq!(sc.native_sats, 40_000, "native sats absorb only the rounding difference");
+        assert!(sc.backing_sats <= sc.stable_receiver_btc.sats, "backing may never exceed live balance");
     }
 
     #[tokio::test]
