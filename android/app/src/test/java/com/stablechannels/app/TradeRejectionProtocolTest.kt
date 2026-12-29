@@ -2,6 +2,7 @@ package com.stablechannels.app
 
 import com.stablechannels.app.services.TradeControlMessage
 import com.stablechannels.app.services.TradeProtocol
+import com.stablechannels.app.util.signedEnvelope
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -51,13 +52,7 @@ class TradeRejectionProtocolTest {
         }
 
     private fun envelope(payload: JSONObject) =
-        JSONObject()
-            .apply {
-                put("payload", payload.toString())
-                put("signature", "signature")
-            }
-            .toString()
-            .toByteArray()
+        signedEnvelope(payload.toString(), "signature").toByteArray()
 
     @Test
     fun everyCurrentServerRejectionParsesAndHasDistinctLocalCopy() {
@@ -86,6 +81,9 @@ class TradeRejectionProtocolTest {
                 payload().put("decided_at", -1),
                 payload().put("decided_at", 1.5),
                 payload().put("trade_id", "AB".repeat(32)),
+                payload().put("trade_payment_id", "AB".repeat(32)),
+                payload().put("request_hash", "AB".repeat(32)),
+                payload().put("channel_id", "AB".repeat(32)),
                 payload().apply { remove("request_hash") },
             )
         for (payload in invalid) {

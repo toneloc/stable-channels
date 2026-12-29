@@ -6,6 +6,7 @@ import com.stablechannels.app.models.USD
 import com.stablechannels.app.services.BuyAmountPolicy
 import com.stablechannels.app.services.TradeControlMessage
 import com.stablechannels.app.services.TradeProtocol
+import com.stablechannels.app.util.signedEnvelope
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -208,14 +209,7 @@ class TradeProtocolTest {
                     put("request_hash", identifier)
                 }
                 .toString()
-        val envelope =
-            JSONObject()
-                .apply {
-                    put("payload", payload)
-                    put("signature", "valid")
-                }
-                .toString()
-                .toByteArray()
+        val envelope = signedEnvelope(payload, "valid").toByteArray()
         val parsed =
             TradeProtocol.parseSignedControl(envelope, "peer") { bytes, signature, peer ->
                 bytes.contentEquals(payload.toByteArray()) && signature == "valid" && peer == "peer"
@@ -224,37 +218,22 @@ class TradeProtocolTest {
         assertNotNull((parsed as TradeControlMessage.Sync).correlation)
 
         val partial = JSONObject(payload).apply { remove("request_hash") }.toString()
-        val partialEnvelope =
-            JSONObject()
-                .apply {
-                    put("payload", partial)
-                    put("signature", "valid")
-                }
-                .toString()
-                .toByteArray()
+        val partialEnvelope = signedEnvelope(partial, "valid").toByteArray()
         assertNull(TradeProtocol.parseSignedControl(partialEnvelope, "peer") { _, _, _ -> true })
         assertNull(TradeProtocol.parseSignedControl(envelope, "peer") { _, _, _ -> false })
 
         val fractionalVersion = JSONObject(payload).apply { put("sync_version", 1.5) }.toString()
-        val fractionalEnvelope =
-            JSONObject()
-                .apply {
-                    put("payload", fractionalVersion)
-                    put("signature", "valid")
-                }
-                .toString()
-                .toByteArray()
+        val fractionalEnvelope = signedEnvelope(fractionalVersion, "valid").toByteArray()
         assertNull(TradeProtocol.parseSignedControl(fractionalEnvelope, "peer") { _, _, _ -> true })
 
         val booleanExpected = JSONObject(payload).apply { put("expected_usd", true) }.toString()
-        val booleanEnvelope =
-            JSONObject()
-                .apply {
-                    put("payload", booleanExpected)
-                    put("signature", "valid")
-                }
-                .toString()
-                .toByteArray()
+        val booleanEnvelope = signedEnvelope(booleanExpected, "valid").toByteArray()
         assertNull(TradeProtocol.parseSignedControl(booleanEnvelope, "peer") { _, _, _ -> true })
+
+        for (id in listOf("trade_id", "trade_payment_id", "request_hash")) {
+            val malformed = JSONObject(payload).put(id, "AB".repeat(32)).toString()
+            val bytes = signedEnvelope(malformed, "valid").toByteArray()
+            assertNull(id, TradeProtocol.parseSignedControl(bytes, "peer") { _, _, _ -> true })
+        }
     }
 }

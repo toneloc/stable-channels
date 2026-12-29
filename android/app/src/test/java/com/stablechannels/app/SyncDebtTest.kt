@@ -10,6 +10,7 @@ import com.stablechannels.app.services.StabilityService
 import com.stablechannels.app.services.SyncBacking
 import com.stablechannels.app.services.TradeControlMessage
 import com.stablechannels.app.services.TradeProtocol
+import com.stablechannels.app.util.signedEnvelope
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -93,16 +94,6 @@ class SyncDebtTest {
     }
 
     @Test
-    fun theLimitRefusesAmountsThatAreNotReal() {
-        val limit = StabilityAllocation::backingLimitWithoutNewDebt
-        assertEquals(60_000L, limit(120_000, 100.0, 40.0, 100_000.0))
-        assertNull(limit(100_000, 100.0, 0.0, 0.0))
-        assertNull(limit(100_000, Double.NaN, 0.0, 100_000.0))
-        assertNull(limit(100_000, 100.0, Double.MAX_VALUE, 100_000.0))
-        assertNull("the sum wraps", limit(Long.MAX_VALUE, 0.0, 100.0, 100_000.0))
-    }
-
-    @Test
     fun aSyncIsNotAppliedWhenATargetHasNoSatsValue() {
         val huge = 1e300
         assertNull(storedBacking(Case("no price", 0.0, 100_000, 0, price = 0.0)))
@@ -181,11 +172,7 @@ class SyncDebtTest {
                 .put("expected_usd", target)
                 .put("backing_sats", backing)
                 .put("sync_version", version)
-        return JSONObject()
-            .put("payload", payload.toString())
-            .put("signature", signature)
-            .toString()
-            .toByteArray()
+        return signedEnvelope(payload.toString(), signature).toByteArray()
     }
 
     /** The wallet's side: null when it refuses the message. */

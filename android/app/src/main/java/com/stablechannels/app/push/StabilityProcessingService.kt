@@ -1254,6 +1254,11 @@ class StabilityProcessingService : Service() {
             Log.w(TAG, "Could not fetch BTC price")
             return
         }
+        settleAtPrice(node, dbPath, price)
+    }
+
+    /** Pays the LSP what the stored books owe it at [price], if anything. */
+    private fun settleAtPrice(node: Node, dbPath: String, price: Double) {
         // The LSP's books first: a sync the app kept for a trusted price would otherwise wait for
         // the app's next stability check. A send whose deduction still waits for those books holds
         // the payment: the LSP priced it itself, so paying now would pay the gap. Unreadable counts
