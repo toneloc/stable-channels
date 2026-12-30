@@ -77,6 +77,22 @@ final class SendFlowModelTests: XCTestCase {
         XCTAssertEqual(model.amountInputText, "0.00100000")
     }
 
+    func testPercentagePresetsWithoutPriceInSatsAndBTC() {
+        let model = SendFlowModel()
+
+        model.amountUnit = .sats
+        model.applyPercentage(25, totalBalanceSats: 100_000, btcPrice: 0)
+        XCTAssertEqual(model.amountInputText, "25000")
+        model.applyPercentage(50, totalBalanceSats: 100_000, btcPrice: 0)
+        XCTAssertEqual(model.amountInputText, "50000")
+
+        model.amountUnit = .btc
+        model.applyPercentage(25, totalBalanceSats: 100_000, btcPrice: 0)
+        XCTAssertEqual(model.amountInputText, "0.00025000")
+        model.applyPercentage(50, totalBalanceSats: 100_000, btcPrice: 0)
+        XCTAssertEqual(model.amountInputText, "0.00050000")
+    }
+
     func testNormalizeAmountInput() {
         let model = SendFlowModel()
 
