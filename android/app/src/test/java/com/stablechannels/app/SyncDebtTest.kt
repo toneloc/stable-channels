@@ -10,6 +10,7 @@ import com.stablechannels.app.services.DatabaseService
 import com.stablechannels.app.services.StabilityService
 import com.stablechannels.app.services.SyncBacking
 import com.stablechannels.app.services.TradeControl
+import com.stablechannels.app.services.TradeControlApplyStatus
 import com.stablechannels.app.services.TradeControlMessage
 import com.stablechannels.app.util.signedEnvelope
 import org.json.JSONObject
@@ -96,13 +97,37 @@ class SyncDebtTest {
 
     @Test
     fun aSyncIsNotAppliedWhenATargetHasNoSatsValue() {
-        val huge = 1e300
         assertNull(storedBacking(Case("no price", 0.0, 100_000, 0, price = 0.0)))
-        assertNull(storedBacking(Case("the old target", 40.0, 40_000, 0, target = huge)))
-        assertNull(storedBacking(Case("the new target", huge, 100_000, 0)))
+        assertNull(storedBacking(Case("the old target", 40.0, 40_000, 0, target = HUGE)))
+        assertNull(storedBacking(Case("the new target", HUGE, 100_000, 0)))
         // A channel holding every sat a Long can count still has no room for this target.
         val everySatInUsd = Long.MAX_VALUE.toDouble() / 100_000_000
         assertNull(TradeBacking.tradeBackingAfterDelta(Long.MAX_VALUE, 0, 0.0, everySatInUsd, 1.0))
+    }
+
+    /** Without this the wallet would refuse the LSP's reset forever. */
+    @Test
+    fun aResetAppliesEvenWhenTheOldTargetHasNoSatsValue() {
+        check(
+            Case("the LSP books nothing", 0.0, 0, 0, target = HUGE),
+            Case("a send waits", 0.0, 0, 0, target = HUGE, waitingSend = true),
+            Case("the wallet holds no backing", 0.0, 100_000, 0, target = HUGE, backing = 0),
+            Case("the channel is empty", 0.0, 100_000, 0, target = HUGE, receiver = 0),
+        )
+        // Some backing would stay, and nobody can tell how much of it was already owed.
+        assertNull(storedBacking(Case("backing stays", 0.0, 1, 0, target = HUGE)))
+    }
+
+    @Test
+    fun theAppStoresAResetOfATargetWithNoSatsValue() {
+        val books = DatabaseService(ApplicationProvider.getApplicationContext<Context>())
+        books.saveChannel(CHANNEL, "7", HUGE, 100_000, null, 200_000, 100_000.0)
+        val result = books.applyUncorrelatedSyncIfNewer(receive(signedSync(0.0, 0))!!, 100_000.0)
+        val row = books.loadChannel("7")!!
+        books.close()
+        assertEquals(TradeControlApplyStatus.APPLIED, result.status)
+        assertEquals(0.0, row.expectedUSD, 0.0)
+        assertEquals(0L, row.backingSats)
     }
 
     @Test
@@ -187,6 +212,8 @@ class SyncDebtTest {
 
     private companion object {
         val CHANNEL = "ab".repeat(32)
+        /** Dollars no Long can hold in sats. */
+        const val HUGE = 1e300
         const val LSP = "lsp-node-key"
         const val SIGNATURE = "signed-by-the-lsp"
     }

@@ -14,7 +14,6 @@ import org.lightningdevkit.ldknode.ChannelDetails
 
 object StabilityService {
 
-    /** Below this the position counts as zero-target; a zero target with no backing is closed. */
     enum class StabilityAction(val value: String) {
         STABLE("STABLE"),
         HIGH_RISK_NO_ACTION("HIGH_RISK_NO_ACTION"),

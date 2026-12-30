@@ -24,6 +24,10 @@ object SyncBacking {
         // the next stability payment would pay or claim the gap. In both, the figure may lower the
         // backing but never leave the user owing more than before the sync.
         if (newExpectedUsd == 0.0 || (answersWaitingSend && sync.backingSats > 0L)) {
+            val booked = minOf(currentBackingSats, sync.backingSats, receiverSats)
+            // Nothing stays, so there is no limit to work out. A reset must apply even when the old
+            // target has no sats value.
+            if (newExpectedUsd == 0.0 && booked == 0L) return 0L
             val limit =
                 StabilityAllocation.backingLimitWithoutNewDebt(
                     currentBackingSats,
@@ -31,7 +35,7 @@ object SyncBacking {
                     newExpectedUsd,
                     price,
                 ) ?: return null
-            val backing = minOf(minOf(currentBackingSats, sync.backingSats, receiverSats), limit)
+            val backing = minOf(booked, limit)
             return backing.takeIf { newExpectedUsd == 0.0 || it > 0L }
         }
         // Other corrections keep the wallet's own backing.
