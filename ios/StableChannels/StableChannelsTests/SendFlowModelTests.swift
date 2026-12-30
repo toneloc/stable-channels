@@ -1257,6 +1257,35 @@ final class SendFlowModelTests: XCTestCase {
         }
     }
 
+    func testExecuteSend_BIP21SuppliesAmountToAmountlessInvoice() async throws {
+        let (appState, db) = try makeAppStateWithDatabase()
+        appState.lightningBalanceSats = 2_000
+        let model = SendFlowModel(expectedNetwork: .regtest)
+        // Signed amountless regtest invoice with a 100-year expiry.
+        let raw = "lnbcrt1pj48ugqdq02djkuepqw3jhxaqpp579kstmrt9yjg6trp4kc7jf3l0rj00wkwrw24q99z69u89nlyqexssp5qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs9qrsgqxq8zals8sqcqpjppym3cu3xk63zqkyadq0uqmtjf9x58lx4m40c9vs0zalrjss3lz9cqla7wdsr00x89g2fprdc0av4gmg5pekyd7yv0ct2j83lsp0hlqqrduzqk"
+        let invoice = try Bolt11Invoice.fromStr(invoiceStr: raw)
+        XCTAssertNil(invoice.amountMilliSatoshis())
+        model.inputText = "bitcoin:bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080?amount=0.00001000&lightning=\(raw)"
+        XCTAssertEqual(model.destination, .bolt11(invoice: invoice, raw: raw, amountMsat: 1_000_000))
+
+        var paid: [(Bolt11Invoice, UInt64)] = []
+        appState.concreteNodeService.sendPaymentUsingAmountOverride = { invoice, amountMsat in
+            paid.append((invoice, amountMsat))
+            try self.seedPayment(db, id: "bip21", status: "completed")
+            return "bip21"
+        }
+
+        await model.proceedFromRecipient(appState: appState)
+        XCTAssertEqual(model.step, .confirm)
+        await model.executeSend(appState: appState)
+
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(paid.count, 1)
+        XCTAssertEqual(paid.first?.0, invoice)
+        XCTAssertEqual(paid.first?.1, 1_000_000)
+        XCTAssertEqual(model.step, .success)
+    }
+
     func testProceedFromRecipient_rejectsExpiredInvoice() async {
         let model = SendFlowModel()
         model.inputText = Self.expiredRegtestInvoice

@@ -143,6 +143,15 @@ final class PaymentDestinationClassifierTests: XCTestCase {
         XCTAssertEqual(amountMsat, 100_000_000)
     }
 
+    func testClassifyBIP21PreservesFixedInvoiceAmountOverURIAmount() {
+        let raw = LNURLServiceTests.valid50kInvoice
+        let uri = "bitcoin:?amount=0.00001000&lightning=\(raw)"
+        guard case .valid(.bolt11(_, _, let amountMsat)) = PaymentDestinationClassifier.classify(uri) else {
+            return XCTFail("Expected the Lightning invoice")
+        }
+        XCTAssertEqual(amountMsat, 50_000)
+    }
+
     func testClassifyBIP21WithInvalidLightningFallbackFallsBackToOnchain() {
         let bip21 = "bitcoin:bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq?amount=0.001&lightning=invalid_invoice"
         let result = PaymentDestinationClassifier.classify(bip21)
@@ -323,6 +332,7 @@ final class PaymentDestinationClassifierTests: XCTestCase {
             XCTFail("Expected valid bolt11 from BIP21 with no on-chain address")
             return
         }
+        XCTAssertTrue(dest.requiresManualAmount, "Neither the URI nor the invoice supplies an amount")
     }
 
     func testClassifyBIP21SubSatoshiAndOverCapAmountDrop() {
