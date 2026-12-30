@@ -25,6 +25,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.stablechannels.app.AppState
+import com.stablechannels.app.domain.send.SendAmountCalculator
 import com.stablechannels.app.services.ChannelOpenMessages
 import com.stablechannels.app.services.WalletErrorMessages
 import com.stablechannels.app.ui.components.DoneToolbarButton
@@ -55,8 +56,13 @@ internal const val RECEIVE_PRICE_OUT_OF_DATE =
  * Sats for a USD invoice, or null without a trusted price. An amount too large to send to the node
  * in msat is also null, since `sats * 1000` would wrap to a different amount.
  */
-internal fun receiveInvoiceSats(usd: Double, accountingPrice: Double): Long? =
-    accountingSatsFromUSD(usd, accountingPrice)?.takeIf { it <= Long.MAX_VALUE / 1000 }
+internal fun receiveInvoiceSats(usd: String, accountingPrice: Double): Long? {
+    // Keep the typed decimal exact until the final floor to whole sats.
+    val amount = SendAmountCalculator.parseDecimal(usd) ?: return null
+    return SendAmountCalculator.satsFromUsd(amount, accountingPrice)?.takeIf {
+        it <= Long.MAX_VALUE / 1000
+    }
+}
 
 internal const val RECEIVE_WAITING_FOR_LSP_FUNDING =
     "You can’t receive over Lightning yet. Your receiving limit can increase when you send a payment or your provider adds funds."
@@ -132,7 +138,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
     val channelNotReady = notReadyMessage != null
 
     val enteredUSD = amountUSD.toDoubleOrNull() ?: 0.0
-    val enteredSats = receiveInvoiceSats(enteredUSD, trustedPrice) ?: 0L
+    val enteredSats = receiveInvoiceSats(amountUSD, trustedPrice) ?: 0L
     // What the LSP's side of the channel can pay in; null when the first payment opens a channel.
     val receiveLimitSats = lightningReceiveLimitSats(appState.nodeService.channels)
     val lspSideEmpty = receiveLimitSats == 0L
@@ -407,7 +413,7 @@ fun ReceiveScreen(appState: AppState, onDismiss: () -> Unit) {
                     // screen can go stale while the sheet is open.
                     val sats =
                         receiveInvoiceSats(
-                            enteredUSD,
+                            amountUSD,
                             appState.priceService.currentAccountingPrice(),
                         )
                     if (sats == null) {

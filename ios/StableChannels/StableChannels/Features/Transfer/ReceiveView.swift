@@ -21,18 +21,14 @@ struct ReceiveView: View {
 
     // Read at each use, so the tap re-checks that the price is still fresh.
     private var enteredSats: UInt64 {
-        Self.invoiceSats(usd: enteredUSDValue, prices: appState.priceService)
+        Self.invoiceSats(usd: amountUSD, prices: appState.priceService)
     }
 
     /// A USD invoice is priced only with a fresh, trusted price, as Send and Trade do. The display
     /// price can be an old one kept after failed refreshes. Returns 0 when there is no such price.
-    static func invoiceSats(usd: Double, prices: PriceService) -> UInt64 {
-        let accountingPrice = prices.accountingPrice
-        guard accountingPrice > 0, usd > 0 else { return 0 }
-        let sats = BitcoinUnits.sats(usd: usd, price: accountingPrice)
-        // A huge amount would trap in UInt64() or in the msat conversion.
-        guard sats.isFinite, sats < Double(UInt64.max / 1000) else { return 0 }
-        return UInt64(sats)
+    static func invoiceSats(usd: String, prices: PriceService) -> UInt64 {
+        let sats = SendAmountCalculator.computeEffectiveSats(text: usd, unit: .usd, btcPrice: prices.accountingPrice)
+        return sats <= UInt64.max / 1000 ? sats : 0
     }
 
     /// Why Generate Invoice is off, or nil when a fresh price is available.
