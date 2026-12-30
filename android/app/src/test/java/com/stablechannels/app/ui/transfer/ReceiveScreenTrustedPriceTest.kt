@@ -113,6 +113,25 @@ class ReceiveScreenTrustedPriceTest {
     }
 
     @Test
+    fun exactDollarAmountReachesTheNodeWithoutLosingASat() {
+        priceRefreshed()
+        compose.setContent { MaterialTheme { ReceiveScreen(state) {} } }
+        compose.onNode(hasSetTextAction()).performTextInput("30.00")
+
+        compose.onNodeWithText("Generate Invoice").assertIsEnabled().performClick()
+        verify(node, timeout(2_000)).receivePayment(30_000_000L, "Stable Channels")
+    }
+
+    @Test
+    fun onlyFractionalSatsAreDropped() {
+        assertEquals(60_000L, receiveInvoiceSats("60.00", 100_000.0))
+        assertEquals(570L, receiveInvoiceSats("0.57", 100_000.0))
+        assertEquals(390_625L, receiveInvoiceSats("234.52", 60_037.12))
+        // $1 at $60,000/BTC is 1,666.666… sats.
+        assertEquals(1_666L, receiveInvoiceSats("1", 60_000.0))
+    }
+
+    @Test
     fun whileAChannelIsOpeningNoFirstPaymentInvoiceIsOffered() {
         // A payment to one would have the LSP open a second channel (#283).
         `when`(node.channels).thenReturn(emptyList())
@@ -176,8 +195,8 @@ class ReceiveScreenTrustedPriceTest {
 
         compose.onNodeWithText("Generate Invoice").assertIsNotEnabled().performClick()
         verify(node, after(500).never()).receivePayment(anyLong(), anyString())
-        assertNull(receiveInvoiceSats(18_446_744_073_710.0, 100_000.0))
-        assertEquals(100_000L, receiveInvoiceSats(100.0, 100_000.0))
+        assertNull(receiveInvoiceSats("18446744073710", 100_000.0))
+        assertEquals(100_000L, receiveInvoiceSats("100", 100_000.0))
     }
 
     @Test

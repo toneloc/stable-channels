@@ -122,8 +122,8 @@ enum SendAmountCalculator {
     /// Sats represented by a USD amount at `btcPrice`, floored to a whole sat.
     static func sats(fromUSD usd: Decimal, btcPrice: Double) -> UInt64? {
         guard btcPrice.isFinite, btcPrice > 0 else { return nil }
-        let price = Decimal(btcPrice)
-        guard price > 0 else { return nil }
+        // Decimal(Double) can turn 60037.12 into 60037.12000000001024 and lose a sat.
+        guard let price = Decimal(string: String(btcPrice), locale: posixLocale), price > 0 else { return nil }
         return satsValue(roundedDown(usd / price * satsPerBTC, scale: 0))
     }
 

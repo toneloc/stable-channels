@@ -363,7 +363,7 @@ final class ReceiveInvoicePricingTests: XCTestCase {
     func testDisplayPriceAloneCannotPriceAUSDInvoice() {
         let prices = displayOnlyPrices()
         XCTAssertEqual(prices.currentPrice, 100_000)
-        XCTAssertEqual(ReceiveView.invoiceSats(usd: 100, prices: prices), 0)
+        XCTAssertEqual(ReceiveView.invoiceSats(usd: "100", prices: prices), 0)
     }
 
     func testNoteSaysWhyAndAsksToReconnectWhenOffline() {
@@ -381,15 +381,29 @@ final class ReceiveInvoicePricingTests: XCTestCase {
     func testFreshPricePricesTheInvoiceWithNoNote() {
         let prices = freshPrices()
         // $100 at $100,000/BTC is 100,000 sats.
-        XCTAssertEqual(ReceiveView.invoiceSats(usd: 100, prices: prices), 100_000)
+        XCTAssertEqual(ReceiveView.invoiceSats(usd: "100", prices: prices), 100_000)
         XCTAssertNil(ReceiveView.priceNote(prices: prices, isOnline: true))
+    }
+
+    func testOnlyFractionalSatsAreDropped() {
+        let prices = freshPrices()
+        XCTAssertEqual(ReceiveView.invoiceSats(usd: "30.00", prices: prices), 30_000)
+        XCTAssertEqual(ReceiveView.invoiceSats(usd: "60.00", prices: prices), 60_000)
+        XCTAssertEqual(ReceiveView.invoiceSats(usd: "0.57", prices: prices), 570)
+
+        prices.setPriceForTesting(60_037.12)
+        XCTAssertEqual(ReceiveView.invoiceSats(usd: "234.52", prices: prices), 390_625)
+
+        // $1 at $60,000/BTC is 1,666.666… sats.
+        prices.setPriceForTesting(60_000)
+        XCTAssertEqual(ReceiveView.invoiceSats(usd: "1", prices: prices), 1_666)
     }
 
     func testHugeAmountGivesNoInvoiceInsteadOfTrapping() {
         let prices = freshPrices()
-        XCTAssertEqual(ReceiveView.invoiceSats(usd: 1e17, prices: prices), 0)
-        XCTAssertEqual(ReceiveView.invoiceSats(usd: .infinity, prices: prices), 0)
+        XCTAssertEqual(ReceiveView.invoiceSats(usd: "100000000000000000", prices: prices), 0)
+        XCTAssertEqual(ReceiveView.invoiceSats(usd: "inf", prices: prices), 0)
         // Fits in UInt64 sats, but not once multiplied by 1000 for msat.
-        XCTAssertEqual(ReceiveView.invoiceSats(usd: 1.85e13, prices: prices), 0)
+        XCTAssertEqual(ReceiveView.invoiceSats(usd: "18500000000000", prices: prices), 0)
     }
 }
