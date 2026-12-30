@@ -897,7 +897,7 @@ class SpliceEventRecoveryTest {
             assertEquals(txid, payment(rowId).txid)
             assertFalse(state.isSpliceInFlight)
             assertNull(read(state, "pendingSplice"))
-            assertEquals("Move confirmed", state.statusMessage.value)
+            assertEquals("Move confirmed", state.homeStatus.value.message)
             assertEquals(9.0, db.loadChannel("7")!!.expectedUSD, 0.0)
         } finally {
             runBlocking { job?.cancelAndJoin() }

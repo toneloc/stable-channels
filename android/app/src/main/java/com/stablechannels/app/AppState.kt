@@ -65,6 +65,9 @@ enum class Phase {
     ERROR,
 }
 
+// Publish the text and its tap target together, even when two receipts show the same amount.
+data class HomeStatus(val message: String = "", val receiptRowId: Long? = null)
+
 private class RetryableSyncException(message: String) : Exception(message)
 
 class AppState(private val context: Context) : ViewModel() {
@@ -662,8 +665,8 @@ class AppState(private val context: Context) : ViewModel() {
     private val _stableChannel = MutableStateFlow(StableChannel.defaultWithLsp(context))
     val stableChannel: StateFlow<StableChannel> = _stableChannel
 
-    private val _statusMessage = MutableStateFlow("")
-    val statusMessage: StateFlow<String> = _statusMessage
+    private val _homeStatus = MutableStateFlow(HomeStatus())
+    val homeStatus = _homeStatus.asStateFlow()
 
     // Sync/retry status text set while the node is starting/reconnecting. These are only
     // transient progress indicators, not user-facing payment results, so once the underlying
@@ -678,7 +681,7 @@ class AppState(private val context: Context) : ViewModel() {
         )
 
     private fun clearSyncStatusMessage() {
-        _statusMessage.update { current -> if (current in syncStatusMessages) "" else current }
+        clearStatusIf { it in syncStatusMessages }
     }
 
     private val _paymentOutcomes = MutableStateFlow<Map<String, PaymentOutcome>>(emptyMap())
@@ -1874,7 +1877,7 @@ class AppState(private val context: Context) : ViewModel() {
         if (isRetryableNodeStartFailure(e) || NetworkReachabilityEvaluator.isNetworkError(e)) {
             _phase.value = Phase.SYNCING
             _errorMessage.value = ""
-            _statusMessage.value = "Network unstable. Retrying wallet sync..."
+            setStatus("Network unstable. Retrying wallet sync...")
             scheduleNodeStartRetry()
             return
         }
@@ -2426,18 +2429,17 @@ class AppState(private val context: Context) : ViewModel() {
                         recorded.tradeOutcome?.let { outcome ->
                             _pendingTradePayments.update { it - pid!! }
                             _tradeOutcomes.update { it + (pid!! to outcome) }
-                            if (outcome.sendFailed) _statusMessage.value = outcome.message
+                            if (outcome.sendFailed) setStatus(outcome.message)
                         }
                     recorded?.isStability == true -> {
                         // A booked debit may have been put back.
                         synchronized(booksLock) { publishBooksFromDB() }
-                        _statusMessage.value =
-                            "Stability payment failed. The wallet will retry when ready."
+                        setStatus("Stability payment failed. The wallet will retry when ready.")
                     }
                     else -> {
                         val message =
                             "Payment failed: ${WalletErrorMessages.paymentFailure(event.reason)}"
-                        _statusMessage.value = message
+                        setStatus(message)
                         if (pid != null)
                             _paymentOutcomes.update { it + (pid to PaymentOutcome(false, message)) }
                     }
@@ -2768,9 +2770,9 @@ class AppState(private val context: Context) : ViewModel() {
                 ),
             )
         }
-        if (persistence.isNewPayment) {
+        persistence.insertedRowId?.let { rowId ->
             val usdVal = (amountMsat.toDouble() / 1000.0 / Constants.SATS_IN_BTC) * price
-            _statusMessage.value = "Payment received: ${usdVal.usdFormatted()}"
+            _homeStatus.value = HomeStatus("Payment received: ${usdVal.usdFormatted()}", rowId)
             triggerPaymentFlash()
         }
     }
@@ -3050,7 +3052,7 @@ class AppState(private val context: Context) : ViewModel() {
                 }
                 if (message is TradeControlMessage.Rejected) {
                     syncRetryTracker.clear(paymentHash)
-                    _statusMessage.value = TradeProtocol.rejectionMessage(message.reasonCode)
+                    setStatus(TradeProtocol.rejectionMessage(message.reasonCode))
                     // Shown now, so the next launch must not repeat it.
                     markTradeFailureSeen(message.correlation.tradePaymentId)
                     AuditService.log(
@@ -3095,7 +3097,7 @@ class AppState(private val context: Context) : ViewModel() {
                 )
                 if (result.paymentId != null) {
                     val verb = if (result.action == "buy") "Buy" else "Sell"
-                    _statusMessage.value = "$verb confirmed"
+                    setStatus("$verb confirmed")
                     triggerPaymentFlash()
                 }
                 return true
@@ -3104,7 +3106,15 @@ class AppState(private val context: Context) : ViewModel() {
     }
 
     fun setStatus(message: String) {
-        _statusMessage.value = message
+        _homeStatus.value = HomeStatus(message)
+    }
+
+    private fun clearStatusIf(matches: (String) -> Boolean) {
+        _homeStatus.update { if (matches(it.message)) HomeStatus() else it }
+    }
+
+    fun dismissStatus(status: HomeStatus) {
+        _homeStatus.compareAndSet(status, HomeStatus())
     }
 
     fun addPendingTradePayment(paymentId: String, payment: PendingTradePayment): Boolean {
@@ -3205,7 +3215,7 @@ class AppState(private val context: Context) : ViewModel() {
                             false
                         }
                 ) {
-                    _statusMessage.value = "Payment confirmed; awaiting signed trade result"
+                    setStatus("Payment confirmed; awaiting signed trade result")
                     AuditService.log("TRADE_FEE_ID_UNRESOLVED", mapOf("payment_id" to paymentId))
                     return
                 }
@@ -3216,7 +3226,7 @@ class AppState(private val context: Context) : ViewModel() {
                         currentPending + (paymentId to pending.copy(status = "fee_paid"))
                 }
                 val verb = if (pending?.action == "buy") "Buy" else "Sell"
-                _statusMessage.value = "$verb fee paid; awaiting signed result"
+                setStatus("$verb fee paid; awaiting signed result")
                 AuditService.log(
                     "TRADE_FEE_PAID",
                     mapOf(
@@ -3395,7 +3405,7 @@ class AppState(private val context: Context) : ViewModel() {
         val successMsg =
             if (displayVal != null) "Payment sent: $displayVal$feeSuffix"
             else "Payment sent$feeSuffix"
-        _statusMessage.value = successMsg
+        setStatus(successMsg)
         if (paymentId != null)
             _paymentOutcomes.update { it + (paymentId to PaymentOutcome(true, successMsg)) }
     }
@@ -3444,7 +3454,7 @@ class AppState(private val context: Context) : ViewModel() {
                     databaseService?.updatePaymentStatus(paymentId, "completed", feePaidMsat ?: 0)
                 }
                 saveChannelToDB(preserveBacking = true)
-                _statusMessage.value = "Payment confirmed; syncing stability payment"
+                setStatus("Payment confirmed; syncing stability payment")
                 return true
             }
 
@@ -3456,11 +3466,11 @@ class AppState(private val context: Context) : ViewModel() {
                     databaseService?.updatePaymentStatus(paymentId!!, "completed", feePaidMsat ?: 0)
                     refreshBalances()
                     updateStableBalances()
-                    _statusMessage.value = "Payment confirmed"
+                    setStatus("Payment confirmed")
                 } else {
                     FCMService.flagPendingPayment(context)
                     saveChannelToDB(preserveBacking = true)
-                    _statusMessage.value = "Payment confirmed; syncing stability payment"
+                    setStatus("Payment confirmed; syncing stability payment")
                 }
                 return true
             }
@@ -3470,7 +3480,7 @@ class AppState(private val context: Context) : ViewModel() {
                     databaseService?.updatePaymentStatus(paymentId, "completed", feePaidMsat ?: 0)
                 }
                 saveChannelToDB(preserveBacking = true)
-                _statusMessage.value = "Payment confirmed; syncing stability payment"
+                setStatus("Payment confirmed; syncing stability payment")
                 return true
             }
         }
@@ -3484,7 +3494,7 @@ class AppState(private val context: Context) : ViewModel() {
         refreshBalances()
         updateStableBalances()
         saveChannelToDB(preserveBacking = true)
-        _statusMessage.value = "Payment confirmed"
+        setStatus("Payment confirmed")
         return true
     }
 
@@ -3594,7 +3604,7 @@ class AppState(private val context: Context) : ViewModel() {
         spliceGeneration.incrementAndGet()
         isSweeping = true
         pendingSplice = PendingSplice("out", amountSats, address, paymentRowId)
-        _statusMessage.value = "Move pending..."
+        setStatus("Move pending...")
     }
 
     fun cancelPendingSpliceStart() {
@@ -3603,7 +3613,7 @@ class AppState(private val context: Context) : ViewModel() {
             isSweeping = false
             pendingSplice = null
             databaseService?.discardPendingSpliceStart(paymentRowId)
-            _statusMessage.value = ""
+            setStatus("")
         }
     }
 
@@ -3722,7 +3732,7 @@ class AppState(private val context: Context) : ViewModel() {
                 row.id,
             )
         spliceTxid = txid
-        _statusMessage.value = "Move pending confirmation"
+        setStatus("Move pending confirmation")
         startSpliceConfirmationMonitor(txid)
         // No channel is left: the splice's channel closed, maybe while the app was not running.
         if (nodeService.isRunning && nodeService.channels.isEmpty()) {
@@ -4003,7 +4013,7 @@ class AppState(private val context: Context) : ViewModel() {
             if (spliceTxid == txid) spliceTxid = null
             monitoredSpliceTxid = null
             spliceConfirmationJob = null
-            _statusMessage.value = "Move confirmed"
+            setStatus("Move confirmed")
             // Unlike "Move pending confirmation" (which the user can dismiss by tapping, or
             // which naturally gets replaced by a later status), "Move confirmed" is terminal —
             // nothing else ever overwrites or clears it, so without this it would sit in the
@@ -4011,9 +4021,7 @@ class AppState(private val context: Context) : ViewModel() {
             // event hasn't already replaced it with a newer message in the meantime.
             viewModelScope.launch {
                 delay(4_000)
-                if (_statusMessage.value == "Move confirmed") {
-                    _statusMessage.value = ""
-                }
+                clearStatusIf { it == "Move confirmed" }
             }
         } else {
             AuditService.log("SPLICE_CONFIRM_STALE_GENERATION", mapOf("txid" to txid))
@@ -4178,7 +4186,7 @@ class AppState(private val context: Context) : ViewModel() {
         // Keep isChannelClosing = true until lightning balance actually drains to 0
         // to avoid double-counting with on-chain. refreshBalances() clears it when ready.
         refreshBalances()
-        _statusMessage.value = if (isChannelClosing) "Channel closing…" else "Channel closed"
+        setStatus(if (isChannelClosing) "Channel closing…" else "Channel closed")
 
         // A splice can't complete once its channel has closed.
         databaseService?.getPendingSpliceTxid(userChannelId, channelId)?.let { txid ->
@@ -4236,8 +4244,9 @@ class AppState(private val context: Context) : ViewModel() {
                 } catch (_: Exception) {
                     _pendingTradePayments.value
                 }
-            _statusMessage.value =
+            setStatus(
                 "Trade result delayed; waiting for the provider's decision. Do not place the order again."
+            )
             AuditService.log(
                 "TRADE_RESULT_UNCERTAIN",
                 mapOf(
@@ -4520,9 +4529,7 @@ class AppState(private val context: Context) : ViewModel() {
     }
 
     private fun clearOnchainDepositStatusIfNeeded() {
-        if (_statusMessage.value.startsWith("Onchain deposit detected", ignoreCase = true)) {
-            _statusMessage.value = ""
-        }
+        clearStatusIf { it.startsWith("Onchain deposit detected", ignoreCase = true) }
     }
 
     private fun reconcilePendingOutgoingStabilityPayment(): Boolean {
@@ -5101,7 +5108,7 @@ class AppState(private val context: Context) : ViewModel() {
                 open
             }
         // An earlier attempt's result no longer describes the wallet.
-        if (_statusMessage.value in ChannelOpenMessages.FAILURES) _statusMessage.value = ""
+        clearStatusIf { it in ChannelOpenMessages.FAILURES }
         val userChannelId =
             try {
                 // The wallet learns of its own spends only when it syncs, and the open is built
@@ -5231,7 +5238,7 @@ class AppState(private val context: Context) : ViewModel() {
             setPendingChannelOpen(null)
         }
         AuditService.log("CHANNEL_OPEN_READY", mapOf("user_channel_id" to channel.userChannelId))
-        _statusMessage.value = ChannelOpenMessages.READY
+        setStatus(ChannelOpenMessages.READY)
     }
 
     /**
@@ -5288,13 +5295,14 @@ class AppState(private val context: Context) : ViewModel() {
         }
         // A throw here would have the event delivered again, with no saved open left to match.
         refreshAfterChannelOpenStep()
-        _statusMessage.value =
+        setStatus(
             when {
                 cancelledFunding != null -> ChannelOpenMessages.CANCELLED
                 reason is ClosureReason.CounterpartyForceClosed -> ChannelOpenMessages.REFUSED
                 reason is ClosureReason.DisconnectedPeer -> ChannelOpenMessages.UNREACHABLE
                 else -> ChannelOpenMessages.NOT_CREATED
             }
+        )
         return true
     }
 
@@ -5551,7 +5559,7 @@ class AppState(private val context: Context) : ViewModel() {
                     cancelled.second,
                     "refresh",
                 )
-                _statusMessage.value = ChannelOpenMessages.CANCELLED
+                setStatus(ChannelOpenMessages.CANCELLED)
                 return
             }
             AuditService.log(
@@ -5559,7 +5567,7 @@ class AppState(private val context: Context) : ViewModel() {
                 mapOf("funded" to (open.fundingTxid != null), "reason" to "not_listed"),
             )
             if (open.fundingTxid == null) {
-                _statusMessage.value = ChannelOpenMessages.NOT_CREATED
+                setStatus(ChannelOpenMessages.NOT_CREATED)
             }
             return
         }
@@ -5604,7 +5612,7 @@ class AppState(private val context: Context) : ViewModel() {
                             "CHANNEL_OPEN_FUNDING_UNSEEN",
                             mapOf("funding_txid" to fundingTxid),
                         )
-                        _statusMessage.value = ChannelOpenMessages.FUNDING_UNSEEN
+                        setStatus(ChannelOpenMessages.FUNDING_UNSEEN)
                     }
             }
             open = _pendingChannelOpen.value ?: return
@@ -5645,25 +5653,26 @@ class AppState(private val context: Context) : ViewModel() {
     fun sweepToChannel() {
         releaseStaleSpliceLock()
         if (isSweeping) {
-            _statusMessage.value = "Sweep already in progress"
+            setStatus("Sweep already in progress")
             return
         }
 
         val channel =
             nodeService.channels.find { isMoveTarget(it.isChannelReady, it.confirmations) }
                 ?: run {
-                    _statusMessage.value =
+                    setStatus(
                         if (nodeService.channels.any { it.isChannelReady }) {
                             "Move is available once the channel confirms"
                         } else {
                             "No ready channel"
                         }
+                    )
                     return
                 }
 
         val spendable = nodeService.spendableOnchainSats()
         if (spendable <= 0) {
-            _statusMessage.value = "Insufficient onchain balance"
+            setStatus("Insufficient onchain balance")
             return
         }
         val sweepAmount = spendable
@@ -5671,7 +5680,7 @@ class AppState(private val context: Context) : ViewModel() {
         val db =
             databaseService
                 ?: run {
-                    _statusMessage.value = "Payment history is unavailable — move not started"
+                    setStatus("Payment history is unavailable — move not started")
                     return
                 }
         val price = priceService.currentAccountingPrice()
@@ -5692,7 +5701,7 @@ class AppState(private val context: Context) : ViewModel() {
                 btcPrice = price.takeIf { it > 0 },
             )
         if (paymentRowId <= 0) {
-            _statusMessage.value = "Could not save pending move — move not started"
+            setStatus("Could not save pending move — move not started")
             return
         }
         spliceGeneration.incrementAndGet()
@@ -5702,7 +5711,7 @@ class AppState(private val context: Context) : ViewModel() {
         try {
             nodeService.spliceInWithAll(channel.userChannelId, channel.counterpartyNodeId)
             sweepOnchainStart = spendable
-            _statusMessage.value = "Moving all onchain funds to channel..."
+            setStatus("Moving all onchain funds to channel...")
             AuditService.log(
                 "SWEEP_TO_CHANNEL",
                 mapOf(
@@ -5712,7 +5721,7 @@ class AppState(private val context: Context) : ViewModel() {
             )
         } catch (e: Exception) {
             cancelPendingSpliceStart()
-            _statusMessage.value = "Sweep failed: ${e.message}"
+            setStatus("Sweep failed: ${e.message}")
             AuditService.log("SWEEP_FAILED", mapOf("error" to (e.message ?: "")))
             return
         }
@@ -6482,11 +6491,11 @@ class AppState(private val context: Context) : ViewModel() {
             !TradeFailureNotice.shouldShow(
                 failure.paymentId,
                 lastShown,
-                _statusMessage.value.isNotEmpty(),
+                _homeStatus.value.message.isNotEmpty(),
             )
         )
             return
-        _statusMessage.value = failure.outcome.message
+        setStatus(failure.outcome.message)
         markTradeFailureSeen(failure.paymentId)
         AuditService.log(
             "TRADE_FAILURE_RESURFACED",
@@ -6792,7 +6801,7 @@ class AppState(private val context: Context) : ViewModel() {
                 "AppState",
                 "Background service still owns LDK after 30s (owner=$owner); skipping node start",
             )
-            _statusMessage.value = "Finishing background sync..."
+            setStatus("Finishing background sync...")
             FCMService.flagPendingPayment(context)
             return false
         }
@@ -6817,7 +6826,7 @@ class AppState(private val context: Context) : ViewModel() {
                     "AppState",
                     "Retrying node start after LDK owner released (chainUrl=$chainUrl)",
                 )
-                _statusMessage.value = "Syncing wallet..."
+                setStatus("Syncing wallet...")
                 restartNodeFromForeground()
             }
     }

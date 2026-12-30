@@ -235,7 +235,7 @@ class PlannedPaymentIdEventTest {
         handle(state, success(plannedId))
 
         assertEquals("fee_paid", state.pendingTradePayments.value[plannedId]?.status)
-        assertEquals("Buy fee paid; awaiting signed result", state.statusMessage.value)
+        assertEquals("Buy fee paid; awaiting signed result", state.homeStatus.value.message)
     }
 
     @Test
