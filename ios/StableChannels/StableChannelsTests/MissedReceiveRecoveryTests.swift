@@ -1,6 +1,39 @@
 import XCTest
 @testable import StableChannels
 
+/// One transaction as the explorer lists it.
+private func tx(_ txid: String, outputs: [(String, Int64)], blockTime: Int64? = nil) -> [String: Any] {
+    var status: [String: Any] = ["confirmed": blockTime != nil]
+    if let blockTime { status["block_time"] = blockTime }
+    return [
+        "txid": txid,
+        "vout": outputs.map { ["scriptpubkey_address": $0.0, "value": $0.1] },
+        "status": status
+    ]
+}
+
+private func json(_ txs: [[String: Any]]) throws -> Data {
+    try JSONSerialization.data(withJSONObject: txs)
+}
+
+private extension DatabaseService {
+    /// A balance-delta placeholder as KnownAddressDepositRecorder writes it. Returns its row id.
+    @discardableResult
+    func recordPlaceholder(_ sats: Int64, address: String = "addr", candidates: Set<String> = []) throws -> Int64 {
+        let resolutionId = try XCTUnwrap(onchainRepo.insertOnchainReceiveResolution(address: address))
+        let paymentId = "onchain_deposit_\(UUID().uuidString)"
+        try onchainRepo.recordDepositCandidates(paymentId: paymentId, txids: candidates)
+        XCTAssertTrue(onchainRepo.recordOnchainPaymentWithResolution(
+            paymentId: paymentId,
+            amountMsat: sats * 1000,
+            amountUSD: nil,
+            btcPrice: nil,
+            resolutionId: resolutionId
+        ))
+        return try XCTUnwrap(rawSQL.query("SELECT MAX(id) FROM payments").first?.optInt64(0))
+    }
+}
+
 /// Pure receive-recovery rules: Esplora parsing, merged placeholders, wallet-list adoption.
 final class MissedReceiveRecoveryTests: XCTestCase {
     private let address = "bc1qaddr"
@@ -8,20 +41,6 @@ final class MissedReceiveRecoveryTests: XCTestCase {
     private let txA = String(repeating: "a", count: 64)
     private let txB = String(repeating: "b", count: 64)
     private let txC = String(repeating: "c", count: 64)
-
-    private func tx(_ txid: String, outputs: [(String, Int64)], blockTime: Int64? = nil) -> [String: Any] {
-        var status: [String: Any] = ["confirmed": blockTime != nil]
-        if let blockTime { status["block_time"] = blockTime }
-        return [
-            "txid": txid,
-            "vout": outputs.map { ["scriptpubkey_address": $0.0, "value": $0.1] },
-            "status": status
-        ]
-    }
-
-    private func json(_ txs: [[String: Any]]) throws -> Data {
-        try JSONSerialization.data(withJSONObject: txs)
-    }
 
     // MARK: - Esplora parsing
 
@@ -231,7 +250,6 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
     private var service: DatabaseService!
     private var dataDir: URL!
     private var repo: OnchainReceiveRepository { service.onchainRepo }
-    private let since: Int64 = 0
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -254,26 +272,14 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
             amountUSD: nil,
             btcPrice: nil,
             address: address,
-            sinceSecs: since,
             balanceCounted: true,
             hasSpliceWithoutTxid: try service.spliceRepo.hasPendingSpliceWithoutTxid()
         )
     }
 
-    /// A balance-delta placeholder as KnownAddressDepositRecorder writes it.
     @discardableResult
     private func placeholder(_ sats: Int64, address: String = "addr", candidates: Set<String> = []) throws -> Int64 {
-        let resolutionId = try XCTUnwrap(repo.insertOnchainReceiveResolution(address: address))
-        let paymentId = "onchain_deposit_\(UUID().uuidString)"
-        try repo.recordDepositCandidates(paymentId: paymentId, txids: candidates)
-        XCTAssertTrue(repo.recordOnchainPaymentWithResolution(
-            paymentId: paymentId,
-            amountMsat: sats * 1000,
-            amountUSD: nil,
-            btcPrice: nil,
-            resolutionId: resolutionId
-        ))
-        return try XCTUnwrap(service.rawSQL.query("SELECT MAX(id) FROM payments").first?.optInt64(0))
+        try service.recordPlaceholder(sats, address: address, candidates: candidates)
     }
 
     private func record(_ paymentId: String, _ type: String, sats: Int64, status: String, txid: String? = nil) throws {
@@ -317,7 +323,11 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
     func testSkipsWhenACompletedPlaceholderListsTheTxid() throws {
         // The stale-placeholder sweep completed it without a txid; it already counts this deposit.
         let id = try placeholder(11_732, candidates: ["tx1"])
-        try service.rawSQL.execute("UPDATE payments SET status = 'completed' WHERE id = ?", params: [.integer(id)])
+        // The sweep only completes rows this old.
+        try service.rawSQL.execute(
+            "UPDATE payments SET status = 'completed', created_at = created_at - ? WHERE id = ?",
+            params: [.integer(ConfirmationPolicy.stalePendingOnchainSeconds + 1), .integer(id)]
+        )
 
         XCTAssertFalse(try missed("tx1", 11_732))
     }
@@ -541,6 +551,20 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
 
         XCTAssertFalse(try repo.attachTxid(rowId: id, txid: "tx1", address: "addr", amountMsat: 2_323_000))
         XCTAssertEqual(try pending(), [Pending(txid: "tx1", sats: 2_323), Pending(txid: nil, sats: 2_323)])
+    }
+
+    func testFindsThePendingPlaceholderOfAResolution() throws {
+        let id = try placeholder(2_323, address: "addrA")
+        let resolution = try XCTUnwrap(repo.fetchPendingOnchainReceives().first).id
+
+        XCTAssertEqual(
+            repo.pendingPlaceholder(resolutionId: resolution),
+            ReceiveTxidAdoption.Placeholder(id: id, address: "addrA", amountMsat: 2_323_000)
+        )
+        XCTAssertNil(repo.pendingPlaceholder(resolutionId: resolution + 1))
+
+        try service.rawSQL.execute("UPDATE payments SET txid = 'tx1' WHERE id = ?", params: [.integer(id)])
+        XCTAssertNil(repo.pendingPlaceholder(resolutionId: resolution), "it already has its txid")
     }
 
     // MARK: - Bulk candidates

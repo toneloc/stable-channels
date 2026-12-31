@@ -2862,6 +2862,77 @@ final class DatabaseServiceTests: XCTestCase {
         XCTAssertEqual(try onchainReceiveCount(), 2)
     }
 
+    func testCompletedAggregateCountsEachOfItsTransactionsOnce() throws {
+        let other = String(repeating: "d", count: 64)
+        try recordPlaceholder(sats: 50_000, candidates: [receiveTxid, other])
+        XCTAssertEqual(try completePlaceholder(), 1)
+
+        XCTAssertEqual(try recordWebSocketReceive(sats: 25_000, balanceCounted: true), .alreadyRecorded)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 25_000, txid: other), .alreadyRecorded)
+        XCTAssertEqual(try onchainReceiveCount(), 1)
+
+        // Same amount and address, but a transaction the aggregate does not list.
+        let second = String(repeating: "e", count: 64)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 25_000, txid: second, balanceCounted: true), .inserted)
+        XCTAssertEqual(try onchainReceiveCount(), 2)
+    }
+
+    func testFailedAggregateDoesNotHideAReceive() throws {
+        try recordPlaceholder(sats: 50_000)
+        XCTAssertEqual(try service.onchainRepo.failStalePlaceholders(createdBefore: .max), 1)
+
+        XCTAssertEqual(try recordWebSocketReceive(sats: 25_000, balanceCounted: true), .inserted)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 25_000, balanceCounted: true), .alreadyRecorded)
+    }
+
+    func testAggregateThatTookOneTxidDoesNotHideItsOtherCandidate() throws {
+        let other = String(repeating: "d", count: 64)
+        try recordPlaceholder(sats: 50_000, candidates: [receiveTxid, other])
+        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000, balanceCounted: true), .adoptedPlaceholder)
+        try service.rawSQL.execute("UPDATE payments SET status = 'completed'")
+
+        XCTAssertEqual(try recordWebSocketReceive(sats: 25_000, txid: other, balanceCounted: true), .inserted)
+    }
+
+    func testDepositSplitOutOfAnAggregateIsNoLongerCountedByIt() throws {
+        let other = String(repeating: "d", count: 64)
+        try recordPlaceholder(sats: 80_000, candidates: [receiveTxid, other])
+        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000, balanceCounted: true), .splitFromPlaceholder)
+        XCTAssertEqual(try completePlaceholder(), 1)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000, balanceCounted: true), .alreadyRecorded)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 30_000, txid: other), .alreadyRecorded)
+
+        // The split row held the wrong address: its transaction is recorded for the one it pays.
+        let split = try XCTUnwrap(service.paymentRepo.payment(txid: receiveTxid))
+        XCTAssertTrue(try service.paymentRepo.clearPaymentTxid(id: split.id))
+        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000, address: "bc1qother"), .inserted)
+        XCTAssertEqual(service.paymentRepo.payment(paymentId: "onchain_deposit_1")?.amountMsat, 30_000_000)
+    }
+
+    func testDepositLargerThanTheAggregateListingItLeavesTheAggregateAlone() throws {
+        try recordPlaceholder(sats: 30_000, candidates: [receiveTxid, String(repeating: "d", count: 64)])
+
+        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000, balanceCounted: true), .inserted)
+
+        XCTAssertEqual(service.paymentRepo.payment(paymentId: "onchain_deposit_1")?.amountMsat, 30_000_000)
+        XCTAssertEqual(service.paymentRepo.payment(txid: receiveTxid)?.amountMsat, 50_000_000)
+    }
+
+    func testSplitKeepsTheOnlyEvidenceThatTheRestArrived() throws {
+        try recordPlaceholder(sats: 80_000)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000, balanceCounted: true), .splitFromPlaceholder)
+
+        XCTAssertEqual(try completePlaceholder(), 1)
+    }
+
+    /// Ages the placeholder out while the wallet still lists every candidate.
+    private func completePlaceholder() throws -> Int {
+        try service.onchainRepo.completeStalePlaceholders(
+            createdBefore: .max,
+            walletTxids: [receiveTxid, String(repeating: "d", count: 64)]
+        )
+    }
+
     func testFailedReceiveIsNotSubtractedFromTheBalance() throws {
         XCTAssertEqual(try recordWebSocketReceive(sats: 50_000), .inserted)
 
