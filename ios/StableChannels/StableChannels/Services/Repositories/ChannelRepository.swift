@@ -858,19 +858,42 @@ final class ChannelRepository {
             FROM trades ORDER BY id DESC LIMIT ?
         """
         let rows = try rawSQL.query(sql, params: [.integer(Int64(limit))])
-        return rows.map { row in
-            TradeRecord(
-                id: row.int64(0),
-                channelId: row.string(1),
-                action: row.string(2),
-                amountUSD: row.double(3),
-                amountBTC: row.double(4),
-                btcPrice: row.double(5),
-                feeUSD: row.double(6),
-                paymentId: row.optString(7),
-                status: row.string(8),
-                createdAt: row.int64(9)
-            )
+        return rows.map(tradeRecord(from:))
+    }
+
+    func getTradesInRange(startTimestamp: Int64? = nil, endTimestamp: Int64? = nil) throws -> [TradeRecord] {
+        var clauses: [String] = []
+        var params: [SQLiteValue] = []
+        if let startTimestamp {
+            clauses.append("created_at >= ?")
+            params.append(.integer(startTimestamp))
         }
+        if let endTimestamp {
+            clauses.append("created_at <= ?")
+            params.append(.integer(endTimestamp))
+        }
+        let whereClause = clauses.isEmpty ? "" : "WHERE \(clauses.joined(separator: " AND ")) "
+        let sql = """
+            SELECT id, channel_id, action, amount_usd, amount_btc, btc_price, fee_usd,
+                   payment_id, status, created_at
+            FROM trades \(whereClause)ORDER BY created_at DESC, id DESC
+        """
+        let rows = try rawSQL.query(sql, params: params)
+        return rows.map(tradeRecord(from:))
+    }
+
+    private func tradeRecord(from row: [Any?]) -> TradeRecord {
+        TradeRecord(
+            id: row.int64(0),
+            channelId: row.string(1),
+            action: row.string(2),
+            amountUSD: row.double(3),
+            amountBTC: row.double(4),
+            btcPrice: row.double(5),
+            feeUSD: row.double(6),
+            paymentId: row.optString(7),
+            status: row.string(8),
+            createdAt: row.int64(9)
+        )
     }
 }

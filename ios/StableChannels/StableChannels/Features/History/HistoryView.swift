@@ -5,6 +5,7 @@ struct HistoryView: View {
     @State private var history = HistoryContent()
     @State private var selectedSegment = StabilitySurface.current.initialHistorySegment
     @State private var selectedTrade: TradeRecord?
+    @State private var showExportSheet = false
     @State private var refreshTask: Task<Void, Never>?
     @Environment(PaymentDetailCoordinator.self) private var paymentCoordinator
 
@@ -75,6 +76,16 @@ struct HistoryView: View {
             }
             .navigationTitle(String(localized: "title_history", defaultValue: "History"))
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showExportSheet = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel(String(localized: "export_history", defaultValue: "Export History"))
+                }
+            }
             .onAppear {
                 loadHistory()
             }
@@ -101,6 +112,9 @@ struct HistoryView: View {
             }
             .sheet(item: $selectedTrade) { trade in
                 TradeDetailView(trade: trade)
+            }
+            .sheet(isPresented: $showExportSheet) {
+                HistoryExportSheet()
             }
         }
     }
@@ -341,6 +355,116 @@ private extension PaymentRecord {
         let price = (btcPrice ?? 0) > 0 ? (btcPrice ?? 0) : fallbackPrice
         guard price > 0 else { return nil }
         return BitcoinUnits.usd(sats: amountSats, price: price)
+    }
+}
+
+private struct HistoryExportSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedFormat: HistoryExportFormat = .csv
+    @State private var selectedFilter: HistoryDateFilter = .last30Days
+    @State private var customStart = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
+    @State private var customEnd = Date()
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(String(localized: "export_format_section", defaultValue: "Format")) {
+                    Picker(String(localized: "export_format", defaultValue: "Format"), selection: $selectedFormat) {
+                        ForEach(HistoryExportFormat.allCases) { format in
+                            Text(format.title).tag(format)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section(String(localized: "export_date_range_section", defaultValue: "Date Range")) {
+                    Picker(String(localized: "export_date_range", defaultValue: "Range"), selection: $selectedFilter) {
+                        ForEach(HistoryDateFilter.allCases) { filter in
+                            Text(filter.title).tag(filter)
+                        }
+                    }
+                    .pickerStyle(.inline)
+
+                    if selectedFilter == .custom {
+                        DatePicker(
+                            String(localized: "export_from", defaultValue: "From"),
+                            selection: $customStart,
+                            displayedComponents: .date
+                        )
+                        DatePicker(
+                            String(localized: "export_to", defaultValue: "To"),
+                            selection: $customEnd,
+                            displayedComponents: .date
+                        )
+                    }
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .foregroundStyle(.red)
+                            .font(.caption)
+                    }
+                }
+
+                Section {
+                    Button {
+                        performExport()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Text("Share \(selectedFormat.title)")
+                                .fontWeight(.semibold)
+                            Spacer()
+                        }
+                    }
+                }
+            }
+            .navigationTitle(String(localized: "export_history", defaultValue: "Export History"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(String(localized: "button_cancel", defaultValue: "Cancel")) {
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    private func performExport() {
+        if selectedFilter == .custom && customStart > customEnd {
+            errorMessage = "Start date must be on or before end date."
+            return
+        }
+        let (startTs, endTs) = HistoryExporter.resolveDateBounds(
+            filter: selectedFilter,
+            customStart: customStart,
+            customEnd: customEnd
+        )
+        do {
+            let trades = StabilitySurface.current.showsOrders
+                ? try appState.paymentQueries.trades(from: startTs, to: endTs)
+                : []
+            let payments = try appState.paymentQueries.payments(from: startTs, to: endTs)
+            let entries = HistoryExporter.buildEntries(trades: trades, payments: payments)
+            if entries.isEmpty {
+                errorMessage = "No activity found for the selected date range."
+                return
+            }
+            let content = try HistoryExporter.encode(entries, format: selectedFormat)
+            let fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("stable-channels-history.\(selectedFormat.fileExtension)")
+            try content.write(to: fileURL, atomically: true, encoding: .utf8)
+            dismiss()
+            DispatchQueue.main.async {
+                ShareSheetPresenter.present(items: [fileURL])
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 }
 

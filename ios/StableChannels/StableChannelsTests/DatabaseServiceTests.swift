@@ -3241,6 +3241,83 @@ extension DatabaseServiceTests {
         XCTAssertEqual(service.paymentRepo.payment(paymentId: "out-2")?.status, "completed")
     }
 
+    func testHistoryExporterSubSatFeesAndMissingQuote() throws {
+        XCTAssertEqual(HistoryExporter.formatMsatAsSats(0), "0")
+        XCTAssertEqual(HistoryExporter.formatMsatAsSats(1), "0.001")
+        XCTAssertEqual(HistoryExporter.formatMsatAsSats(500), "0.5")
+        XCTAssertEqual(HistoryExporter.formatMsatAsSats(1234), "1.234")
+
+        let payment = PaymentRecord(
+            id: 1,
+            paymentId: "hash-ios-1",
+            paymentType: "lightning",
+            direction: "sent",
+            amountMsat: 100_000,
+            amountUSD: nil,
+            btcPrice: nil,
+            counterparty: nil,
+            status: "completed",
+            createdAt: 1_700_000_000,
+            feeMsat: 12,
+            txid: nil,
+            address: nil,
+            confirmations: 0,
+            txBlockHeight: nil
+        )
+
+        let entries = HistoryExporter.buildEntries(trades: [], payments: [payment])
+        let csv = try HistoryExporter.encode(entries, format: .csv)
+        let lines = csv.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n")
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertEqual(
+            lines[1],
+            "2023-11-14T22:13:20Z,sent_lightning,completed,100,,,0.012,hash-ios-1"
+        )
+
+        let json = try HistoryExporter.encode(entries, format: .json)
+        let decoded = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(json.utf8)) as? [[String: Any]]
+        )
+        XCTAssertEqual(decoded.first?["fee_sats"] as? String, "0.012")
+        XCTAssertTrue(decoded.first?["usd_value"] is NSNull)
+        XCTAssertTrue(decoded.first?["btc_usd_price"] is NSNull)
+    }
+
+    func testHistoryExporterRangeQueryExceedingFiftyRowsAndFormulaEscaping() throws {
+        for i in 1...60 {
+            _ = try service.paymentRepo.recordPayment(
+                paymentId: "p-\(i)",
+                paymentType: "lightning",
+                direction: "received",
+                amountMsat: 10_000,
+                amountUSD: 1.0,
+                btcPrice: 100_000,
+                counterparty: nil,
+                status: "completed",
+                txid: nil,
+                address: nil
+            )
+        }
+        let allRows = try service.paymentRepo.getPaymentsInRange()
+        XCTAssertEqual(allRows.count, 60)
+
+        let maliciousTrade = TradeRecord(
+            id: 1,
+            channelId: "ch-1",
+            action: "buy",
+            amountUSD: 50.0,
+            amountBTC: 0.0005,
+            btcPrice: 100_000.0,
+            feeUSD: 0,
+            paymentId: "=HYPERLINK(\"https://evil.example\")",
+            status: "completed",
+            createdAt: 1_700_000_000
+        )
+        let entries = HistoryExporter.buildEntries(trades: [maliciousTrade], payments: [])
+        let csv = try HistoryExporter.encode(entries, format: .csv)
+        XCTAssertTrue(csv.contains("'=HYPERLINK("))
+    }
+
     func testOwnAddressQueries() throws {
         _ = try service.paymentRepo.recordPayment(
             paymentId: nil, paymentType: "onchain", direction: "received", amountMsat: 1_000_000,

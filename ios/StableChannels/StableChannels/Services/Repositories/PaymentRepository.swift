@@ -609,6 +609,33 @@ final class PaymentRepository {
         }
     }
 
+    func getPaymentsInRange(startTimestamp: Int64? = nil, endTimestamp: Int64? = nil) throws -> [PaymentRecord] {
+        var clauses = [
+            "is_placeholder = 0",
+            "NOT (payment_type = 'lightning' AND amount_msat < 1000)",
+        ]
+        var params: [SQLiteValue] = []
+        if let startTimestamp {
+            clauses.append("created_at >= ?")
+            params.append(.integer(startTimestamp))
+        }
+        if let endTimestamp {
+            clauses.append("created_at <= ?")
+            params.append(.integer(endTimestamp))
+        }
+        let sql = """
+            SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price,
+                   counterparty, status, created_at, fee_msat, txid, address, confirmations, tx_block_height
+            FROM payments
+            WHERE \(clauses.joined(separator: " AND "))
+            ORDER BY created_at DESC, id DESC
+        """
+        let rows = try rawSQL.query(sql, params: params)
+        return rows.map { row in
+            paymentRecord(from: row)
+        }
+    }
+
     func updateTradeStatus(_ tradeId: Int64, status: String) throws {
         try rawSQL.execute(
             "UPDATE trades SET status = ? WHERE id = ?",
