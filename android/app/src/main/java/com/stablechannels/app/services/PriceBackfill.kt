@@ -2,6 +2,7 @@ package com.stablechannels.app.services
 
 import android.database.sqlite.SQLiteDatabase
 import androidx.core.database.sqlite.transaction
+import com.stablechannels.app.domain.PriceCandlePolicy
 import com.stablechannels.app.models.DailyPriceRecord
 import com.stablechannels.app.util.lowerBound
 
@@ -23,7 +24,9 @@ internal object PriceBackfill {
         }
     }
 
-    fun backfillHourlyPrices(db: SQLiteDatabase, candles: List<Pair<Long, Double>>): Int {
+    fun backfillHourlyPrices(db: SQLiteDatabase, input: List<Pair<Long, Double>>): Int {
+        // Out-of-range stamps are dropped here too, so the window math below cannot overflow.
+        val candles = input.filter { PriceCandlePolicy.isStorable(it.first) }
         if (candles.isEmpty()) return 0
         var minTs = Long.MAX_VALUE
         var maxTs = Long.MIN_VALUE

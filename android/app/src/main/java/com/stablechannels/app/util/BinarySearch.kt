@@ -64,30 +64,26 @@ fun <T, K : Comparable<K>, D : Comparable<D>> List<T>.binarySearchNearest(
 }
 
 /**
- * Convenience overload for Long keys (e.g. timestamps, sats). Distance is computed directly in
- * 64-bit integer arithmetic without floating-point conversions. Note: Assumes difference fits
- * within Long without overflow (e.g. timestamps or satoshi amounts). For arbitrary domains with
- * extreme opposing bounds (e.g. Long.MIN_VALUE and Long.MAX_VALUE), callers should supply a custom
- * distance closure.
+ * Convenience overload for Long keys (e.g. timestamps, sats). The gap is taken as an unsigned
+ * magnitude, so it is exact across the full Long range (0 - Long.MIN_VALUE is 2^63).
  */
 @JvmName("binarySearchNearestLong")
 fun <T> List<T>.binarySearchNearest(
     target: Long,
     selector: (T) -> Long,
 ): T? {
-    return binarySearchNearest(target, selector) { a, b -> if (a >= b) a - b else b - a }
+    return binarySearchNearest(target, selector) { a, b ->
+        if (a >= b) (a - b).toULong() else (b - a).toULong()
+    }
 }
 
-/**
- * Convenience overload for Int keys. Distance is computed directly in integer arithmetic without
- * floating-point conversions. Note: Assumes difference fits within Int without overflow.
- */
+/** Convenience overload for Int keys. Every Int gap fits in a Long. */
 @JvmName("binarySearchNearestInt")
 fun <T> List<T>.binarySearchNearest(
     target: Int,
     selector: (T) -> Int,
 ): T? {
-    return binarySearchNearest(target, selector) { a, b -> if (a >= b) a - b else b - a }
+    return binarySearchNearest(target.toLong()) { selector(it).toLong() }
 }
 
 /** Convenience overload for Double keys. */
@@ -114,5 +110,5 @@ fun <T> List<T>.binarySearchNearest(
     target: java.util.Date,
     selector: (T) -> java.util.Date,
 ): T? {
-    return binarySearchNearest(target, selector) { a, b -> abs(a.time - b.time) }
+    return binarySearchNearest(target.time) { selector(it).time }
 }
