@@ -755,7 +755,7 @@ final class OnchainReceiveRecoveryServiceTests: XCTestCase {
         XCTAssertEqual(try db.onchainRepo.completeStalePlaceholders(createdBefore: .max, walletTxids: [txA]), 1)
         try db.rawSQL.execute(
             "UPDATE payments SET created_at = created_at - ? WHERE id = ?",
-            params: [.integer(30 * 86400), .integer(combined)]
+            params: [.integer(Int64(30 * 86400)), .integer(combined)]
         )
         try explorerLists([(txA, 50_000), (txB, 20_000)])
 
