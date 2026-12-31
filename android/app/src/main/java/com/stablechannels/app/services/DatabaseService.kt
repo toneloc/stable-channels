@@ -181,10 +181,7 @@ class DatabaseService(context: Context) :
          * process can add them and an older build still opens the database.
          */
         internal fun addPaymentBackingColumns(db: SQLiteDatabase) {
-            val have =
-                db.rawQuery("PRAGMA table_info(payments)", null).use { c ->
-                    buildSet { while (c.moveToNext()) add(c.getString(1)) }
-                }
+            val have = paymentColumns(db)
             // No payments table: nothing can be booked into it either.
             if (have.isEmpty()) return
             for (column in
@@ -198,14 +195,16 @@ class DatabaseService(context: Context) :
                     db.execSQL("ALTER TABLE payments ADD COLUMN $column")
                 } catch (e: SQLiteException) {
                     // Another open of this database added it first.
-                    val now =
-                        db.rawQuery("PRAGMA table_info(payments)", null).use { c ->
-                            buildSet { while (c.moveToNext()) add(c.getString(1)) }
-                        }
-                    if (column.substringBefore(' ') !in now) throw e
+                    if (column.substringBefore(' ') !in paymentColumns(db)) throw e
                 }
             }
         }
+
+        /** The columns of the payments table, empty when there is no such table. */
+        private fun paymentColumns(db: SQLiteDatabase): Set<String> =
+            db.rawQuery("PRAGMA table_info(payments)", null).use { c ->
+                buildSet { while (c.moveToNext()) add(c.getString(1)) }
+            }
 
         private fun pendingSendHasColumn(db: SQLiteDatabase, column: String): Boolean =
             db.rawQuery("PRAGMA table_info(pending_stability_send)", null).use { c ->
