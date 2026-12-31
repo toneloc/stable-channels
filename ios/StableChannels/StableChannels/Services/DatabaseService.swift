@@ -264,6 +264,7 @@ final class DatabaseService {
                 "CREATE INDEX IF NOT EXISTS idx_payments_type_status ON payments(payment_type, status)",
                 "CREATE INDEX IF NOT EXISTS idx_trades_channel_id ON trades(channel_id)",
                 "CREATE INDEX IF NOT EXISTS idx_payments_confirmation_scan ON payments(txid, payment_type, status, confirmations) WHERE txid IS NOT NULL",
+                "CREATE INDEX IF NOT EXISTS idx_payments_awaiting_confirmation ON payments(payment_type, confirmations, created_at DESC) WHERE txid IS NOT NULL AND txid != '' AND status != 'failed'",
                 "CREATE INDEX IF NOT EXISTS idx_onchain_deposit_candidates_txid ON onchain_deposit_candidates(txid)"
             ]
 
