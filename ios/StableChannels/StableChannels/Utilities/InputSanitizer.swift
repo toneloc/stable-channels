@@ -5,10 +5,14 @@ enum InputSanitizer {
         guard raw.contains(",") else { return "." }
         let number = raw.filter { $0.isNumber || $0 == "," || $0 == "." }
         if number.contains(".") {
+            // Ignore a single trailing comma after the decimal point.
+            if number.firstIndex(of: ",") == number.index(before: number.endIndex) { return "." }
             if number.wholeMatch(of: #/[1-9][0-9]{0,2}(?:,[0-9]{3})+\.[0-9]+/#) != nil { return "." }
             if number.wholeMatch(of: #/[1-9][0-9]{0,2}(?:\.[0-9]{3})+,[0-9]+/#) != nil { return "," }
             return nil
         }
+        // Sats have no decimals, so commas between groups of three are thousands separators.
+        if maxDecimals == 0 && number.wholeMatch(of: #/[1-9][0-9]{0,2}(?:,[0-9]{3})+/#) != nil { return "." }
         if maxDecimals < 3 && number.wholeMatch(of: #/[1-9][0-9]{0,2},[0-9]{3}/#) != nil { return nil }
         return number.firstIndex(of: ",") == number.lastIndex(of: ",") ? "," : nil
     }

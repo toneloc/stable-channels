@@ -15,6 +15,8 @@ object InputSanitizer {
         val number = raw.filter { it.isDigit() || it == ',' || it == '.' }
         if ('.' in number) {
             return when {
+                // Ignore a single trailing comma after the decimal point.
+                number.indexOf(',') == number.lastIndex -> '.'
                 groupedDotDecimal.matches(number) -> '.'
                 groupedCommaDecimal.matches(number) -> ','
                 else -> null

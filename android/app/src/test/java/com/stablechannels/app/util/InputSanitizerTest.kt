@@ -71,6 +71,10 @@ class InputSanitizerTest {
         val grouped = InputSanitizer.decimalEdit(TextFieldValue("1,234.56", TextRange(5)))
         assertEquals("1234.56", grouped.text)
         assertEquals(TextRange(4), grouped.selection)
+        val stray = type(TextFieldValue("12.5", TextRange(4)), ",")
+        assertEquals("12.5", stray.text)
+        assertEquals(TextRange(4), stray.selection)
+        assertEquals("12.", type(comma, ",").text)
     }
 
     @Test

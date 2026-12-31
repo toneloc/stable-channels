@@ -26,6 +26,14 @@ final class InputSanitizerTests: XCTestCase {
         XCTAssertEqual(InputSanitizer.decimal("12,50.00"), "")
         XCTAssertEqual(InputSanitizer.decimal("1,2,3"), "")
         XCTAssertEqual(InputSanitizer.decimal("1,234", maxDecimals: 8), "1.234")
+        XCTAssertEqual(InputSanitizer.decimal("10,000", maxDecimals: 0), "10000")
+        XCTAssertEqual(InputSanitizer.decimal("1,000,000", maxDecimals: 0), "1000000")
+        XCTAssertEqual(InputSanitizer.decimal("1,00,000", maxDecimals: 0), "")
+    }
+
+    func testCommaAfterTheDotKeepsTheAmount() {
+        XCTAssertEqual(InputSanitizer.decimal("12.5,"), "12.5")
+        XCTAssertEqual(InputSanitizer.decimal("12.,"), "12.")
     }
 
     func testDecimalSanitization() {
