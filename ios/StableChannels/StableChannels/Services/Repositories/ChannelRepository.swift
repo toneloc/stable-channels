@@ -863,7 +863,7 @@ final class ChannelRepository {
 
     func getTradesInRange(startTimestamp: Int64? = nil, endTimestamp: Int64? = nil) throws -> [TradeRecord] {
         var clauses: [String] = []
-        var params: [SQLiteValue] = []
+        var params: [SQLValue] = []
         if let startTimestamp {
             clauses.append("created_at >= ?")
             params.append(.integer(startTimestamp))

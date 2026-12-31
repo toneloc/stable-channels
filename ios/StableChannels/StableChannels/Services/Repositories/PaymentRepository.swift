@@ -614,7 +614,7 @@ final class PaymentRepository {
             "is_placeholder = 0",
             "NOT (payment_type = 'lightning' AND amount_msat < 1000)",
         ]
-        var params: [SQLiteValue] = []
+        var params: [SQLValue] = []
         if let startTimestamp {
             clauses.append("created_at >= ?")
             params.append(.integer(startTimestamp))
