@@ -455,43 +455,6 @@ final class OnchainReceiveRepository {
         return Set(rows.map { $0.string(0) })
     }
 
-    func fetchPendingOnchainReceiveRows() -> [PendingOnchainPayment] {
-        do {
-            let rows = try rawSQL.query(
-                """
-                SELECT payment_id, amount_msat, created_at
-                FROM payments
-                WHERE \(Self.isReceiveRow())
-                  AND status = 'pending'
-                ORDER BY created_at ASC
-                """,
-                params: []
-            )
-            return rows.map { row in
-                PendingOnchainPayment(
-                    paymentId: row.string(0),
-                    amountMsat: row.int64(1),
-                    createdAt: row.int64(2)
-                )
-            }
-        } catch {
-            return []
-        }
-    }
-
-    @discardableResult
-    func updatePaymentResolution(paymentId: String, resolutionId: Int64) -> Bool {
-        do {
-            try rawSQL.execute(
-                "UPDATE payments SET resolution_id = ? WHERE payment_id = ?",
-                params: [.integer(resolutionId), .text(paymentId)]
-            )
-            return true
-        } catch {
-            return false
-        }
-    }
-
     @discardableResult
     func recordOnchainPaymentWithResolution(
         paymentId: String,

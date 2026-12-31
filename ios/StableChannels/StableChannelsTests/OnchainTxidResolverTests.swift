@@ -318,3 +318,33 @@ actor ResolvedOnchainBox {
         value = Captured(id: id, txid: txid)
     }
 }
+
+@MainActor
+final class TransactionLinkServiceTests: XCTestCase {
+    func testAMismatchDropsTheReceiveTxidOnlyWhileItIsTheStoredOne() {
+        let defaults = makeIsolatedDefaults()
+        let links = TransactionLinkService(txidLinks: TxidLinkStore(defaults: defaults))
+        links.setReceiveTxid("newer")
+
+        links.clearReceiveTxid(ifMatching: "older")
+        XCTAssertEqual(links.lastReceiveTxid, "newer")
+
+        links.clearReceiveTxid(ifMatching: "newer")
+        XCTAssertNil(links.lastReceiveTxid)
+        XCTAssertNil(TxidLinkStore(defaults: defaults).lastReceiveTxid, "it stays gone after a restart")
+    }
+
+    func testTheCloseTxidSurvivesARestartAndIsClearedOnItsOwn() {
+        let defaults = makeIsolatedDefaults()
+        let links = TransactionLinkService(txidLinks: TxidLinkStore(defaults: defaults))
+        links.setCloseTxid("close")
+        links.setReceiveTxid("receive")
+
+        let restarted = TransactionLinkService(txidLinks: TxidLinkStore(defaults: defaults))
+        XCTAssertEqual(restarted.lastCloseTxid, "close")
+
+        restarted.clearCloseTxid()
+        XCTAssertNil(restarted.lastCloseTxid)
+        XCTAssertEqual(restarted.lastReceiveTxid, "receive")
+    }
+}

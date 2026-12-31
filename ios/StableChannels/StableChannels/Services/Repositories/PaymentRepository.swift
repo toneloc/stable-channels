@@ -8,26 +8,6 @@ final class PaymentRepository {
         self.rawSQL = rawSQL
     }
 
-    func paymentExists(txid: String, excludePaymentId: String) -> Bool {
-        do {
-            let rows = try rawSQL.query(
-                "SELECT 1 FROM payments WHERE txid = ? AND payment_id != ? LIMIT 1",
-                params: [.text(txid), .text(excludePaymentId)]
-            )
-            return !rows.isEmpty
-        } catch {
-            return false
-        }
-    }
-
-    func deletePayment(paymentId: String) {
-        do {
-            try rawSQL.execute("DELETE FROM payments WHERE payment_id = ?", params: [.text(paymentId)])
-        } catch {
-            // Ignore
-        }
-    }
-
     func recordPayment(
         paymentId: String?,
         paymentType: String,

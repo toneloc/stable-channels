@@ -119,10 +119,6 @@ extension PaymentRecord {
             && (status == "pending" || Int(confirmations) > 0)
     }
 
-    var isOnchainConfirmed: Bool {
-        (txBlockHeight ?? 0) > 0
-    }
-
     var confirmationProgress: ConfirmationProgress {
         let required = ConfirmationPolicy.requiredConfirmations(for: paymentType)
         let raw = Int(confirmations)
@@ -207,9 +203,6 @@ enum BalanceCalculator {
 
         /// All pending txids for predicate checks.
         var txids: [String] { entries.map(\.txid) }
-
-        /// First broadcast txid, if any.
-        var txid: String? { entries.first?.txid }
 
         init(
             amountSats: UInt64 = 0,
