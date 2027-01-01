@@ -2,10 +2,12 @@ package com.stablechannels.app.services
 
 import android.content.ContentValues
 import android.content.Context
-import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
+import androidx.core.database.getDoubleOrNull
+import androidx.core.database.getLongOrNull
+import androidx.core.database.getStringOrNull
 import androidx.core.database.sqlite.transaction
 import com.stablechannels.app.domain.ConfirmationPolicy
 import com.stablechannels.app.models.*
@@ -152,12 +154,12 @@ class DatabaseService(context: Context) :
             """
             )
             for (column in listOf("planned_payment_id", "user_channel_id")) {
-                if (pendingSendHasColumn(db, column)) continue
+                if (column in columnNames(db, "pending_stability_send")) continue
                 try {
                     db.execSQL("ALTER TABLE pending_stability_send ADD COLUMN $column TEXT")
                 } catch (e: SQLiteException) {
                     // Another open of this database added it first.
-                    if (!pendingSendHasColumn(db, column)) throw e
+                    if (column !in columnNames(db, "pending_stability_send")) throw e
                 }
             }
         }
@@ -182,7 +184,7 @@ class DatabaseService(context: Context) :
          * process can add them and an older build still opens the database.
          */
         internal fun addPaymentBackingColumns(db: SQLiteDatabase) {
-            val have = paymentColumns(db)
+            val have = columnNames(db, "payments")
             // No payments table: nothing can be booked into it either.
             if (have.isEmpty()) return
             for (column in
@@ -196,14 +198,14 @@ class DatabaseService(context: Context) :
                     db.execSQL("ALTER TABLE payments ADD COLUMN $column")
                 } catch (e: SQLiteException) {
                     // Another open of this database added it first.
-                    if (column.substringBefore(' ') !in paymentColumns(db)) throw e
+                    if (column.substringBefore(' ') !in columnNames(db, "payments")) throw e
                 }
             }
         }
 
-        /** The columns of the payments table, empty when there is no such table. */
-        private fun paymentColumns(db: SQLiteDatabase): Set<String> =
-            db.rawQuery("PRAGMA table_info(payments)", null).use { c ->
+        /** The columns of a table, empty when there is no such table. */
+        private fun columnNames(db: SQLiteDatabase, table: String): Set<String> =
+            db.rawQuery("PRAGMA table_info($table)", null).use { c ->
                 buildSet { while (c.moveToNext()) add(c.getString(1)) }
             }
 
@@ -224,18 +226,11 @@ class DatabaseService(context: Context) :
          * the index they have: give it a new name when [AWAITING_CONFIRMATION] changes.
          */
         private fun createAwaitingConfirmationIndex(db: SQLiteDatabase) {
-            if (paymentColumns(db).isEmpty()) return
+            if (columnNames(db, "payments").isEmpty()) return
             db.execSQL(
                 "CREATE INDEX IF NOT EXISTS idx_payments_awaiting_confirmation ON payments(created_at) WHERE $AWAITING_CONFIRMATION"
             )
         }
-
-        private fun pendingSendHasColumn(db: SQLiteDatabase, column: String): Boolean =
-            db.rawQuery("PRAGMA table_info(pending_stability_send)", null).use { c ->
-                var found = false
-                while (!found && c.moveToNext()) found = c.getString(1) == column
-                found
-            }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -357,7 +352,6 @@ class DatabaseService(context: Context) :
         createTradeIndexes(db)
         PriceBackfill.ensureIndexes(db)
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_onchain_txs_created ON onchain_txs(created_at)")
-        PriceBackfill.ensureIndexes(db)
         pruneHistoricalData(db)
     }
 
@@ -670,21 +664,14 @@ class DatabaseService(context: Context) :
      * whose version is newer than the build's, so a bump would lock out any older build.
      */
     private fun addTradeOldBackingColumn(db: SQLiteDatabase) {
-        if (tradesHaveOldBackingColumn(db)) return
+        if ("old_backing_sats" in columnNames(db, "trades")) return
         try {
             db.execSQL("ALTER TABLE trades ADD COLUMN old_backing_sats INTEGER")
         } catch (e: SQLiteException) {
             // Another open of this database added it first.
-            if (!tradesHaveOldBackingColumn(db)) throw e
+            if ("old_backing_sats" !in columnNames(db, "trades")) throw e
         }
     }
-
-    private fun tradesHaveOldBackingColumn(db: SQLiteDatabase): Boolean =
-        db.rawQuery("PRAGMA table_info(trades)", null).use { c ->
-            var found = false
-            while (!found && c.moveToNext()) found = c.getString(1) == "old_backing_sats"
-            found
-        }
 
     /**
      * Applied inbound STABILITY_PAYMENT_V1 settlement ids — replay guard so a signed settlement can
@@ -2400,37 +2387,11 @@ class DatabaseService(context: Context) :
             arrayOf(paymentId, paymentId),
         ) > 0
 
-    fun getRecentPayments(limit: Int = 50): List<PaymentRecord> {
-        val cursor =
-            readableDatabase.rawQuery(
-                "SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, counterparty, status, created_at, fee_msat, txid, address, confirmations FROM payments WHERE NOT (payment_type = 'lightning' AND amount_msat < 1000) ORDER BY created_at DESC LIMIT ?",
-                arrayOf(limit.toString()),
-            )
-        return cursor.use { c ->
-            val list = mutableListOf<PaymentRecord>()
-            while (c.moveToNext()) {
-                list.add(
-                    PaymentRecord(
-                        id = c.getLong(0),
-                        paymentId = c.getStringOrNull(1),
-                        paymentType = c.getString(2),
-                        direction = c.getString(3),
-                        amountMsat = c.getLong(4),
-                        amountUSD = c.getDoubleOrNull(5),
-                        btcPrice = c.getDoubleOrNull(6),
-                        counterparty = c.getStringOrNull(7),
-                        status = c.getString(8),
-                        createdAt = c.getLong(9),
-                        feeMsat = c.getLong(10),
-                        txid = c.getStringOrNull(11),
-                        address = c.getStringOrNull(12),
-                        confirmations = c.getInt(13),
-                    )
-                )
-            }
-            list
-        }
-    }
+    fun getRecentPayments(limit: Int = 50): List<PaymentRecord> =
+        readableDatabase.queryPayments(
+            "SELECT $PAYMENT_COLUMNS FROM payments WHERE NOT (payment_type = 'lightning' AND amount_msat < 1000) ORDER BY created_at DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        )
 
     /**
      * Confirmations for a specific channel-close txid, so a caller can check whether THIS close's
@@ -2446,46 +2407,6 @@ class DatabaseService(context: Context) :
     }
 
     /**
-     * Kept for other callers — returns the single most-recently-created pending receive, matching
-     * this function's original (pre-list) semantics.
-     */
-    fun latestPendingOnchainReceive(): PaymentRecord? {
-        val cursor =
-            readableDatabase.rawQuery(
-                """
-                SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, counterparty, status, created_at, fee_msat, txid, address, confirmations
-                FROM payments
-                WHERE payment_type = 'onchain'
-                  AND direction = 'received'
-                  AND status = 'pending'
-                ORDER BY created_at DESC
-                LIMIT 1
-                """
-                    .trimIndent(),
-                null,
-            )
-        return cursor.use { c ->
-            if (!c.moveToFirst()) return@use null
-            PaymentRecord(
-                id = c.getLong(0),
-                paymentId = c.getStringOrNull(1),
-                paymentType = c.getString(2),
-                direction = c.getString(3),
-                amountMsat = c.getLong(4),
-                amountUSD = c.getDoubleOrNull(5),
-                btcPrice = c.getDoubleOrNull(6),
-                counterparty = c.getStringOrNull(7),
-                status = c.getString(8),
-                createdAt = c.getLong(9),
-                feeMsat = c.getLong(10),
-                txid = c.getStringOrNull(11),
-                address = c.getStringOrNull(12),
-                confirmations = c.getInt(13),
-            )
-        }
-    }
-
-    /**
      * All pending on-chain receives, oldest first — more than one can exist if a deposit arrives
      * while another is confirming or a splice/close is in flight. Inner query keeps the newest rows
      * (old stuck ones can't starve out a new deposit); outer query re-sorts them oldest-first for
@@ -2498,12 +2419,11 @@ class DatabaseService(context: Context) :
     fun getPendingOnchainSends(limit: Int = 10): List<PaymentRecord> =
         getPendingOnchainRows("sent", limit)
 
-    private fun getPendingOnchainRows(direction: String, limit: Int): List<PaymentRecord> {
-        val cursor =
-            readableDatabase.rawQuery(
-                """
+    private fun getPendingOnchainRows(direction: String, limit: Int): List<PaymentRecord> =
+        readableDatabase.queryPayments(
+            """
                 SELECT * FROM (
-                    SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, counterparty, status, created_at, fee_msat, txid, address, confirmations
+                    SELECT $PAYMENT_COLUMNS
                     FROM payments
                     WHERE payment_type = 'onchain'
                       AND direction = ?
@@ -2512,34 +2432,9 @@ class DatabaseService(context: Context) :
                     LIMIT ?
                 ) ORDER BY created_at ASC, id ASC
                 """
-                    .trimIndent(),
-                arrayOf(direction, limit.toString()),
-            )
-        return cursor.use { c ->
-            buildList {
-                while (c.moveToNext()) {
-                    add(
-                        PaymentRecord(
-                            id = c.getLong(0),
-                            paymentId = c.getStringOrNull(1),
-                            paymentType = c.getString(2),
-                            direction = c.getString(3),
-                            amountMsat = c.getLong(4),
-                            amountUSD = c.getDoubleOrNull(5),
-                            btcPrice = c.getDoubleOrNull(6),
-                            counterparty = c.getStringOrNull(7),
-                            status = c.getString(8),
-                            createdAt = c.getLong(9),
-                            feeMsat = c.getLong(10),
-                            txid = c.getStringOrNull(11),
-                            address = c.getStringOrNull(12),
-                            confirmations = c.getInt(13),
-                        )
-                    )
-                }
-            }
-        }
-    }
+                .trimIndent(),
+            arrayOf(direction, limit.toString()),
+        )
 
     /**
      * Rows the confirmation poller advances. Splices are deliberately NOT here.
@@ -2558,15 +2453,14 @@ class DatabaseService(context: Context) :
      * [ConfirmationPolicy]). Rows of the same second keep the order they were saved in. Android 8
      * to 10 ship an SQLite without window functions, so the newest rows come from a subquery.
      */
-    fun getPaymentsNeedingConfirmation(): List<PaymentRecord> {
-        val cursor =
-            readableDatabase.rawQuery(
-                """
+    fun getPaymentsNeedingConfirmation(): List<PaymentRecord> =
+        readableDatabase.queryPayments(
+            """
                 WITH awaiting AS (
                     SELECT id, created_at FROM payments
                     WHERE $AWAITING_CONFIRMATION
                 )
-                SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, counterparty, status, created_at, fee_msat, txid, address, confirmations
+                SELECT $PAYMENT_COLUMNS
                 FROM payments
                 WHERE id IN (
                     SELECT id FROM awaiting
@@ -2579,34 +2473,8 @@ class DatabaseService(context: Context) :
                 )
                 ORDER BY created_at DESC, id ASC
                 """
-                    .trimIndent(),
-                null,
-            )
-        return cursor.use { c ->
-            val list = mutableListOf<PaymentRecord>()
-            while (c.moveToNext()) {
-                list.add(
-                    PaymentRecord(
-                        id = c.getLong(0),
-                        paymentId = c.getStringOrNull(1),
-                        paymentType = c.getString(2),
-                        direction = c.getString(3),
-                        amountMsat = c.getLong(4),
-                        amountUSD = c.getDoubleOrNull(5),
-                        btcPrice = c.getDoubleOrNull(6),
-                        counterparty = c.getStringOrNull(7),
-                        status = c.getString(8),
-                        createdAt = c.getLong(9),
-                        feeMsat = c.getLong(10),
-                        txid = c.getStringOrNull(11),
-                        address = c.getStringOrNull(12),
-                        confirmations = c.getInt(13),
-                    )
-                )
-            }
-            list
-        }
-    }
+                .trimIndent()
+        )
 
     fun updatePaymentConfirmationState(
         paymentRowId: Long,
@@ -3397,30 +3265,11 @@ class DatabaseService(context: Context) :
 
     fun getPaymentByRowId(rowId: Long): PaymentRecord? =
         readableDatabase
-            .rawQuery(
-                "SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, counterparty, status, created_at, fee_msat, txid, address, confirmations FROM payments WHERE id = ?",
+            .queryPayments(
+                "SELECT $PAYMENT_COLUMNS FROM payments WHERE id = ?",
                 arrayOf(rowId.toString()),
             )
-            .use { c ->
-                if (!c.moveToFirst()) null
-                else
-                    PaymentRecord(
-                        id = c.getLong(0),
-                        paymentId = c.getStringOrNull(1),
-                        paymentType = c.getString(2),
-                        direction = c.getString(3),
-                        amountMsat = c.getLong(4),
-                        amountUSD = c.getDoubleOrNull(5),
-                        btcPrice = c.getDoubleOrNull(6),
-                        counterparty = c.getStringOrNull(7),
-                        status = c.getString(8),
-                        createdAt = c.getLong(9),
-                        feeMsat = c.getLong(10),
-                        txid = c.getStringOrNull(11),
-                        address = c.getStringOrNull(12),
-                        confirmations = c.getInt(13),
-                    )
-            }
+            .firstOrNull()
 
     fun completeSplice(txid: String): Boolean = writableDatabase.transaction {
         val row = getSplice(txid)?.takeIf { it.status == "pending" } ?: return@transaction false
@@ -3682,12 +3531,3 @@ class DatabaseService(context: Context) :
     fun backfillDailyPrices(prices: List<DailyPriceRecord>): Int =
         PriceBackfill.backfillDailyPrices(writableDatabase, prices)
 }
-
-// Cursor extension helpers
-private fun Cursor.getStringOrNull(index: Int): String? =
-    if (isNull(index)) null else getString(index)
-
-private fun Cursor.getDoubleOrNull(index: Int): Double? =
-    if (isNull(index)) null else getDouble(index)
-
-private fun Cursor.getLongOrNull(index: Int): Long? = if (isNull(index)) null else getLong(index)
