@@ -959,6 +959,90 @@ final class ConfirmationPollingRefreshTests: XCTestCase {
         XCTAssertEqual(results, [.chainTipUnavailable])
     }
 
+    // MARK: - Fair share of confirmation lookups
+
+    /// Unconfirmed deposits, each a second newer than the one before.
+    private func recordDeposits(_ count: Int) throws {
+        for index in 0..<count {
+            XCTAssertEqual(try db.onchainRepo.recordWebSocketReceive(
+                txid: "flood_\(index)", address: "bc1qtracked", amountMsat: 1_000_000,
+                amountUSD: nil, btcPrice: nil, balanceCounted: false
+            ), .inserted)
+            try db.rawSQL.execute(
+                "UPDATE payments SET created_at = created_at + ? WHERE txid = ?",
+                params: [.integer(Int64(index)), .text("flood_\(index)")]
+            )
+        }
+    }
+
+    func testNewerUnconfirmedDepositsDoNotStarveAnOlderSend() async throws {
+        let passes: [(String, (ConfirmationPollingService) async throws -> Void)] = [
+            ("poll", { await $0.pollOnce() }),
+            ("refresh", { _ = try await $0.refresh() }),
+            ("revalidation", { await $0.revalidateRecentPayments() })
+        ]
+        try recordDeposits(60)
+        blockHeightService.setHeightSilently(105)
+        mockProvider.mockCurrentHeight = 105
+        for (name, pass) in passes {
+            let send = try recordOnchain(paymentId: name, txid: "old_\(name)", ageSeconds: 60)
+            mockProvider.heightMap["old_\(name)"] = 100
+            // Each pass has a better than even chance of asking, so 60 misses in a row do not happen.
+            for _ in 0..<60 where try db.paymentRepo.getPayment(byId: send)?.status == "pending" {
+                try await pass(pollingService)
+            }
+            XCTAssertEqual(try db.paymentRepo.getPayment(byId: send)?.status, "completed", name)
+        }
+        XCTAssertFalse(try db.paymentRepo.hasPendingOutgoingPayment())
+    }
+
+    func testEveryPassAsksForTheNewestRowsWithinTheLimitAndReachesAllOthers() throws {
+        try recordDeposits(120)
+        let newest = (120 - ConfirmationPolicy.newestPerPass..<120).reversed().map { "flood_\($0)" }
+        var seen = Set<String>()
+        for _ in 0..<150 {
+            let rows = try db.paymentRepo.paymentsNeedingConfirmation()
+            XCTAssertEqual(rows.count, ConfirmationPolicy.maxLookupsPerPass)
+            XCTAssertEqual(Array(rows.compactMap(\.txid).prefix(newest.count)), newest)
+            XCTAssertEqual(rows.map(\.createdAt), rows.map(\.createdAt).sorted(by: >), "newest first")
+            seen.formUnion(rows.compactMap(\.txid))
+        }
+        XCTAssertEqual(seen.count, 120)
+    }
+
+    func testPaymentsOfOneSecondKeepTheirSavedOrderAndOnlyWaitingOnesAreAsked() throws {
+        func record(_ id: String, _ type: String, status: String = "pending", txid: String?) throws {
+            XCTAssertTrue(try db.paymentRepo.recordPayment(
+                paymentId: id, paymentType: type, direction: "received", amountMsat: 1_000_000,
+                amountUSD: nil, btcPrice: nil, counterparty: nil, status: status, txid: txid
+            ))
+        }
+        for index in 0..<60 {
+            try record("same_\(index)", index.isMultiple(of: 2) ? "onchain" : "channel_close", txid: "same_\(index)")
+        }
+        // Saved last, so any of these would be among the newest if it counted as waiting.
+        try record("failed", "onchain", status: "failed", txid: "failed")
+        try record("splice", "splice_in", txid: "splice")
+        try record("no_txid", "onchain", txid: nil)
+        try record("empty_txid", "onchain", txid: "")
+        try record("confirmed", "onchain", status: "completed", txid: "confirmed")
+        try db.rawSQL.execute(
+            "UPDATE payments SET confirmations = ? WHERE payment_id = 'confirmed'",
+            params: [.integer(Int64(ConfirmationPolicy.defaultRequiredConfirmations))]
+        )
+        try db.rawSQL.execute("UPDATE payments SET created_at = 1000")
+
+        let newest = Set((60 - ConfirmationPolicy.newestPerPass..<60).map { "same_\($0)" })
+        for _ in 0..<20 {
+            let rows = try db.paymentRepo.paymentsNeedingConfirmation()
+            let txids = rows.compactMap(\.txid)
+            XCTAssertEqual(rows.count, ConfirmationPolicy.maxLookupsPerPass)
+            XCTAssertEqual(rows.map(\.id), rows.map(\.id).sorted(), "saved order")
+            XCTAssertTrue(newest.isSubset(of: txids), "the last saved ones count as the newest")
+            XCTAssertTrue(txids.allSatisfy { $0.hasPrefix("same_") })
+        }
+    }
+
     // MARK: - Stale pending onchain rows and receive address check
 
     private static let fifteenDays: Int64 = 15 * 86400
