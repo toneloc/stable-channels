@@ -207,6 +207,29 @@ class DatabaseService(context: Context) :
                 buildSet { while (c.moveToNext()) add(c.getString(1)) }
             }
 
+        /**
+         * A payment the confirmation pass still has to check, as SQL. Each kind is followed up to
+         * its own target, so a row that reached it is not asked again. A row that is still pending
+         * is always followed: a build that counted onchain payments to 6 left rows pending at 3 to
+         * 5, and after an update they must still be completed.
+         */
+        internal const val AWAITING_CONFIRMATION =
+            "txid IS NOT NULL AND txid != '' AND payment_type IN ('onchain', 'channel_close') " +
+                "AND status != 'failed' AND (status = 'pending' OR confirmations < " +
+                "CASE payment_type WHEN 'onchain' THEN ${Constants.ONCHAIN_PAYMENT_CONFIRMATIONS} " +
+                "ELSE ${Constants.CHANNEL_CLOSE_CONFIRMATIONS} END)"
+
+        /**
+         * Holds only the waiting payments, so a pass never reads the finished ones. Databases keep
+         * the index they have: give it a new name when [AWAITING_CONFIRMATION] changes.
+         */
+        private fun createAwaitingConfirmationIndex(db: SQLiteDatabase) {
+            if (paymentColumns(db).isEmpty()) return
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_payments_awaiting_confirmation ON payments(created_at) WHERE $AWAITING_CONFIRMATION"
+            )
+        }
+
         private fun pendingSendHasColumn(db: SQLiteDatabase, column: String): Boolean =
             db.rawQuery("PRAGMA table_info(pending_stability_send)", null).use { c ->
                 var found = false
@@ -399,6 +422,7 @@ class DatabaseService(context: Context) :
         PriceBackfill.ensureIndexes(db)
         addTradeOldBackingColumn(db)
         addPaymentBackingColumns(db)
+        createAwaitingConfirmationIndex(db)
         pruneHistoricalData(db)
     }
 
@@ -2535,24 +2559,12 @@ class DatabaseService(context: Context) :
      * to 10 ship an SQLite without window functions, so the newest rows come from a subquery.
      */
     fun getPaymentsNeedingConfirmation(): List<PaymentRecord> {
-        // Each kind is followed up to its own target, so a row that reached it is not asked again.
-        // A row that is still pending is always followed: a build that counted onchain payments
-        // to 6 left rows pending at 3 to 5, and after an update they must still be completed.
-        val onchainTarget = Constants.ONCHAIN_PAYMENT_CONFIRMATIONS
-        val closeTarget = Constants.CHANNEL_CLOSE_CONFIRMATIONS
         val cursor =
             readableDatabase.rawQuery(
                 """
                 WITH awaiting AS (
                     SELECT id, created_at FROM payments
-                    WHERE txid IS NOT NULL AND txid != ''
-                      AND payment_type IN ('onchain', 'channel_close')
-                      AND status != 'failed'
-                      AND (
-                          status = 'pending'
-                          OR confirmations <
-                              CASE payment_type WHEN 'onchain' THEN $onchainTarget ELSE $closeTarget END
-                      )
+                    WHERE $AWAITING_CONFIRMATION
                 )
                 SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, counterparty, status, created_at, fee_msat, txid, address, confirmations
                 FROM payments

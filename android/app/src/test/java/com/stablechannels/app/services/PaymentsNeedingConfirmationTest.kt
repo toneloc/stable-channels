@@ -58,6 +58,15 @@ class PaymentsNeedingConfirmationTest {
     /** Every row offered over enough passes that missing one by chance cannot happen. */
     private fun offeredOverManyPasses(): Set<Long> = buildSet { repeat(60) { addAll(offered()) } }
 
+    private fun strings(sql: String, column: Int = 0): List<String> =
+        db.readableDatabase.rawQuery(sql, null).use { c ->
+            buildList { while (c.moveToNext()) add(c.getString(column)) }
+        }
+
+    private fun indexCount(): Int =
+        strings("SELECT name FROM sqlite_master WHERE name = 'idx_payments_awaiting_confirmation'")
+            .size
+
     @Test
     fun `nothing waiting gives an empty pass`() {
         insert(1, status = "completed", confirmations = 3)
@@ -138,5 +147,49 @@ class PaymentsNeedingConfirmationTest {
         insert(900, txid = "")
 
         repeat(5) { assertEquals(listOf(waiting), offered()) }
+    }
+
+    @Test
+    fun `a payment leaves the pass once final and returns when a reorg resets it`() {
+        val id = insert(1, confirmations = 2)
+        db.updatePaymentConfirmationState(id, 3, "completed")
+        assertEquals(emptyList<Long>(), offered())
+
+        db.updatePaymentConfirmationState(id, 0, "pending")
+        assertEquals(listOf(id), offered())
+    }
+
+    @Test
+    fun `waiting payments are read from an index that holds nothing else`() {
+        val rule = DatabaseService.AWAITING_CONFIRMATION
+        val plan =
+            strings(
+                "EXPLAIN QUERY PLAN SELECT id, created_at FROM payments WHERE $rule ORDER BY created_at DESC, id DESC",
+                column = 3,
+            )
+        val index =
+            strings(
+                "SELECT sql FROM sqlite_master WHERE name = 'idx_payments_awaiting_confirmation'"
+            )
+
+        // One step, so nothing is sorted either.
+        assertEquals(1, plan.size)
+        assertTrue(plan.single(), "INDEX idx_payments_awaiting_confirmation" in plan.single())
+        assertTrue(index.single(), index.single().endsWith("WHERE $rule"))
+    }
+
+    @Test
+    fun `opening a database without the index adds it and keeps the payments`() {
+        val id = insert(1)
+        db.writableDatabase.execSQL("DROP INDEX IF EXISTS idx_payments_awaiting_confirmation")
+        assertEquals(0, indexCount())
+
+        // The second open finds the index in place.
+        repeat(2) {
+            db.close()
+            db = DatabaseService(context)
+            assertEquals(1, indexCount())
+            assertEquals(listOf(id), offered())
+        }
     }
 }
