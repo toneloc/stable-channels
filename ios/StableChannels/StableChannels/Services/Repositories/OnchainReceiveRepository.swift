@@ -86,7 +86,7 @@ final class OnchainReceiveRepository {
         btcPrice: Double?,
         balanceCounted: Bool
     ) throws -> WebSocketReceiveOutcome {
-        if try isRecorded(txid: txid) { return .alreadyRecorded }
+        if try isRecorded(txid: txid, amountMsat: amountMsat) { return .alreadyRecorded }
         if balanceCounted, let placeholder = try candidatePlaceholder(
             for: txid,
             covering: amountMsat,
@@ -123,7 +123,7 @@ final class OnchainReceiveRepository {
     func attachTxid(rowId: Int64, txid: String, address: String, amountMsat: Int64) throws -> Bool {
         guard amountMsat > 0 else { return false }
         return try rawSQL.inTransaction(mode: "IMMEDIATE") {
-            guard try !isRecorded(txid: txid),
+            guard try !isRecorded(txid: txid, amountMsat: UInt64(amountMsat)),
                   let placeholder = try candidatePlaceholder(
                       for: txid,
                       covering: UInt64(amountMsat),
@@ -136,23 +136,24 @@ final class OnchainReceiveRepository {
         }
     }
 
-    /// Whether a payment row already counts [txid]: one carrying it, or a placeholder that completed
-    /// without a txid and lists it as a candidate.
+    /// Whether a payment row already counts the deposit [txid] of [amountMsat]: one carrying the txid,
+    /// or a placeholder that completed without one, lists it as a candidate and is at least as large.
+    /// A smaller placeholder holds only what the balance rose by while money also left the wallet.
     ///
     /// The cross join starts at the few candidates instead of every deposit, and SQLite can only use
     /// the unique payment id index when the query rules out empty ids.
-    private func isRecorded(txid: String) throws -> Bool {
+    private func isRecorded(txid: String, amountMsat: UInt64) throws -> Bool {
         try !rawSQL.query(
             """
             SELECT 1 FROM payments WHERE txid = ?1
             UNION ALL
             SELECT 1 FROM onchain_deposit_candidates c CROSS JOIN payments p
-            WHERE c.txid = ?1 AND p.payment_id = c.payment_id AND p.payment_id != ''
+            WHERE c.txid = ?1 AND p.payment_id = c.payment_id AND p.payment_id != '' AND p.amount_msat >= ?2
               AND \(Self.isReceiveRow("p.")) AND p.status NOT IN ('pending', 'failed')
               AND \(SharedPaymentSQL.lacksTxid("p.txid"))
             LIMIT 1
             """,
-            params: [.text(txid)]
+            params: [.text(txid), .integer(Int64(clamping: amountMsat))]
         ).isEmpty
     }
 

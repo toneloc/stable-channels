@@ -282,6 +282,10 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
         try service.recordPlaceholder(sats, address: address, candidates: candidates)
     }
 
+    private func complete(_ id: Int64) throws {
+        try service.rawSQL.execute("UPDATE payments SET status = 'completed' WHERE id = ?", params: [.integer(id)])
+    }
+
     private func record(_ paymentId: String, _ type: String, sats: Int64, status: String, txid: String? = nil) throws {
         _ = try service.paymentRepo.recordPayment(
             paymentId: paymentId,
@@ -332,14 +336,21 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
         XCTAssertFalse(try missed("tx1", 11_732))
     }
 
+    func testRecordsADepositLargerThanTheCompletedRowListingIt() throws {
+        // The row holds what the balance rose by, which is less when money left at the same time.
+        try complete(placeholder(11_732, candidates: ["tx1", "tx2"]))
+
+        XCTAssertTrue(try missed("tx1", 11_733))
+        XCTAssertFalse(try missed("tx1", 11_733))
+        XCTAssertFalse(try missed("tx2", 11_732))
+        XCTAssertEqual(try pending(), [Pending(txid: "tx1", sats: 11_733)])
+    }
+
     func testRecordsSameAmountDepositBesideACompletedRowWithoutATxid() throws {
         // An equal amount alone is no evidence: a different transaction paid the same sats.
         try record("old", "onchain", sats: 11_732, status: "completed")
         let placeholderId = try placeholder(11_732, candidates: ["tx0"])
-        try service.rawSQL.execute(
-            "UPDATE payments SET status = 'completed' WHERE id = ?",
-            params: [.integer(placeholderId)]
-        )
+        try complete(placeholderId)
 
         XCTAssertTrue(try missed("tx1", 11_732))
         XCTAssertEqual(try pending(), [Pending(txid: "tx1", sats: 11_732)])
@@ -551,6 +562,22 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
 
         XCTAssertFalse(try repo.attachTxid(rowId: id, txid: "tx1", address: "addr", amountMsat: 2_323_000))
         XCTAssertEqual(try pending(), [Pending(txid: "tx1", sats: 2_323), Pending(txid: nil, sats: 2_323)])
+    }
+
+    func testAttachTxidSkipsATxidACompletedRowOfTheSameAmountLists() throws {
+        try complete(placeholder(2_323, candidates: ["tx1"]))
+        let id = try placeholder(2_323, candidates: ["tx1"])
+
+        XCTAssertFalse(try repo.attachTxid(rowId: id, txid: "tx1", address: "addr", amountMsat: 2_323_000))
+        XCTAssertEqual(try pending(), [Pending(txid: nil, sats: 2_323)])
+    }
+
+    func testAttachTxidTakesATxidASmallerCompletedRowLists() throws {
+        try complete(placeholder(2_322, candidates: ["tx1"]))
+        let id = try placeholder(2_323, candidates: ["tx1"])
+
+        XCTAssertTrue(try repo.attachTxid(rowId: id, txid: "tx1", address: "addr", amountMsat: 2_323_000))
+        XCTAssertEqual(try pending(), [Pending(txid: "tx1", sats: 2_323)])
     }
 
     func testFindsThePendingPlaceholderOfAResolution() throws {

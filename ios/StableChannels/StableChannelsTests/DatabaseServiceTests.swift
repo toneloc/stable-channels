@@ -969,6 +969,30 @@ final class DatabaseServiceTests: XCTestCase {
         )
     }
 
+    func testOpeningADatabaseWithoutTheDepositIndexesAddsThemAndKeepsItsPayments() throws {
+        let indexes = ["idx_onchain_deposit_candidates_txid", "idx_payments_awaiting_confirmation"]
+        let listed = String(repeating: "d", count: 64)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000), .inserted)
+        try recordPlaceholder(sats: 30_000, candidates: [listed])
+        for index in indexes {
+            try service.rawSQL.execute("DROP INDEX \(index)")
+        }
+
+        // The second open finds both indexes in place.
+        for _ in 1...2 {
+            service = try DatabaseService(dataDir: dataDir)
+            let found = try service.rawSQL.query(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (?, ?) ORDER BY name",
+                params: indexes.map { .text($0) }
+            )
+            XCTAssertEqual(found.map { $0.optString(0) }, indexes)
+            XCTAssertEqual(try service.paymentRepo.paymentsNeedingConfirmation().map(\.txid), [receiveTxid])
+        }
+
+        XCTAssertEqual(try completePlaceholder(), 1)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 30_000, txid: listed), .alreadyRecorded)
+    }
+
     func testUpgradeFromLegacyDBWithDuplicatePaymentIdsSucceeds() throws {
         // Build a pre-unique-index DB by hand: old payments schema containing
         // duplicate payment_id rows (the pre-NodeDirLock multi-writer shape) plus
@@ -2877,6 +2901,28 @@ final class DatabaseServiceTests: XCTestCase {
         XCTAssertEqual(try onchainReceiveCount(), 2)
     }
 
+    func testCompletedAggregateSmallerThanItsDepositDoesNotHideIt() throws {
+        // 50,000 sats arrived while 20,000 left, so the balance rose by 30,000.
+        try recordPlaceholder(sats: 30_000)
+        XCTAssertEqual(try completePlaceholder(), 1)
+
+        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000, balanceCounted: true), .inserted)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000, balanceCounted: true), .alreadyRecorded)
+
+        XCTAssertEqual(service.paymentRepo.payment(txid: receiveTxid)?.amountMsat, 50_000_000)
+        XCTAssertEqual(service.paymentRepo.payment(paymentId: "onchain_deposit_1")?.amountMsat, 30_000_000)
+    }
+
+    func testCompletedAggregateHidesADepositUpToItsOwnAmount() throws {
+        let other = String(repeating: "d", count: 64)
+        try recordPlaceholder(sats: 30_000, candidates: [receiveTxid, other])
+        XCTAssertEqual(try completePlaceholder(), 1)
+
+        XCTAssertEqual(try recordWebSocketReceive(sats: 30_000, balanceCounted: true), .alreadyRecorded)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 30_001, txid: other, balanceCounted: true), .inserted)
+        XCTAssertEqual(try onchainReceiveCount(), 2)
+    }
+
     func testFailedAggregateDoesNotHideAReceive() throws {
         try recordPlaceholder(sats: 50_000)
         XCTAssertEqual(try service.onchainRepo.failStalePlaceholders(createdBefore: .max), 1)
@@ -2895,18 +2941,19 @@ final class DatabaseServiceTests: XCTestCase {
     }
 
     func testDepositSplitOutOfAnAggregateIsNoLongerCountedByIt() throws {
+        // The rest (50,000) is larger than the split deposit, so only the removed link tells them apart.
         let other = String(repeating: "d", count: 64)
         try recordPlaceholder(sats: 80_000, candidates: [receiveTxid, other])
-        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000, balanceCounted: true), .splitFromPlaceholder)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 30_000, balanceCounted: true), .splitFromPlaceholder)
         XCTAssertEqual(try completePlaceholder(), 1)
-        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000, balanceCounted: true), .alreadyRecorded)
-        XCTAssertEqual(try recordWebSocketReceive(sats: 30_000, txid: other), .alreadyRecorded)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 30_000, balanceCounted: true), .alreadyRecorded)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000, txid: other), .alreadyRecorded)
 
         // The split row held the wrong address: its transaction is recorded for the one it pays.
         let split = try XCTUnwrap(service.paymentRepo.payment(txid: receiveTxid))
         XCTAssertTrue(try service.paymentRepo.clearPaymentTxid(id: split.id))
-        XCTAssertEqual(try recordWebSocketReceive(sats: 50_000, address: "bc1qother"), .inserted)
-        XCTAssertEqual(service.paymentRepo.payment(paymentId: "onchain_deposit_1")?.amountMsat, 30_000_000)
+        XCTAssertEqual(try recordWebSocketReceive(sats: 30_000, address: "bc1qother"), .inserted)
+        XCTAssertEqual(service.paymentRepo.payment(paymentId: "onchain_deposit_1")?.amountMsat, 50_000_000)
     }
 
     func testDepositLargerThanTheAggregateListingItLeavesTheAggregateAlone() throws {
