@@ -1,6 +1,7 @@
 package com.stablechannels.app.services
 
 import android.content.Context
+import com.stablechannels.app.domain.ConfirmationPolicy
 import com.stablechannels.app.models.PaymentRecord
 import com.stablechannels.app.util.Constants
 import java.io.File
@@ -95,8 +96,41 @@ class PaymentConfirmationPassTest {
             txid = txid,
         )
 
+    private fun statusOf(rowId: Long): String =
+        db.readableDatabase.rawQuery("SELECT status FROM payments WHERE id = $rowId", null).use {
+            it.moveToFirst()
+            it.getString(0)
+        }
+
     private fun payment(rowId: Long): PaymentRecord =
         db.getRecentPayments().first { it.id == rowId }
+
+    @Test
+    fun `an older send completes behind more unconfirmed payments than a pass can check`() =
+        runBlocking {
+            val older = recordSent("older", "older")
+            db.writableDatabase.execSQL("UPDATE payments SET created_at = 1 WHERE id = $older")
+            routes["/blocks/tip/height"] = ok("102")
+            routes["/tx/older/status"] = ok("""{"confirmed":true,"block_height":100}""")
+            repeat(ConfirmationPolicy.MAX_LOOKUPS_PER_PASS + 20) {
+                recordSent("new$it", "new$it")
+                routes["/tx/new$it/status"] = ok("""{"confirmed":false}""")
+            }
+
+            var passes = 0
+            while (statusOf(older) == "pending" && passes < 30) {
+                val before = server.requestCount
+                assertEquals(ConfirmationPollResult.Completed(failedLookups = 0), pass().run())
+                passes++
+                // One request for the chain tip, the rest are payment lookups.
+                assertEquals(
+                    ConfirmationPolicy.MAX_LOOKUPS_PER_PASS + 1,
+                    server.requestCount - before,
+                )
+            }
+
+            assertEquals("completed", statusOf(older))
+        }
 
     @Test
     fun `chain tip failure reports ChainTipUnavailable`() = runBlocking {

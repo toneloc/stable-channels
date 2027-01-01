@@ -71,7 +71,7 @@ class PaymentConfirmationPass(
                     if (staleFailed) onRowsUpdated(false)
                     return ConfirmationPollResult.ChainTipUnavailable
                 }
-        val pending = db.getPaymentsNeedingConfirmation(limit = 100)
+        val pending = db.getPaymentsNeedingConfirmation()
         var anyUpdated = staleFailed
         var failedLookups = 0
         var finished = false
