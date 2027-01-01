@@ -55,8 +55,8 @@ class PaymentsNeedingConfirmationTest {
 
     private fun offered(): List<Long> = db.getPaymentsNeedingConfirmation().map { it.id }
 
-    /** Every row offered over enough passes that missing one by chance cannot happen. */
-    private fun offeredOverManyPasses(): Set<Long> = buildSet { repeat(60) { addAll(offered()) } }
+    /** Every row offered over 200 passes. Missing one by chance has odds of about 1 in 10^17. */
+    private fun offeredOverManyPasses(): Set<Long> = buildSet { repeat(200) { addAll(offered()) } }
 
     private fun strings(sql: String, column: Int = 0): List<String> =
         db.readableDatabase.rawQuery(sql, null).use { c ->
