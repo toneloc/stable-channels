@@ -6,7 +6,11 @@ import Observation
 @MainActor
 @Observable
 final class TransactionLinkService {
-    private let txidLinks = TxidLinkStore()
+    private let txidLinks: TxidLinkStore
+
+    init(txidLinks: TxidLinkStore? = nil) {
+        self.txidLinks = txidLinks ?? TxidLinkStore()
+    }
 
     var onchainReceiveAddress: String? {
         get { txidLinks.onchainReceiveAddress }

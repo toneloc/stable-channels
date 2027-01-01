@@ -114,13 +114,17 @@ extension TradeProtocol {
         // it booked, never raise it past what the wallet held or the channel holds. Other
         // corrections keep the wallet's own backing, as before.
         if newExpectedUSD == 0 || (answersWaitingSend && sync.backingSats > 0) {
+            let booked = min(currentBackingSats, sync.backingSats, receiverSats)
+            // Nothing stays, so there is no limit to work out. A reset must apply even when the old
+            // target has no sats value.
+            if newExpectedUSD == 0, booked == 0 { return 0 }
             guard let limit = StabilityAllocation.backingLimitWithoutNewDebt(
                 currentBackingSats: currentBackingSats,
                 currentExpectedUSD: currentExpectedUSD,
                 newExpectedUSD: newExpectedUSD,
                 price: price
             ) else { return nil }
-            let backing = min(currentBackingSats, sync.backingSats, receiverSats, limit)
+            let backing = min(booked, limit)
             return newExpectedUSD == 0 || backing > 0 ? backing : nil
         }
         if currentBackingSats > 0, sync.expectedUSD == currentExpectedUSD {

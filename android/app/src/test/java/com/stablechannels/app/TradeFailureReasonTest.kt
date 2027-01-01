@@ -49,6 +49,7 @@ class TradeFailureReasonTest {
         feeUsd: Double = 0.1,
         newExpectedUsd: Double = 40.0,
         quotePrice: Double = 100_000.0,
+        tradeId: String = identifier,
     ) =
         TradeProtocol.prepareOrFailure(
             sc = sc,
@@ -60,7 +61,7 @@ class TradeFailureReasonTest {
             newExpectedUsd = newExpectedUsd,
             quotePrice = quotePrice,
             now = 1_786_310_000L,
-            tradeId = identifier,
+            tradeId = tradeId,
         )
 
     private fun reasonOf(preparation: TradePreparation): TradeFailure {
@@ -84,6 +85,7 @@ class TradeFailureReasonTest {
             TradeFailure.INVALID_CHANNEL,
             reasonOf(prepareBuy(sc = channel(userChannelId = ""))),
         )
+        assertEquals(TradeFailure.INVALID_CHANNEL, reasonOf(prepareBuy(tradeId = "not-canonical")))
     }
 
     @Test
@@ -91,6 +93,8 @@ class TradeFailureReasonTest {
         assertEquals(TradeFailure.INVALID_AMOUNT, reasonOf(prepareBuy(amountUsd = 0.0)))
         assertEquals(TradeFailure.INVALID_AMOUNT, reasonOf(prepareBuy(amountUsd = Double.NaN)))
         assertEquals(TradeFailure.INVALID_AMOUNT, reasonOf(prepareBuy(amountBtc = -1.0)))
+        assertEquals(TradeFailure.INVALID_AMOUNT, reasonOf(prepareBuy(amountBtc = Double.NaN)))
+        assertEquals(TradeFailure.INVALID_AMOUNT, reasonOf(prepareBuy(feeUsd = -0.1)))
         assertEquals(TradeFailure.INVALID_AMOUNT, reasonOf(prepareBuy(feeUsd = Double.NaN)))
     }
 

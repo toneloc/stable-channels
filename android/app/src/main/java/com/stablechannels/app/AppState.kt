@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.google.firebase.messaging.FirebaseMessaging
 import com.stablechannels.app.domain.ChannelSnapshot
 import com.stablechannels.app.domain.balance.BalanceLaunchCache
+import com.stablechannels.app.domain.stability.SettlementPolicy
 import com.stablechannels.app.models.*
 import com.stablechannels.app.push.CpuHold
 import com.stablechannels.app.push.FCMService
@@ -17,12 +18,14 @@ import com.stablechannels.app.push.StabilityProcessingService
 import com.stablechannels.app.push.lspSpliceLocked
 import com.stablechannels.app.services.*
 import com.stablechannels.app.services.CloseTxidResolver
+import com.stablechannels.app.services.TradeControl
 import com.stablechannels.app.services.fees.FeeRateService
 import com.stablechannels.app.services.toSnapshot
 import com.stablechannels.app.services.websocket.MempoolWebSocketClient
 import com.stablechannels.app.services.websocket.MempoolWebSocketService
 import com.stablechannels.app.services.websocket.WebSocketEvent
 import com.stablechannels.app.util.AppFormatters
+import com.stablechannels.app.util.BitcoinUnits
 import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.LspPreferencesManager
 import com.stablechannels.app.util.NetworkReachabilityEvaluator
@@ -36,7 +39,6 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToLong
@@ -723,8 +725,7 @@ class AppState(private val context: Context) : ViewModel() {
             paymentType = "onchain",
             direction = "sent",
             amountMsat = amountMsat,
-            amountUSD =
-                (amountMsat.toDouble() / 1000 / Constants.SATS_IN_BTC * price).takeIf { price > 0 },
+            amountUSD = BitcoinUnits.usdFromMsats(amountMsat, price).takeIf { price > 0 },
             btcPrice = price.takeIf { it > 0 },
             status = "pending",
             txid = txid,
@@ -1242,8 +1243,7 @@ class AppState(private val context: Context) : ViewModel() {
                     paymentType = "channel_close",
                     direction = "received",
                     amountMsat = sats * 1000,
-                    amountUSD =
-                        if (price > 0) (sats.toDouble() / Constants.SATS_IN_BTC) * price else null,
+                    amountUSD = if (price > 0) BitcoinUnits.usdFromSats(sats, price) else null,
                     btcPrice = if (price > 0) price else null,
                     status = "pending",
                     txid = txid,
@@ -2713,7 +2713,7 @@ class AppState(private val context: Context) : ViewModel() {
                 paymentType = paymentType,
                 direction = "received",
                 amountMsat = amountMsat,
-                amountUSD = (amountMsat.toDouble() / 1000 / Constants.SATS_IN_BTC) * receiptPrice,
+                amountUSD = BitcoinUnits.usdFromMsats(amountMsat, receiptPrice),
                 btcPrice = receiptPrice,
                 counterparty = sc0.counterparty,
                 userChannelId = userChannelId,
@@ -2771,7 +2771,7 @@ class AppState(private val context: Context) : ViewModel() {
             )
         }
         persistence.insertedRowId?.let { rowId ->
-            val usdVal = (amountMsat.toDouble() / 1000.0 / Constants.SATS_IN_BTC) * price
+            val usdVal = BitcoinUnits.usdFromMsats(amountMsat, price)
             _homeStatus.value = HomeStatus("Payment received: ${usdVal.usdFormatted()}", rowId)
             triggerPaymentFlash()
         }
@@ -2919,7 +2919,7 @@ class AppState(private val context: Context) : ViewModel() {
             return true
         }
         val message =
-            TradeProtocol.parseSignedControl(data, _stableChannel.value.counterparty) { msg, sig, pk
+            TradeControl.parseSignedControl(data, _stableChannel.value.counterparty) { msg, sig, pk
                 ->
                 nodeService.verifySignature(msg, sig, pk)
             }
@@ -3052,7 +3052,7 @@ class AppState(private val context: Context) : ViewModel() {
                 }
                 if (message is TradeControlMessage.Rejected) {
                     syncRetryTracker.clear(paymentHash)
-                    setStatus(TradeProtocol.rejectionMessage(message.reasonCode))
+                    setStatus(TradeControl.rejectionMessage(message.reasonCode))
                     // Shown now, so the next launch must not repeat it.
                     markTradeFailureSeen(message.correlation.tradePaymentId)
                     AuditService.log(
@@ -3375,7 +3375,7 @@ class AppState(private val context: Context) : ViewModel() {
                         val amountUsd = if (!it.isNull(1)) it.getDouble(1) else 0.0
                         val usdVal =
                             if (amountUsd > 0.0) amountUsd
-                            else ((amountMsat.toDouble() / 1000.0 / Constants.SATS_IN_BTC) * price)
+                            else BitcoinUnits.usdFromMsats(amountMsat, price)
                         displayVal = usdVal.usdFormatted()
                     }
                 }
@@ -3545,8 +3545,7 @@ class AppState(private val context: Context) : ViewModel() {
         val price = priceService.currentAccountingPrice()
         if (price <= 0.0) return
         if (StabilityService.spendConsumesLspSurplus(sc, price, amountMsat)) {
-            val owedUsd =
-                sc.backingSats.toDouble() / Constants.SATS_IN_BTC * price - sc.expectedUSD.amount
+            val owedUsd = BitcoinUnits.usdFromSats(sc.backingSats, price) - sc.expectedUSD.amount
             throw IllegalStateException(
                 "A stability payment of ${AppFormatters.formatUsd(owedUsd)} to the LSP is still " +
                     "settling — retry this payment shortly."
@@ -3593,7 +3592,7 @@ class AppState(private val context: Context) : ViewModel() {
                 amountMsat = amountSats * 1000,
                 amountUSD =
                     if (accountingPrice > 0) {
-                        (amountSats.toDouble() / Constants.SATS_IN_BTC) * accountingPrice
+                        BitcoinUnits.usdFromSats(amountSats, accountingPrice)
                     } else null,
                 btcPrice = accountingPrice.takeIf { it > 0 },
                 address = address,
@@ -4081,8 +4080,7 @@ class AppState(private val context: Context) : ViewModel() {
                         .getLong("closing_receiver_sats", 0L)
                 }
             val price = priceService.currentPrice.value.let { if (it > 0) it else sc.latestPrice }
-            val balanceUSD =
-                if (price > 0) (balanceSats.toDouble() / Constants.SATS_IN_BTC) * price else null
+            val balanceUSD = if (price > 0) BitcoinUnits.usdFromSats(balanceSats, price) else null
 
             AuditService.log(
                 "CHANNEL_CLOSED",
@@ -4325,9 +4323,7 @@ class AppState(private val context: Context) : ViewModel() {
             if (now - sc.lastStabilityPayment < Constants.STABILITY_PAYMENT_COOLDOWN_SECS.toLong())
                 return
 
-            // Stable allocations are sat-denominated — floor to whole sats so the signed
-            // amount matches the keysend exactly (mirrors src/stable.rs).
-            val amountMsat = (USD(abs(result.dollarsFromPar)).toMsats(price) / 1000L) * 1000L
+            val amountMsat = SettlementPolicy.settlementAmountMsat(result.dollarsFromPar, price)
             if (amountMsat == 0L) return
 
             // Chain-freshness gate (see #243): never pay on a stale chain tip, and check
@@ -4385,7 +4381,7 @@ class AppState(private val context: Context) : ViewModel() {
             val recheck = StabilityService.checkStabilityAction(revalidated, price)
             val recheckedAmountMsat =
                 if (recheck.action == StabilityService.StabilityAction.PAY) {
-                    (USD(abs(recheck.dollarsFromPar)).toMsats(price) / 1000L) * 1000L
+                    SettlementPolicy.settlementAmountMsat(recheck.dollarsFromPar, price)
                 } else 0L
             if (recheckedAmountMsat != amountMsat) {
                 try {
@@ -4492,8 +4488,7 @@ class AppState(private val context: Context) : ViewModel() {
                             paymentType = "stability",
                             direction = "sent",
                             amountMsat = amountMsat,
-                            amountUSD =
-                                (amountMsat.toDouble() / 1000 / Constants.SATS_IN_BTC) * price,
+                            amountUSD = BitcoinUnits.usdFromMsats(amountMsat, price),
                             btcPrice = price,
                             counterparty = sc.counterparty,
                             userChannelId = sc.userChannelId,
@@ -4604,8 +4599,7 @@ class AppState(private val context: Context) : ViewModel() {
             FCMService.flagPendingPayment(context)
             return false
         }
-        val amountUsd =
-            (pending.amountMsat.toDouble() / 1000 / Constants.SATS_IN_BTC) * pending.price
+        val amountUsd = BitcoinUnits.usdFromMsats(pending.amountMsat, pending.price)
         val channelGone =
             try {
                 pending.userChannelId != null && db.loadChannel(userChannelId) == null
@@ -4762,7 +4756,7 @@ class AppState(private val context: Context) : ViewModel() {
                         paymentType = "onchain",
                         direction = "received",
                         amountMsat = depositSats * 1000,
-                        amountUSD = (depositSats.toDouble() / Constants.SATS_IN_BTC) * price,
+                        amountUSD = BitcoinUnits.usdFromSats(depositSats, price),
                         btcPrice = price,
                         status = "pending",
                         address = receiveAddress,
@@ -5686,7 +5680,7 @@ class AppState(private val context: Context) : ViewModel() {
         val price = priceService.currentAccountingPrice()
         val amountUSD =
             if (price > 0) {
-                (sweepAmount.toDouble() / Constants.SATS_IN_BTC) * price
+                BitcoinUnits.usdFromSats(sweepAmount, price)
             } else null
         // Persist before the native call so SpliceNegotiated always has a row to update,
         // even if the event is delivered before spliceInWithAll returns.
@@ -5968,7 +5962,7 @@ class AppState(private val context: Context) : ViewModel() {
                 val price = priceService.currentPrice.value
                 val amountUsd =
                     if (price > 0) {
-                        (event.amountSats.toDouble() / Constants.SATS_IN_BTC) * price
+                        BitcoinUnits.usdFromSats(event.amountSats, price)
                     } else {
                         null
                     }

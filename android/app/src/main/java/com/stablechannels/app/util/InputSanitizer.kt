@@ -4,6 +4,28 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 
 object InputSanitizer {
+    private val groupedDotDecimal = Regex("""[1-9][0-9]{0,2}(?:,[0-9]{3})+\.[0-9]+""")
+    private val groupedCommaDecimal = Regex("""[1-9][0-9]{0,2}(?:\.[0-9]{3})+,[0-9]+""")
+    private val ambiguousThousands = Regex("""[1-9][0-9]{0,2},[0-9]{3}""")
+
+    // Accept a comma as soon as it is typed. For mixed separators require complete groups of
+    // three. Reject ambiguous USD pastes like "1,234" instead of guessing the amount.
+    private fun decimalSeparator(raw: String, maxDecimals: Int): Char? {
+        if (',' !in raw) return '.'
+        val number = raw.filter { it.isDigit() || it == ',' || it == '.' }
+        if ('.' in number) {
+            return when {
+                // Ignore a single trailing comma after the decimal point.
+                number.indexOf(',') == number.lastIndex -> '.'
+                groupedDotDecimal.matches(number) -> '.'
+                groupedCommaDecimal.matches(number) -> ','
+                else -> null
+            }
+        }
+        if (maxDecimals < 3 && ambiguousThousands.matches(number)) return null
+        return if (number.indexOf(',') == number.lastIndexOf(',')) ',' else null
+    }
+
     /**
      * What an amount field shows for [text]: [last] while it still holds that text, so the cursor
      * and selection stay where the user put them, otherwise [text] with the cursor at the end (the
@@ -18,20 +40,28 @@ object InputSanitizer {
      * would keep the cursor at its old index, so the next digit would land before the dot.
      */
     fun decimalEdit(edit: TextFieldValue, maxDecimals: Int = 2): TextFieldValue {
-        val text = decimal(edit.text, maxDecimals)
+        val separator = decimalSeparator(edit.text, maxDecimals) ?: return TextFieldValue("")
+        val text = decimal(edit.text, maxDecimals, separator)
         if (text == edit.text) return edit
-        val end = decimal(edit.text.take(edit.selection.end), maxDecimals).length
+        // A prefix like "1,234" can be ambiguous without the rest of the paste.
+        val end = decimal(edit.text.take(edit.selection.end), maxDecimals, separator).length
         return TextFieldValue(text, TextRange(end.coerceIn(0, text.length)))
     }
 
     /**
-     * Keeps digits + at most one dot, trims excess decimals, strips leading zeros, prepends zero to
-     * leading dot. "00012.3a." with maxDecimals: 2 -> "12.3", "." -> "0.", ".5" -> "0.5", "" -> "".
+     * Normalizes the decimal separator to a dot, trims excess decimals, strips leading zeros,
+     * prepends zero to leading dot. "00012.3a." with maxDecimals: 2 -> "12.3", "." -> "0.", ".5" ->
+     * "0.5", "" -> "".
      */
     fun decimal(raw: String, maxDecimals: Int = 2): String {
+        val separator = decimalSeparator(raw, maxDecimals) ?: return ""
+        return decimal(raw, maxDecimals, separator)
+    }
+
+    private fun decimal(raw: String, maxDecimals: Int, separator: Char): String {
         var start = 0
         while (start < raw.length && raw[start] == '0' && (raw.length - start) > 1) {
-            if (start + 1 < raw.length && raw[start + 1] == '.') {
+            if (raw[start + 1] == separator) {
                 break
             }
             start++
@@ -51,10 +81,10 @@ object InputSanitizer {
                     }
                 }
                 sb.append(ch)
-            } else if (ch == '.' && !seenDot) {
+            } else if (ch == separator && !seenDot) {
                 seenDot = true
                 if (maxDecimals > 0) {
-                    sb.append(ch)
+                    sb.append('.')
                 }
             }
         }

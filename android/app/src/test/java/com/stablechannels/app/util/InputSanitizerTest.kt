@@ -32,11 +32,49 @@ class InputSanitizerTest {
         assertEquals("0.12345678", InputSanitizer.decimal("0.123456789", maxDecimals = 8))
     }
 
+    @Test
+    fun `pasted decimal commas respect the unit precision`() {
+        assertEquals("12.50", InputSanitizer.decimal("12,50"))
+        assertEquals("1.50", InputSanitizer.decimal("1,50"))
+        assertEquals("0.05", InputSanitizer.decimal("000,05"))
+        assertEquals("0.5", InputSanitizer.decimal(",5"))
+        assertEquals("0.12345678", InputSanitizer.decimal("0,123456789", maxDecimals = 8))
+        assertEquals("12", InputSanitizer.decimal("12,50", maxDecimals = 0))
+    }
+
+    @Test
+    fun `grouped amounts need an unambiguous separator`() {
+        assertEquals("1234.56", InputSanitizer.decimal("1.234,56"))
+        assertEquals("1234567.89", InputSanitizer.decimal("1,234,567.89"))
+        assertEquals("", InputSanitizer.decimal("1,234"))
+        assertEquals("", InputSanitizer.decimal("12,50.00"))
+        assertEquals("", InputSanitizer.decimal("1,2,3"))
+        assertEquals("1.234", InputSanitizer.decimal("1,234", maxDecimals = 8))
+    }
+
     /** Types [ch] at the cursor of [field], as the keyboard does. */
     private fun type(field: TextFieldValue, ch: String): TextFieldValue {
         val at = field.selection.end
         val text = field.text.substring(0, at) + ch + field.text.substring(at)
         return InputSanitizer.decimalEdit(TextFieldValue(text, TextRange(at + ch.length)))
+    }
+
+    @Test
+    fun `typing a comma keeps the cursor after the decimal point`() {
+        val comma = type(TextFieldValue("12", TextRange(2)), ",")
+        assertEquals("12.", comma.text)
+        assertEquals(TextRange(3), comma.selection)
+        assertEquals("12.50", type(type(comma, "5"), "0").text)
+        val leading = type(TextFieldValue(""), ",")
+        assertEquals(TextRange(2), leading.selection)
+        assertEquals("0.5", type(leading, "5").text)
+        val grouped = InputSanitizer.decimalEdit(TextFieldValue("1,234.56", TextRange(5)))
+        assertEquals("1234.56", grouped.text)
+        assertEquals(TextRange(4), grouped.selection)
+        val stray = type(TextFieldValue("12.5", TextRange(4)), ",")
+        assertEquals("12.5", stray.text)
+        assertEquals(TextRange(4), stray.selection)
+        assertEquals("12.", type(comma, ",").text)
     }
 
     @Test

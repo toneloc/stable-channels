@@ -17,6 +17,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -29,6 +30,7 @@ import com.stablechannels.app.ui.components.InkButton
 import com.stablechannels.app.ui.components.NeutralTextButton
 import com.stablechannels.app.ui.theme.LocalDarkTheme
 import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.InputSanitizer
 import com.stablechannels.app.util.QRCodeUtils
 import com.stablechannels.app.util.btcSpacedFormatted
 import com.stablechannels.app.util.usdFormatted
@@ -39,7 +41,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun OnChainSendScreen(appState: AppState, onDismiss: () -> Unit) {
     var address by remember { mutableStateOf("") }
-    var amountUSDStr by remember { mutableStateOf("") }
+    var amountField by remember { mutableStateOf(TextFieldValue("")) }
     var sendAll by remember { mutableStateOf(false) }
     var isSending by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<String?>(null) }
@@ -54,7 +56,7 @@ fun OnChainSendScreen(appState: AppState, onDismiss: () -> Unit) {
     // oracle state is visible (blank sats, disabled button) before tapping — iOS parity.
     val accountingBtcPrice by appState.priceService.accountingPrice.collectAsState()
     val onchainSats by appState.onchainBalanceSats.collectAsState()
-    val enteredUSD = amountUSDStr.toDoubleOrNull() ?: 0.0
+    val enteredUSD = amountField.text.toDoubleOrNull() ?: 0.0
     val satsFromUSD = accountingSatsFromUSD(enteredUSD, accountingBtcPrice) ?: 0L
 
     val hasChannel = appState.nodeService.channels.any { it.isChannelReady }
@@ -239,10 +241,8 @@ fun OnChainSendScreen(appState: AppState, onDismiss: () -> Unit) {
                     Text("$", fontSize = 44.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.width(2.dp))
                     BasicTextField(
-                        value = amountUSDStr,
-                        onValueChange = {
-                            amountUSDStr = it.filter { c -> c.isDigit() || c == '.' }
-                        },
+                        value = amountField,
+                        onValueChange = { amountField = InputSanitizer.decimalEdit(it) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         textStyle =
                             TextStyle(
@@ -256,7 +256,7 @@ fun OnChainSendScreen(appState: AppState, onDismiss: () -> Unit) {
                         modifier = Modifier.width(IntrinsicSize.Min),
                         decorationBox = { innerTextField ->
                             Box(contentAlignment = Alignment.CenterStart) {
-                                if (amountUSDStr.isEmpty()) {
+                                if (amountField.text.isEmpty()) {
                                     Text(
                                         text = "0.00",
                                         style =
@@ -389,7 +389,7 @@ fun OnChainSendScreen(appState: AppState, onDismiss: () -> Unit) {
                                     successTxid = txid
                                 } else {
                                     val usd =
-                                        amountUSDStr.toDoubleOrNull()
+                                        amountField.text.toDoubleOrNull()
                                             ?: throw Exception("Enter amount")
                                     // Money movement converts USD at the trusted accounting price,
                                     // never the raw display price (iOS parity). The same captured

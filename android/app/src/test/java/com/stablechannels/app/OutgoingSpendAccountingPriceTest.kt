@@ -8,6 +8,7 @@ import com.stablechannels.app.services.DatabaseService
 import com.stablechannels.app.services.NodeService
 import com.stablechannels.app.services.TradeControlMessage
 import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.signedEnvelope
 import java.io.File
 import java.util.Date
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -269,14 +270,9 @@ class OutgoingSpendAccountingPriceTest {
                 put("backing_sats", backingSats)
                 put("sync_version", version)
             }
-        val envelope =
-            JSONObject().apply {
-                put("payload", payload.toString())
-                put("signature", "sig")
-            }
         return CustomTlvRecord(
             Constants.STABLE_CHANNEL_TLV_TYPE.toULong(),
-            envelope.toString().toByteArray(),
+            signedEnvelope(payload.toString(), "sig").toByteArray(),
         )
     }
 
@@ -496,6 +492,21 @@ class OutgoingSpendAccountingPriceTest {
         trustedPrice(state, 110_000.0)
         stabilityCheck(state)
         assertEquals(listOf(4_545_000L), sentMsat)
+    }
+
+    @Test
+    fun aSyncNobodyAskedForDoesNotMakeTheAppPay() {
+        liveMsat = 200_000_000L
+        val state = appAfterSend()
+        trustedPrice(state, 100_000.0)
+
+        // No send, trade or price move: the LSP signs a $0 target and keeps the 100,000 sats
+        // booked.
+        assertTrue(syncArrives(state, lspSync(0.0, 100_000L, 1L), "12".repeat(32)))
+        stabilityCheck(state)
+
+        assertEquals(0.0, db.loadChannel("7")!!.expectedUSD, 0.0)
+        assertEquals(emptyList<Long>(), sentMsat)
     }
 
     private fun sync(expectedUsd: Double, backingSats: Long, version: Long) =

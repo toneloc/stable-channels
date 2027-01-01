@@ -80,6 +80,8 @@ object Constants {
     const val MAX_RISK_LEVEL = 100
     const val STABILITY_THRESHOLD_PERCENT: Double = 0.1
     const val STABILITY_THRESHOLD_USD: Double = 0.25
+    /** Below this the position counts as zero-target; a zero target with no backing is closed. */
+    const val MINIMUM_STABLE_USD: Double = 0.01
     const val STABILITY_PAYMENT_COOLDOWN_SECS: Long = 120
 
     /**

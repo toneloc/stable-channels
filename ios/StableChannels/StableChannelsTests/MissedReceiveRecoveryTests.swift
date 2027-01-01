@@ -1,6 +1,39 @@
 import XCTest
 @testable import StableChannels
 
+/// One transaction as the explorer lists it.
+private func tx(_ txid: String, outputs: [(String, Int64)], blockTime: Int64? = nil) -> [String: Any] {
+    var status: [String: Any] = ["confirmed": blockTime != nil]
+    if let blockTime { status["block_time"] = blockTime }
+    return [
+        "txid": txid,
+        "vout": outputs.map { ["scriptpubkey_address": $0.0, "value": $0.1] },
+        "status": status
+    ]
+}
+
+private func json(_ txs: [[String: Any]]) throws -> Data {
+    try JSONSerialization.data(withJSONObject: txs)
+}
+
+private extension DatabaseService {
+    /// A balance-delta placeholder as KnownAddressDepositRecorder writes it. Returns its row id.
+    @discardableResult
+    func recordPlaceholder(_ sats: Int64, address: String = "addr", candidates: Set<String> = []) throws -> Int64 {
+        let resolutionId = try XCTUnwrap(onchainRepo.insertOnchainReceiveResolution(address: address))
+        let paymentId = "onchain_deposit_\(UUID().uuidString)"
+        try onchainRepo.recordDepositCandidates(paymentId: paymentId, txids: candidates)
+        XCTAssertTrue(onchainRepo.recordOnchainPaymentWithResolution(
+            paymentId: paymentId,
+            amountMsat: sats * 1000,
+            amountUSD: nil,
+            btcPrice: nil,
+            resolutionId: resolutionId
+        ))
+        return try XCTUnwrap(rawSQL.query("SELECT MAX(id) FROM payments").first?.optInt64(0))
+    }
+}
+
 /// Pure receive-recovery rules: Esplora parsing, merged placeholders, wallet-list adoption.
 final class MissedReceiveRecoveryTests: XCTestCase {
     private let address = "bc1qaddr"
@@ -8,20 +41,6 @@ final class MissedReceiveRecoveryTests: XCTestCase {
     private let txA = String(repeating: "a", count: 64)
     private let txB = String(repeating: "b", count: 64)
     private let txC = String(repeating: "c", count: 64)
-
-    private func tx(_ txid: String, outputs: [(String, Int64)], blockTime: Int64? = nil) -> [String: Any] {
-        var status: [String: Any] = ["confirmed": blockTime != nil]
-        if let blockTime { status["block_time"] = blockTime }
-        return [
-            "txid": txid,
-            "vout": outputs.map { ["scriptpubkey_address": $0.0, "value": $0.1] },
-            "status": status
-        ]
-    }
-
-    private func json(_ txs: [[String: Any]]) throws -> Data {
-        try JSONSerialization.data(withJSONObject: txs)
-    }
 
     // MARK: - Esplora parsing
 
@@ -231,7 +250,6 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
     private var service: DatabaseService!
     private var dataDir: URL!
     private var repo: OnchainReceiveRepository { service.onchainRepo }
-    private let since: Int64 = 0
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -254,26 +272,18 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
             amountUSD: nil,
             btcPrice: nil,
             address: address,
-            sinceSecs: since,
             balanceCounted: true,
             hasSpliceWithoutTxid: try service.spliceRepo.hasPendingSpliceWithoutTxid()
         )
     }
 
-    /// A balance-delta placeholder as KnownAddressDepositRecorder writes it.
     @discardableResult
     private func placeholder(_ sats: Int64, address: String = "addr", candidates: Set<String> = []) throws -> Int64 {
-        let resolutionId = try XCTUnwrap(repo.insertOnchainReceiveResolution(address: address))
-        let paymentId = "onchain_deposit_\(UUID().uuidString)"
-        try repo.recordDepositCandidates(paymentId: paymentId, txids: candidates)
-        XCTAssertTrue(repo.recordOnchainPaymentWithResolution(
-            paymentId: paymentId,
-            amountMsat: sats * 1000,
-            amountUSD: nil,
-            btcPrice: nil,
-            resolutionId: resolutionId
-        ))
-        return try XCTUnwrap(service.rawSQL.query("SELECT MAX(id) FROM payments").first?.optInt64(0))
+        try service.recordPlaceholder(sats, address: address, candidates: candidates)
+    }
+
+    private func complete(_ id: Int64) throws {
+        try service.rawSQL.execute("UPDATE payments SET status = 'completed' WHERE id = ?", params: [.integer(id)])
     }
 
     private func record(_ paymentId: String, _ type: String, sats: Int64, status: String, txid: String? = nil) throws {
@@ -317,19 +327,30 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
     func testSkipsWhenACompletedPlaceholderListsTheTxid() throws {
         // The stale-placeholder sweep completed it without a txid; it already counts this deposit.
         let id = try placeholder(11_732, candidates: ["tx1"])
-        try service.rawSQL.execute("UPDATE payments SET status = 'completed' WHERE id = ?", params: [.integer(id)])
+        // The sweep only completes rows this old.
+        try service.rawSQL.execute(
+            "UPDATE payments SET status = 'completed', created_at = created_at - ? WHERE id = ?",
+            params: [.integer(ConfirmationPolicy.stalePendingOnchainSeconds + 1), .integer(id)]
+        )
 
         XCTAssertFalse(try missed("tx1", 11_732))
+    }
+
+    func testRecordsADepositLargerThanTheCompletedRowListingIt() throws {
+        // The row holds what the balance rose by, which is less when money left at the same time.
+        try complete(placeholder(11_732, candidates: ["tx1", "tx2"]))
+
+        XCTAssertTrue(try missed("tx1", 11_733))
+        XCTAssertFalse(try missed("tx1", 11_733))
+        XCTAssertFalse(try missed("tx2", 11_732))
+        XCTAssertEqual(try pending(), [Pending(txid: "tx1", sats: 11_733)])
     }
 
     func testRecordsSameAmountDepositBesideACompletedRowWithoutATxid() throws {
         // An equal amount alone is no evidence: a different transaction paid the same sats.
         try record("old", "onchain", sats: 11_732, status: "completed")
         let placeholderId = try placeholder(11_732, candidates: ["tx0"])
-        try service.rawSQL.execute(
-            "UPDATE payments SET status = 'completed' WHERE id = ?",
-            params: [.integer(placeholderId)]
-        )
+        try complete(placeholderId)
 
         XCTAssertTrue(try missed("tx1", 11_732))
         XCTAssertEqual(try pending(), [Pending(txid: "tx1", sats: 11_732)])
@@ -543,6 +564,36 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
         XCTAssertEqual(try pending(), [Pending(txid: "tx1", sats: 2_323), Pending(txid: nil, sats: 2_323)])
     }
 
+    func testAttachTxidSkipsATxidACompletedRowOfTheSameAmountLists() throws {
+        try complete(placeholder(2_323, candidates: ["tx1"]))
+        let id = try placeholder(2_323, candidates: ["tx1"])
+
+        XCTAssertFalse(try repo.attachTxid(rowId: id, txid: "tx1", address: "addr", amountMsat: 2_323_000))
+        XCTAssertEqual(try pending(), [Pending(txid: nil, sats: 2_323)])
+    }
+
+    func testAttachTxidTakesATxidASmallerCompletedRowLists() throws {
+        try complete(placeholder(2_322, candidates: ["tx1"]))
+        let id = try placeholder(2_323, candidates: ["tx1"])
+
+        XCTAssertTrue(try repo.attachTxid(rowId: id, txid: "tx1", address: "addr", amountMsat: 2_323_000))
+        XCTAssertEqual(try pending(), [Pending(txid: "tx1", sats: 2_323)])
+    }
+
+    func testFindsThePendingPlaceholderOfAResolution() throws {
+        let id = try placeholder(2_323, address: "addrA")
+        let resolution = try XCTUnwrap(repo.fetchPendingOnchainReceives().first).id
+
+        XCTAssertEqual(
+            repo.pendingPlaceholder(resolutionId: resolution),
+            ReceiveTxidAdoption.Placeholder(id: id, address: "addrA", amountMsat: 2_323_000)
+        )
+        XCTAssertNil(repo.pendingPlaceholder(resolutionId: resolution + 1))
+
+        try service.rawSQL.execute("UPDATE payments SET txid = 'tx1' WHERE id = ?", params: [.integer(id)])
+        XCTAssertNil(repo.pendingPlaceholder(resolutionId: resolution), "it already has its txid")
+    }
+
     // MARK: - Bulk candidates
 
     private func candidateTxids(_ paymentId: String) throws -> Set<String> {
@@ -620,6 +671,353 @@ final class OnchainReceiveRecoveryRepositoryTests: XCTestCase {
         XCTAssertTrue(try missed("txOk", 2_500))
 
         XCTAssertEqual(try pending(), [Pending(txid: nil, sats: 10_000), Pending(txid: "txOk", sats: 2_500)])
+    }
+}
+
+/// The recovery service end to end: explorer answers in, payment rows and log lines out.
+@MainActor
+final class OnchainReceiveRecoveryServiceTests: XCTestCase {
+    private var db: DatabaseService!
+    private var links: TransactionLinkService!
+    private var checker: MockTxConfirmationProvider!
+    private var recovery: OnchainReceiveRecoveryService!
+    private var session: URLSession!
+    private var now: Int64 = 1_800_000_000
+    private var clientsMade = 0
+    private var checkersMade = 0
+    private var events: [String] = []
+    private let address = "bc1qaddr"
+    private let txA = String(repeating: "a", count: 64)
+    private let txB = String(repeating: "b", count: 64)
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        db = try DatabaseService(dataDir: makeTemporaryDirectory())
+        links = TransactionLinkService(txidLinks: TxidLinkStore(defaults: makeIsolatedDefaults()))
+        checker = MockTxConfirmationProvider()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        session = URLSession(configuration: config)
+        MockURLProtocol.callCount = 0
+        MockURLProtocol.seenURLs = []
+        recovery = OnchainReceiveRecoveryService(
+            transactionLinkService: links,
+            makeClient: { [unowned self] in makeClient() },
+            makeReceiveChecker: { [unowned self] in
+                checkersMade += 1
+                return checker
+            },
+            nowSecs: { [unowned self] in now }
+        )
+        recovery.databaseService = db
+        AuditService.onLog = { [weak self] event, _ in
+            // The service logs these on the main actor; other events can come from any thread.
+            if event.hasPrefix("ONCHAIN_RECEIVE_") { self?.events.append(event) }
+        }
+    }
+
+    override func tearDownWithError() throws {
+        AuditService.onLog = nil
+        MockURLProtocol.requestHandler = nil
+        recovery = nil
+        db = nil
+        try super.tearDownWithError()
+    }
+
+    private func makeClient() -> ResilientEsploraClient {
+        clientsMade += 1
+        return ResilientEsploraClient(
+            urlSession: session,
+            config: .singlePass(chainURLs: ["https://mock.local/api"])
+        )
+    }
+
+    /// The explorer lists one confirmed payment to the address per deposit.
+    private func explorerLists(_ deposits: [(txid: String, sats: Int64)], status: Int = 200) throws {
+        let body = try json(deposits.map { tx($0.txid, outputs: [(address, $0.sats)], blockTime: now) })
+        MockURLProtocol.requestHandler = { request in
+            (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, body)
+        }
+    }
+
+    private func recover() {
+        recovery.recoverMissedReceive(address: address, price: 50_000, balanceCounts: { _ in true })
+    }
+
+    private func resolve(_ sats: [String: Int64]?) {
+        recovery.resolvePlaceholderTxids(wallet: { sats.map { WalletInboundOnchain(txids: Set($0.keys), sats: $0) } })
+    }
+
+    /// Repeats [pass] until [done], for about two seconds at most. A pass that finds one running does nothing.
+    private func run(_ pass: () -> Void = {}, until done: () -> Bool, line: UInt = #line) async throws {
+        for _ in 0..<400 where !done() {
+            pass()
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(done(), "logged \(events)", line: line)
+    }
+
+    private func count(_ event: String) -> Int {
+        events.filter { $0 == event }.count
+    }
+
+    // MARK: - Missed receives
+
+    func testRecordsADepositTheLivePathsMissed() async throws {
+        try explorerLists([(txA, 11_732)])
+
+        recover()
+        try await run(until: { count("ONCHAIN_RECEIVE_RECOVERED") == 1 })
+
+        let row = try XCTUnwrap(db.paymentRepo.payment(txid: txA))
+        XCTAssertEqual(row.amountMsat, 11_732_000)
+        XCTAssertEqual(try XCTUnwrap(row.amountUSD), 5.866, accuracy: 0.000_001)
+        XCTAssertEqual(row.address, address)
+        XCTAssertEqual(links.lastReceiveTxid, txA)
+        XCTAssertEqual(MockURLProtocol.seenURLs.map(\.absoluteString), ["https://mock.local/api/address/bc1qaddr/txs"])
+    }
+
+    func testADepositInAnOldFinishedCombinedRowIsNotListedAgain() async throws {
+        let combined = try db.recordPlaceholder(80_000, address: address, candidates: [txA, "other"])
+        XCTAssertEqual(try db.onchainRepo.completeStalePlaceholders(createdBefore: .max, walletTxids: [txA]), 1)
+        try db.rawSQL.execute(
+            "UPDATE payments SET created_at = created_at - ? WHERE id = ?",
+            params: [.integer(Int64(30 * 86400)), .integer(combined)]
+        )
+        try explorerLists([(txA, 50_000), (txB, 20_000)])
+
+        recover()
+        try await run(until: { count("ONCHAIN_RECEIVE_RECOVERED") == 1 })
+
+        XCTAssertNil(db.paymentRepo.payment(txid: txA))
+        XCTAssertEqual(db.paymentRepo.payment(txid: txB)?.amountMsat, 20_000_000)
+        XCTAssertEqual(try db.paymentRepo.getPayment(byId: combined)?.amountMsat, 80_000_000)
+        XCTAssertEqual(links.lastReceiveTxid, txB)
+    }
+
+    func testAsksOnlyWithAnAddressAndADatabaseAndOncePerInterval() async throws {
+        try explorerLists([])
+        recovery.recoverMissedReceive(address: nil, price: 1, balanceCounts: { _ in true })
+        recovery.recoverMissedReceive(address: "", price: 1, balanceCounts: { _ in true })
+        recovery.databaseService = nil
+        recover()
+        XCTAssertEqual(clientsMade, 0)
+
+        recovery.databaseService = db
+        recover()
+        now += MissedReceiveRecovery.checkIntervalSeconds - 1
+        recover()
+        XCTAssertEqual(clientsMade, 1, "a skipped call does not use up the interval, a check does")
+        now += 1
+        recover()
+        XCTAssertEqual(clientsMade, 2)
+
+        try await run(until: { MockURLProtocol.callCount == 2 })
+        XCTAssertEqual(events, [])
+    }
+
+    func testTheDefaultClockReadsTheSameSecondsAsTheExplorer() async throws {
+        now = Int64(Date().timeIntervalSince1970)
+        try explorerLists([(txA, 11_732)])
+        recovery = OnchainReceiveRecoveryService(
+            transactionLinkService: links,
+            makeClient: { [unowned self] in makeClient() },
+            makeReceiveChecker: { [unowned self] in checker }
+        )
+        recovery.databaseService = db
+
+        recover()
+        try await run(until: { count("ONCHAIN_RECEIVE_RECOVERED") == 1 })
+    }
+
+    func testAFailedLookupIsTriedAgainAtTheNextCheck() async throws {
+        try explorerLists([(txA, 11_732)], status: 500)
+        recover()
+        try await run(until: { MockURLProtocol.callCount == 1 })
+        XCTAssertNil(db.paymentRepo.payment(txid: txA))
+
+        try explorerLists([(txA, 11_732)])
+        now += MissedReceiveRecovery.checkIntervalSeconds
+        recover()
+        try await run(until: { count("ONCHAIN_RECEIVE_RECOVERED") == 1 })
+
+        XCTAssertNotNil(db.paymentRepo.payment(txid: txA))
+    }
+
+    func testAnAnswerForAReplacedDatabaseIsDropped() async throws {
+        try explorerLists([(txA, 11_732)])
+        recover()
+        // The lookup starts only once this test waits, so the database is replaced before its answer.
+        let replaced = try XCTUnwrap(db)
+        db = try DatabaseService(dataDir: makeTemporaryDirectory())
+        recovery.databaseService = db
+
+        try await run(until: { MockURLProtocol.callCount == 1 })
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertNil(replaced.paymentRepo.payment(txid: txA))
+        XCTAssertNil(db.paymentRepo.payment(txid: txA))
+        XCTAssertEqual(events, [])
+    }
+
+    func testAFailedInsertIsLoggedAndTheOtherDepositsAreRecorded() async throws {
+        try db.rawSQL.execute(
+            """
+            CREATE TRIGGER fail_insert BEFORE INSERT ON payments WHEN NEW.txid = '\(txA)'
+            BEGIN SELECT RAISE(ABORT, 'forced'); END
+            """
+        )
+        try explorerLists([(txA, 11_732), (txB, 20_000)])
+
+        recover()
+        try await run(until: { count("ONCHAIN_RECEIVE_RECOVERED") == 1 })
+
+        XCTAssertEqual(events, ["ONCHAIN_RECEIVE_RECOVERY_FAILED", "ONCHAIN_RECEIVE_RECOVERED"])
+        XCTAssertNil(db.paymentRepo.payment(txid: txA))
+        XCTAssertNotNil(db.paymentRepo.payment(txid: txB))
+    }
+
+    // MARK: - Placeholder txids
+
+    func testAPlaceholderTakesTheCandidateThatPaysItsAddress() async throws {
+        let id = try db.recordPlaceholder(2_323, candidates: [txA, txB])
+        checker.mismatchedTxids = [txB]
+
+        resolve([txA: 2_323, txB: 2_323])
+        try await run(until: { count("ONCHAIN_RECEIVE_TXID_RESOLVED") == 1 })
+
+        XCTAssertEqual(try db.paymentRepo.getPayment(byId: id)?.txid, txA)
+        XCTAssertEqual(checkersMade, 1)
+    }
+
+    func testATxidThatPaysAnotherAddressIsAskedAboutOnce() async throws {
+        let wrong = try db.recordPlaceholder(2_323, candidates: [txB])
+        checker.mismatchedTxids = [txB]
+        resolve([txB: 2_323])
+        try await run(until: { checker.lookupCount == 1 })
+
+        let right = try db.recordPlaceholder(5_000, candidates: [txA])
+        try await run {
+            resolve([txA: 5_000, txB: 2_323])
+        } until: {
+            count("ONCHAIN_RECEIVE_TXID_RESOLVED") == 1
+        }
+
+        XCTAssertEqual(checker.lookupCount, 2, "one lookup for each txid")
+        XCTAssertNil(try db.paymentRepo.getPayment(byId: wrong)?.txid)
+        XCTAssertEqual(try db.paymentRepo.getPayment(byId: right)?.txid, txA)
+    }
+
+    func testATxidNoExplorerAnsweredForIsAskedAboutAgain() async throws {
+        let id = try db.recordPlaceholder(2_323, candidates: [txA])
+        checker.failingTxids = [txA]
+        resolve([txA: 2_323])
+        try await run(until: { checker.lookupCount == 1 })
+        XCTAssertNil(try db.paymentRepo.getPayment(byId: id)?.txid)
+
+        checker.failingTxids = []
+        try await run {
+            resolve([txA: 2_323])
+        } until: {
+            count("ONCHAIN_RECEIVE_TXID_RESOLVED") == 1
+        }
+
+        XCTAssertEqual(try db.paymentRepo.getPayment(byId: id)?.txid, txA)
+    }
+
+    func testOnlyOnePassRunsAtATime() async throws {
+        try db.recordPlaceholder(2_323, candidates: [txA])
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        checker.lookupGate = gate
+        resolve([txA: 2_323])
+        try await run(until: { checker.lookupCount == 1 })
+
+        resolve([txA: 2_323])
+        XCTAssertEqual(checkersMade, 1)
+
+        release.finish()
+        try await run(until: { count("ONCHAIN_RECEIVE_TXID_RESOLVED") == 1 })
+    }
+
+    func testAsksNothingWithoutAPlaceholderAWalletOrAMatchingAmount() throws {
+        resolve([txA: 2_323])
+        try db.recordPlaceholder(2_323, candidates: [txA])
+        resolve(nil)
+        resolve([txA: 2_324])
+        recovery.databaseService = nil
+        resolve([txA: 2_323])
+
+        XCTAssertEqual(checkersMade, 0)
+        XCTAssertEqual(events, [])
+    }
+
+    func testAFailedReadOfTheRecordedTxidsIsLoggedAndAsksNothing() throws {
+        try db.recordPlaceholder(2_323, candidates: [txA])
+        try db.rawSQL.execute("ALTER TABLE onchain_receive_txids RENAME COLUMN txid TO moved")
+
+        resolve([txA: 2_323])
+
+        XCTAssertEqual(events, ["ONCHAIN_RECEIVE_TXID_RESOLVE_FAILED"])
+        XCTAssertEqual(checkersMade, 0)
+    }
+
+    func testAFailedWriteOfTheTxidIsLogged() async throws {
+        let id = try db.recordPlaceholder(2_323, candidates: [txA])
+        try db.rawSQL.execute(
+            """
+            CREATE TRIGGER fail_update BEFORE UPDATE ON payments
+            BEGIN SELECT RAISE(ABORT, 'forced'); END
+            """
+        )
+
+        resolve([txA: 2_323])
+        try await run(until: { count("ONCHAIN_RECEIVE_TXID_RESOLVE_FAILED") == 1 })
+
+        XCTAssertNil(try db.paymentRepo.getPayment(byId: id)?.txid)
+        XCTAssertEqual(count("ONCHAIN_RECEIVE_TXID_RESOLVED"), 0)
+    }
+
+    func testARowThatFailedDuringTheLookupIsLeftAlone() async throws {
+        let failed = try db.recordPlaceholder(2_323, candidates: [txB])
+        checker.afterLookup = { [db, txB] txid in
+            guard txid == txB else { return }
+            try? db?.rawSQL.execute("UPDATE payments SET status = 'failed' WHERE id = ?", params: [.integer(failed)])
+        }
+        resolve([txB: 2_323])
+        try await run(until: { (try? db.paymentRepo.getPayment(byId: failed)?.status) == "failed" })
+
+        try db.recordPlaceholder(5_000, candidates: [txA])
+        try await run {
+            resolve([txA: 5_000])
+        } until: {
+            count("ONCHAIN_RECEIVE_TXID_RESOLVED") == 1
+        }
+
+        XCTAssertNil(try db.paymentRepo.getPayment(byId: failed)?.txid)
+        XCTAssertEqual(events, ["ONCHAIN_RECEIVE_TXID_RESOLVED"])
+    }
+
+    func testAPassForAReplacedDatabaseWritesNothing() async throws {
+        let replaced = try XCTUnwrap(db)
+        let old = try replaced.recordPlaceholder(2_323, candidates: [txA])
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        checker.lookupGate = gate
+        resolve([txA: 2_323])
+        try await run(until: { checker.lookupCount == 1 })
+
+        db = try DatabaseService(dataDir: makeTemporaryDirectory())
+        recovery.databaseService = db
+        let current = try db.recordPlaceholder(5_000, candidates: [txB])
+        release.finish()
+        checker.lookupGate = nil
+        try await run {
+            resolve([txB: 5_000])
+        } until: {
+            count("ONCHAIN_RECEIVE_TXID_RESOLVED") == 1
+        }
+
+        XCTAssertNil(try replaced.paymentRepo.getPayment(byId: old)?.txid)
+        XCTAssertEqual(try db.paymentRepo.getPayment(byId: current)?.txid, txB)
     }
 }
 

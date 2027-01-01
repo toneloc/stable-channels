@@ -46,34 +46,19 @@ final class OnchainReceiveRepository {
     /// Records a deposit found by an address lookup, at most once per txid. Skipped while a splice
     /// has no txid yet ([hasSpliceWithoutTxid]: a payment to our address could be that splice's
     /// self-send; retried on a later check), for an amount no transaction can have, and when a row
-    /// already covers it: one carrying this txid, or a placeholder since [sinceSecs] that was
-    /// completed without a txid but lists this txid as a candidate. An equal amount alone is never
-    /// evidence. Pending placeholders are handled by ``recordReceive``. Returns true when a row took
-    /// the deposit.
+    /// already covers it. See ``recordReceive``. Returns true when a row took the deposit.
     func recordMissedReceive(
         txid: String,
         amountSats: Int64,
         amountUSD: Double?,
         btcPrice: Double?,
         address: String,
-        sinceSecs: Int64,
         balanceCounted: Bool,
         hasSpliceWithoutTxid: Bool
     ) throws -> Bool {
         guard !hasSpliceWithoutTxid, let amountMsat = OnchainAmount.msats(fromSats: amountSats) else { return false }
         return try rawSQL.inTransaction(mode: "IMMEDIATE") {
-            let duplicate = try rawSQL.query(
-                """
-                SELECT 1 FROM payments
-                WHERE \(Self.isReceiveRow())
-                  AND created_at >= ? AND status NOT IN ('pending', 'failed') AND \(Self.lacksTxid)
-                  AND \(Self.listsCandidate())
-                LIMIT 1
-                """,
-                params: [.integer(sinceSecs), .text(txid)]
-            )
-            if !duplicate.isEmpty { return false }
-            return try recordReceive(
+            try recordReceive(
                 txid: txid,
                 address: address,
                 amountMsat: amountMsat,
@@ -101,7 +86,7 @@ final class OnchainReceiveRepository {
         btcPrice: Double?,
         balanceCounted: Bool
     ) throws -> WebSocketReceiveOutcome {
-        if try isRecorded(txid: txid) { return .alreadyRecorded }
+        if try isRecorded(txid: txid, amountMsat: amountMsat) { return .alreadyRecorded }
         if balanceCounted, let placeholder = try candidatePlaceholder(
             for: txid,
             covering: amountMsat,
@@ -111,7 +96,7 @@ final class OnchainReceiveRepository {
                 try attach(txid: txid, toRowId: placeholder.id, address: address)
                 return .adoptedPlaceholder
             }
-            try shrinkPlaceholder(rowId: placeholder.id, byMsat: Int64(amountMsat))
+            try shrinkPlaceholder(rowId: placeholder.id, byMsat: Int64(amountMsat), splitting: txid)
             try insertReceive(
                 txid: txid,
                 address: address,
@@ -138,7 +123,7 @@ final class OnchainReceiveRepository {
     func attachTxid(rowId: Int64, txid: String, address: String, amountMsat: Int64) throws -> Bool {
         guard amountMsat > 0 else { return false }
         return try rawSQL.inTransaction(mode: "IMMEDIATE") {
-            guard try !isRecorded(txid: txid),
+            guard try !isRecorded(txid: txid, amountMsat: UInt64(amountMsat)),
                   let placeholder = try candidatePlaceholder(
                       for: txid,
                       covering: UInt64(amountMsat),
@@ -151,9 +136,25 @@ final class OnchainReceiveRepository {
         }
     }
 
-    /// Whether a payment row already carries [txid].
-    private func isRecorded(txid: String) throws -> Bool {
-        try !rawSQL.query("SELECT 1 FROM payments WHERE txid = ? LIMIT 1", params: [.text(txid)]).isEmpty
+    /// Whether a payment row already counts the deposit [txid] of [amountMsat]: one carrying the txid,
+    /// or a placeholder that completed without one, lists it as a candidate and is at least as large.
+    /// A smaller placeholder holds only what the balance rose by while money also left the wallet.
+    ///
+    /// The cross join starts at the few candidates instead of every deposit, and SQLite can only use
+    /// the unique payment id index when the query rules out empty ids.
+    private func isRecorded(txid: String, amountMsat: UInt64) throws -> Bool {
+        try !rawSQL.query(
+            """
+            SELECT 1 FROM payments WHERE txid = ?1
+            UNION ALL
+            SELECT 1 FROM onchain_deposit_candidates c CROSS JOIN payments p
+            WHERE c.txid = ?1 AND p.payment_id = c.payment_id AND p.payment_id != '' AND p.amount_msat >= ?2
+              AND \(Self.isReceiveRow("p.")) AND p.status NOT IN ('pending', 'failed')
+              AND \(SharedPaymentSQL.lacksTxid("p.txid"))
+            LIMIT 1
+            """,
+            params: [.text(txid), .integer(Int64(clamping: amountMsat))]
+        ).isEmpty
     }
 
     /// A row without a txid, as SQL.
@@ -246,8 +247,20 @@ final class OnchainReceiveRepository {
         )
     }
 
-    /// Gives [amountMsat] of a merged placeholder up to the deposit that is split out of it.
-    private func shrinkPlaceholder(rowId: Int64, byMsat amountMsat: Int64) throws {
+    /// Gives [amountMsat] of a merged placeholder up to the deposit [txid] that is split out of it,
+    /// and its claim on [txid] with it. An only candidate stays: it is the one proof the rest arrived.
+    private func shrinkPlaceholder(rowId: Int64, byMsat amountMsat: Int64, splitting txid: String) throws {
+        try rawSQL.execute(
+            """
+            DELETE FROM onchain_deposit_candidates
+            WHERE txid = ?1 AND payment_id = (SELECT payment_id FROM payments WHERE id = ?2)
+              AND EXISTS (
+                  SELECT 1 FROM onchain_deposit_candidates o
+                  WHERE o.payment_id = onchain_deposit_candidates.payment_id AND o.txid != ?1
+              )
+            """,
+            params: [.text(txid), .integer(rowId)]
+        )
         try rawSQL.execute(
             """
             UPDATE payments
@@ -453,43 +466,6 @@ final class OnchainReceiveRepository {
             params: []
         )
         return Set(rows.map { $0.string(0) })
-    }
-
-    func fetchPendingOnchainReceiveRows() -> [PendingOnchainPayment] {
-        do {
-            let rows = try rawSQL.query(
-                """
-                SELECT payment_id, amount_msat, created_at
-                FROM payments
-                WHERE \(Self.isReceiveRow())
-                  AND status = 'pending'
-                ORDER BY created_at ASC
-                """,
-                params: []
-            )
-            return rows.map { row in
-                PendingOnchainPayment(
-                    paymentId: row.string(0),
-                    amountMsat: row.int64(1),
-                    createdAt: row.int64(2)
-                )
-            }
-        } catch {
-            return []
-        }
-    }
-
-    @discardableResult
-    func updatePaymentResolution(paymentId: String, resolutionId: Int64) -> Bool {
-        do {
-            try rawSQL.execute(
-                "UPDATE payments SET resolution_id = ? WHERE payment_id = ?",
-                params: [.integer(resolutionId), .text(paymentId)]
-            )
-            return true
-        } catch {
-            return false
-        }
     }
 
     @discardableResult

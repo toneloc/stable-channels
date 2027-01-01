@@ -15,6 +15,11 @@ enum ConfirmationPolicy {
         }
     }
 
+    /// Payments one confirmation pass looks up, and how many of those are the newest ones. The rest
+    /// are drawn at random from the older ones, so no number of newer deposits can shut one out.
+    static let maxLookupsPerPass = 50
+    static let newestPerPass = 25
+
     /// Nodes drop unconfirmed transactions after about two weeks.
     static let stalePendingOnchainSeconds: Int64 = 14 * 86400
 
@@ -119,10 +124,6 @@ extension PaymentRecord {
             && (status == "pending" || Int(confirmations) > 0)
     }
 
-    var isOnchainConfirmed: Bool {
-        (txBlockHeight ?? 0) > 0
-    }
-
     var confirmationProgress: ConfirmationProgress {
         let required = ConfirmationPolicy.requiredConfirmations(for: paymentType)
         let raw = Int(confirmations)
@@ -207,9 +208,6 @@ enum BalanceCalculator {
 
         /// All pending txids for predicate checks.
         var txids: [String] { entries.map(\.txid) }
-
-        /// First broadcast txid, if any.
-        var txid: String? { entries.first?.txid }
 
         init(
             amountSats: UInt64 = 0,

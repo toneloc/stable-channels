@@ -8,26 +8,6 @@ final class PaymentRepository {
         self.rawSQL = rawSQL
     }
 
-    func paymentExists(txid: String, excludePaymentId: String) -> Bool {
-        do {
-            let rows = try rawSQL.query(
-                "SELECT 1 FROM payments WHERE txid = ? AND payment_id != ? LIMIT 1",
-                params: [.text(txid), .text(excludePaymentId)]
-            )
-            return !rows.isEmpty
-        } catch {
-            return false
-        }
-    }
-
-    func deletePayment(paymentId: String) {
-        do {
-            try rawSQL.execute("DELETE FROM payments WHERE payment_id = ?", params: [.text(paymentId)])
-        } catch {
-            // Ignore
-        }
-    }
-
     func recordPayment(
         paymentId: String?,
         paymentType: String,
@@ -464,23 +444,35 @@ final class PaymentRepository {
     /// Rows the confirmation poller advances. Splices are deliberately NOT here.
     /// A splice row's completion triggers stable-books reconcile in AppState.completeConfirmedSplice().
     /// Excluding splices ensures the poller does not race the monitor and complete rows without deducting books.
+    /// Newest first: the newest rows plus a random draw of the older ones (see `ConfirmationPolicy`).
+    /// Rows of the same second keep the order they were saved in.
     func paymentsNeedingConfirmation() throws -> [PaymentRecord] {
-        let defaultRequired = ConfirmationPolicy.defaultRequiredConfirmations
         let sql = """
         SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price,
         counterparty, status, created_at, fee_msat, txid, address, confirmations, tx_block_height
         FROM payments
-        WHERE txid IS NOT NULL
-        AND txid != ''
-        AND status != 'failed'
-        AND payment_type IN ('onchain', 'channel_close')
-        AND (confirmations IS NULL OR confirmations < ?)
-        ORDER BY created_at DESC
-        LIMIT 50
+        WHERE id IN (
+            SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (ORDER BY created_at DESC, id DESC) AS age_rank
+                FROM payments
+                WHERE txid IS NOT NULL
+                AND txid != ''
+                AND status != 'failed'
+                AND payment_type IN ('onchain', 'channel_close')
+                AND confirmations < ?
+            )
+            ORDER BY age_rank > ?, RANDOM()
+            LIMIT ?
+        )
+        ORDER BY created_at DESC, id ASC
         """
         let rows = try rawSQL.query(
             sql,
-            params: [.integer(Int64(defaultRequired))]
+            params: [
+                .integer(Int64(ConfirmationPolicy.defaultRequiredConfirmations)),
+                .integer(Int64(ConfirmationPolicy.newestPerPass)),
+                .integer(Int64(ConfirmationPolicy.maxLookupsPerPass))
+            ]
         )
         return rows.map { row in
             paymentRecord(from: row)

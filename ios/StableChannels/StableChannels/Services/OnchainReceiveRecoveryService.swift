@@ -56,14 +56,11 @@ final class OnchainReceiveRecoveryService {
                         amountUSD: OnchainAmount.usd(sats: receive.sats, price: price),
                         btcPrice: OnchainAmount.storedPrice(price),
                         address: address,
-                        sinceSecs: now - MissedReceiveRecovery.windowSeconds,
                         balanceCounted: balanceCounts(receive.txid),
                         hasSpliceWithoutTxid: false
                     )
                 },
-                onFailure: { error in
-                    AuditService.log("ONCHAIN_RECEIVE_RECOVERY_FAILED", data: ["error": "\(error)"])
-                }
+                onFailure: { Self.logFailure("ONCHAIN_RECEIVE_RECOVERY_FAILED", $0) }
             )
             for item in recorded {
                 // This receive now owns its row, so the pending deposit link points at it.
@@ -82,8 +79,13 @@ final class OnchainReceiveRecoveryService {
     func resolvePlaceholderTxids(wallet: () -> WalletInboundOnchain?) {
         guard !isResolvingPlaceholderTxids, let databaseService else { return }
         let placeholders = databaseService.onchainRepo.placeholdersWithCandidates()
-        guard !placeholders.isEmpty, let wallet = wallet(),
-              let recorded = try? databaseService.onchainRepo.recordedReceiveTxids() else { return }
+        guard !placeholders.isEmpty, let wallet = wallet() else { return }
+        let recorded: Set<String>
+        do {
+            recorded = try databaseService.onchainRepo.recordedReceiveTxids()
+        } catch {
+            return Self.logFailure("ONCHAIN_RECEIVE_TXID_RESOLVE_FAILED", error)
+        }
         let candidates = ReceiveTxidAdoption.candidates(
             placeholders: placeholders,
             wallet: wallet,
@@ -111,16 +113,23 @@ final class OnchainReceiveRecoveryService {
             }
             guard let self, self.databaseService === databaseService else { return }
             for (rowId, txid) in ReceiveTxidAdoption.adoptions(paying: paying) {
-                guard let row = rows[rowId],
-                      (try? databaseService.onchainRepo.attachTxid(
-                          rowId: rowId,
-                          txid: txid,
-                          address: row.address,
-                          amountMsat: row.amountMsat
-                      )) == true
-                else { continue }
-                AuditService.log("ONCHAIN_RECEIVE_TXID_RESOLVED", data: ["txid": txid, "row": "\(rowId)"])
+                guard let row = rows[rowId] else { continue }
+                do {
+                    guard try databaseService.onchainRepo.attachTxid(
+                        rowId: rowId,
+                        txid: txid,
+                        address: row.address,
+                        amountMsat: row.amountMsat
+                    ) else { continue }
+                    AuditService.log("ONCHAIN_RECEIVE_TXID_RESOLVED", data: ["txid": txid, "row": "\(rowId)"])
+                } catch {
+                    Self.logFailure("ONCHAIN_RECEIVE_TXID_RESOLVE_FAILED", error)
+                }
             }
         }
+    }
+
+    private static func logFailure(_ event: String, _ error: Error) {
+        AuditService.log(event, data: ["error": "\(error)"])
     }
 }

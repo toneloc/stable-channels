@@ -1,7 +1,8 @@
 package com.stablechannels.app
 
+import com.stablechannels.app.services.TradeControl
 import com.stablechannels.app.services.TradeControlMessage
-import com.stablechannels.app.services.TradeProtocol
+import com.stablechannels.app.util.signedEnvelope
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -51,21 +52,14 @@ class TradeRejectionProtocolTest {
         }
 
     private fun envelope(payload: JSONObject) =
-        JSONObject()
-            .apply {
-                put("payload", payload.toString())
-                put("signature", "signature")
-            }
-            .toString()
-            .toByteArray()
+        signedEnvelope(payload.toString(), "signature").toByteArray()
 
     @Test
     fun everyCurrentServerRejectionParsesAndHasDistinctLocalCopy() {
         for (code in codes) {
             val payload = payload(code)
             val message =
-                TradeProtocol.parseSignedControl(envelope(payload), "provider") { bytes, sig, peer
-                    ->
+                TradeControl.parseSignedControl(envelope(payload), "provider") { bytes, sig, peer ->
                     peer == "provider" &&
                         sig == "signature" &&
                         bytes.contentEquals(payload.toString().toByteArray())
@@ -73,8 +67,8 @@ class TradeRejectionProtocolTest {
             assertTrue(code, message is TradeControlMessage.Rejected)
             assertEquals(code, (message as TradeControlMessage.Rejected).reasonCode)
         }
-        assertEquals(codes.size, codes.map(TradeProtocol::rejectionMessage).toSet().size)
-        assertEquals(messages, codes.associateWith(TradeProtocol::rejectionMessage))
+        assertEquals(codes.size, codes.map(TradeControl::rejectionMessage).toSet().size)
+        assertEquals(messages, codes.associateWith(TradeControl::rejectionMessage))
     }
 
     @Test
@@ -86,12 +80,15 @@ class TradeRejectionProtocolTest {
                 payload().put("decided_at", -1),
                 payload().put("decided_at", 1.5),
                 payload().put("trade_id", "AB".repeat(32)),
+                payload().put("trade_payment_id", "AB".repeat(32)),
+                payload().put("request_hash", "AB".repeat(32)),
+                payload().put("channel_id", "AB".repeat(32)),
                 payload().apply { remove("request_hash") },
             )
         for (payload in invalid) {
             var verified = false
             assertNull(
-                TradeProtocol.parseSignedControl(envelope(payload), "provider") { _, _, _ ->
+                TradeControl.parseSignedControl(envelope(payload), "provider") { _, _, _ ->
                     verified = true
                     true
                 }
@@ -103,10 +100,10 @@ class TradeRejectionProtocolTest {
     @Test
     fun forgedAndUnverifiableResponsesCannotResolveATrade() {
         assertNull(
-            TradeProtocol.parseSignedControl(envelope(payload()), "provider") { _, _, _ -> false }
+            TradeControl.parseSignedControl(envelope(payload()), "provider") { _, _, _ -> false }
         )
         assertNull(
-            TradeProtocol.parseSignedControl(envelope(payload()), "provider") { _, _, _ ->
+            TradeControl.parseSignedControl(envelope(payload()), "provider") { _, _, _ ->
                 throw IllegalStateException("node unavailable")
             }
         )
@@ -116,7 +113,7 @@ class TradeRejectionProtocolTest {
     fun oversizeMalformedUtf8AndCoercedEnvelopesFailBeforeVerification() {
         val invalid =
             listOf(
-                ByteArray(TradeProtocol.MAX_CONTROL_TLV_BYTES + 1) { 32 },
+                ByteArray(TradeControl.MAX_CONTROL_TLV_BYTES + 1) { 32 },
                 byteArrayOf(0xc3.toByte(), 0x28),
                 "not JSON".toByteArray(),
                 JSONObject()
@@ -132,7 +129,7 @@ class TradeRejectionProtocolTest {
             )
         for (data in invalid) {
             assertNull(
-                TradeProtocol.parseSignedControl(data, "provider") { _, _, _ ->
+                TradeControl.parseSignedControl(data, "provider") { _, _, _ ->
                     fail("Unexpected signature check")
                     true
                 }
