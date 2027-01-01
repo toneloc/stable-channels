@@ -1,5 +1,8 @@
 package com.stablechannels.app.services
 
+import com.stablechannels.app.domain.stability.StabilityAllocation
+import com.stablechannels.app.domain.trade.TradeBacking
+import com.stablechannels.app.util.BitcoinUnits
 import com.stablechannels.app.util.Constants
 import java.util.Locale
 import kotlin.math.ceil
@@ -86,14 +89,14 @@ data class StabilizationSnapshot(
         )
             return false
         val amount = orderCents / 100.0
-        val required = ceil(amount / price * Constants.SATS_IN_BTC)
+        val required = ceil(BitcoinUnits.satsFromUsd(amount, price))
         if (
             !required.isFinite() ||
                 required > (receiverSats - backingSats).coerceAtLeast(0).toDouble()
         )
             return false
         val target =
-            TradeProtocol.normalizeExpectedUsd(
+            StabilityAllocation.normalizeExpectedUsd(
                 expectedUsd + (amount - amount * Constants.STABLE_CHANNEL_TRADE_FEE_RATE)
             )
         if (target < expectedUsd || (!searching && target == expectedUsd)) return false
@@ -102,18 +105,18 @@ data class StabilizationSnapshot(
             (TradeProtocol.expectedTradeFeeMsat(expectedUsd, target, price) ?: return false) / 1000
         if (fee > receiverSats || fee > spendableSats) return false
         val limit = StabilizationPolicy.clientLimit(spendableSats - fee) ?: return false
-        if (target > (receiverSats - fee).toDouble() / Constants.SATS_IN_BTC * price) return false
+        if (target > BitcoinUnits.usdFromSats(receiverSats - fee, price)) return false
         // Search the upper bound without treating a one-cent no-op as proof that larger
         // orders cannot fit. Actual submission still requires a nonzero target/backing.
         if (
             searching &&
                 backingSats == 0L &&
-                floor(target / price * Constants.SATS_IN_BTC) ==
-                    floor(expectedUsd / price * Constants.SATS_IN_BTC)
+                StabilityAllocation.floorTargetSats(target, price) ==
+                    StabilityAllocation.floorTargetSats(expectedUsd, price)
         )
             return true
         val backing =
-            TradeProtocol.tradeBackingAfterDelta(
+            TradeBacking.tradeBackingAfterDelta(
                 receiverSats - fee,
                 backingSats,
                 expectedUsd,
@@ -135,9 +138,7 @@ data class StabilizationSnapshot(
             return 0
         val cents =
             floor(
-                (receiverSats - backingSats).coerceAtLeast(0).toDouble() / Constants.SATS_IN_BTC *
-                    price *
-                    100
+                BitcoinUnits.usdFromSats((receiverSats - backingSats).coerceAtLeast(0), price) * 100
             )
         if (!cents.isFinite() || cents < 1 || cents >= Long.MAX_VALUE.toDouble()) return 0
         var low = 0L

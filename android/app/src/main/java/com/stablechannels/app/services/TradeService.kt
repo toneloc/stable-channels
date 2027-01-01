@@ -3,8 +3,8 @@ package com.stablechannels.app.services
 import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.signedEnvelope
 import kotlin.math.max
-import org.json.JSONObject
 import org.lightningdevkit.ldknode.CustomTlvRecord
 import org.lightningdevkit.ldknode.NodeException
 
@@ -148,13 +148,7 @@ class TradeService(
                 val signature =
                     nodeService.signMessage(prepared.requestPayload.toByteArray(Charsets.UTF_8))
                 val envelope =
-                    JSONObject()
-                        .apply {
-                            put("payload", prepared.requestPayload)
-                            put("signature", signature)
-                        }
-                        .toString()
-                        .toByteArray(Charsets.UTF_8)
+                    signedEnvelope(prepared.requestPayload, signature).toByteArray(Charsets.UTF_8)
                 nodeService.sendKeysendWithTLV(
                     prepared.feeMsat,
                     sc.counterparty,

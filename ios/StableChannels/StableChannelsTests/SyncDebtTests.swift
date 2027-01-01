@@ -5,6 +5,8 @@ import XCTest
 /// back. A SYNC may correct the books, but it may never make the user owe more than before it (#130).
 final class SyncDebtTests: XCTestCase {
     private static let channelId = String(repeating: "ab", count: 32)
+    /// Dollars no `UInt64` can hold in sats.
+    private static let huge = 1e300
     private static let lspKey = "lsp-node-key"
     private static let lspSignature = "signed-by-the-lsp"
 
@@ -105,6 +107,24 @@ final class SyncDebtTests: XCTestCase {
         XCTAssertGreaterThan(checked, 5_000)
     }
 
+    /// Without this the wallet would refuse the LSP's reset forever.
+    func testAResetAppliesEvenWhenTheOldTargetHasNoSatsValue() throws {
+        try check([
+            Case(name: "the LSP books nothing", target: Self.huge, newTarget: 0, newBacking: 0, paidSats: 0),
+            Case(name: "a send waits", target: Self.huge, waitingSend: true, newTarget: 0, newBacking: 0, paidSats: 0),
+            Case(name: "the wallet holds no backing", target: Self.huge, backing: 0, newTarget: 0,
+                 newBacking: 100_000, paidSats: 0),
+            Case(name: "the channel is empty", target: Self.huge, receiver: 0, newTarget: 0, newBacking: 100_000,
+                 paidSats: 0)
+        ])
+        // Some backing would stay, and nobody can tell how much of it was already owed.
+        let sync = try XCTUnwrap(receive(signedSync(target: 0, backing: 1)))
+        XCTAssertNil(TradeProtocol.uncorrelatedSyncBacking(
+            receiverSats: 200_000, currentBackingSats: 100_000, currentExpectedUSD: Self.huge,
+            sync: sync, price: 100_000
+        ))
+    }
+
     // MARK: - Who can send one
 
     func testOnlyTheLspCanSendASync() throws {
@@ -139,6 +159,24 @@ final class SyncDebtTests: XCTestCase {
             XCTAssertEqual(row.expectedUSD, 0)
             XCTAssertEqual(StabilityService.checkStabilityAction(channel, price: 100_000).action, .stable)
         }
+    }
+
+    func testTheAppStoresAResetOfATargetWithNoSatsValue() throws {
+        let dataDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let database = try DatabaseService(dataDir: dataDir)
+        defer { withExtendedLifetime(database) { try? FileManager.default.removeItem(at: dataDir) } }
+        let books = database.channelRepo
+        try books.saveChannel(
+            channelId: Self.channelId, userChannelId: "7", expectedUSD: Self.huge, backingSats: 100_000,
+            note: nil, receiverSats: 200_000, latestPrice: 100_000
+        )
+
+        let sync = try XCTUnwrap(receive(signedSync(target: 0, backing: 0)))
+        XCTAssertEqual(books.applyUncorrelatedSyncIfNewer(sync, trustedPrice: 100_000).status, .applied)
+
+        let row = try XCTUnwrap(books.loadChannel(userChannelId: "7"))
+        XCTAssertEqual(row.expectedUSD, 0)
+        XCTAssertEqual(row.backingSats, 0)
     }
 
     // MARK: - Helpers

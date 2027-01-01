@@ -1,19 +1,18 @@
 package com.stablechannels.app.services
 
+import com.stablechannels.app.domain.stability.SettlementPolicy
+import com.stablechannels.app.domain.stability.StabilityAllocation
 import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.models.USD
+import com.stablechannels.app.util.BitcoinUnits
 import com.stablechannels.app.util.Constants
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToLong
 import org.lightningdevkit.ldknode.ChannelDetails
 
 object StabilityService {
-
-    /** Below this the position counts as zero-target; a zero target with no backing is closed. */
-    const val MINIMUM_STABLE_USD = 0.01
 
     enum class StabilityAction(val value: String) {
         STABLE("STABLE"),
@@ -39,7 +38,7 @@ object StabilityService {
             return Pair(updated, null)
         }
         val overflowSats = updated.backingSats - updated.stableReceiverBTC.sats
-        val usdToDeduct = (overflowSats.toDouble() / Constants.SATS_IN_BTC) * price
+        val usdToDeduct = BitcoinUnits.usdFromSats(overflowSats, price)
         val oldExpected = updated.expectedUSD.amount
         val newExpected = max(oldExpected - usdToDeduct, 0.0)
         updated.expectedUSD = USD(newExpected)
@@ -77,18 +76,8 @@ object StabilityService {
         price: Double,
         amountSats: Long,
     ): Long? {
-        if (
-            currentBackingSats < 0 ||
-                !expectedUSD.isFinite() ||
-                expectedUSD < 0.0 ||
-                !price.isFinite() ||
-                price <= 0.0 ||
-                amountSats <= 0
-        )
-            return null
-        val equilibrium = expectedUSD / price * Constants.SATS_IN_BTC
-        if (!equilibrium.isFinite() || equilibrium >= Long.MAX_VALUE.toDouble()) return null
-        val targetSats = equilibrium.toLong()
+        if (currentBackingSats < 0 || amountSats <= 0) return null
+        val targetSats = StabilityAllocation.floorTargetSats(expectedUSD, price) ?: return null
         if (currentBackingSats >= targetSats) return currentBackingSats
         // Cap the credit before adding so even an excessive amount cannot overflow Long.
         return currentBackingSats + min(amountSats, targetSats - currentBackingSats)
@@ -98,7 +87,7 @@ object StabilityService {
         val updated = sc.copy()
         updated.expectedUSD = USD(newExpectedUSD)
         if (price > 0) {
-            updated.backingSats = ((newExpectedUSD / price) * Constants.SATS_IN_BTC).roundToLong()
+            updated.backingSats = BitcoinUnits.satsFromUsd(newExpectedUSD, price).roundToLong()
         }
         recomputeNative(updated)
         return updated
@@ -115,7 +104,7 @@ object StabilityService {
         val nativeSats = max(sc.stableReceiverBTC.sats - sc.backingSats, 0L)
         val overflowSats = amountMsat / 1000 - nativeSats
         if (overflowSats <= 0) return false
-        val overflowUsd = overflowSats.toDouble() / Constants.SATS_IN_BTC * price
+        val overflowUsd = BitcoinUnits.usdFromSats(overflowSats, price)
         return overflowUsd > sc.expectedUSD.amount
     }
 
@@ -129,7 +118,7 @@ object StabilityService {
         // A sub-cent target with no backing is a closed position. A sub-cent target WITH backing
         // is not: those sats are an unsettled LSP surplus (#322) and must settle like any other
         // above-par balance instead of being stranded by this bail.
-        if ((targetUSD < MINIMUM_STABLE_USD && sc.backingSats == 0L) || price == 0.0) {
+        if ((targetUSD < Constants.MINIMUM_STABLE_USD && sc.backingSats == 0L) || price == 0.0) {
             return StabilityCheckResult(StabilityAction.STABLE, 0.0, 0.0, targetUSD, 0.0)
         }
 
@@ -138,17 +127,14 @@ object StabilityService {
             return StabilityCheckResult(StabilityAction.STABLE, 0.0, 0.0, targetUSD, 0.0)
         }
 
-        val stableUSDValue = (sc.backingSats.toDouble() / Constants.SATS_IN_BTC) * price
+        val stableUSDValue = BitcoinUnits.usdFromSats(sc.backingSats, price)
 
         val dollarsFromPar = stableUSDValue - targetUSD
-        // Clamp the denominator: at a zero/tiny target an unclamped ratio is 0 (or explodes),
-        // which would pin percentFromPar inside the deadband and block settlement of the residue.
-        val percentFromPar = abs(dollarsFromPar / max(targetUSD, MINIMUM_STABLE_USD)) * 100.0
+        val percentFromPar = SettlementPolicy.percentFromPar(dollarsFromPar, targetUSD)
 
         val action =
             when {
-                percentFromPar < Constants.STABILITY_THRESHOLD_PERCENT ||
-                    abs(dollarsFromPar) < Constants.STABILITY_THRESHOLD_USD ->
+                !SettlementPolicy.driftNeedsSettlement(dollarsFromPar, targetUSD) ->
                     StabilityAction.STABLE
                 sc.riskLevel > Constants.MAX_RISK_LEVEL -> StabilityAction.HIGH_RISK_NO_ACTION
                 sc.isStableReceiver && stableUSDValue < targetUSD -> StabilityAction.CHECK_ONLY
@@ -182,7 +168,7 @@ object StabilityService {
         val updated = sc.copy()
         updated.latestPrice = price
         updated.onchainBTC = Bitcoin(onchainBalanceSats)
-        updated.onchainUSD = USD((onchainBalanceSats.toDouble() / Constants.SATS_IN_BTC) * price)
+        updated.onchainUSD = USD(BitcoinUnits.usdFromSats(onchainBalanceSats, price))
 
         // Find matching channel
         val channel =

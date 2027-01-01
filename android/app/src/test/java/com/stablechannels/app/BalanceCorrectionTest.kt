@@ -2,6 +2,7 @@ package com.stablechannels.app
 
 import android.content.Context
 import android.database.sqlite.SQLiteException
+import com.stablechannels.app.domain.trade.TradeBacking
 import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.models.USD
@@ -75,7 +76,7 @@ class BalanceCorrectionTest {
     @Test
     fun correctionClampsAnOverCapacityAllocationAndSurvivesReplayAndRestart() {
         save(50.0, 55_000L, 58_000L)
-        assertNull(TradeProtocol.tradeBackingAfterDelta(58_000L, 55_000L, 50.0, 60.0, price))
+        assertNull(TradeBacking.tradeBackingAfterDelta(58_000L, 55_000L, 50.0, 60.0, price))
         val result = db.applyUncorrelatedSyncIfNewer(sync(60.0), price)
         assertEquals(TradeControlApplyStatus.APPLIED, result.status)
         assertEquals(58_000L, result.localBackingSats)
@@ -97,7 +98,7 @@ class BalanceCorrectionTest {
     @Test
     fun correctionRestoresATargetJustAboveTheWalletsCapacity() {
         save(0.0, 0L, 100_000L)
-        assertNull(TradeProtocol.tradeBackingAfterDelta(100_000L, 0L, 0.0, 100.001, price))
+        assertNull(TradeBacking.tradeBackingAfterDelta(100_000L, 0L, 0.0, 100.001, price))
         assertEquals(
             TradeControlApplyStatus.APPLIED,
             db.applyUncorrelatedSyncIfNewer(sync(100.001), price).status,

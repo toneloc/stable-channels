@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.stablechannels.app.R
 import com.stablechannels.app.StableChannelsApp
+import com.stablechannels.app.domain.stability.SettlementPolicy
 import com.stablechannels.app.services.AuditService
 import com.stablechannels.app.services.ChannelValue
 import com.stablechannels.app.services.DatabaseService
@@ -22,12 +23,14 @@ import com.stablechannels.app.services.SignedSettlementValidation
 import com.stablechannels.app.services.SpliceEventRecorder
 import com.stablechannels.app.services.StabilityPaymentProtocol
 import com.stablechannels.app.services.StabilityService
+import com.stablechannels.app.services.TradeControl
 import com.stablechannels.app.services.TradeControlApplyStatus
 import com.stablechannels.app.services.TradeControlMessage
 import com.stablechannels.app.services.TradeProtocol
 import com.stablechannels.app.services.UnconfirmedStabilitySend
 import com.stablechannels.app.services.channelValue
 import com.stablechannels.app.services.lspFunding
+import com.stablechannels.app.util.BitcoinUnits
 import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.LspPreferencesManager
 import com.stablechannels.app.util.NamedPrice
@@ -38,7 +41,6 @@ import com.stablechannels.app.util.PriceOracleException
 import com.stablechannels.app.util.StabilityFreshness
 import java.io.File
 import java.util.concurrent.TimeUnit
-import kotlin.math.abs
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -302,7 +304,7 @@ class StabilityProcessingService : Service() {
 
         if (amountMsat != TradeProtocol.RESULT_CONTROL_AMOUNT_MSAT) return true
         val message =
-            TradeProtocol.parseSignedControl(
+            TradeControl.parseSignedControl(
                 tlv.value,
                 LspPreferencesManager.getLspPubkey(this),
             ) { msg, sig, pk ->
@@ -960,9 +962,7 @@ class StabilityProcessingService : Service() {
                     }
                 }
                 val amountUsd =
-                    if (btcPrice > 0)
-                        (amountMsat.toDouble() / 1000.0 / Constants.SATS_IN_BTC) * btcPrice
-                    else 0.0
+                    if (btcPrice > 0) BitcoinUnits.usdFromMsats(amountMsat, btcPrice) else 0.0
                 db.execSQL(
                     "INSERT INTO payments (payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, status) VALUES (?, ?, ?, ?, ?, ?, 'completed')",
                     arrayOf<Any?>(
@@ -1254,6 +1254,11 @@ class StabilityProcessingService : Service() {
             Log.w(TAG, "Could not fetch BTC price")
             return
         }
+        settleAtPrice(node, dbPath, price)
+    }
+
+    /** Pays the LSP what the stored books owe it at [price], if anything. */
+    private fun settleAtPrice(node: Node, dbPath: String, price: Double) {
         // The LSP's books first: a sync the app kept for a trusted price would otherwise wait for
         // the app's next stability check. A send whose deduction still waits for those books holds
         // the payment: the LSP priced it itself, so paying now would pay the gap. Unreadable counts
@@ -1287,7 +1292,7 @@ class StabilityProcessingService : Service() {
 
         // A sub-cent target with backing is an unsettled LSP surplus (#322), not "no position":
         // fall through so the surplus settles as a normal above-par payment.
-        if (expectedUsd < 0.01 && backingSats == 0L) {
+        if (expectedUsd < Constants.MINIMUM_STABLE_USD && backingSats == 0L) {
             Log.d(TAG, "No stable position, skipping")
             return
         }
@@ -1297,22 +1302,15 @@ class StabilityProcessingService : Service() {
         // Calculate stability check using backing_sats from DB
         val stableUsdValue =
             if (backingSats > 0) {
-                (backingSats.toDouble() / Constants.SATS_IN_BTC) * price
+                BitcoinUnits.usdFromSats(backingSats, price)
             } else {
                 0.0
             }
 
         val dollarsFromPar = stableUsdValue - expectedUsd
-        // Clamp the denominator: at a zero/tiny target an unclamped ratio would pin the residue
-        // inside the deadband (percentFromPar == 0) and block its settlement.
-        val percentFromPar =
-            abs(dollarsFromPar / maxOf(expectedUsd, StabilityService.MINIMUM_STABLE_USD)) * 100.0
-
-        if (
-            percentFromPar < Constants.STABILITY_THRESHOLD_PERCENT ||
-                abs(dollarsFromPar) < Constants.STABILITY_THRESHOLD_USD
-        ) {
-            Log.d(TAG, "Within threshold (${percentFromPar}%), skipping")
+        if (!SettlementPolicy.driftNeedsSettlement(dollarsFromPar, expectedUsd)) {
+            val percent = SettlementPolicy.percentFromPar(dollarsFromPar, expectedUsd)
+            Log.d(TAG, "Within threshold (${percent}%), skipping")
             return
         }
 
@@ -1321,11 +1319,7 @@ class StabilityProcessingService : Service() {
             return
         }
 
-        // Stable allocations are sat-denominated — floor to whole sats so the signed amount
-        // matches the keysend exactly (mirrors src/stable.rs).
-        val amountMsat =
-            Math.floor(dollarsFromPar / price * Constants.SATS_IN_BTC * 1000).toLong() / 1000L *
-                1000L
+        val amountMsat = SettlementPolicy.settlementAmountMsat(dollarsFromPar, price)
         if (amountMsat <= 0) return
 
         Log.d(TAG, "Sending stability payment: $amountMsat msat ($$dollarsFromPar)")

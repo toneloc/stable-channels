@@ -7,6 +7,7 @@ import com.stablechannels.app.models.StableChannel
 import com.stablechannels.app.models.USD
 import com.stablechannels.app.services.DatabaseService
 import com.stablechannels.app.services.StabilityService
+import com.stablechannels.app.services.TradeControl
 import com.stablechannels.app.services.TradeControlApplyStatus
 import com.stablechannels.app.services.TradeControlMessage
 import com.stablechannels.app.services.TradeCorrelation
@@ -433,7 +434,7 @@ class TradeDatabaseServiceTest {
             )
         assertEquals(TradeControlApplyStatus.APPLIED, service.applyTradeRejection(rejection).status)
         assertEquals(
-            TradeOutcome(false, TradeProtocol.rejectionMessage("quote_deviation")),
+            TradeOutcome(false, TradeControl.rejectionMessage("quote_deviation")),
             service.terminalTradeOutcome(rejectedPaymentId),
         )
 
@@ -903,7 +904,7 @@ class TradeDatabaseServiceTest {
         val failure = service.mostRecentTradeFailure(3600)
         assertNotNull(failure)
         assertEquals(paymentId, failure!!.paymentId)
-        assertEquals(TradeProtocol.rejectionMessage("quote_deviation"), failure.outcome.message)
+        assertEquals(TradeControl.rejectionMessage("quote_deviation"), failure.outcome.message)
 
         // Outside the window it is stale news — History carries it instead.
         service.writableDatabase.execSQL("UPDATE trades SET resolved_at = resolved_at - 7200")
@@ -975,8 +976,8 @@ class TradeDatabaseServiceTest {
 
     @Test
     fun uncorrelatedSyncAtZeroTargetPreservesTheResidue() {
-        // A zero-target LSP SYNC keeps min(current backing, the LSP's signed backing, receiver)
-        // so residue the LSP still books settles via the stability machinery (#322).
+        // A zero-target LSP SYNC keeps only the residue that was owed before it, which settles via
+        // the stability machinery (#322): 20_000 sats less the 10_000 that back the $10 target.
         val identifier = "6f".repeat(32)
         val service = DatabaseService(context)
         service.saveChannel(
@@ -1000,13 +1001,10 @@ class TradeDatabaseServiceTest {
             )
         val applied = service.applyUncorrelatedSyncIfNewer(sync, trustedPrice = 100_000.0)
         assertEquals(TradeControlApplyStatus.APPLIED, applied.status)
-        assertEquals(
-            15_000L,
-            applied.localBackingSats,
-        ) // min(20_000 backing, 20_000 signed, 15_000 receiver)
+        assertEquals(10_000L, applied.localBackingSats)
         val row = service.loadChannel("33")
         assertEquals(0.0, row?.expectedUSD ?: -1.0, 0.0001)
-        assertEquals(15_000L, row?.backingSats)
+        assertEquals(10_000L, row?.backingSats)
         service.close()
     }
 
