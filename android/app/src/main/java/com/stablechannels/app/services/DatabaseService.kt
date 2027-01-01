@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
 import androidx.core.database.sqlite.transaction
+import com.stablechannels.app.domain.ConfirmationPolicy
 import com.stablechannels.app.models.*
 import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.HistoricalPrices
@@ -2528,8 +2529,12 @@ class DatabaseService(context: Context) :
      * 2026-09-12). The poller runs far more often than the monitor on a real device — it is
      * force-run on every mempool websocket block header, on foreground resume and whenever History
      * is opened — so it usually won. One writer owns splice completion: the monitor.
+     *
+     * Newest first: the newest rows plus a random draw of the older ones (see
+     * [ConfirmationPolicy]). Rows of the same second keep the order they were saved in. Android 8
+     * to 10 ship an SQLite without window functions, so the newest rows come from a subquery.
      */
-    fun getPaymentsNeedingConfirmation(limit: Int = 50): List<PaymentRecord> {
+    fun getPaymentsNeedingConfirmation(): List<PaymentRecord> {
         // Each kind is followed up to its own target, so a row that reached it is not asked again.
         // A row that is still pending is always followed: a build that counted onchain payments
         // to 6 left rows pending at 3 to 5, and after an update they must still be completed.
@@ -2538,21 +2543,32 @@ class DatabaseService(context: Context) :
         val cursor =
             readableDatabase.rawQuery(
                 """
+                WITH awaiting AS (
+                    SELECT id, created_at FROM payments
+                    WHERE txid IS NOT NULL AND txid != ''
+                      AND payment_type IN ('onchain', 'channel_close')
+                      AND status != 'failed'
+                      AND (
+                          status = 'pending'
+                          OR confirmations <
+                              CASE payment_type WHEN 'onchain' THEN $onchainTarget ELSE $closeTarget END
+                      )
+                )
                 SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, counterparty, status, created_at, fee_msat, txid, address, confirmations
                 FROM payments
-                WHERE txid IS NOT NULL AND txid != ''
-                  AND payment_type IN ('onchain', 'channel_close')
-                  AND status != 'failed'
-                  AND (
-                      status = 'pending'
-                      OR confirmations <
-                          CASE payment_type WHEN 'onchain' THEN $onchainTarget ELSE $closeTarget END
-                  )
-                ORDER BY created_at DESC
-                LIMIT ?
+                WHERE id IN (
+                    SELECT id FROM awaiting
+                    ORDER BY id NOT IN (
+                        SELECT id FROM awaiting
+                        ORDER BY created_at DESC, id DESC
+                        LIMIT ${ConfirmationPolicy.NEWEST_PER_PASS}
+                    ), RANDOM()
+                    LIMIT ${ConfirmationPolicy.MAX_LOOKUPS_PER_PASS}
+                )
+                ORDER BY created_at DESC, id ASC
                 """
                     .trimIndent(),
-                arrayOf(limit.toString()),
+                null,
             )
         return cursor.use { c ->
             val list = mutableListOf<PaymentRecord>()
