@@ -5,7 +5,7 @@ final class PaymentTypeLabelTests: XCTestCase {
     func testEveryStoredTypeHasItsLabel() {
         let expected = [
             "stability": "Stability", "lightning": "Lightning", "splice_in": "Splice In", "splice_out": "Splice Out",
-            "onchain": "Onchain", "channel_close": "Channel Close", "bolt12": "Bolt 12"
+            "onchain": "Onchain", "channel_close": "Channel Close", "bolt12": "Bolt 12", "lnurl": "Lightning"
         ]
         for (type, label) in expected {
             XCTAssertEqual(PaymentTypeLabel.text(for: type, stabilityEnabled: true), label, type)

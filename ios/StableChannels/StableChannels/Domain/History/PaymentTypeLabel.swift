@@ -7,7 +7,7 @@ enum PaymentTypeLabel {
         switch paymentType {
         case "stability" where stabilityEnabled:
             return String(localized: "payment_type_stability", defaultValue: "Stability")
-        case "stability", "lightning":
+        case "stability", "lightning", "lnurl":
             return String(localized: "payment_type_lightning", defaultValue: "Lightning")
         case SplicePaymentType.spliceIn.rawValue:
             return String(localized: "payment_type_splice_in", defaultValue: "Splice In")
