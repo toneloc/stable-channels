@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowCircleDown
 import androidx.compose.material.icons.filled.ArrowCircleUp
 import androidx.compose.material.icons.filled.ElectricBolt
+import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.TrendingDown
 import androidx.compose.material.icons.filled.TrendingUp
@@ -23,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -36,6 +38,9 @@ import com.stablechannels.app.util.Constants
 import com.stablechannels.app.util.btcSpacedFormatted
 import com.stablechannels.app.util.relativeString
 import com.stablechannels.app.util.usdFormatted
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -75,6 +80,7 @@ fun HistoryScreen(appState: AppState, modifier: Modifier = Modifier) {
     var payments by remember { mutableStateOf<List<PaymentRecord>>(emptyList()) }
     var selectedTrade by remember { mutableStateOf<TradeRecord?>(null) }
     var selectedPayment by remember { mutableStateOf<PaymentRecord?>(null) }
+    var showExportSheet by remember { mutableStateOf(false) }
     val currentPrice by appState.priceService.currentPrice.collectAsState()
     val confirmationUpdateEpoch by appState.confirmationUpdateEpoch.collectAsState()
     val confirmationPollUpdate by appState.confirmationPollUpdate.collectAsState()
@@ -133,14 +139,26 @@ fun HistoryScreen(appState: AppState, modifier: Modifier = Modifier) {
     }
 
     Column(modifier = modifier.fillMaxSize().padding(16.dp)) {
-        // Title — same position as Settings and Home
-        Text(
-            text = "History",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        // Title + Export action — preserves centered title position
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "History",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.align(Alignment.Center),
+            )
+            IconButton(
+                onClick = { showExportSheet = true },
+                modifier = Modifier.align(Alignment.CenterEnd).size(32.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.IosShare,
+                    contentDescription = "Export history",
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
         Spacer(Modifier.height(12.dp))
 
         // Segmented control (like iOS Picker .segmented)
@@ -294,6 +312,12 @@ fun HistoryScreen(appState: AppState, modifier: Modifier = Modifier) {
     }
     selectedPayment?.let { payment ->
         PaymentDetailBottomSheet(payment, currentPrice) { selectedPayment = null }
+    }
+    if (showExportSheet) {
+        HistoryExportBottomSheet(
+            databaseService = appState.databaseService,
+            onDismiss = { showExportSheet = false },
+        )
     }
 }
 
@@ -533,6 +557,211 @@ private fun EmptyStateView(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HistoryExportBottomSheet(
+    databaseService: DatabaseService?,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var selectedFormat by remember { mutableStateOf(HistoryExportFormat.CSV) }
+    var selectedFilter by remember { mutableStateOf(HistoryDateFilter.LAST_30_DAYS) }
+    var customStart by remember { mutableStateOf(LocalDate.now().minusDays(30)) }
+    var customEnd by remember { mutableStateOf(LocalDate.now()) }
+    var pickingStart by remember { mutableStateOf(false) }
+    var pickingEnd by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var isExporting by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "Export History",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+
+            Text("Format", style = MaterialTheme.typography.labelLarge)
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                HistoryExportFormat.entries.forEachIndexed { index, fmt ->
+                    SegmentedButton(
+                        selected = selectedFormat == fmt,
+                        onClick = {
+                            selectedFormat = fmt
+                            errorMessage = null
+                        },
+                        shape =
+                            SegmentedButtonDefaults.itemShape(
+                                index = index,
+                                count = HistoryExportFormat.entries.size,
+                            ),
+                    ) {
+                        Text(fmt.label)
+                    }
+                }
+            }
+
+            Text("Date Range", style = MaterialTheme.typography.labelLarge)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                HistoryDateFilter.entries.forEach { filter ->
+                    Row(
+                        modifier =
+                            Modifier.fillMaxWidth()
+                                .clickable {
+                                    selectedFilter = filter
+                                    errorMessage = null
+                                }
+                                .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = selectedFilter == filter,
+                            onClick = {
+                                selectedFilter = filter
+                                errorMessage = null
+                            },
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(filter.label, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+
+            if (selectedFilter == HistoryDateFilter.CUSTOM) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { pickingStart = true },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("From: $customStart")
+                    }
+                    OutlinedButton(
+                        onClick = { pickingEnd = true },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("To: $customEnd")
+                    }
+                }
+            }
+
+            errorMessage?.let { msg ->
+                Text(
+                    text = msg,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+
+            Spacer(Modifier.height(4.dp))
+
+            Button(
+                onClick = {
+                    if (isExporting) return@Button
+                    if (databaseService == null) {
+                        errorMessage = HISTORY_UNAVAILABLE_MESSAGE
+                        return@Button
+                    }
+                    if (
+                        selectedFilter == HistoryDateFilter.CUSTOM && customStart.isAfter(customEnd)
+                    ) {
+                        errorMessage = "Start date must be on or before end date."
+                        return@Button
+                    }
+                    isExporting = true
+                    errorMessage = null
+                    scope.launch {
+                        val entries =
+                            withContext(Dispatchers.IO) {
+                                HistoryExporter.loadEntries(
+                                    db = databaseService,
+                                    filter = selectedFilter,
+                                    customStartDate = customStart,
+                                    customEndDate = customEnd,
+                                )
+                            }
+                        if (entries.isEmpty()) {
+                            errorMessage = "No activity found for the selected date range."
+                            isExporting = false
+                            return@launch
+                        }
+                        val payload = HistoryExporter.format(entries, selectedFormat)
+                        val shared = HistoryExporter.shareExport(context, payload, selectedFormat)
+                        isExporting = false
+                        if (shared) {
+                            onDismiss()
+                        } else {
+                            errorMessage = "Couldn't open share sheet."
+                        }
+                    }
+                },
+                enabled = !isExporting,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (isExporting) "Preparing..." else "Share ${selectedFormat.label}")
+            }
+
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+
+    if (pickingStart || pickingEnd) {
+        val initialDate = if (pickingStart) customStart else customEnd
+        val pickerState =
+            rememberDatePickerState(
+                initialSelectedDateMillis =
+                    initialDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+            )
+        DatePickerDialog(
+            onDismissRequest = {
+                pickingStart = false
+                pickingEnd = false
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pickerState.selectedDateMillis?.let { millis ->
+                            val chosen =
+                                Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate()
+                            if (pickingStart) {
+                                customStart = chosen
+                            } else {
+                                customEnd = chosen
+                            }
+                            errorMessage = null
+                        }
+                        pickingStart = false
+                        pickingEnd = false
+                    }
+                ) {
+                    Text("OK")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pickingStart = false
+                        pickingEnd = false
+                    }
+                ) {
+                    Text("Cancel")
+                }
+            },
+        ) {
+            DatePicker(state = pickerState)
         }
     }
 }

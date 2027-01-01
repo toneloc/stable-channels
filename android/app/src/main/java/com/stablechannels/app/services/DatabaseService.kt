@@ -1043,6 +1043,33 @@ class DatabaseService(context: Context) :
                 "SELECT id, channel_id, action, amount_usd, amount_btc, btc_price, fee_usd, payment_id, status, created_at, reason_code FROM trades ORDER BY created_at DESC LIMIT ?",
                 arrayOf(limit.toString()),
             )
+        return readTradeRecords(cursor)
+    }
+
+    fun getTradesInRange(
+        startTimestamp: Long? = null,
+        endTimestamp: Long? = null,
+    ): List<TradeRecord> {
+        val clauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        if (startTimestamp != null) {
+            clauses.add("created_at >= ?")
+            args.add(startTimestamp.toString())
+        }
+        if (endTimestamp != null) {
+            clauses.add("created_at <= ?")
+            args.add(endTimestamp.toString())
+        }
+        val where = if (clauses.isEmpty()) "" else "WHERE ${clauses.joinToString(" AND ")} "
+        val cursor =
+            readableDatabase.rawQuery(
+                "SELECT id, channel_id, action, amount_usd, amount_btc, btc_price, fee_usd, payment_id, status, created_at, reason_code FROM trades ${where}ORDER BY created_at DESC, id DESC",
+                args.toTypedArray(),
+            )
+        return readTradeRecords(cursor)
+    }
+
+    private fun readTradeRecords(cursor: Cursor): List<TradeRecord> {
         return cursor.use { c ->
             val list = mutableListOf<TradeRecord>()
             while (c.moveToNext()) {
@@ -2359,6 +2386,32 @@ class DatabaseService(context: Context) :
                 "SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, counterparty, status, created_at, fee_msat, txid, address, confirmations FROM payments WHERE NOT (payment_type = 'lightning' AND amount_msat < 1000) ORDER BY created_at DESC LIMIT ?",
                 arrayOf(limit.toString()),
             )
+        return readPaymentRecords(cursor)
+    }
+
+    fun getPaymentsInRange(
+        startTimestamp: Long? = null,
+        endTimestamp: Long? = null,
+    ): List<PaymentRecord> {
+        val clauses = mutableListOf("NOT (payment_type = 'lightning' AND amount_msat < 1000)")
+        val args = mutableListOf<String>()
+        if (startTimestamp != null) {
+            clauses.add("created_at >= ?")
+            args.add(startTimestamp.toString())
+        }
+        if (endTimestamp != null) {
+            clauses.add("created_at <= ?")
+            args.add(endTimestamp.toString())
+        }
+        val cursor =
+            readableDatabase.rawQuery(
+                "SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, counterparty, status, created_at, fee_msat, txid, address, confirmations FROM payments WHERE ${clauses.joinToString(" AND ")} ORDER BY created_at DESC, id DESC",
+                args.toTypedArray(),
+            )
+        return readPaymentRecords(cursor)
+    }
+
+    private fun readPaymentRecords(cursor: Cursor): List<PaymentRecord> {
         return cursor.use { c ->
             val list = mutableListOf<PaymentRecord>()
             while (c.moveToNext()) {
