@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -34,6 +35,7 @@ import com.stablechannels.app.ui.components.OfflineBadge
 import com.stablechannels.app.ui.components.PaymentResultControls
 import com.stablechannels.app.ui.theme.LocalDarkTheme
 import com.stablechannels.app.util.Constants
+import com.stablechannels.app.util.InputSanitizer
 import com.stablechannels.app.util.OfflineMessages
 import com.stablechannels.app.util.usdFormatted
 import java.util.Locale
@@ -48,6 +50,7 @@ fun SellScreen(appState: AppState, prefillAmountUSD: Double = 0.0, onDismiss: ()
             if (prefillAmountUSD > 0) String.format(Locale.US, "%.2f", prefillAmountUSD) else ""
         )
     }
+    var amountField by remember { mutableStateOf(TextFieldValue("")) }
     var error by remember { mutableStateOf<String?>(null) }
     var isExecuting by remember { mutableStateOf(false) }
     var pendingPaymentId by remember { mutableStateOf<String?>(null) }
@@ -154,9 +157,10 @@ fun SellScreen(appState: AppState, prefillAmountUSD: Double = 0.0, onDismiss: ()
                     Text("$", fontSize = 44.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.width(2.dp))
                     BasicTextField(
-                        value = amountText,
+                        value = InputSanitizer.fieldValue(amountText, amountField),
                         onValueChange = {
-                            amountText = it.filter { c -> c.isDigit() || c == '.' }
+                            amountField = InputSanitizer.decimalEdit(it)
+                            amountText = amountField.text
                             error = null
                         },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
