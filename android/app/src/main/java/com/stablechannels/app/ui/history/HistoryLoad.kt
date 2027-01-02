@@ -22,8 +22,17 @@ internal const val HISTORY_LOAD_FAILED_MESSAGE = "Couldn't load history. Pull to
 internal fun readHistory(db: DatabaseService?): HistoryLoad {
     if (db == null) return HistoryLoad.Failed(HISTORY_UNAVAILABLE_MESSAGE)
     return try {
-        HistoryLoad.Loaded(trades = db.getRecentTrades(), payments = db.getRecentPayments())
+        HistoryLoad.Loaded(trades = db.getRecentTrades(), payments = db.historyPayments())
     } catch (_: Exception) {
         HistoryLoad.Failed(HISTORY_LOAD_FAILED_MESSAGE)
     }
 }
+
+/**
+ * The newest 50 stability payments and the newest 50 others. They are read apart, so many small
+ * stability payments push no deposit or send out.
+ */
+private fun DatabaseService.historyPayments(): List<PaymentRecord> =
+    (getRecentPayments(stability = true) + getRecentPayments(stability = false)).sortedWith(
+        compareByDescending<PaymentRecord> { it.createdAt }.thenByDescending { it.id }
+    )

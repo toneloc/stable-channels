@@ -2364,11 +2364,19 @@ class DatabaseService(context: Context) :
             arrayOf(paymentId, paymentId),
         ) > 0
 
-    fun getRecentPayments(limit: Int = 50): List<PaymentRecord> =
-        readableDatabase.queryPayments(
-            "SELECT $PAYMENT_COLUMNS FROM payments WHERE NOT (payment_type = 'lightning' AND amount_msat < 1000) ORDER BY created_at DESC LIMIT ?",
+    /** [stability] true reads only stability payments, false all others, null both. */
+    fun getRecentPayments(limit: Int = 50, stability: Boolean? = null): List<PaymentRecord> {
+        val kind =
+            when (stability) {
+                null -> ""
+                true -> "AND payment_type = 'stability'"
+                false -> "AND payment_type != 'stability'"
+            }
+        return readableDatabase.queryPayments(
+            "SELECT $PAYMENT_COLUMNS FROM payments WHERE NOT (payment_type = 'lightning' AND amount_msat < 1000) $kind ORDER BY created_at DESC LIMIT ?",
             arrayOf(limit.toString()),
         )
+    }
 
     /**
      * Confirmations for a specific channel-close txid, so a caller can check whether THIS close's
