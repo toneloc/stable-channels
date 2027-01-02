@@ -4,11 +4,6 @@ import Foundation
 enum StabilityService {
     // MARK: - Reconciliation
 
-    /// The first usable (positive, finite) price in preference order, or 0 when none is.
-    static func firstPositivePrice(_ prices: Double...) -> Double {
-        prices.first { $0.isFinite && $0 > 0 } ?? 0
-    }
-
     /// Stability receipts are booked at the trusted accounting price, like every settlement;
     /// any other receipt is valued at the channel's last booked price.
     static func receiptPrice(isStabilityPayment: Bool, accountingPrice: Double, bookedPrice: Double) -> Double {

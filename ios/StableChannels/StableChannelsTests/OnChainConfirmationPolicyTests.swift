@@ -39,22 +39,9 @@ final class OnChainConfirmationPolicyTests: XCTestCase {
         address: String? = nil,
         confirmations: UInt32 = 0
     ) -> PaymentRecord {
-        PaymentRecord(
-            id: 1,
-            paymentId: "p",
-            paymentType: type,
-            direction: direction,
-            amountMsat: 1_000,
-            amountUSD: nil,
-            btcPrice: nil,
-            counterparty: nil,
-            status: status,
-            createdAt: createdAt,
-            feeMsat: 0,
-            txid: "tx",
-            address: address,
-            confirmations: confirmations,
-            txBlockHeight: nil
+        .fixture(
+            paymentId: "p", type: type, direction: direction, sats: 1, status: status, createdAt: createdAt, txid: "tx",
+            address: address, confirmations: confirmations
         )
     }
 
@@ -483,75 +470,6 @@ final class OnChainConfirmationPolicyTests: XCTestCase {
     }
 
     // MARK: - Progress, Broadcast, and Invariant Tests
-
-    func testPaymentRecordConfirmationProgress() {
-        let splicePayment = PaymentRecord(
-            id: 1,
-            paymentId: "p1",
-            paymentType: "splice_in",
-            direction: "sent",
-            amountMsat: 50_000_000,
-            amountUSD: 50.0,
-            btcPrice: 100_000,
-            counterparty: nil,
-            status: "pending",
-            createdAt: 1_700_000_000,
-            feeMsat: 1000,
-            txid: "dummy_txid",
-            address: "bc1qtest",
-            confirmations: 0,
-            txBlockHeight: 100
-        )
-        XCTAssertTrue(splicePayment.shouldShowConfirmationProgress)
-        XCTAssertEqual(splicePayment.confirmationProgress.required, 1)
-        XCTAssertEqual(splicePayment.confirmationProgress.display, 0)
-        XCTAssertFalse(splicePayment.confirmationProgress.isComplete)
-        XCTAssertEqual(splicePayment.confirmationProgress.label, "0/1 confirmed")
-
-        let confirmedSplice = PaymentRecord(
-            id: 2,
-            paymentId: "p2",
-            paymentType: "splice_out",
-            direction: "sent",
-            amountMsat: 50_000_000,
-            amountUSD: 50.0,
-            btcPrice: 100_000,
-            counterparty: nil,
-            status: "completed",
-            createdAt: 1_700_000_000,
-            feeMsat: 1000,
-            txid: "dummy_txid",
-            address: "bc1qtest",
-            confirmations: 1,
-            txBlockHeight: 100
-        )
-        XCTAssertEqual(confirmedSplice.confirmationProgress.required, 1)
-        XCTAssertEqual(confirmedSplice.confirmationProgress.display, 1)
-        XCTAssertTrue(confirmedSplice.confirmationProgress.isComplete)
-        XCTAssertEqual(confirmedSplice.confirmationProgress.label, "Confirmed")
-
-        let onchainPayment = PaymentRecord(
-            id: 3,
-            paymentId: "p3",
-            paymentType: "onchain",
-            direction: "sent",
-            amountMsat: 50_000_000,
-            amountUSD: 50.0,
-            btcPrice: 100_000,
-            counterparty: nil,
-            status: "pending",
-            createdAt: 1_700_000_000,
-            feeMsat: 1000,
-            txid: "dummy_txid",
-            address: "bc1qtest",
-            confirmations: 3,
-            txBlockHeight: 100
-        )
-        XCTAssertEqual(onchainPayment.confirmationProgress.required, 6)
-        XCTAssertEqual(onchainPayment.confirmationProgress.display, 3)
-        XCTAssertFalse(onchainPayment.confirmationProgress.isComplete)
-        XCTAssertEqual(onchainPayment.confirmationProgress.label, "3/6 confirmed")
-    }
 
     func testRecordBroadcastPureLogic() {
         let initial = BalanceCalculator.PendingOutboundSend()

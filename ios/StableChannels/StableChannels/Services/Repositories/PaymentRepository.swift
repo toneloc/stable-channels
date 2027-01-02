@@ -347,43 +347,24 @@ final class PaymentRepository {
     static let detachedReceivePaymentIdPrefix = "onchain_detached_"
 
     func latestReceivedPayment() -> PaymentRecord? {
-        let sql = """
-        SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price,
-        counterparty, status, created_at, fee_msat, txid, address, confirmations, tx_block_height
-        FROM payments
-        WHERE direction = "received"
-        AND is_placeholder = 0
+        try? payments("""
+        WHERE direction = 'received'
         AND status != 'failed'
-        AND NOT (payment_type = 'lightning' AND amount_msat < 1000)
+        AND \(Self.shown)
         ORDER BY id DESC LIMIT 1
-        """
-        guard let row = try? rawSQL.query(sql, params: []).first else { return nil }
-        return paymentRecord(from: row)
+        """).first
     }
 
     func payment(paymentId: String, excludePlaceholders: Bool = false) -> PaymentRecord? {
         let placeholderClause = excludePlaceholders ? "AND is_placeholder = 0" : ""
-        let sql = """
-        SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price,
-        counterparty, status, created_at, fee_msat, txid, address, confirmations, tx_block_height
-        FROM payments
-        WHERE payment_id = ? \(placeholderClause)
-        ORDER BY id DESC LIMIT 1
-        """
-        guard let row = try? rawSQL.query(sql, params: [.text(paymentId)]).first else { return nil }
-        return paymentRecord(from: row)
+        return try? payments(
+            "WHERE payment_id = ? \(placeholderClause) ORDER BY id DESC LIMIT 1",
+            params: [.text(paymentId)]
+        ).first
     }
 
     func payment(txid: String) -> PaymentRecord? {
-        let sql = """
-        SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price,
-        counterparty, status, created_at, fee_msat, txid, address, confirmations, tx_block_height
-        FROM payments
-        WHERE txid = ?
-        ORDER BY id DESC LIMIT 1
-        """
-        guard let row = try? rawSQL.query(sql, params: [.text(txid)]).first else { return nil }
-        return paymentRecord(from: row)
+        try? payments("WHERE txid = ? ORDER BY id DESC LIMIT 1", params: [.text(txid)]).first
     }
 
     /// Returns true if an outgoing payment is currently in-flight ('pending').
@@ -425,20 +406,14 @@ final class PaymentRepository {
     }
 
     private func pendingOnchainRows(direction: String, limit: Int) -> [PaymentRecord] {
-        let sql = """
-        SELECT * FROM (
-            SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price,
-            counterparty, status, created_at, fee_msat, txid, address, confirmations, tx_block_height
-            FROM payments
-            WHERE payment_type = 'onchain'
-            AND direction = ?
-            AND status = 'pending'
-            ORDER BY created_at DESC, id DESC
-            LIMIT ?
-        ) ORDER BY created_at ASC, id ASC
-        """
-        let rows = (try? rawSQL.query(sql, params: [.text(direction), .integer(Int64(limit))])) ?? []
-        return rows.map { paymentRecord(from: $0) }
+        let newestFirst = try? payments("""
+        WHERE payment_type = 'onchain'
+        AND direction = ?
+        AND status = 'pending'
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+        """, params: [.text(direction), .integer(Int64(limit))])
+        return (newestFirst ?? []).reversed()
     }
 
     /// Rows the confirmation poller advances. Splices are deliberately NOT here.
@@ -447,10 +422,7 @@ final class PaymentRepository {
     /// Newest first: the newest rows plus a random draw of the older ones (see `ConfirmationPolicy`).
     /// Rows of the same second keep the order they were saved in.
     func paymentsNeedingConfirmation() throws -> [PaymentRecord] {
-        let sql = """
-        SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price,
-        counterparty, status, created_at, fee_msat, txid, address, confirmations, tx_block_height
-        FROM payments
+        try payments("""
         WHERE id IN (
             SELECT id FROM (
                 SELECT id, ROW_NUMBER() OVER (ORDER BY created_at DESC, id DESC) AS age_rank
@@ -465,55 +437,36 @@ final class PaymentRepository {
             LIMIT ?
         )
         ORDER BY created_at DESC, id ASC
-        """
-        let rows = try rawSQL.query(
-            sql,
-            params: [
-                .integer(Int64(ConfirmationPolicy.defaultRequiredConfirmations)),
-                .integer(Int64(ConfirmationPolicy.newestPerPass)),
-                .integer(Int64(ConfirmationPolicy.maxLookupsPerPass))
-            ]
-        )
-        return rows.map { row in
-            paymentRecord(from: row)
-        }
+        """, params: [
+            .integer(Int64(ConfirmationPolicy.defaultRequiredConfirmations)),
+            .integer(Int64(ConfirmationPolicy.newestPerPass)),
+            .integer(Int64(ConfirmationPolicy.maxLookupsPerPass))
+        ])
     }
 
     /// Finds the payment_id of a matching unconsumed channel_close payment within mining fee tolerance (Query).
     func findMatchingChannelClosePaymentId(depositSats: UInt64, withinSecs: Int64 = 86400) -> String? {
         let sql = """
-        SELECT id, payment_id, amount_msat FROM payments
-        WHERE payment_type = 'channel_close'
-        AND direction = 'received'
-        AND created_at >= ?
-        ORDER BY created_at DESC
-        LIMIT 5
+        SELECT close_id, amount_msat, close_id IN (SELECT payment_id FROM consumed_close_sweeps) FROM (
+            SELECT COALESCE(payment_id, CAST(id AS TEXT)) AS close_id, amount_msat
+            FROM payments
+            WHERE payment_type = 'channel_close'
+            AND direction = 'received'
+            AND created_at >= ?
+            ORDER BY created_at DESC
+            LIMIT 5
+        )
         """
         let cutoff = Int64(Date().timeIntervalSince1970) - withinSecs
         guard let rows = try? rawSQL.query(sql, params: [.integer(cutoff)]) else { return nil }
         for row in rows {
-            let rowId = row.int64(0)
-            let paymentId = row.string(1) ?? "\(rowId)"
-            let msat = row.int64(2)
-            guard msat > 0 else { continue }
-
-            let checkSql = "SELECT 1 FROM consumed_close_sweeps WHERE payment_id = ? LIMIT 1"
-            if let consumedRows = try? rawSQL.query(checkSql, params: [.text(paymentId)]), !consumedRows.isEmpty {
-                continue
-            }
+            let msat = row.int64(1)
+            let isConsumed = row.int64(2) != 0
+            guard msat > 0, !isConsumed else { continue }
 
             let closeSats = UInt64(msat / 1000)
-            let matched: Bool
-            if depositSats <= closeSats && (closeSats - depositSats) <= 15000 {
-                matched = true
-            } else if depositSats >= closeSats && (depositSats - closeSats) <= 15000 {
-                matched = true
-            } else {
-                matched = false
-            }
-
-            if matched {
-                return paymentId
+            if max(depositSats, closeSats) - min(depositSats, closeSats) <= 15000 {
+                return row.string(0)
             }
         }
         return nil
@@ -545,14 +498,7 @@ final class PaymentRepository {
     }
 
     func getPayment(byId id: Int64) throws -> PaymentRecord? {
-        let sql = """
-        SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price,
-        counterparty, status, created_at, fee_msat, txid, address, confirmations, tx_block_height
-        FROM payments WHERE id = ? LIMIT 1
-        """
-        let rows = try rawSQL.query(sql, params: [.integer(id)])
-        guard let row = rows.first else { return nil }
-        return paymentRecord(from: row)
+        try payments("WHERE id = ? LIMIT 1", params: [.integer(id)]).first
     }
 
     func updateConfirmations(
@@ -586,25 +532,13 @@ final class PaymentRepository {
         )
     }
 
-    func getRecentPayments(limit: Int) throws -> [PaymentRecord] {
-        let sql = """
-            SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price,
-                   counterparty, status, created_at, fee_msat, txid, address, confirmations, tx_block_height
-            FROM payments
-            WHERE is_placeholder = 0
-            AND NOT (payment_type = 'lightning' AND amount_msat < 1000)
-            ORDER BY id DESC LIMIT ?
-        """
-        let rows = try rawSQL.query(sql, params: [.integer(Int64(limit))])
-        return rows.map { row in
-            paymentRecord(from: row)
-        }
-    }
-
-    func updateTradeStatus(_ tradeId: Int64, status: String) throws {
-        try rawSQL.execute(
-            "UPDATE trades SET status = ? WHERE id = ?",
-            params: [.text(status), .integer(tradeId)]
+    /// The newest payments: only stability payments, all but those, or both when `stability` is nil.
+    func getRecentPayments(limit: Int, stability: Bool? = nil) throws -> [PaymentRecord] {
+        // The + keeps SQLite on the id order. With the type index it would read and sort every stability payment.
+        let kind = stability.map { "AND +payment_type \($0 ? "=" : "<>") 'stability'" } ?? ""
+        return try payments(
+            "WHERE \(Self.shown) \(kind) ORDER BY id DESC LIMIT ?",
+            params: [.integer(Int64(limit))]
         )
     }
 
@@ -816,21 +750,13 @@ final class PaymentRepository {
     }
 
     func recentConfirmedPayments(confirmedAfterHeight: UInt32) throws -> [PaymentRecord] {
-        let sql = """
-        SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd,
-               btc_price, counterparty, status, created_at, fee_msat, txid, address,
-               confirmations, tx_block_height
-        FROM payments
+        try payments("""
         WHERE (txid IS NOT NULL OR address IS NOT NULL)
-          AND status = 'completed'
-          AND tx_block_height IS NOT NULL
-          AND tx_block_height >= ?
-        ORDER BY tx_block_height DESC;
-        """
-        let rows = try rawSQL.query(sql, params: [.integer(Int64(confirmedAfterHeight))])
-        return rows.map { row in
-            paymentRecord(from: row)
-        }
+        AND status = 'completed'
+        AND tx_block_height IS NOT NULL
+        AND tx_block_height >= ?
+        ORDER BY tx_block_height DESC
+        """, params: [.integer(Int64(confirmedAfterHeight))])
     }
 
     func downgradePaymentToPending(paymentId: Int64) throws {
@@ -840,6 +766,18 @@ final class PaymentRepository {
         WHERE id = ?;
         """
         try rawSQL.execute(sql, params: [.integer(paymentId)])
+    }
+
+    /// What the user may see: no placeholders, and no Lightning payment under 1 sat.
+    private static let shown = "is_placeholder = 0 AND NOT (payment_type = 'lightning' AND amount_msat < 1000)"
+
+    /// The payments that `clauses` picks. `paymentRecord(from:)` reads these columns in this order.
+    private func payments(_ clauses: String, params: [SQLValue] = []) throws -> [PaymentRecord] {
+        try rawSQL.query("""
+        SELECT id, payment_id, payment_type, direction, amount_msat, amount_usd, btc_price, counterparty,
+        status, created_at, fee_msat, txid, address, confirmations, tx_block_height
+        FROM payments \(clauses)
+        """, params: params).map(paymentRecord(from:))
     }
 
     private func paymentRecord(from row: [Any?]) -> PaymentRecord {

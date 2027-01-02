@@ -2472,8 +2472,8 @@ final class SharedUnitAndPriceRuleTests: XCTestCase {
     }
 
     func testFirstPositivePriceSkipsZeroNegativeAndNonFinite() {
-        XCTAssertEqual(StabilityService.firstPositivePrice(0, -1, .nan, .infinity, 42, 7), 42)
-        XCTAssertEqual(StabilityService.firstPositivePrice(0, 0), 0)
+        XCTAssertEqual(BitcoinUnits.firstPositivePrice(0, -1, .nan, .infinity, 42, 7), 42)
+        XCTAssertEqual(BitcoinUnits.firstPositivePrice(0, 0), 0)
     }
 
     func testReceiptPriceUsesTheAccountingPriceOnlyForStabilityReceipts() {

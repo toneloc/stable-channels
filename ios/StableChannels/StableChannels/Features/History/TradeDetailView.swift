@@ -8,27 +8,27 @@ struct TradeDetailView: View {
         NavigationStack {
             List {
                 Section(String(localized: "section_trade_details", defaultValue: "Order Details")) {
-                    row(String(localized: "label_action", defaultValue: "Action"),
-                        trade.action == "buy"
-                            ? String(localized: "trade_buy_btc", defaultValue: "USD → BTC")
-                            : String(localized: "trade_sell_btc", defaultValue: "BTC → USD"))
-                    row(
+                    DetailRow(String(localized: "label_action", defaultValue: "Action"), trade.actionLabel)
+                    DetailRow(
                         String(localized: "label_amount_usd", defaultValue: "Amount (USD)"),
                         trade.amountUSD.usdFormatted
                     )
-                    row(
+                    DetailRow(
                         String(localized: "label_amount_btc", defaultValue: "Amount (BTC)"),
                         Bitcoin.fromBTC(trade.amountBTC).formatted
                     )
-                    row(String(localized: "label_btc_price", defaultValue: "BTC Price"), trade.btcPrice.usdFormatted)
-                    row(String(localized: "label_fee", defaultValue: "Fee"), trade.feeUSD.usdFormatted)
-                    row(String(localized: "label_status", defaultValue: "Status"), trade.status.capitalized)
+                    DetailRow(
+                        String(localized: "label_btc_price", defaultValue: "BTC Price"),
+                        trade.btcPrice.usdFormatted
+                    )
+                    DetailRow(String(localized: "label_fee", defaultValue: "Fee"), trade.feeUSD.usdFormatted)
+                    DetailRow(String(localized: "label_status", defaultValue: "Status"), trade.historyStatus.label)
                 }
 
                 Section(String(localized: "section_metadata", defaultValue: "Metadata")) {
-                    row(String(localized: "label_date", defaultValue: "Date"), trade.date.formatted())
+                    DetailRow(String(localized: "label_date", defaultValue: "Date"), trade.date.formatted())
                     if let paymentId = trade.paymentId {
-                        row(String(localized: "label_payment_id", defaultValue: "Order ID"), paymentId)
+                        DetailRow(String(localized: "label_payment_id", defaultValue: "Order ID"), paymentId)
                     }
                 }
             }
@@ -39,16 +39,6 @@ struct TradeDetailView: View {
                     Button(String(localized: "button_done", defaultValue: "Done")) { dismiss() }
                 }
             }
-        }
-    }
-
-    private func row(_ label: String, _ value: String) -> some View {
-        HStack {
-            Text(label)
-                .foregroundStyle(.secondary)
-            Spacer()
-            Text(value)
-                .textSelection(.enabled)
         }
     }
 }

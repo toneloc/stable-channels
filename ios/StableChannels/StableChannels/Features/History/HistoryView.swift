@@ -161,44 +161,11 @@ struct HistoryView: View {
     }
 
     private func loadHistory() {
+        let rowLimit = 50
         history.reload(
-            loadTrades: { try appState.paymentQueries.recentTrades(limit: 50) },
-            loadPayments: { try appState.paymentQueries.recentPayments(limit: 50) }
+            loadTrades: { try appState.paymentQueries.recentTrades(limit: rowLimit) },
+            loadPayments: { try appState.paymentQueries.historyPayments(limit: rowLimit) }
         )
-    }
-}
-
-/// Keeps the last good snapshot and independent network/database errors.
-struct HistoryContent {
-    private(set) var trades: [TradeRecord] = []
-    private(set) var payments: [PaymentRecord] = []
-    var networkError: String?
-    private(set) var loadError: String?
-    var errorMessage: String? { loadError ?? networkError }
-
-    /// Every result replaces the network error; only a clean result clears it.
-    mutating func apply(refreshResult: ConfirmationRefreshResult?) {
-        networkError = refreshResult?.errorMessage
-    }
-
-    mutating func clearErrors() {
-        networkError = nil
-        loadError = nil
-    }
-
-    mutating func reload(
-        loadTrades: () throws -> [TradeRecord],
-        loadPayments: () throws -> [PaymentRecord]
-    ) {
-        do {
-            let newTrades = try loadTrades()
-            let newPayments = try loadPayments()
-            trades = newTrades
-            payments = newPayments
-            loadError = nil
-        } catch {
-            loadError = ConfirmationRefreshResult.databaseUnavailable.errorMessage
-        }
     }
 }
 
@@ -207,7 +174,7 @@ struct HistoryContent {
 struct TradeRowView: View {
     let trade: TradeRecord
 
-    private var isBuy: Bool { trade.action == "buy" }
+    private var isBuy: Bool { trade.tradeAction == .buyBTC }
 
     var body: some View {
         HStack {
@@ -216,9 +183,7 @@ struct TradeRowView: View {
                 .font(.title3)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(isBuy
-                    ? String(localized: "trade_buy_btc", defaultValue: "USD → BTC")
-                    : String(localized: "trade_sell_btc", defaultValue: "BTC → USD"))
+                Text(trade.actionLabel)
                     .fontWeight(.medium)
                 Text(trade.date, style: .relative)
                     .font(.caption)
@@ -228,23 +193,12 @@ struct TradeRowView: View {
             Spacer()
 
             VStack(alignment: .trailing, spacing: 2) {
-                Text(String(format: "$%.2f", trade.amountUSD))
+                Text(trade.amountUSD.usdFormatted)
                     .fontWeight(.medium)
-                Text(trade.status.capitalized)
-                    .font(.caption)
-                    .foregroundStyle(statusColor)
+                trade.historyStatus.rowLabel
             }
         }
         .padding(.vertical, 4)
-    }
-
-    private var statusColor: Color {
-        switch trade.status {
-        case "completed": return .green
-        case "pending": return .orange
-        case "failed": return .red
-        default: return .secondary
-        }
     }
 }
 
@@ -259,11 +213,9 @@ struct PaymentRowView: View {
                 .font(.title3)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(payment.isIncoming
-                    ? String(localized: "payment_received", defaultValue: "Received")
-                    : String(localized: "payment_sent", defaultValue: "Sent"))
+                Text(payment.directionLabel)
                     .fontWeight(.medium)
-                Text(paymentTypeLabel)
+                Text(PaymentTypeLabel.text(for: payment.paymentType))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -278,69 +230,28 @@ struct PaymentRowView: View {
                     Text("\(payment.amountSats.btcSpacedFormatted) BTC")
                         .fontWeight(.medium)
                 }
-                Text(statusLabel)
-                    .font(.caption)
-                    .foregroundStyle(statusColor)
+                payment.historyStatus.rowLabel
             }
         }
         .padding(.vertical, 4)
     }
+}
 
-    private var paymentTypeLabel: String {
-        PaymentTypeLabel.text(for: payment.paymentType)
-    }
-
-    private var statusLabel: String {
-        if payment.shouldShowConfirmationProgress {
-            return payment.confirmationProgress.label
-        }
-        // 'expired' is a DB-level state (splice initiation swept by the
-        // no-txid timeout, still recoverable by a late negotiation); to the
-        // user it is indistinguishable from a failed splice.
-        if payment.status == "expired" {
-            return "failed".capitalized
-        }
-        return payment.status.capitalized
-    }
-
-    private var statusColor: Color {
-        if payment.shouldShowConfirmationProgress {
-            let progress = payment.confirmationProgress
-            if progress.isComplete {
-                return .green
-            } else if progress.raw > 0 {
-                return .blue
-            } else {
-                return .orange
-            }
-        }
-        switch payment.status {
-        case "completed": return .green
-        case "pending": return .orange
-        case "failed", "expired": return .red
-        default: return .secondary
-        }
+private extension HistoryStatus {
+    var rowLabel: some View {
+        Text(label).font(.caption).foregroundStyle(tone.color)
     }
 }
 
-private extension PaymentRecord {
-    var shouldPreferUSDDisplay: Bool {
-        switch paymentType {
-        case SplicePaymentType.spliceIn.rawValue, SplicePaymentType.spliceOut.rawValue, "onchain", "channel_close":
-            return true
-        default:
-            return false
+extension HistoryStatus.Tone {
+    var color: Color {
+        switch self {
+        case .done: .green
+        case .waiting: .orange
+        case .confirming: .blue
+        case .failed: .red
+        case .unknown: .secondary
         }
-    }
-
-    func displayUSD(fallbackPrice: Double) -> Double? {
-        if let amountUSD {
-            return amountUSD
-        }
-        guard shouldPreferUSDDisplay else { return nil }
-        let price = (btcPrice ?? 0) > 0 ? (btcPrice ?? 0) : fallbackPrice
-        guard price > 0 else { return nil }
-        return BitcoinUnits.usd(sats: amountSats, price: price)
     }
 }
 

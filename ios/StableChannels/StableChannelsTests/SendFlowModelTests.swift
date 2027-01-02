@@ -1109,23 +1109,7 @@ final class SendFlowModelTests: XCTestCase {
 
     func testPaymentRecordStatus_pendingIsNeitherSettledNorFailed() {
         func record(_ status: String) -> PaymentRecord {
-            PaymentRecord(
-                id: 1,
-                paymentId: "pid",
-                paymentType: "lightning",
-                direction: "sent",
-                amountMsat: 1000,
-                amountUSD: nil,
-                btcPrice: nil,
-                counterparty: nil,
-                status: status,
-                createdAt: 0,
-                feeMsat: 0,
-                txid: nil,
-                address: nil,
-                confirmations: 0,
-                txBlockHeight: nil
-            )
+            .fixture(paymentId: "pid", direction: "sent", sats: 1, status: status, createdAt: 0)
         }
         XCTAssertFalse(record("pending").isSettled)
         XCTAssertFalse(record("pending").isFailed)

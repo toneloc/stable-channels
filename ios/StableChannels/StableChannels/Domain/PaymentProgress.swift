@@ -76,10 +76,11 @@ struct ConfirmationProgress: Equatable {
     var label: String {
         if isComplete {
             return String(localized: "status_confirmed", defaultValue: "Confirmed")
-        } else if raw <= 0 {
-            return "0/\(required) confirmed"
         } else {
-            return "\(display)/\(required) confirmed"
+            return String(
+                localized: "status_confirmations_progress",
+                defaultValue: "\(display)/\(required) confirmed"
+            )
         }
     }
 
@@ -115,12 +116,15 @@ private let onchainPaymentTypes: Set<String> = [
 ]
 
 extension PaymentRecord {
+    /// An onchain deposit or send, a splice or a channel close.
+    var isOnchainKind: Bool { onchainPaymentTypes.contains(paymentType) }
+
     var shouldShowConfirmationProgress: Bool {
         // Only rows with a live progress signal get the counting badge; a
         // failed or expired splice must fall through to the status label
         // ("Failed") instead of showing "0/N confirmed" forever. Mirrors
         // Android's HistoryScreen.shouldShowConfirmationProgress().
-        onchainPaymentTypes.contains(paymentType)
+        isOnchainKind
             && (status == "pending" || Int(confirmations) > 0)
     }
 

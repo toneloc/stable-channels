@@ -6,6 +6,11 @@ import Foundation
 enum BitcoinUnits {
     static let satsPerBTC: Double = 100_000_000
 
+    /// The first usable (positive, finite) price in preference order, or 0 when none is.
+    static func firstPositivePrice(_ prices: Double...) -> Double {
+        prices.first { $0.isFinite && $0 > 0 } ?? 0
+    }
+
     static func usd(sats: some BinaryInteger, price: Double) -> Double {
         Double(sats) / satsPerBTC * price
     }

@@ -1889,6 +1889,100 @@ final class DatabaseServiceTests: XCTestCase {
         XCTAssertNil(service.paymentRepo.findMatchingChannelClosePaymentId(depositSats: 100_000))
     }
 
+    private func addClose(_ paymentId: String?, sats: UInt64 = 100_000) throws {
+        _ = try service.paymentRepo.recordPayment(
+            paymentId: paymentId, paymentType: "channel_close", direction: "received", amountMsat: sats * 1000,
+            amountUSD: 100, btcPrice: 100_000, counterparty: nil, status: "completed"
+        )
+    }
+
+    func testAUsedCloseLeavesAnotherOneToMatch() throws {
+        try addClose("first")
+        try addClose("second")
+
+        let used = try XCTUnwrap(service.paymentRepo.findMatchingChannelClosePaymentId(depositSats: 100_000))
+        service.paymentRepo.markCloseSweepConsumed(paymentId: used)
+
+        let next = service.paymentRepo.findMatchingChannelClosePaymentId(depositSats: 100_000)
+        XCTAssertEqual(Set([used, next]), ["first", "second"])
+    }
+
+    func testClosesWithoutAPaymentIdAreUsedOneByOne() throws {
+        try addClose(nil)
+        try addClose(nil)
+
+        XCTAssertTrue(service.paymentRepo.hasMatchingChannelClosePayment(depositSats: 100_000, consume: true))
+        XCTAssertTrue(service.paymentRepo.hasMatchingChannelClosePayment(depositSats: 100_000, consume: true))
+        XCTAssertFalse(service.paymentRepo.hasMatchingChannelClosePayment(depositSats: 100_000, consume: true))
+    }
+
+    func testAnOlderCloseBehindFiveUsedOnesIsNotSearched() throws {
+        for number in 0 ... 5 {
+            try addClose("close-\(number)")
+            try service.rawSQL.execute(
+                "UPDATE payments SET created_at = created_at + ? WHERE payment_id = ?",
+                params: [.integer(Int64(number)), .text("close-\(number)")]
+            )
+        }
+        for number in 1 ... 5 {
+            service.paymentRepo.markCloseSweepConsumed(paymentId: "close-\(number)")
+        }
+
+        XCTAssertNil(service.paymentRepo.findMatchingChannelClosePaymentId(depositSats: 100_000))
+    }
+
+    func testADepositMatchesACloseWithinTheMiningFee() throws {
+        try addClose("close")
+        for sats: UInt64 in [85000, 115_000] {
+            XCTAssertEqual(service.paymentRepo.findMatchingChannelClosePaymentId(depositSats: sats), "close", "\(sats)")
+        }
+        for sats: UInt64 in [84999, 115_001] {
+            XCTAssertNil(service.paymentRepo.findMatchingChannelClosePaymentId(depositSats: sats), "\(sats)")
+        }
+    }
+
+    private func addOnchain(
+        _ id: String, type: String = "onchain", status: String = "pending", txid: String? = UUID().uuidString,
+        confirmations: Int64 = 0, height: Int64? = nil
+    ) throws {
+        try service.rawSQL.execute(
+            """
+                INSERT INTO payments (payment_id, payment_type, direction, amount_msat, status, txid, confirmations,
+                                      tx_block_height)
+                VALUES (?, ?, 'received', 1000000, ?, ?, ?, ?)
+            """,
+            params: [
+                .text(id), .text(type), .text(status), txid.map { .text($0) } ?? .null,
+                .integer(confirmations), height.map { .integer($0) } ?? .null
+            ]
+        )
+    }
+
+    func testOnlyUnfinishedOnchainPaymentsNeedConfirmation() throws {
+        try addOnchain("new")
+        try addOnchain("five", confirmations: 5)
+        try addOnchain("close", type: "channel_close")
+        try addOnchain("six", confirmations: 6)
+        try addOnchain("splice", type: "splice_in")
+        try addOnchain("failed", status: "failed")
+        try addOnchain("no-txid", txid: nil)
+        try addOnchain("empty-txid", txid: "")
+
+        let waiting = try service.paymentRepo.paymentsNeedingConfirmation().map(\.paymentId)
+        XCTAssertEqual(Set(waiting), ["new", "five", "close"])
+    }
+
+    func testRecentConfirmedPaymentsStartAtTheNewestBlock() throws {
+        try addOnchain("older", status: "completed", height: 99)
+        try addOnchain("first", status: "completed", height: 100)
+        try addOnchain("newest", status: "completed", height: 102)
+        try addOnchain("no-block", status: "completed")
+        try addOnchain("still-pending", height: 101)
+
+        let recent = try service.paymentRepo.recentConfirmedPayments(confirmedAfterHeight: 100)
+        XCTAssertEqual(recent.map(\.paymentId), ["newest", "first"])
+    }
+
     func testHasPendingOutgoingPayment() throws {
         // Initially no pending outgoing payments
         XCTAssertFalse(try service.paymentRepo.hasPendingOutgoingPayment())
@@ -2371,7 +2465,7 @@ final class DatabaseServiceTests: XCTestCase {
         XCTAssertEqual(realMsg, "Payment sent: $50.00")
     }
 
-    func testRecordPayment_healsPlaceholderAndMakesItVisibleInRecentPayments() throws {
+    func testRecordPayment_healsPlaceholder() throws {
         let paymentId = "placeholder-recent-payments-test"
         try service.paymentRepo.updatePaymentStatus(paymentId: paymentId, status: "completed", feeMsat: 1000)
 
@@ -2406,9 +2500,6 @@ final class DatabaseServiceTests: XCTestCase {
         let healedRecord = service.paymentRepo.payment(paymentId: paymentId, excludePlaceholders: true)
         XCTAssertNotNil(healedRecord)
         XCTAssertEqual(healedRecord?.amountMsat, 42_000_000)
-
-        let recent = try service.paymentRepo.getRecentPayments(limit: 10)
-        XCTAssertTrue(recent.contains(where: { $0.paymentId == paymentId }))
     }
 
     func testRecordPaymentAndMaybeUpdateBacking_healedPlaceholderAppliesBackingDebit() throws {
