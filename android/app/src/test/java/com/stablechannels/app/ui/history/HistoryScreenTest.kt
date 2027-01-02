@@ -163,4 +163,28 @@ class HistoryScreenTest {
         compose.onNodeWithText("BTC → USD").performClick()
         waitFor("Awaiting result", count = 2)
     }
+
+    @Test
+    fun `only an onchain payment links its transaction to the explorer`() {
+        val txid = "ab".repeat(32)
+        database.recordPayment("p1", "onchain", "received", 50_000_000, 45.0, txid = "$txid:0")
+        database.recordPayment("p2", "lightning", "sent", 50_000_000, 45.0, txid = txid)
+        show("Payments")
+        waitFor("+$45.00")
+        compose.onNodeWithText("Sent").performClick()
+        waitFor("TXID")
+        compose.onNodeWithText("View on explorer").assertDoesNotExist()
+        compose.onNodeWithText("Done").performClick()
+        compose.onNodeWithText("Received").performClick()
+        waitFor("View on explorer")
+    }
+
+    @Test
+    fun `a failed conversion is never shown as stored`() {
+        trade("send_failed")
+        show("Orders")
+        waitFor("Failed")
+        compose.onNodeWithText("USD → BTC").performClick()
+        waitFor("Failed", count = 2)
+    }
 }
