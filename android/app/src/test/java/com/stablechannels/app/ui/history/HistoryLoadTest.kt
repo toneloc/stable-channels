@@ -56,6 +56,20 @@ class HistoryLoadTest {
     }
 
     @Test
+    fun `many stability payments push no older deposit out, and the newest come first`() {
+        val db = DatabaseService(context)
+        db.recordPayment("deposit", "onchain", "received", 100_000)
+        repeat(60) { db.recordPayment("s$it", "stability", "sent", 100_000) }
+        db.recordPayment("newest", "lightning", "received", 100_000)
+        db.writableDatabase.execSQL("UPDATE payments SET created_at = 1000 + id / 2")
+
+        val ids = (readHistory(db) as HistoryLoad.Loaded).payments.map { it.paymentId }
+
+        assertEquals(listOf("newest") + (59 downTo 10).map { "s$it" } + "deposit", ids)
+        db.close()
+    }
+
+    @Test
     fun `read failure is reported instead of crashing`() {
         val db = DatabaseService(context)
         db.writableDatabase.execSQL("DROP TABLE payments")

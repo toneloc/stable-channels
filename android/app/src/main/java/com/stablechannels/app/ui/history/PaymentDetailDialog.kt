@@ -12,9 +12,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.stablechannels.app.domain.history.directionLabel
+import com.stablechannels.app.domain.history.displayUsd
+import com.stablechannels.app.domain.history.explorerTxid
+import com.stablechannels.app.domain.history.isOnchain
+import com.stablechannels.app.domain.history.showsConfirmations
+import com.stablechannels.app.domain.history.typeLabel
 import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.PaymentRecord
-import com.stablechannels.app.models.USD
 import com.stablechannels.app.ui.ConfirmationLabels
 import com.stablechannels.app.ui.components.DoneButton
 import com.stablechannels.app.ui.components.NeutralTextButton
@@ -23,8 +28,6 @@ import com.stablechannels.app.util.abbreviatedID
 import com.stablechannels.app.util.openInAppBrowser
 import com.stablechannels.app.util.shortString
 import com.stablechannels.app.util.usdFormatted
-
-private val TXID_REGEX = Regex("^[0-9a-fA-F]{64}$")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -93,38 +96,21 @@ fun PaymentDetailBottomSheet(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    DetailRow("Direction", if (payment.isIncoming) "Received" else "Sent")
+                    DetailRow("Direction", payment.directionLabel)
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 8.dp),
                         color = MaterialTheme.colorScheme.outlineVariant,
                     )
 
-                    val typeLabel =
-                        when (payment.paymentType) {
-                            "stability" -> "Stability"
-                            "splice_in" -> "Splice In"
-                            "splice_out" -> "Splice Out"
-                            "onchain" -> "Onchain"
-                            "channel_close" -> "Channel Close"
-                            else -> "Lightning"
-                        }
-                    DetailRow("Type", typeLabel)
+                    DetailRow("Type", payment.typeLabel)
 
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 8.dp),
                         color = MaterialTheme.colorScheme.outlineVariant,
                     )
-                    val usdVal =
-                        payment.amountUSD
-                            ?: run {
-                                val price =
-                                    payment.btcPrice?.takeIf { it > 0.0 }
-                                        ?: currentPrice.takeIf { it > 0.0 }
-                                price?.let {
-                                    USD.fromBitcoin(Bitcoin(payment.amountSats), it).amount
-                                }
-                            }
-                    val amountStr = usdVal?.usdFormatted() ?: Bitcoin(payment.amountSats).formatted
+                    val amountStr =
+                        payment.displayUsd(currentPrice)?.usdFormatted()
+                            ?: Bitcoin(payment.amountSats).formatted
                     DetailRow("Amount", amountStr)
 
                     payment.btcPrice?.let {
@@ -147,7 +133,7 @@ fun PaymentDetailBottomSheet(
                         modifier = Modifier.padding(vertical = 8.dp),
                         color = MaterialTheme.colorScheme.outlineVariant,
                     )
-                    DetailRow("Status", payment.detailStatusLabel())
+                    DetailRow("Status", payment.shownStatus().label)
 
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 8.dp),
@@ -172,9 +158,7 @@ fun PaymentDetailBottomSheet(
                         val displayTxid = txid.abbreviatedID()
                         CopyableDetailRow("TXID", displayTxid, txid)
                         val context = LocalContext.current
-                        val onchainTypes =
-                            setOf("channel_close", "onchain", "splice_in", "splice_out")
-                        if (payment.paymentType in onchainTypes) {
+                        if (payment.isOnchain) {
                             NeutralTextButton(
                                 onClick = {
                                     context.openInAppBrowser(
@@ -200,7 +184,7 @@ fun PaymentDetailBottomSheet(
                         CopyableDetailRow("Address", displayAddr, addr)
                     }
 
-                    if (payment.shouldShowConfirmationProgress() || payment.confirmations > 0) {
+                    if (payment.showsConfirmations || payment.confirmations > 0) {
                         HorizontalDivider(
                             modifier = Modifier.padding(vertical = 8.dp),
                             color = MaterialTheme.colorScheme.outlineVariant,
@@ -223,33 +207,4 @@ fun PaymentDetailBottomSheet(
             DoneButton(onClick = onDismiss)
         }
     }
-}
-
-private fun PaymentRecord.shouldShowConfirmationProgress(): Boolean {
-    val onchainTypes = setOf("onchain", "channel_close", "splice_in", "splice_out")
-    val hasProgressSignal = status == "pending" || confirmations > 0
-    return paymentType in onchainTypes && hasProgressSignal
-}
-
-private fun PaymentRecord.detailStatusLabel(): String {
-    if (!shouldShowConfirmationProgress()) {
-        return status.replaceFirstChar { it.uppercase() }
-    }
-    return ConfirmationLabels.status(paymentType, status, confirmations)
-}
-
-private fun PaymentRecord.explorerTxid(): String? {
-    val fromTxid = txid?.substringBefore(":")?.trim()
-    if (!fromTxid.isNullOrEmpty() && TXID_REGEX.matches(fromTxid)) {
-        return fromTxid
-    }
-
-    if (paymentType == "onchain") {
-        val fromPaymentId = paymentId?.removePrefix("onchain_receive_")?.trim()
-        if (!fromPaymentId.isNullOrEmpty() && TXID_REGEX.matches(fromPaymentId)) {
-            return fromPaymentId
-        }
-    }
-
-    return null
 }

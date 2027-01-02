@@ -14,6 +14,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.stablechannels.app.domain.history.actionLabel
+import com.stablechannels.app.domain.history.historyStatus
 import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.TradeRecord
 import com.stablechannels.app.services.TradeOutcome
@@ -88,7 +90,7 @@ fun OrderDetailBottomSheet(trade: TradeRecord, onDismiss: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    DetailRow("Action", if (trade.action == "buy") "USD → BTC" else "BTC → USD")
+                    DetailRow("Action", trade.actionLabel)
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 8.dp),
                         color = MaterialTheme.colorScheme.outlineVariant,
@@ -116,15 +118,7 @@ fun OrderDetailBottomSheet(trade: TradeRecord, onDismiss: () -> Unit) {
                         modifier = Modifier.padding(vertical = 8.dp),
                         color = MaterialTheme.colorScheme.outlineVariant,
                     )
-                    DetailRow(
-                        "Status",
-                        when (trade.status) {
-                            "send_failed" -> "Failed"
-                            "fee_paid" -> "Awaiting provider result"
-                            "uncertain" -> "Result delayed"
-                            else -> trade.status.replaceFirstChar { it.uppercase() }
-                        },
-                    )
+                    DetailRow("Status", trade.historyStatus.label)
                     TradeOutcome.fromStored(trade.status, trade.reasonCode)
                         ?.takeIf { !it.accepted }
                         ?.let {
