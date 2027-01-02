@@ -6,8 +6,8 @@ enum TradeAction: String, Codable {
 
     var displayName: String {
         switch self {
-        case .buyBTC: return "USD → BTC"
-        case .sellBTC: return "BTC → USD"
+        case .buyBTC: return String(localized: "trade_buy_btc", defaultValue: "USD → BTC")
+        case .sellBTC: return String(localized: "trade_sell_btc", defaultValue: "BTC → USD")
         }
     }
 }
@@ -104,6 +104,11 @@ struct TradeRecord: Codable, Identifiable {
 
     var tradeAction: TradeAction? {
         TradeAction(rawValue: action)
+    }
+
+    /// Which way the money went. An action this build does not know is shown as stored.
+    var actionLabel: String {
+        tradeAction?.displayName ?? action
     }
 }
 

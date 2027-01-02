@@ -231,12 +231,12 @@ class AppState {
 
     /// Live spot price, falling back to the channel's last booked price.
     var spotOrBookedPrice: Double {
-        StabilityService.firstPositivePrice(btcPrice, stableChannel.latestPrice)
+        BitcoinUnits.firstPositivePrice(btcPrice, stableChannel.latestPrice)
     }
 
     /// The channel's last booked price, falling back to the live spot price.
     private var bookedOrSpotPrice: Double {
-        StabilityService.firstPositivePrice(stableChannel.latestPrice, btcPrice)
+        BitcoinUnits.firstPositivePrice(stableChannel.latestPrice, btcPrice)
     }
 
     var statusMessage: String = ""

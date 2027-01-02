@@ -34,9 +34,13 @@ struct PaymentQueries {
         return try databaseService.channelRepo.getRecentTrades(limit: limit)
     }
 
+    /// The payments History shows, newest first: at most `limit` stability payments and `limit` others. They are
+    /// read apart, so many small stability payments push no deposit or send out.
     /// Throws when there is no database yet or the lookup fails.
-    func recentPayments(limit: Int) throws -> [PaymentRecord] {
-        guard let databaseService else { throw DatabaseError.openFailed("Database unavailable") }
-        return try databaseService.paymentRepo.getRecentPayments(limit: limit)
+    func historyPayments(limit: Int) throws -> [PaymentRecord] {
+        guard let repo = databaseService?.paymentRepo else { throw DatabaseError.openFailed("Database unavailable") }
+        let payments = try repo.getRecentPayments(limit: limit, stability: true)
+            + repo.getRecentPayments(limit: limit, stability: false)
+        return payments.sorted { $0.id > $1.id }
     }
 }

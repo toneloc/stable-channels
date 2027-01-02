@@ -24,3 +24,11 @@ enum PaymentTypeLabel {
         }
     }
 }
+
+extension PaymentRecord {
+    var directionLabel: String {
+        isIncoming
+            ? String(localized: "payment_received", defaultValue: "Received")
+            : String(localized: "payment_sent", defaultValue: "Sent")
+    }
+}
