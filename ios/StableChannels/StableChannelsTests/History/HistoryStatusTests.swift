@@ -2,10 +2,12 @@ import XCTest
 @testable import StableChannels
 
 final class HistoryStatusTests: XCTestCase {
-    func testEveryStoredConversionStatusReadsAsOneOfThreeWords() {
+    func testEveryStoredConversionStatusHasItsWord() {
         let expected: [String: HistoryStatus] = [
             "accepted": .completed, "completed": .completed,
-            "prepared": .pending, "sent": .pending, "fee_paid": .pending, "uncertain": .pending, "pending": .pending,
+            "prepared": .pending, "sent": .pending, "pending": .pending,
+            "fee_paid": HistoryStatus(label: "Awaiting result", tone: .waiting),
+            "uncertain": HistoryStatus(label: "Result delayed", tone: .waiting),
             "rejected": .failed, "send_failed": .failed, "failed": .failed
         ]
         for (stored, status) in expected {
@@ -66,6 +68,7 @@ final class HistoryStatusTests: XCTestCase {
     func testEveryLanguageHasTheStatusWords() throws {
         let keys = [
             "history_status_completed", "history_status_pending", "history_status_failed",
+            "history_status_awaiting_result", "history_status_result_delayed",
             "status_confirmed", "status_confirmations_progress"
         ]
         let languages = Bundle.main.localizations.filter { $0 != "Base" }

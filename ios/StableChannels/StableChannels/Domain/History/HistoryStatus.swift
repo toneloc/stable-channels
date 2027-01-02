@@ -17,6 +17,16 @@ struct HistoryStatus: Equatable {
         label: String(localized: "history_status_pending", defaultValue: "Pending"),
         tone: .waiting
     )
+    /// The fee of a conversion is paid, and the provider has not answered yet.
+    static let awaitingResult = HistoryStatus(
+        label: String(localized: "history_status_awaiting_result", defaultValue: "Awaiting result"),
+        tone: .waiting
+    )
+    /// The provider's answer is late, or the app could not use it.
+    static let resultDelayed = HistoryStatus(
+        label: String(localized: "history_status_result_delayed", defaultValue: "Result delayed"),
+        tone: .waiting
+    )
     static let failed = HistoryStatus(
         label: String(localized: "history_status_failed", defaultValue: "Failed"),
         tone: .failed
@@ -48,11 +58,13 @@ extension PaymentRecord {
 }
 
 extension TradeRecord {
-    /// Completed only once the provider has accepted it. Until then it is pending, even with the fee paid.
+    /// Completed only once the provider has accepted it. Until then it waits, even with the fee paid.
     var historyStatus: HistoryStatus {
         switch status {
         case "completed", "accepted": return .completed
-        case "pending", "prepared", "sent", "fee_paid", "uncertain": return .pending
+        case "pending", "prepared", "sent": return .pending
+        case "fee_paid": return .awaitingResult
+        case "uncertain": return .resultDelayed
         case "failed", "rejected", "send_failed": return .failed
         default: return .unknown(status)
         }

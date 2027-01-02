@@ -11,7 +11,11 @@ final class HistoryViewTests: XCTestCase {
     }
 
     func testAConversionReadsTheSameInTheListAndOnItsPage() throws {
-        for (stored, word) in ["accepted": "Completed", "fee_paid": "Pending", "send_failed": "Failed"] {
+        let words = [
+            "accepted": "Completed", "sent": "Pending", "fee_paid": "Awaiting result",
+            "uncertain": "Result delayed", "send_failed": "Failed"
+        ]
+        for (stored, word) in words {
             let trade = TradeRecord.fixture(status: stored)
 
             for screen in try [show(TradeRowView(trade: trade)), show(TradeDetailView(trade: trade))] {
@@ -53,7 +57,8 @@ final class HistoryViewTests: XCTestCase {
             (
                 wallet.addPayment("done", type: "onchain", sats: 100_000, usd: nil, price: 50000, confirmations: 6),
                 ["Confirmed", "$50.00"]
-            )
+            ),
+            (wallet.addPayment("old", type: "lightning", sats: 100_000, usd: nil, price: nil), ["Completed", "$90.00"])
         ]
         for (id, words) in cases {
             let payment = try XCTUnwrap(wallet.appState.paymentQueries.payment(byId: id))
