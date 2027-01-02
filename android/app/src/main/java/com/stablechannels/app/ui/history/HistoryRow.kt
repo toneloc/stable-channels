@@ -15,11 +15,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.stablechannels.app.domain.history.actionLabel
+import com.stablechannels.app.domain.history.directionLabel
+import com.stablechannels.app.domain.history.displayUsd
+import com.stablechannels.app.domain.history.historyStatus
+import com.stablechannels.app.domain.history.typeLabel
+import com.stablechannels.app.models.Bitcoin
 import com.stablechannels.app.models.PaymentRecord
 import com.stablechannels.app.models.TradeRecord
-import com.stablechannels.app.ui.ConfirmationLabels
-import com.stablechannels.app.util.Constants
-import com.stablechannels.app.util.btcSpacedFormatted
 import com.stablechannels.app.util.relativeString
 import com.stablechannels.app.util.usdFormatted
 
@@ -57,7 +60,7 @@ internal fun TradeRow(trade: TradeRecord, onClick: () -> Unit) {
         // Title + time
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = if (isBuy) "USD → BTC" else "BTC → USD",
+                text = trade.actionLabel,
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium,
             )
@@ -75,7 +78,7 @@ internal fun TradeRow(trade: TradeRecord, onClick: () -> Unit) {
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium,
             )
-            StatusBadge(trade.status)
+            StatusBadge(trade.historyStatus)
         }
     }
 }
@@ -85,17 +88,6 @@ internal fun PaymentRow(payment: PaymentRecord, currentPrice: Double, onClick: (
     val isIncoming = payment.isIncoming
     val icon = if (isIncoming) Icons.Default.ArrowCircleDown else Icons.Default.ArrowCircleUp
     val iconColor = if (isIncoming) Color(0xFF10B981) else Color(0xFF3B82F6)
-    val typeLabel =
-        when (payment.paymentType) {
-            "stability" -> "Settlement"
-            "lightning" -> "Lightning"
-            "splice_in" -> "Splice In"
-            "splice_out" -> "Splice Out"
-            "onchain" -> "Onchain"
-            "channel_close" -> "Channel Close"
-            "bolt12" -> "Bolt12"
-            else -> payment.paymentType
-        }
 
     Row(
         modifier =
@@ -125,12 +117,12 @@ internal fun PaymentRow(payment: PaymentRecord, currentPrice: Double, onClick: (
         // Title + type + time
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = if (isIncoming) "Received" else "Sent",
+                text = payment.directionLabel,
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium,
             )
             Text(
-                text = "$typeLabel · ${payment.date.relativeString()}",
+                text = "${payment.typeLabel} · ${payment.date.relativeString()}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -138,85 +130,16 @@ internal fun PaymentRow(payment: PaymentRecord, currentPrice: Double, onClick: (
 
         // Amount + status
         Column(horizontalAlignment = Alignment.End) {
-            val displayUsd =
-                payment.amountUSD
-                    ?: run {
-                        val price =
-                            payment.btcPrice?.takeIf { it > 0.0 }
-                                ?: currentPrice.takeIf { it > 0.0 }
-                        price?.let { (payment.amountSats.toDouble() / Constants.SATS_IN_BTC) * it }
-                    }
             val amountText =
-                displayUsd?.usdFormatted() ?: "${payment.amountSats.btcSpacedFormatted()} BTC"
+                payment.displayUsd(currentPrice)?.usdFormatted()
+                    ?: Bitcoin(payment.amountSats).formatted
             Text(
                 text = (if (isIncoming) "+" else "-") + amountText,
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium,
                 color = if (isIncoming) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurface,
             )
-            val statusLabel = payment.historyStatusLabel()
-            val statusColor = payment.historyStatusColor()
-            StatusBadge(statusLabel, statusColor)
+            StatusBadge(payment.shownStatus())
         }
-    }
-}
-
-@Composable
-private fun StatusBadge(status: String, color: Color? = null) {
-    val resolvedColor =
-        color
-            ?: when (status.lowercase()) {
-                "completed",
-                "accepted" -> Color(0xFF10B981)
-                "pending",
-                "prepared",
-                "sent",
-                "fee_paid",
-                "uncertain" -> Color(0xFFF59E0B)
-                "failed",
-                "send_failed",
-                "rejected" -> Color(0xFFEF4444)
-                else -> MaterialTheme.colorScheme.onSurfaceVariant
-            }
-    Text(
-        text =
-            when (status) {
-                "send_failed" -> "Failed"
-                "fee_paid" -> "Awaiting result"
-                "uncertain" -> "Result delayed"
-                else -> status
-            },
-        style = MaterialTheme.typography.labelSmall,
-        fontWeight = FontWeight.Medium,
-        color = resolvedColor,
-    )
-}
-
-private fun PaymentRecord.shouldShowConfirmationProgress(): Boolean {
-    val onchainTypes = setOf("onchain", "channel_close", "splice_in", "splice_out")
-    val hasProgressSignal = status == "pending" || confirmations > 0
-    return paymentType in onchainTypes && hasProgressSignal
-}
-
-private fun PaymentRecord.historyStatusLabel(): String {
-    if (!shouldShowConfirmationProgress()) {
-        return status.replaceFirstChar { it.uppercase() }
-    }
-    return ConfirmationLabels.status(paymentType, status, confirmations)
-}
-
-private fun PaymentRecord.historyStatusColor(): Color {
-    if (!shouldShowConfirmationProgress()) {
-        return when (status) {
-            "completed" -> Color(0xFF10B981)
-            "pending" -> Color(0xFFF59E0B)
-            "failed" -> Color(0xFFEF4444)
-            else -> Color(0xFF6B7280)
-        }
-    }
-    return when {
-        ConfirmationLabels.isConfirmed(paymentType, status, confirmations) -> Color(0xFF10B981)
-        confirmations > 0 -> Color(0xFF3B82F6)
-        else -> Color(0xFFF59E0B)
     }
 }

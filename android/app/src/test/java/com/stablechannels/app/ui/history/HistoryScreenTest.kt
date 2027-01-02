@@ -116,4 +116,42 @@ class HistoryScreenTest {
         compose.onNodeWithText("Sent").performClick()
         waitFor("0.00\u2009050\u2009000 BTC")
     }
+
+    @Test
+    fun `a stability payment has one name`() {
+        database.recordPayment("p1", "stability", "received", 50_000_000, 45.0)
+        show("Payments")
+        waitFor("Stability · ", substring = true)
+        compose.onNodeWithText("Received").performClick()
+        waitFor("Stability")
+    }
+
+    @Test
+    fun `a bolt12 payment has one name`() {
+        database.recordPayment("p1", "bolt12", "sent", 50_000_000, 45.0)
+        show("Payments")
+        waitFor("Bolt12 · ", substring = true)
+        compose.onNodeWithText("Sent").performClick()
+        waitFor("Bolt12")
+    }
+
+    @Test
+    fun `a finished conversion reads the same in the list and its details`() {
+        trade("completed")
+        show("Orders")
+        waitFor("Completed")
+        compose.onNodeWithText("USD → BTC").performClick()
+        waitFor("Order Details")
+        waitFor("Completed", count = 2)
+        waitFor("USD → BTC", count = 2)
+    }
+
+    @Test
+    fun `a conversion waiting for its result reads the same in the list and its details`() {
+        trade("fee_paid", action = "sell")
+        show("Orders")
+        waitFor("Awaiting result")
+        compose.onNodeWithText("BTC → USD").performClick()
+        waitFor("Awaiting result", count = 2)
+    }
 }
