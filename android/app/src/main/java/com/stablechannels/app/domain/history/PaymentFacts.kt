@@ -18,7 +18,9 @@ val PaymentRecord.typeLabel: String
     get() =
         when (paymentType) {
             "stability" -> "Stability"
-            "lightning" -> "Lightning"
+            // A payment to a Lightning address is stored as lnurl.
+            "lightning",
+            "lnurl" -> "Lightning"
             "bolt12" -> "Bolt12"
             "onchain" -> "Onchain"
             "splice_in" -> "Splice In"

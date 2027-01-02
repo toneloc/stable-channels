@@ -127,6 +127,15 @@ class HistoryScreenTest {
     }
 
     @Test
+    fun `a payment to a Lightning address is a Lightning payment`() {
+        database.recordPayment("p1", "lnurl", "sent", 50_000_000, 45.0)
+        show("Payments")
+        waitFor("Lightning · ", substring = true)
+        compose.onNodeWithText("Sent").performClick()
+        waitFor("Lightning")
+    }
+
+    @Test
     fun `a bolt12 payment has one name`() {
         database.recordPayment("p1", "bolt12", "sent", 50_000_000, 45.0)
         show("Payments")

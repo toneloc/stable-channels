@@ -10,6 +10,7 @@ class PaymentLabelsTest {
             mapOf(
                 "stability" to "Stability",
                 "lightning" to "Lightning",
+                "lnurl" to "Lightning",
                 "bolt12" to "Bolt12",
                 "onchain" to "Onchain",
                 "splice_in" to "Splice In",
