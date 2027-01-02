@@ -12,10 +12,9 @@ final class HomeOnchainRowsTests: XCTestCase {
         txid: String? = "tx",
         confirmations: UInt32 = 0
     ) -> PaymentRecord {
-        PaymentRecord(
-            id: id, paymentId: nil, paymentType: type, direction: direction, amountMsat: sats * 1000,
-            amountUSD: nil, btcPrice: nil, counterparty: nil, status: "pending", createdAt: id, feeMsat: 0,
-            txid: txid, address: nil, confirmations: confirmations, txBlockHeight: nil
+        .fixture(
+            id: id, type: type, direction: direction, sats: sats, status: "pending", createdAt: id, txid: txid,
+            confirmations: confirmations
         )
     }
 

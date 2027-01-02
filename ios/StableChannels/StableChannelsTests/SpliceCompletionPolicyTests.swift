@@ -9,22 +9,9 @@ final class SpliceCompletionPolicyTests: XCTestCase {
         direction: String = "sent",
         amountSats: UInt64 = 50000
     ) -> PaymentRecord {
-        PaymentRecord(
-            id: 1,
-            paymentId: nil,
-            paymentType: type,
-            direction: direction,
-            amountMsat: amountSats * 1000,
-            amountUSD: nil,
-            btcPrice: nil,
-            counterparty: nil,
-            status: "completed",
-            createdAt: 0,
-            feeMsat: 0,
-            txid: "tx",
-            address: "bc1qourownaddress",
-            confirmations: 1,
-            txBlockHeight: nil
+        .fixture(
+            type: type, direction: direction, sats: amountSats, createdAt: 0, txid: "tx", address: "bc1qourownaddress",
+            confirmations: 1
         )
     }
 

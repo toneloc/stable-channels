@@ -20,4 +20,18 @@ final class PaymentTypeLabelTests: XCTestCase {
     func testAnUnknownTypeShowsAsStored() {
         XCTAssertEqual(PaymentTypeLabel.text(for: "something_new", stabilityEnabled: true), "something_new")
     }
+
+    func testAPaymentSaysWhichWayItWent() {
+        XCTAssertEqual(PaymentRecord.fixture(direction: "received").directionLabel, "Received")
+        XCTAssertEqual(PaymentRecord.fixture(direction: "sent").directionLabel, "Sent")
+    }
+
+    func testAConversionSaysWhichWayItWent() {
+        XCTAssertEqual(TradeRecord.fixture(action: "buy").actionLabel, "USD → BTC")
+        XCTAssertEqual(TradeRecord.fixture(action: "sell").actionLabel, "BTC → USD")
+    }
+
+    func testAnUnknownConversionShowsAsStored() {
+        XCTAssertEqual(TradeRecord.fixture(action: "swap").actionLabel, "swap")
+    }
 }
